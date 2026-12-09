@@ -4339,6 +4339,18 @@ fn initial_turn_messages(
         messages[0]["content"] = serde_json::json!(format!("{system}\n{connection_context}"));
     }
 
+    // Conversation-first, project-optional: state the local workspace explicitly
+    // so the model does not inspect an unrelated local project for a remote or
+    // general objective, and asks for a workspace only when local work is real.
+    let workspace_line = match request.pinned_workspace.as_deref() {
+        Some(root) => format!("Local workspace: {root} (pinned to this chat)."),
+        None => "Local workspace: none pinned. Use remote integrations (GitHub, Linear) for remote objectives, and ask to pin a local project only when local file or repository work is actually required.".into(),
+    };
+    {
+        let system = messages[0]["content"].as_str().unwrap_or_default();
+        messages[0]["content"] = serde_json::json!(format!("{system}\n{workspace_line}"));
+    }
+
     let mut third_party = None;
     for (skill, selection) in skills {
         let system = messages[0]["content"].as_str().unwrap_or_default();

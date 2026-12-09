@@ -31,8 +31,15 @@ fs.writeFileSync(
   'const { test } = require("node:test");\nconst assert = require("node:assert");\nconst { add } = require("./math.js");\n\ntest("add works", () => {\n  assert.strictEqual(add(2, 3), 5);\n});\n',
 );
 
+// The engineering fixture uses a fresh temp directory each run so it never
+// collides with a directory the owner's installed app may hold open.
+const GIT_REPO = fs.mkdtempSync(path.join(LAB, "git-repo-"));
+
 // ---- Start the harness gateway ----
-const harness = spawn("node", [path.join(root, "scripts", "test-harness-gateway.mjs")], { stdio: "ignore" });
+const harness = spawn("node", [path.join(root, "scripts", "test-harness-gateway.mjs")], {
+  env: { ...process.env, PAIGE_TEST_GIT_ROOT: GIT_REPO },
+  stdio: "ignore",
+});
 await sleep(600);
 
 // ---- Launch the app with the test gateway enabled ----
@@ -43,6 +50,10 @@ const child = spawn(exe, [], {
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}`,
     // Dedicated profile: the suite must run even while an installed instance is open.
     WEBVIEW2_USER_DATA_FOLDER: path.join(root, "..", "paige-desktop-lab", "webview-runtime-test"),
+    // Isolate the app's file-based config (chats.json, projects.json, mcp.json,
+    // gateways.json, scope.json) so test chats and grants never appear in the
+    // owner's ordinary application profile.
+    PAIGE_TEST_CONFIG_DIR: path.join(root, "..", "paige-desktop-lab", "test-config-runtime"),
     PAIGE_TEST_GATEWAY: "1",
     PAIGE_BROKER_TEST_MODE: "1",
   },
@@ -274,10 +285,10 @@ try {
 
   // 9. End-to-end engineering qualification: a real Git repository, a real
   //    edit, a real test run, real Git inspection, and a verified commit. The
-  //    model is scripted; every effect is executed by the app.
-  const REPO = path.join(LAB, "git-repo");
-  fs.rmSync(REPO, { recursive: true, force: true });
-  fs.mkdirSync(REPO, { recursive: true });
+  //    model is scripted; every effect is executed by the app. GIT_REPO is a
+  //    fresh temp directory created at startup, so it never collides with the
+  //    owner's app.
+  const REPO = GIT_REPO;
   fs.copyFileSync(path.join(LAB, "math.js"), path.join(REPO, "math.js"));
   fs.copyFileSync(path.join(LAB, "math.test.js"), path.join(REPO, "math.test.js"));
   const git = (...args) => execSync(["git", ...args].join(" "), { cwd: REPO, stdio: "pipe" }).toString().trim();

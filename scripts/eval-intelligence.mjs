@@ -50,6 +50,13 @@ const child = spawn(exe, [], {
     // Use a dedicated WebView2 profile so the eval never contends with an
     // already-running PAIGE Desktop instance for the default user-data folder.
     WEBVIEW2_USER_DATA_FOLDER: path.join(root, "..", "paige-desktop-lab", "webview-eval"),
+    // Isolate the app's file-based config in deterministic mode so eval chats
+    // never appear in the owner's profile. The opt-in live lane reads the
+    // owner's OpenRouter key and uses persist_chat:false, so it keeps the real
+    // config dir.
+    ...(process.env.PAIGE_EVAL_LIVE === "1"
+      ? {}
+      : { PAIGE_TEST_CONFIG_DIR: path.join(root, "..", "paige-desktop-lab", "test-config-eval") }),
     PAIGE_TEST_GATEWAY: "1",
     PAIGE_BROKER_TEST_MODE: "1",
   },
@@ -227,6 +234,11 @@ try {
   const connections = await runTurn("Eval fixture: is GitHub connected and operational?");
   check("9a. the model's context names the integration state (GitHub not connected in this test env)",
     connections.text.includes("GitHub: not connected"), connections.text);
+
+  // --- Case 10: conversation-first, project-optional awareness ---------------
+  const workspace = await runTurn("Eval fixture: is a local project pinned to this chat?");
+  check("10a. the model is told no local project is pinned (conversation-first)",
+    workspace.text.includes("Local workspace: none pinned"), workspace.text);
 
   // --- Optional live lane: OpenRouter Free Models Router only, at $0 ---------
   // Explicitly opt-in. Never merges with the deterministic results. If the free

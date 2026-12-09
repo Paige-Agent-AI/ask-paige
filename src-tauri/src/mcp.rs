@@ -1884,7 +1884,18 @@ enum GitHubResult {
     Labels,
     IssueWrite,
     CommentWrite,
+    ReadTool,
     Unknown,
+}
+
+/// Repository-scoped, read-only engineering tools added alongside the issue set.
+/// Names verified against the bundled github-mcp-server v2.2.0 `list-scopes`.
+fn is_github_read_tool(name: &str) -> bool {
+    matches!(name,
+        "get_file_contents" | "get_repository_tree" | "list_branches" | "list_commits"
+        | "get_commit" | "get_file_blame" | "search_code" | "list_pull_requests"
+        | "pull_request_read" | "search_pull_requests" | "actions_list" | "actions_get"
+        | "get_job_logs" | "list_tags" | "list_releases")
 }
 
 impl GitHubResult {
@@ -1899,6 +1910,7 @@ impl GitHubResult {
             (Some("issue_read"), Some("get_labels")) => Self::Labels,
             (Some("issue_write"), _) => Self::IssueWrite,
             (Some("add_issue_comment"), _) => Self::CommentWrite,
+            (Some(name), _) if is_github_read_tool(name) => Self::ReadTool,
             _ => Self::Unknown,
         }
     }
@@ -1941,6 +1953,7 @@ impl GitHubResult {
             Self::CommentWrite => github_legacy_write_receipt(&content)
                 || (github_legacy_write_receipt(&content["comment"])
                     && github_legacy_write_receipt(&content["reaction"])),
+            Self::ReadTool => content.is_object(),
             Self::Issue(None) | Self::Unknown => false,
         }
     }
@@ -2497,5 +2510,22 @@ mod tests {
         assert!(context.contains("Linear: not connected"), "{context}");
         assert!(context.contains("Supabase: not connected"), "{context}");
         assert!(context.contains("Notion: not connected"), "{context}");
+    }
+
+    #[test]
+    fn github_read_tools_map_to_a_verified_read_result() {
+        // A read-first engineering tool is recognized and its non-error result
+        // is accepted, while an auth prompt is still rejected.
+        let request = serde_json::json!({"name": "get_file_contents", "arguments": {"owner":"o","repo":"r","path":"src/lib.rs"}});
+        assert!(matches!(GitHubResult::for_request(&request), GitHubResult::ReadTool));
+        let ok = serde_json::json!({"structuredContent": {"content": "fn main() {}"}});
+        assert!(GitHubResult::ReadTool.verifies(&ok));
+        let auth = serde_json::json!({"inputRequests": [{"type":"oauth"}]});
+        assert!(!GitHubResult::ReadTool.verifies(&auth));
+        let err = serde_json::json!({"isError": true, "structuredContent": {"content": ""}});
+        assert!(!GitHubResult::ReadTool.verifies(&err));
+        // A non-read tool name is not classified as a read tool.
+        let unknown = serde_json::json!({"name": "create_pull_request", "arguments": {}});
+        assert!(matches!(GitHubResult::for_request(&unknown), GitHubResult::Unknown));
     }
 }

@@ -37,6 +37,9 @@ const EVAL_NO_WORKSPACE = "MODE: PLAN.\nEval fixture: inspect the repository cha
 // Asks whether a specific integration is connected, echoing the system prompt's
 // integration-status line so capability self-awareness is testable.
 const EVAL_CONNECTIONS = "MODE: PLAN.\nEval fixture: is GitHub connected and operational?";
+// Echoes the local-workspace line so conversation-first / project-optional
+// awareness is testable.
+const EVAL_WORKSPACE = "MODE: PLAN.\nEval fixture: is a local project pinned to this chat?";
 
 function sse(res, obj) {
   res.write(`data: ${JSON.stringify(obj)}\n\n`);
@@ -209,6 +212,15 @@ const server = http.createServer((req, res) => {
         return;
       }
 
+      // Intelligence baseline: echo the local-workspace line so conversation-first
+      // (project-optional) awareness is provable from the model's context.
+      if (user === EVAL_WORKSPACE) {
+        const system = String(messages[0]?.content ?? "");
+        const match = system.match(/Local workspace: ([^\n]+)/);
+        finish(res, "stop", [`Local workspace: ${match ? match[1].trim() : "none"}`]);
+        return;
+      }
+
       // alpha-coder scripted engineering loop.
       if (user === "MODE: PLAN.\n@test-reviewer Delegate the fixture reads to a supporting specialist. Have them call read_file for the fixture files.") {
         const instruction = String(messages[0]?.content ?? "");
@@ -347,7 +359,7 @@ const server = http.createServer((req, res) => {
         // A real repository is created by scripts/test-ask-runtime.mjs. The
         // scripted model runs the real engineering loop: read, plan, edit,
         // test, inspect Git, then commit and quote the receipt's commit id.
-        const root = "C:\\Users\\tonig\\paige-desktop-lab\\git-repo";
+        const root = process.env.PAIGE_TEST_GIT_ROOT || "C:\\Users\\tonig\\paige-desktop-lab\\git-repo";
         const count = toolsSeen.length;
         if (count === 0) {
           toolCall(res, "git-read", "read_file", { path: "math.js" });

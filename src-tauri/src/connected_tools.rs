@@ -86,6 +86,25 @@ const GITHUB: &[Tool] = &[
         "add_issue_comment",
         "Add a GitHub issue comment in the connected repository.",
     ),
+    // Read-first engineering tools. Every one is repository-scoped and
+    // read-only; the connected repository binding still applies, and none of
+    // these needs native approval. Names verified against the bundled
+    // github-mcp-server v2.2.0 `list-scopes` output.
+    Tool::read("get_file_contents", "Read a file from the connected GitHub repository."),
+    Tool::read("get_repository_tree", "List the file tree of the connected GitHub repository."),
+    Tool::read("list_branches", "List branches in the connected GitHub repository."),
+    Tool::read("list_commits", "List commits in the connected GitHub repository."),
+    Tool::read("get_commit", "Read a commit in the connected GitHub repository."),
+    Tool::read("get_file_blame", "Read blame information for a file in the connected repository."),
+    Tool::read("search_code", "Search code in the connected GitHub repository."),
+    Tool::read("list_pull_requests", "List pull requests in the connected GitHub repository."),
+    Tool::read("pull_request_read", "Read a pull request in the connected GitHub repository."),
+    Tool::read("search_pull_requests", "Search pull requests in the connected GitHub repository."),
+    Tool::read("actions_list", "List GitHub Actions workflows and runs for the connected repository."),
+    Tool::read("actions_get", "Read a GitHub Actions workflow, run, or job for the connected repository."),
+    Tool::read("get_job_logs", "Read GitHub Actions job logs for the connected repository."),
+    Tool::read("list_tags", "List tags in the connected GitHub repository."),
+    Tool::read("list_releases", "List releases in the connected GitHub repository."),
 ];
 
 const NOTION: &[Tool] = &[
@@ -284,5 +303,29 @@ mod tests {
             .is_err()
         );
         assert!(github_repository("owner/../repo").is_none());
+    }
+
+    #[test]
+    fn github_tools_include_read_first_engineering_surface() {
+        let tools = Service::GitHub.tools();
+        let read = |name: &str| {
+            tools.iter().find(|tool| tool.name == name)
+                .map(|tool| !tool.writes)
+                .unwrap_or(false)
+        };
+        // The original issue set is preserved, with writes gated.
+        assert!(read("list_issues"));
+        assert!(read("issue_read"));
+        assert!(tools.iter().any(|tool| tool.name == "issue_write" && tool.writes));
+        // Read-first engineering tools are present and read-only.
+        for name in [
+            "get_file_contents", "get_repository_tree", "list_branches", "list_commits",
+            "get_commit", "list_pull_requests", "pull_request_read", "actions_list",
+            "actions_get", "get_job_logs", "search_code", "list_tags", "list_releases",
+        ] {
+            assert!(read(name), "missing read-only tool {name}");
+        }
+        // No read tool is accidentally marked as a write.
+        assert!(!tools.iter().any(|tool| tool.name == "get_file_contents" && tool.writes));
     }
 }

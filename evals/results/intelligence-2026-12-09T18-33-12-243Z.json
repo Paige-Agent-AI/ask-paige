@@ -1,0 +1,128 @@
+{
+  "schema": "paige.ask.intelligence-eval-result/v1",
+  "mode": "deterministic-scripted-gateway",
+  "inference_spend_usd": 0,
+  "model_attribution": "per round, gateway-reported; unknown stated as unknown",
+  "live_model_results": "not run (set PAIGE_EVAL_LIVE=1 to run OpenRouter Free at $0)",
+  "live": null,
+  "ran_utc": "2026-12-09T18:33:12.218Z",
+  "passed": 23,
+  "total": 23,
+  "results": [
+    {
+      "name": "1a. final answer reached",
+      "pass": true,
+      "detail": "\"Served by harness/actual-served-9.\""
+    },
+    {
+      "name": "1b. served model is the gateway-reported model",
+      "pass": true,
+      "detail": "{\"attribution_source\":\"stream_chunk\",\"reported_model_variants\":1,\"rounds\":0,\"served_model\":\"harness/actual-served-9\",\"served_provider\":\"harness-cloud\",\"usage\":{\"completion_tokens\":64,\"prompt_tokens\":128,\"total_tokens\":192}}"
+    },
+    {
+      "name": "1c. served provider is the gateway-reported provider",
+      "pass": true,
+      "detail": "{\"attribution_source\":\"stream_chunk\",\"reported_model_variants\":1,\"rounds\":0,\"served_model\":\"harness/actual-served-9\",\"served_provider\":\"harness-cloud\",\"usage\":{\"completion_tokens\":64,\"prompt_tokens\":128,\"total_tokens\":192}}"
+    },
+    {
+      "name": "1d. attribution source names the stream chunk",
+      "pass": true,
+      "detail": "{\"attribution_source\":\"stream_chunk\",\"reported_model_variants\":1,\"rounds\":0,\"served_model\":\"harness/actual-served-9\",\"served_provider\":\"harness-cloud\",\"usage\":{\"completion_tokens\":64,\"prompt_tokens\":128,\"total_tokens\":192}}"
+    },
+    {
+      "name": "1e. requested route is recorded separately from the served model",
+      "pass": true,
+      "detail": "{\"requested\":\"harness/alpha-coder\",\"reported\":\"harness/actual-served-9\"}"
+    },
+    {
+      "name": "1f. assistant label shows requested route and served model",
+      "pass": true,
+      "detail": "harness/alpha-coder (test-harness) → harness/actual-served-9 · harness-cloud"
+    },
+    {
+      "name": "2a. final answer reached",
+      "pass": true,
+      "detail": "\"No serving model or provider was reported by the gateway.\""
+    },
+    {
+      "name": "2b. unreported model stays unknown (never the requested alias)",
+      "pass": true,
+      "detail": "{\"attribution_source\":\"unknown\",\"reported_model_variants\":0,\"rounds\":0,\"served_model\":null,\"served_provider\":null,\"usage\":{\"completion_tokens\":64,\"prompt_tokens\":128,\"total_tokens\":192}}"
+    },
+    {
+      "name": "2c. attribution source is explicitly unknown",
+      "pass": true,
+      "detail": "{\"attribution_source\":\"unknown\",\"reported_model_variants\":0,\"rounds\":0,\"served_model\":null,\"served_provider\":null,\"usage\":{\"completion_tokens\":64,\"prompt_tokens\":128,\"total_tokens\":192}}"
+    },
+    {
+      "name": "2d. assistant label states the served model is unknown and does not claim the alias",
+      "pass": true,
+      "detail": "harness/alpha-coder (test-harness) · served model unknown"
+    },
+    {
+      "name": "3a. the last gateway-reported serving model reaches the next turn's prompt",
+      "pass": true,
+      "detail": "Last serving model: harness/actual-served-9"
+    },
+    {
+      "name": "3b. no serving model is invented for a chat that never reported one",
+      "pass": true,
+      "detail": "Last serving model: none"
+    },
+    {
+      "name": "4. prompt-grounding and attribution unit tests exist in the Rust lane",
+      "pass": true,
+      "detail": "cargo test --lib (see docs/INTELLIGENCE-BASELINE-2026-12-09.md)"
+    },
+    {
+      "name": "6a. novel phrasing still reaches a final answer",
+      "pass": true,
+      "detail": "\"Served by harness/other-served-4.\""
+    },
+    {
+      "name": "6b. novel turn records the streamed model, not the earlier fixture",
+      "pass": true,
+      "detail": "{\"attribution_source\":\"stream_chunk\",\"reported_model_variants\":1,\"rounds\":0,\"served_model\":\"harness/other-served-4\",\"served_provider\":\"harness-edge\",\"usage\":{\"completion_tokens\":64,\"prompt_tokens\":128,\"total_tokens\":192}}"
+    },
+    {
+      "name": "6c. attribution source is still the stream chunk",
+      "pass": true,
+      "detail": "{\"attribution_source\":\"stream_chunk\",\"reported_model_variants\":1,\"rounds\":0,\"served_model\":\"harness/other-served-4\",\"served_provider\":\"harness-edge\",\"usage\":{\"completion_tokens\":64,\"prompt_tokens\":128,\"total_tokens\":192}}"
+    },
+    {
+      "name": "6d. label shows requested route and the novel served model",
+      "pass": true,
+      "detail": "harness/alpha-coder (test-harness) → harness/other-served-4 · harness-edge"
+    },
+    {
+      "name": "7a. second turn in the same chat serves a different reported model",
+      "pass": true,
+      "detail": "{\"first\":\"harness/actual-served-9\",\"second\":\"harness/other-served-4\"}"
+    },
+    {
+      "name": "7b. recall in that chat names the latest reported model, not the earlier one",
+      "pass": true,
+      "detail": "Last serving model: harness/other-served-4"
+    },
+    {
+      "name": "8a. a workspace-gated tool in a no-project turn ends with a clear workspace question",
+      "pass": true,
+      "detail": "{\"tool\":\"turn_ended\",\"summary\":\"Which project folder should I use? Authorize it in this chat so I can continue.\"}"
+    },
+    {
+      "name": "8b. the workspace-gated tool was refused, not executed",
+      "pass": true,
+      "detail": "\"blocked\""
+    },
+    {
+      "name": "9a. the model's context names the integration state (GitHub not connected in this test env)",
+      "pass": true,
+      "detail": "Integration status: Linear: not connected; Supabase: not connected; GitHub: not connected; Notion: not connected."
+    },
+    {
+      "name": "10a. the model is told no local project is pinned (conversation-first)",
+      "pass": true,
+      "detail": "Local workspace: none pinned. Use remote integrations (GitHub, Linear) for remote objectives, and ask to pin a local project only when local file or repository work is actually required."
+    }
+  ]
+}
