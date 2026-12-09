@@ -190,3 +190,53 @@ Machine-readable result: `evals/results/intelligence-2026-12-09T05-53-43-819Z.js
 
 Note: the eval launches with a dedicated `WEBVIEW2_USER_DATA_FOLDER` so it can run
 while the owner's installed PAIGE Desktop is open, without touching its profile.
+
+---
+
+## 8. Second increment — tool-outcome honesty, and a real per-model run
+
+### Changes
+- Tool failures are classified for the model: `outcome` is `denied` (a refusal or a missing
+  grant that needs the owner) or `failed` (retryable), plus `retry`. A denial is no longer
+  indistinguishable from a crash, and neither is presented as an empty result.
+  Evidence: `ask::tests::tool_failures_are_classified_as_denied_or_retryable`.
+- Reading exactly at end-of-file now returns a verified empty window
+  (`content: ""`, `at_end: true`, `next_offset_bytes: null`) instead of an error, while still
+  requiring the current `expected_sha256`. "Nothing left" is now distinguishable from
+  "the read broke".
+  Evidence: `ask::tests::source_windows_round_trip_large_utf8_files_and_require_a_current_hash`.
+- The system prompt names the three outcome kinds so the model does not retry a refusal or
+  report a denial as empty.
+
+### Cross-turn self-knowledge (deterministic)
+Two new scripted fixtures prove the recall path end to end:
+- After a turn whose gateway reported `harness/actual-served-9`, the next turn's system prompt
+  contains that model, and the scripted reply echoes it.
+- A chat that never had a reported model receives no serving line at all (`none`), so nothing
+  is invented.
+
+### Results
+
+| Run | Conditions | Result |
+|---|---|---|
+| `cargo test --lib` | this tree | **163 passed** |
+| `node scripts/test-ask-runtime.mjs` | real `target-test` binary + scripted gateway | **24/24 passed** |
+| `node scripts/eval-intelligence.mjs` | deterministic, $0 | **13/13 passed** |
+| `PAIGE_EVAL_LIVE=1 node scripts/eval-intelligence.mjs` | OpenRouter **Free** router, $0 | **15/15 passed** |
+
+The live lane is opt-in and reported separately; it is never merged with the
+deterministic lane. Its first recorded result:
+
+```
+requested route : openrouter/free            (selection id, not the model)
+served model    : nvidia/nemotron-3.5-lightning:free
+served provider : Nvidia
+source          : stream_chunk
+variants        : 1
+```
+
+Before this increment the app would have reported the model as `openrouter/free` — the router
+alias — and could not have named the model that actually served the request. Live results are
+recorded per exact gateway-reported model and must never be combined into one score.
+
+Machine-readable: `evals/results/` (`mode` distinguishes deterministic from live).

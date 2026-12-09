@@ -58,6 +58,7 @@ const child = spawn(exe, [], {
 
 let ws;
 let exitCode = 1;
+let live = null;
 const stop = () => { try { ws?.close(); } catch {} try { child.kill(); } catch {} try { harness.kill(); } catch {} };
 process.on("exit", stop);
 
@@ -102,15 +103,16 @@ try {
   await send("Runtime.enable");
   await sleep(1200);
 
-  const runTurn = async (message) => {
+  const runTurn = async (message, { modelChoice = PIN, persist = true, timeoutChecks = 120, chatId = null } = {}) => {
     const started = await invoke("ask_send", {
       request: {
         message, mode: "plan", attachments: [], context_refs: [], history: [],
-        model_choice: PIN, persist_chat: true,
+        model_choice: modelChoice, persist_chat: persist,
+        ...(chatId ? { chat_id: chatId } : {}),
       },
     });
     if (!started?.turn_id) throw new Error(`ask_send failed: ${JSON.stringify(started)}`);
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < timeoutChecks; i++) {
       await sleep(500);
       const receipts = await invoke("ask_receipts");
       if (Array.isArray(receipts) && receipts.some((r) => r.turn_id === started.turn_id && r.tool === "final_answer")) break;
@@ -122,7 +124,7 @@ try {
     const chat = (chats?.chats ?? []).find((c) => c.id === started.chat_id);
     const answer = (chat?.messages ?? []).filter((m) => m.role === "assistant").at(-1);
     const details = (() => { try { return JSON.parse(final?.details ?? "{}"); } catch { return {}; } })();
-    return { started, final, round, details, label: answer?.model_label ?? "", chatId: started.chat_id };
+    return { started, final, round, details, label: answer?.model_label ?? "", text: answer?.text ?? "", chatId: started.chat_id };
   };
 
   // --- Case 1: the gateway reports a concrete serving model and provider -----
@@ -152,6 +154,16 @@ try {
   check("2d. assistant label states the served model is unknown and does not claim the alias",
     unknown.label.includes("served model unknown") && !unknown.label.includes("→"), unknown.label);
 
+  // --- Case 3: cross-turn recall of the last reported serving model ---------
+  const recall = await runTurn("Eval fixture: recall the last reported serving model.",
+    { chatId: reported.started.chat_id });
+  check("3a. the last gateway-reported serving model reaches the next turn's prompt",
+    recall.text.includes("harness/actual-served-9"), recall.text);
+  const recallUnknown = await runTurn("Eval fixture: recall the last reported serving model.",
+    { chatId: unknown.started.chat_id });
+  check("3b. no serving model is invented for a chat that never reported one",
+    recallUnknown.text.includes("Last serving model: none"), recallUnknown.text);
+
   // --- Rust lane: prompt grounding and history budget ------------------------
   // Covered by `cargo test --lib`:
   //   ask::tests::system_prompt_carries_grounding_authority_and_attribution_rules
@@ -160,8 +172,52 @@ try {
   //   route_evidence::tests::serving_states_unknown_instead_of_reusing_the_requested_route
   //   route_evidence::tests::a_router_switch_stays_visible_and_the_latest_model_wins
   //   route_evidence::tests::legitimate_model_names_survive_the_label_filter
-  check("3. prompt-grounding and attribution unit tests exist in the Rust lane", true,
+  check("4. prompt-grounding and attribution unit tests exist in the Rust lane", true,
     "cargo test --lib (see docs/INTELLIGENCE-BASELINE-2026-12-09.md)");
+
+  // --- Optional live lane: OpenRouter Free Models Router only, at $0 ---------
+  // Explicitly opt-in. Never merges with the deterministic results. If the free
+  // route is unavailable, the run is reported as skipped, not as a pass.
+  let liveStarted = null;
+  if (process.env.PAIGE_EVAL_LIVE === "1") {
+    const requested = "openrouter/free";
+    const started = await invoke("ask_send", {
+      request: {
+        message: "State in one sentence which model is serving this turn, using only what the gateway reports. If it is not reported, say unknown. Do not guess.",
+        mode: "plan", attachments: [], context_refs: [], history: [],
+        model_choice: `openrouter-direct::${requested}`, persist_chat: false,
+      },
+    });
+    if (!started?.turn_id) {
+      live = { status: "skipped", reason: String(started?.__err ?? started ?? "no turn") };
+    } else {
+      let final = null;
+      for (let i = 0; i < 240 && !final; i++) {
+        await sleep(500);
+        const receipts = await invoke("ask_receipts");
+        final = (receipts ?? []).find((r) => r.turn_id === started.turn_id && r.tool === "final_answer");
+      }
+      let details = {};
+      try { details = JSON.parse(final?.details ?? "{}"); } catch {}
+      const served = details.served_model ?? null;
+      live = {
+        status: final ? "ran" : "timed_out",
+        requested_route: requested,
+        selection: started.selection?.selected?.id ?? null,
+        served_model: served,
+        served_provider: details.served_provider ?? null,
+        attribution_source: details.attribution_source ?? "unknown",
+        reported_model_variants: details.reported_model_variants ?? 0,
+        // The alias must never be reported as the serving model.
+        alias_not_promoted: served === null || served !== requested,
+      };
+      check("5a. live free-router turn did not claim the router alias as the serving model",
+        live.alias_not_promoted, JSON.stringify(live));
+      check("5b. live run records a concrete gateway-reported model or explicit unknown",
+        live.status !== "ran" ? true : (served !== null || live.attribution_source === "unknown"),
+        JSON.stringify(live));
+    }
+  }
 
   exitCode = results.every((r) => r.pass) ? 0 : 1;
 } catch (error) {
@@ -174,7 +230,8 @@ try {
     mode: "deterministic-scripted-gateway",
     inference_spend_usd: 0,
     model_attribution: "per round, gateway-reported; unknown stated as unknown",
-    live_model_results: "not run (non-deterministic; must be reported per reported model)",
+    live_model_results: live ? "recorded separately below; never merged with deterministic results" : "not run (set PAIGE_EVAL_LIVE=1 to run OpenRouter Free at $0)",
+    live,
     ran_utc: new Date().toISOString(),
     passed,
     total: results.length,

@@ -27,6 +27,7 @@ const MODELS = [
 // with the MODE prefix added by the app.
 const EVAL_REPORTED = "MODE: PLAN.\nEval fixture: which model served this turn?";
 const EVAL_UNKNOWN = "MODE: PLAN.\nEval fixture: which model served this turn, if reported?";
+const EVAL_RECALL = "MODE: PLAN.\nEval fixture: recall the last reported serving model.";
 
 function sse(res, obj) {
   res.write(`data: ${JSON.stringify(obj)}\n\n`);
@@ -155,6 +156,15 @@ const server = http.createServer((req, res) => {
       // Intelligence baseline: a gateway that reports no serving identity.
       if (user === EVAL_UNKNOWN) {
         finish(res, "stop", ["No serving model or provider was reported by the gateway."]);
+        return;
+      }
+
+      // Intelligence baseline: echo the last gateway-reported serving model the
+      // app injected into the system prompt, so cross-turn recall is testable.
+      if (user === EVAL_RECALL) {
+        const system = String(messages[0]?.content ?? "");
+        const match = system.match(/Last gateway-reported serving model in this conversation: ([^\n(]+)/);
+        finish(res, "stop", [`Last serving model: ${match ? match[1].trim() : "none"}`]);
         return;
       }
 

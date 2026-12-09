@@ -41,6 +41,8 @@ const child = spawn(exe, [], {
     ...process.env,
     PATH: `${process.env.USERPROFILE}\\.cargo\\bin;${process.env.PATH}`,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}`,
+    // Dedicated profile: the suite must run even while an installed instance is open.
+    WEBVIEW2_USER_DATA_FOLDER: path.join(root, "..", "paige-desktop-lab", "webview-runtime-test"),
     PAIGE_TEST_GATEWAY: "1",
     PAIGE_BROKER_TEST_MODE: "1",
   },

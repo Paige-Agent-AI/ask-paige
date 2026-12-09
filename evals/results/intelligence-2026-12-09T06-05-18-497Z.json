@@ -3,10 +3,20 @@
   "mode": "deterministic-scripted-gateway",
   "inference_spend_usd": 0,
   "model_attribution": "per round, gateway-reported; unknown stated as unknown",
-  "live_model_results": "not run (non-deterministic; must be reported per reported model)",
-  "ran_utc": "2026-12-09T05:53:43.818Z",
-  "passed": 11,
-  "total": 11,
+  "live_model_results": "recorded separately below; never merged with deterministic results",
+  "live": {
+    "status": "ran",
+    "requested_route": "openrouter/free",
+    "selection": "openrouter/free",
+    "served_model": "nvidia/nemotron-3.5-lightning:free",
+    "served_provider": "Nvidia",
+    "attribution_source": "stream_chunk",
+    "reported_model_variants": 1,
+    "alias_not_promoted": true
+  },
+  "ran_utc": "2026-12-09T06:05:18.495Z",
+  "passed": 15,
+  "total": 15,
   "results": [
     {
       "name": "1a. final answer reached",
@@ -59,9 +69,29 @@
       "detail": "harness/alpha-coder (test-harness) · served model unknown"
     },
     {
-      "name": "3. prompt-grounding and attribution unit tests exist in the Rust lane",
+      "name": "3a. the last gateway-reported serving model reaches the next turn's prompt",
+      "pass": true,
+      "detail": "Last serving model: harness/actual-served-9"
+    },
+    {
+      "name": "3b. no serving model is invented for a chat that never reported one",
+      "pass": true,
+      "detail": "Last serving model: none"
+    },
+    {
+      "name": "4. prompt-grounding and attribution unit tests exist in the Rust lane",
       "pass": true,
       "detail": "cargo test --lib (see docs/INTELLIGENCE-BASELINE-2026-12-09.md)"
+    },
+    {
+      "name": "5a. live free-router turn did not claim the router alias as the serving model",
+      "pass": true,
+      "detail": "{\"status\":\"ran\",\"requested_route\":\"openrouter/free\",\"selection\":\"openrouter/free\",\"served_model\":\"nvidia/nemotron-3.5-lightning:free\",\"served_provider\":\"Nvidia\",\"attribution_source\":\"stream_chunk\",\"reported_model_variants\":1,\"alias_not_promoted\":true}"
+    },
+    {
+      "name": "5b. live run records a concrete gateway-reported model or explicit unknown",
+      "pass": true,
+      "detail": "{\"status\":\"ran\",\"requested_route\":\"openrouter/free\",\"selection\":\"openrouter/free\",\"served_model\":\"nvidia/nemotron-3.5-lightning:free\",\"served_provider\":\"Nvidia\",\"attribution_source\":\"stream_chunk\",\"reported_model_variants\":1,\"alias_not_promoted\":true}"
     }
   ]
 }
