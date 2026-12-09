@@ -240,3 +240,55 @@ alias — and could not have named the model that actually served the request. Liv
 recorded per exact gateway-reported model and must never be combined into one score.
 
 Machine-readable: `evals/results/` (`mode` distinguishes deterministic from live).
+
+---
+
+## 9. Third increment -- structural commit receipts and an end-to-end engineering qualification
+
+### Verified commit receipt (Ask-owned, structural)
+
+The `git_commit` tool previously returned raw `git commit` stdout, so a model could say
+"committed" with no proof and `verified_edits` alone would suppress the next engineering step.
+Now the commit path is structural, not a free-text claim:
+
+- `project::git_commit_verified` refuses a commit unless something is staged, every requested
+  path is staged, and `HEAD` actually advances. It returns a `GitCommitReceipt`
+  (`commit`, `branch`, `message`, `files`, `verified`) that names the commit that landed.
+- `ask.rs` returns that receipt to the model and states the rule in the tool description and the
+  system prompt ("a commit is verified only by the returned commit id").
+- Evidence (failing-first): `project::tests::git_commit_verified_reports_the_commit_that_landed`,
+  `..._refuses_an_empty_stage`, `..._refuses_paths_the_commit_would_not_contain`.
+
+This closes the "approved file writes confused with Git commits" mechanism at the tool boundary.
+The remaining claim-to-receipt verification for arbitrary *prose* completion claims (not commits)
+stays a Work/Trust contract, recorded below.
+
+### End-to-end engineering qualification (deterministic, $0)
+
+A new scripted scenario drives the real `target-test` binary through a real Git repository
+(`C:\Users\tonig\paige-desktop-lab\git-repo`): authorize -> read -> submit Workbench plan -> edit ->
+run `node --test` -> `git_status`/`git_diff` -> `git_commit` -> answer quoting the receipt.
+The model is scripted; every effect is executed by the app. Assertions verify, outside the app,
+that the repository `HEAD` advanced to the receipt's commit and that the committed tree contains
+the changed source.
+
+Evidence: `scripts/test-harness-gateway.mjs` (scenario) + `scripts/test-ask-runtime.mjs` cases 9a-9k.
+
+### Results (this tree)
+
+| Run | Result |
+|---|---|
+| `cargo test --lib` | **166 passed** |
+| `node scripts/test-ask-runtime.mjs` | **35/35 passed** |
+| `node scripts/eval-intelligence.mjs` | **13/13 passed** |
+| `npx tsc --noEmit` | clean |
+
+### Still open (unchanged custody boundaries)
+
+- **Arbitrary claim-to-receipt verification** (the loop still accepts any `finish_reason == "stop"`
+  as complete, and `verified_edits` still suppresses the next engineering action) is owned by
+  Work/Trust. Prepared as a receiving contract, not implemented here.
+- **Retrieval before governance claims** remains a Work/Trust retrieval contract.
+- **Live multi-provider qualification** (Groq, NVIDIA NIM, Cloudflare Workers AI, Gemini,
+  Cerebras, OpenRouter Free) has not yet been executed; the only qualified live lane remains
+  OpenRouter Free at $0, recorded per exact served model and never merged.

@@ -94,6 +94,18 @@ pub struct GitDiff {
     pub patch: String,
 }
 
+/// A commit as it actually landed in the repository. `verified` is true only
+/// when HEAD advanced to `commit`, so a claim of "committed" always carries the
+/// new commit id and the files that commit contains.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitCommitReceipt {
+    pub commit: String,
+    pub branch: String,
+    pub message: String,
+    pub files: Vec<String>,
+    pub verified: bool,
+}
+
 // ---------------------------------------------------------------------------
 // ProjectState
 // ---------------------------------------------------------------------------
@@ -614,6 +626,76 @@ pub fn git_commit(
     let cwd = validate_git_root(state, root)?;
     let out = run_git(&cwd, &["commit", "-m", message])?;
     Ok(out.trim().to_string())
+}
+
+/// Commit the requested paths and return the commit that actually landed.
+/// The receipt is structural: HEAD must advance, and every requested path must
+/// be staged before the commit runs, so "committed" is never a free-text claim.
+pub fn git_commit_verified(
+    state: &ProjectState,
+    root: &str,
+    message: &str,
+    paths: &[String],
+) -> Result<GitCommitReceipt, String> {
+    let cwd = validate_git_root(state, root)?;
+    if message.trim().is_empty() {
+        return Err("A commit needs a message.".to_string());
+    }
+    if !paths.is_empty() {
+        git_add(state, root, paths)?;
+    }
+    let staged: Vec<String> = run_git(&cwd, &["diff", "--cached", "--name-only"])?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect();
+    if staged.is_empty() {
+        return Err("Nothing is staged; no commit was created.".to_string());
+    }
+    let missing: Vec<&str> = paths
+        .iter()
+        .filter(|path| !staged_contains(&staged, path))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Refusing to commit: these requested paths are not staged: {}",
+            missing.join(", ")
+        ));
+    }
+    let before = run_git(&cwd, &["rev-parse", "HEAD"])
+        .ok()
+        .map(|head| head.trim().to_string())
+        .filter(|head| !head.is_empty());
+    run_git(&cwd, &["commit", "-m", message])?;
+    let commit = run_git(&cwd, &["rev-parse", "HEAD"])?.trim().to_string();
+    if commit.is_empty() || before.as_deref() == Some(commit.as_str()) {
+        return Err("Git did not create a commit; HEAD did not advance.".to_string());
+    }
+    let branch = run_git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?
+        .trim()
+        .to_string();
+    let files: Vec<String> = run_git(&cwd, &["show", "--name-only", "--format=", &commit])?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect();
+    Ok(GitCommitReceipt {
+        commit,
+        branch,
+        message: message.to_string(),
+        files,
+        verified: true,
+    })
+}
+
+fn staged_contains(staged: &[String], requested: &str) -> bool {
+    let requested = requested.trim().replace('\\', "/");
+    let requested = requested.strip_prefix("./").unwrap_or(&requested).trim_end_matches('/');
+    requested.is_empty()
+        || staged.iter().any(|path| path == requested || path.starts_with(&format!("{requested}/")))
 }
 
 // ---------------------------------------------------------------------------
@@ -1230,5 +1312,82 @@ mod tests {
         let preserved = std::fs::read_to_string(&path).unwrap();
         assert_eq!(preserved, "not a projects store at all", "the unreadable store is never modified by loading");
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn git_fixture(tag: &str) -> (ProjectState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("paige-git-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "fixture@example.invalid"]);
+        git(&["config", "user.name", "PAIGE Fixture"]);
+        std::fs::write(dir.join("note.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("other.txt"), "other\n").unwrap();
+        git(&["add", "note.txt", "other.txt"]);
+        git(&["commit", "-q", "-m", "fixture: initial"]);
+        let mut state = ProjectState { grants: HashMap::new(), next_id: 1, store_unsupported: false };
+        let root = display_path(&std::fs::canonicalize(&dir).unwrap());
+        state.grants.insert("fixture".into(), ProjectGrant {
+            id: "fixture".into(), name: "Fixture".into(), root: root.clone(),
+            granted_at: 1, revoked: false, workflow_only: false,
+        });
+        (state, dir)
+    }
+
+    fn fixture_head(dir: &std::path::Path) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir).args(["rev-parse", "HEAD"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn git_commit_verified_reports_the_commit_that_landed() {
+        let (state, dir) = git_fixture("commit-receipt");
+        let root = display_path(&std::fs::canonicalize(&dir).unwrap());
+        let before = fixture_head(&dir);
+        std::fs::write(dir.join("note.txt"), "beta\n").unwrap();
+        let receipt = git_commit_verified(&state, &root, "fixture: verified change", &["note.txt".into()]).unwrap();
+        assert!(receipt.verified, "a landed commit is verified");
+        assert_ne!(receipt.commit, before, "HEAD must advance to a new commit");
+        assert_eq!(receipt.commit, fixture_head(&dir), "the receipt names the real HEAD");
+        assert!(!receipt.branch.is_empty(), "the receipt names the branch");
+        assert_eq!(receipt.files, vec!["note.txt".to_string()], "the receipt lists the committed file");
+        assert_eq!(receipt.message, "fixture: verified change");
+        let subject = std::process::Command::new("git")
+            .current_dir(&dir).args(["log", "-1", "--pretty=%s"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&subject.stdout).trim(), "fixture: verified change");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_commit_verified_refuses_an_empty_stage() {
+        let (state, dir) = git_fixture("commit-empty");
+        let root = display_path(&std::fs::canonicalize(&dir).unwrap());
+        let before = fixture_head(&dir);
+        let error = git_commit_verified(&state, &root, "fixture: nothing", &[]).unwrap_err();
+        assert!(error.contains("Nothing is staged"), "unexpected error: {error}");
+        assert_eq!(fixture_head(&dir), before, "a refused commit must not move HEAD");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_commit_verified_refuses_paths_the_commit_would_not_contain() {
+        let (state, dir) = git_fixture("commit-missing");
+        let root = display_path(&std::fs::canonicalize(&dir).unwrap());
+        std::fs::write(dir.join("note.txt"), "gamma\n").unwrap();
+        let staged = std::process::Command::new("git")
+            .current_dir(&dir).args(["add", "note.txt"]).output().unwrap();
+        assert!(staged.status.success());
+        let before = fixture_head(&dir);
+        let error = git_commit_verified(&state, &root, "fixture: wrong path", &["other.txt".into()]).unwrap_err();
+        assert!(error.contains("not staged"), "unexpected error: {error}");
+        assert_eq!(fixture_head(&dir), before, "a refused commit must not move HEAD");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -302,6 +302,51 @@ const server = http.createServer((req, res) => {
         return;
       }
 
+      if (user === "MODE: BUILD.\nVerify the verified Git commit fixture.") {
+        // A real repository is created by scripts/test-ask-runtime.mjs. The
+        // scripted model runs the real engineering loop: read, plan, edit,
+        // test, inspect Git, then commit and quote the receipt's commit id.
+        const root = "C:\\Users\\tonig\\paige-desktop-lab\\git-repo";
+        const count = toolsSeen.length;
+        if (count === 0) {
+          toolCall(res, "git-read", "read_file", { path: "math.js" });
+        } else if (count === 1) {
+          toolCall(res, "git-plan", "submit_workbench_plan", {
+            goal: "Verify the commit receipt end to end", approach: "Change one line, test, then commit",
+            files: ["math.js"], test_command: "node --test", expected_result: "Fixture tests pass",
+            research_needed: false, research_note: "The initial read establishes the preimage.",
+          });
+        } else if (count === 2) {
+          const read = JSON.parse(toolsSeen[0]);
+          toolCall(res, "git-write", "write_file", {
+            path: "math.js", expected_sha256: read.sha256,
+            replacements: [{ old_text: "return a + b;", new_text: "return b + a;" }],
+          });
+        } else if (count === 3) {
+          toolCall(res, "git-test", "run_command", { command: "node", args: ["--test"] });
+        } else if (count === 4) {
+          toolCall(res, "git-status", "git_status", { root });
+        } else if (count === 5) {
+          toolCall(res, "git-diff", "git_diff", { root });
+        } else if (count === 6) {
+          toolCall(res, "git-commit", "git_commit", {
+            root, message: "fixture: verify commit receipt", paths: ["math.js"],
+          });
+        } else {
+          const receipt = JSON.parse(toolsSeen[6]);
+          const test = JSON.parse(toolsSeen[3]);
+          const diff = JSON.parse(toolsSeen[5]);
+          finish(res, "stop", [
+            receipt.verified
+              ? `Committed ${receipt.commit} on ${receipt.branch} with ${receipt.files.join(", ")}. `
+              : "The commit was not verified. ",
+            `The test exited ${test.exit_code} and the diff covered `,
+            `${Array.isArray(diff.diffs) ? diff.diffs.length : "an unknown number of"} file(s).`,
+          ]);
+        }
+        return;
+      }
+
       if (user === "MODE: BUILD.\nVerify recovery from an empty and a printed tool reply. Call the native tool.") {
         if (toolsSeen.length > 0) {
           finish(res, "stop", ["The fixture file was read with the native tool."]);

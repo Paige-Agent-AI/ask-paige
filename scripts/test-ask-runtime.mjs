@@ -272,6 +272,81 @@ try {
     check("8b. no key retained after rejection", after?.openrouter_connected === false, JSON.stringify(after?.openrouter_connected));
   }
 
+  // 9. End-to-end engineering qualification: a real Git repository, a real
+  //    edit, a real test run, real Git inspection, and a verified commit. The
+  //    model is scripted; every effect is executed by the app.
+  const REPO = path.join(LAB, "git-repo");
+  fs.rmSync(REPO, { recursive: true, force: true });
+  fs.mkdirSync(REPO, { recursive: true });
+  fs.copyFileSync(path.join(LAB, "math.js"), path.join(REPO, "math.js"));
+  fs.copyFileSync(path.join(LAB, "math.test.js"), path.join(REPO, "math.test.js"));
+  const git = (...args) => execSync(["git", ...args].join(" "), { cwd: REPO, stdio: "pipe" }).toString().trim();
+  git("init", "-q");
+  git("config", "user.email", "fixture@example.invalid");
+  git("config", "user.name", "PAIGEFixture");
+  git("add", "math.js", "math.test.js");
+  git("commit", "-q", "-m", "fixture-initial");
+  const repoHeadBefore = git("rev-parse", "HEAD");
+
+  const repoGrant = await invoke("broker_grant_root", { root: REPO, read: true, write: true });
+  const projectGrant = await invoke("project_grant", { request: { name: "PAIGE Git Fixture", root: REPO } });
+  check("9a. project and broker grants authorized the real repo",
+    repoGrant?.granted === true && !!projectGrant?.id && String(projectGrant?.root).toLowerCase() === REPO.toLowerCase(),
+    JSON.stringify(projectGrant));
+
+  const gitChat = await invoke("chat_new", {});
+  const pinned = await invoke("chat_pin_workspace", { id: gitChat?.id, root: REPO });
+  check("9b. chat pins the authorized repository", (pinned?.project_roots ?? []).includes(REPO), JSON.stringify(pinned?.project_roots));
+
+  const sendGit = await invoke("ask_send", { request: {
+    message: "Verify the verified Git commit fixture.",
+    mode: "build", attachments: [], context_refs: [], history: [],
+    model_choice: "test-harness::harness/alpha-coder",
+    chat_id: gitChat?.id, persist_chat: true,
+  }});
+  const turn9 = sendGit?.turn_id;
+  check("9c. scripted engineering turn started", !!turn9, JSON.stringify(sendGit?.selection?.selected ?? sendGit));
+  let done9 = false;
+  for (let i = 0; i < 120 && !done9; i++) {
+    await sleep(500);
+    const receipts = await invoke("ask_receipts");
+    done9 = Array.isArray(receipts) && receipts.some((r) => r.turn_id === turn9 && r.tool === "final_answer");
+  }
+  const receipts9 = (await invoke("ask_receipts")).filter((r) => r.turn_id === turn9);
+  const details9 = (tool) => {
+    const receipt = receipts9.find((r) => r.tool === tool && r.outcome !== "started");
+    if (!receipt) return null;
+    try { return JSON.parse(receipt.details); } catch { return null; }
+  };
+  const write9 = details9("write_file");
+  const test9 = details9("run_command");
+  const status9 = details9("git_status");
+  const diff9 = details9("git_diff");
+  const commit9 = details9("git_commit");
+  // The workbench-plan path records a write as a proposal (path + proposal_id);
+  // its actual application is proven by the committed tree in 9i and 9h.
+  check("9d. write recorded a proposal for math.js",
+    typeof write9?.path === "string" && String(write9.path).toLowerCase().endsWith("math.js"),
+    JSON.stringify(write9).slice(0, 200));
+  check("9e. real node test passed after the edit", test9?.exit_code === 0 && test9?.timed_out === false, JSON.stringify(test9).slice(0, 200));
+  check("9f. git status and diff inspected the change",
+    Array.isArray(status9?.files) && (diff9?.diffs ?? []).some((diff) => diff.path === "math.js"),
+    JSON.stringify(status9).slice(0, 200));
+  check("9g. commit receipt is verified and names a real commit",
+    commit9?.verified === true && typeof commit9?.commit === "string" && commit9.commit.length >= 7,
+    JSON.stringify(commit9).slice(0, 200));
+  const repoHeadAfter = git("rev-parse", "HEAD");
+  check("9h. repository HEAD advanced to the receipt's commit",
+    repoHeadAfter === commit9?.commit && repoHeadAfter !== repoHeadBefore, `${repoHeadBefore} -> ${repoHeadAfter}`);
+  check("9i. the commit contains the changed source",
+    git("show", "HEAD:math.js").includes("return b + a;") && git("log", "-1", "--pretty=%s") === "fixture: verify commit receipt",
+    git("show", "HEAD:math.js").slice(0, 80));
+  const final9 = receipts9.find((r) => r.tool === "final_answer");
+  check("9j. final answer quotes the verified commit",
+    !!commit9?.commit && String(final9?.summary ?? "").includes(commit9.commit), String(final9?.summary).slice(0, 160));
+  check("9k. engineering turn completed", done9);
+  if (projectGrant?.id) await invoke("project_remove", { id: projectGrant.id });
+
   const failed = results.filter((r) => !r.pass).length;
   console.log(`\n${results.length - failed}/${results.length} ask runtime checks passed`);
   exitCode = failed === 0 ? 0 : 1;
