@@ -57,16 +57,6 @@ impl ServingIdentity {
     pub(crate) fn known_provider(&self) -> Option<&str> {
         (self.provider != "unknown").then_some(self.provider.as_str())
     }
-
-    /// Compact, human-readable attribution such as `vendor/model · provider`.
-    pub(crate) fn label(&self) -> String {
-        match (self.known_model(), self.known_provider()) {
-            (Some(model), Some(provider)) => format!("{model} · {provider}"),
-            (Some(model), None) => model.to_string(),
-            (None, Some(provider)) => format!("unknown model · {provider}"),
-            (None, None) => "unknown model · unknown provider".to_string(),
-        }
-    }
 }
 
 /// A route label is untrusted gateway output. Keep it printable, bounded and
@@ -178,8 +168,8 @@ mod tests {
         assert_eq!(serving.model, "unknown");
         assert_eq!(serving.provider, "unknown");
         assert_eq!(serving.source, "unknown");
-        assert_eq!(serving.label(), "unknown model · unknown provider");
         assert!(serving.known_model().is_none());
+        assert!(serving.known_provider().is_none());
     }
 
     #[test]
