@@ -2109,6 +2109,8 @@ fn failure_reply(error: &str) -> String {
         SUPPORTING_READ_MISSING.into()
     } else if error.starts_with(LIMIT_REPLY) {
         LIMIT_REPLY.into()
+    } else if error == WORKSPACE_QUESTION {
+        WORKSPACE_QUESTION.into()
     } else if error.starts_with(ENGINEERING_TOOL_MISSING) {
         error.into()
     } else if matches!(error, CUTOFF_RETRIES_EXHAUSTED | STALLED_REPLY | UNSENT_FILE_READ_REPLY
@@ -3724,11 +3726,14 @@ fn run_turn(
                 .and_then(|(name, tool)| providers.get(name).map(|route| (route, tool)));
             let workspace = checkpoint.as_ref().and_then(|saved| saved.root.clone())
                 .or_else(|| request.pinned_workspace.clone());
-            let needs_workspace = provider.is_none()
-                && (request.no_project || checkpoint.as_ref().is_some_and(|saved| saved.root.is_none()))
-                && matches!(tc.name.as_str(), "read_file" | "list_files" | "write_file" | CREATE_WORD | "run_command"
-                    | "git_status" | "git_log" | "git_diff" | "git_branches" | "git_worktrees"
-                    | "git_create_branch" | "git_create_worktree" | "git_commit");
+            // A workspace-gated tool can run against either the chat's pinned
+            // or checkpoint root, or the broker's session grant. Gate only when
+            // NEITHER is available, so a no-workspace turn asks once for a
+            // project instead of looping through denied tools, while
+            // broker-rooted reads still work without a chat pin.
+            let has_local_workspace = workspace.is_some()
+                || crate::broker::broker_status(app.state::<Mutex<crate::broker::BrokerState>>()).granted;
+            let needs_workspace = provider.is_none() && !has_local_workspace && workspace_gated(&tc.name);
             if let Some(saved) = checkpoint.as_ref().filter(|_| !needs_workspace) {
                 require_saved_workspace(app, saved)?;
             }
@@ -4124,6 +4129,16 @@ fn rounds_for_session(engineering: bool, has_checkpoint: bool, plan_pinned: bool
     }
 }
 
+/// A tool that cannot run without an authorized workspace root. Provider tools
+/// (Linear, GitHub, Supabase, Notion) and specialist/handoff tools are not
+/// workspace-gated.
+fn workspace_gated(tool: &str) -> bool {
+    matches!(tool,
+        "read_file" | "list_files" | "write_file" | CREATE_WORD | "run_command"
+        | "git_status" | "git_log" | "git_diff" | "git_branches" | "git_worktrees"
+        | "git_create_branch" | "git_create_worktree" | "git_commit")
+}
+
 /// Model-facing representation of a tool failure. A denial is a decision or a
 /// missing grant that needs the owner; a failure may be retried. Keeping them
 /// distinct stops the model from retrying a refusal or reporting a denial as an
@@ -4314,6 +4329,15 @@ fn initial_turn_messages(
 ) -> Result<Vec<serde_json::Value>, String> {
     let chat_id = request.chat_id.as_deref();
     let mut messages = vec![serde_json::json!({ "role": "system", "content": system_prompt(mode) })];
+
+    // Tell the model which integrations are actually available and in what
+    // state, so it can report and diagnose connections from evidence instead of
+    // speculating about capabilities. Read-only; does not enable any tool.
+    let connection_context = crate::mcp::connection_context(app.state::<Mutex<crate::mcp::McpState>>().inner());
+    if !connection_context.is_empty() {
+        let system = messages[0]["content"].as_str().unwrap_or_default();
+        messages[0]["content"] = serde_json::json!(format!("{system}\n{connection_context}"));
+    }
 
     let mut third_party = None;
     for (skill, selection) in skills {
@@ -4841,5 +4865,31 @@ mod tests {
         // Engineering workflows and saved checkpoints keep their own budgets.
         assert_eq!(rounds_for_session(true, false, true), BUILD_ROUNDS_PER_SESSION * ENGINEERING_BATCHES);
         assert_eq!(rounds_for_session(false, true, true), BUILD_ROUNDS_PER_SESSION);
+    }
+
+    #[test]
+    fn workspace_gating_requires_a_root_only_for_file_and_repo_tools() {
+        // Workspace tools are gated on a resolved root, so a no-workspace turn
+        // asks once for a project instead of looping through denied tools.
+        assert!(workspace_gated("read_file"));
+        assert!(workspace_gated("list_files"));
+        assert!(workspace_gated("write_file"));
+        assert!(workspace_gated(CREATE_WORD));
+        assert!(workspace_gated("run_command"));
+        assert!(workspace_gated("git_status"));
+        assert!(workspace_gated("git_commit"));
+        assert!(workspace_gated("git_create_worktree"));
+        // Provider and handoff tools never require a local workspace root.
+        assert!(!workspace_gated("linear_get_issue"));
+        assert!(!workspace_gated("github_issue_read"));
+        assert!(!workspace_gated("delegate_specialist"));
+        assert!(!workspace_gated("submit_workbench_plan"));
+    }
+
+    #[test]
+    fn failure_reply_keeps_the_workspace_question_verbatim() {
+        // A gated no-workspace turn must surface the clear question to the
+        // owner, not a generic "I couldn't finish" string.
+        assert_eq!(failure_reply(WORKSPACE_QUESTION), WORKSPACE_QUESTION);
     }
 }

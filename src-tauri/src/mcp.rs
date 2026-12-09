@@ -2066,6 +2066,42 @@ pub(crate) fn provider_routes(state: &Mutex<McpState>) -> HashMap<&'static str, 
     }).collect()
 }
 
+/// Compact, model-facing integration status, so Ask PAIGE can accurately report
+/// and diagnose connected services instead of guessing. Read-only: it never
+/// changes connection state, enables tools, or discloses credentials.
+pub(crate) fn connection_context(state: &Mutex<McpState>) -> String {
+    let s = state.lock().unwrap();
+    let lines: Vec<String> = [Service::Linear, Service::Supabase, Service::GitHub, Service::Notion]
+        .into_iter()
+        .map(|service| {
+            let Some(conn) = s.connections.values().find(|c| c.config.transport.service() == Some(service)) else {
+                return format!("{}: not connected", service.name());
+            };
+            let scope = match (&conn.config.transport, service) {
+                (McpTransport::Stdio { github_repository: Some(repo), .. }, Service::GitHub) => Some(repo.clone()),
+                (McpTransport::Remote { url, .. }, Service::Supabase) => connected_tools::supabase_project(url),
+                (McpTransport::Remote { notion_page: Some(_), .. }, Service::Notion) => Some("selected page".to_string()),
+                _ => None,
+            };
+            let label = match conn.state.as_str() {
+                "ready" => "ready",
+                "connecting" => "connecting",
+                "auth_needed" => "sign-in needed",
+                "error" | "unsupported" => "unavailable",
+                _ => "not connected",
+            };
+            let scope = scope.map(|value| format!(" ({value})")).unwrap_or_default();
+            let hint = if conn.state == "ready" { "" } else { " — connect it in Models & Connections" };
+            format!("{}: {}{}{}", service.name(), label, scope, hint)
+        })
+        .collect();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("Integration status: {}.", lines.join("; "))
+    }
+}
+
 #[tauri::command]
 pub fn mcp_call_tool(
     app: AppHandle,
@@ -2430,5 +2466,36 @@ mod tests {
         let loaded = McpConfig::load().unwrap();
         assert_eq!(loaded.servers.len(), 1);
         assert_eq!(loaded.servers[0].id, "test");
+    }
+
+    #[test]
+    fn connection_context_reports_state_and_scope_without_credentials() {
+        let mut state = McpState::new();
+        state.connections.insert("github".into(), McpConnection::new(
+            McpServerConfig {
+                id: "github".into(),
+                name: "GitHub".into(),
+                transport: McpTransport::Stdio {
+                    command: "github-mcp-server".into(),
+                    args: vec!["stdio".into()],
+                    env: HashMap::new(),
+                    github_repository: Some("paige/ask-paige".into()),
+                },
+                registration: String::new(),
+                auto_connect: false,
+            },
+            "offline",
+        ));
+        let context = connection_context(&Mutex::new(state));
+        // State and scope are reported, and an unready connection gets the
+        // actionable recovery hint.
+        assert!(context.contains("GitHub: not connected"), "{context}");
+        assert!(context.contains("paige/ask-paige"), "{context}");
+        assert!(context.contains("Models & Connections"), "{context}");
+        // Services with no configured connection are reported explicitly, so the
+        // model does not invent them.
+        assert!(context.contains("Linear: not connected"), "{context}");
+        assert!(context.contains("Supabase: not connected"), "{context}");
+        assert!(context.contains("Notion: not connected"), "{context}");
     }
 }

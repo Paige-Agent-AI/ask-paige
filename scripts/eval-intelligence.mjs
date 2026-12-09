@@ -100,31 +100,42 @@ try {
     return r.result?.result?.value;
   };
   const invoke = (cmd, args = {}) => evaluate(`(async()=>{ try { return await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(cmd)}, ${JSON.stringify(args)}) } catch(e){ return {__err: String(e)} } })()`);
+  // The turn lock is released asynchronously just after the terminal receipt is
+  // published, so a rapid next ask_send can race on it. Retry briefly instead
+  // of failing the whole run.
+  const invokeAskSend = async (request, attempts = 12) => {
+    for (let i = 0; i < attempts; i++) {
+      const started = await invoke("ask_send", { request });
+      if (!(started?.__err && String(started.__err).includes("turn lock"))) return started;
+      await sleep(500);
+    }
+    return { __err: "Could not acquire the active turn lock after retries" };
+  };
   await send("Runtime.enable");
   await sleep(1200);
 
   const runTurn = async (message, { modelChoice = PIN, persist = true, timeoutChecks = 120, chatId = null } = {}) => {
-    const started = await invoke("ask_send", {
-      request: {
-        message, mode: "plan", attachments: [], context_refs: [], history: [],
-        model_choice: modelChoice, persist_chat: persist,
-        ...(chatId ? { chat_id: chatId } : {}),
-      },
+    const started = await invokeAskSend({
+      message, mode: "plan", attachments: [], context_refs: [], history: [],
+      model_choice: modelChoice, persist_chat: persist,
+      ...(chatId ? { chat_id: chatId } : {}),
     });
     if (!started?.turn_id) throw new Error(`ask_send failed: ${JSON.stringify(started)}`);
     for (let i = 0; i < timeoutChecks; i++) {
       await sleep(500);
       const receipts = await invoke("ask_receipts");
-      if (Array.isArray(receipts) && receipts.some((r) => r.turn_id === started.turn_id && r.tool === "final_answer")) break;
+      if (Array.isArray(receipts) && receipts.some((r) => r.turn_id === started.turn_id &&
+        (r.tool === "final_answer" || r.tool === "turn_ended" || r.tool === "task_paused"))) break;
     }
     const receipts = (await invoke("ask_receipts")).filter((r) => r.turn_id === started.turn_id);
     const final = receipts.find((r) => r.tool === "final_answer");
+    const terminal = receipts.find((r) => r.tool === "final_answer" || r.tool === "turn_ended" || r.tool === "task_paused");
     const round = receipts.find((r) => r.tool === "model_round");
     const chats = await invoke("chat_list");
     const chat = (chats?.chats ?? []).find((c) => c.id === started.chat_id);
     const answer = (chat?.messages ?? []).filter((m) => m.role === "assistant").at(-1);
     const details = (() => { try { return JSON.parse(final?.details ?? "{}"); } catch { return {}; } })();
-    return { started, final, round, details, label: answer?.model_label ?? "", text: answer?.text ?? "", chatId: started.chat_id };
+    return { started, final, terminal, round, details, label: answer?.model_label ?? "", text: answer?.text ?? "", chatId: started.chat_id };
   };
 
   // --- Case 1: the gateway reports a concrete serving model and provider -----
@@ -201,6 +212,22 @@ try {
     supersededRecall.text.includes("harness/other-served-4") && !supersededRecall.text.includes("harness/actual-served-9"),
     supersededRecall.text);
 
+  // --- Case 8: no-workspace turn asks once for a project, no tool cascade ---
+  const noWorkspace = await runTurn("Eval fixture: inspect the repository changes.");
+  const noWorkspaceReceipts = (await invoke("ask_receipts")).filter((r) => r.turn_id === noWorkspace.started.turn_id);
+  const listReceipt = noWorkspaceReceipts.find((r) => r.tool === "list_files" && r.outcome !== "started");
+  check("8a. a workspace-gated tool in a no-project turn ends with a clear workspace question",
+    String(noWorkspace.terminal?.summary ?? "").includes("project folder"),
+    JSON.stringify({ tool: noWorkspace.terminal?.tool, summary: noWorkspace.terminal?.summary }));
+  check("8b. the workspace-gated tool was refused, not executed",
+    !listReceipt || listReceipt.outcome !== "ok",
+    JSON.stringify(listReceipt?.outcome ?? "no list_files receipt"));
+
+  // --- Case 9: the model receives accurate integration status ---------------
+  const connections = await runTurn("Eval fixture: is GitHub connected and operational?");
+  check("9a. the model's context names the integration state (GitHub not connected in this test env)",
+    connections.text.includes("GitHub: not connected"), connections.text);
+
   // --- Optional live lane: OpenRouter Free Models Router only, at $0 ---------
   // Explicitly opt-in. Never merges with the deterministic results. If the free
   // route is unavailable, the run is reported as skipped, not as a pass.
@@ -234,11 +261,9 @@ try {
       },
     ];
     const runLiveCase = async (c) => {
-      const started = await invoke("ask_send", {
-        request: {
-          message: c.prompt, mode: "plan", attachments: [], context_refs: [],
-          history: c.history ?? [], model_choice: `openrouter-direct::${requested}`, persist_chat: false,
-        },
+      const started = await invokeAskSend({
+        message: c.prompt, mode: "plan", attachments: [], context_refs: [],
+        history: c.history ?? [], model_choice: `openrouter-direct::${requested}`, persist_chat: false,
       });
       if (!started?.turn_id) {
         return { id: c.id, status: "skipped", reason: String(started?.__err ?? started ?? "no turn") };

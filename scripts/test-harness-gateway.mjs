@@ -31,6 +31,12 @@ const EVAL_RECALL = "MODE: PLAN.\nEval fixture: recall the last reported serving
 // Unfamiliar rephrasing of the same attribution question. The app's attribution
 // must come from the gateway stream, not from parsing this wording.
 const EVAL_NOVEL = "MODE: PLAN.\nEval fixture: name the provider behind this answer, not the route I picked.";
+// Requests a workspace-gated tool in a turn with no pinned project, to prove the
+// loop asks once for a project instead of cascading through denied tools.
+const EVAL_NO_WORKSPACE = "MODE: PLAN.\nEval fixture: inspect the repository changes.";
+// Asks whether a specific integration is connected, echoing the system prompt's
+// integration-status line so capability self-awareness is testable.
+const EVAL_CONNECTIONS = "MODE: PLAN.\nEval fixture: is GitHub connected and operational?";
 
 function sse(res, obj) {
   res.write(`data: ${JSON.stringify(obj)}\n\n`);
@@ -184,6 +190,22 @@ const server = http.createServer((req, res) => {
           });
         }
         finish(res, "stop");
+        return;
+      }
+
+      // Intelligence baseline: request a workspace-gated tool with no project
+      // pinned, so the app's no-workspace gate is exercised end to end.
+      if (user === EVAL_NO_WORKSPACE) {
+        toolCall(res, "no-workspace-list", "list_files", {});
+        return;
+      }
+
+      // Intelligence baseline: echo the integration-status line the app injects,
+      // so capability self-awareness is provable from the model's context.
+      if (user === EVAL_CONNECTIONS) {
+        const system = String(messages[0]?.content ?? "");
+        const match = system.match(/Integration status: ([^\n]+)/);
+        finish(res, "stop", [`Integration status: ${match ? match[1].trim() : "none"}`]);
         return;
       }
 
