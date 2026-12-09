@@ -125,11 +125,17 @@ function ProviderSignIn({ provider, mcp, id, onSaved }: {
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    const target = String(new FormData(event.currentTarget).get("target") ?? "").trim();
+    const form = event.currentTarget;
+    const target = String(new FormData(form).get("target") ?? "").trim();
+    const pat = String(new FormData(form).get("pat") ?? "").trim();
+    const patInput = form.elements.namedItem("pat");
+    if (patInput instanceof HTMLInputElement) patInput.value = "";
     setBusy(true);
-    setStatus("Finish signing in to " + name + " in your browser.");
+    setStatus(provider === "github" && pat ? "Connecting GitHub..." : "Finish signing in to " + name + " in your browser.");
     try {
-      const connection = await mcp.signIn(provider, id, target);
+      const connection = provider === "github" && pat
+        ? await mcp.connectGithubPat(pat)
+        : await mcp.signIn(provider, id, target);
       setStatus("");
       onSaved?.(connection.id);
     } catch (error) {
@@ -152,7 +158,12 @@ function ProviderSignIn({ provider, mcp, id, onSaved }: {
       {provider === "paige" && <p className="connection-help">For your Operator account, open Operator sign-in first. Then return here to authorize Ask PAIGE in the same browser.</p>}
       {provider === "linear" && <p className="connection-help">Grant PAIGE Read and Write access to the Linear workspace you choose.</p>}
       {provider === "supabase" && <p className="connection-help">Authorize database and analytics read access in the browser. PAIGE will use the selected project and ask you to confirm SQL and migrations.</p>}
-      {provider === "github" && <p className="connection-help">GitHub requests repo access. PAIGE’s issue tools use the repository below. GitHub sign-in lasts for this app session.</p>}
+      {provider === "github" && <p className="connection-help">Connect with a fine-grained personal access token (read-only, scoped to the repos you choose). The token is stored protected on this device and never shown in chat. Or use browser sign-in for a single-repo session.</p>}
+      {!id && provider === "github" && (
+        <label>Personal access token (recommended)
+          <input name="pat" type="password" autoComplete="off" spellCheck={false} placeholder="github_pat_..." disabled={busy} />
+        </label>
+      )}
       {!id && provider === "supabase" && (
         <label>Project reference<input name="target" required pattern="[a-z0-9]{20}" placeholder="20-character project reference" disabled={busy} /></label>
       )}
@@ -160,19 +171,19 @@ function ProviderSignIn({ provider, mcp, id, onSaved }: {
         Sign in to the Notion workspace that contains your chosen page. Use /notion in a chat to read that page and see its receipt.
       </p>}
       {!id && provider === "notion" && (
-        <label>Notion page link or ID<input name="target" required placeholder="https://www.notion.so/…" spellCheck={false} disabled={busy} /></label>
+        <label>Notion page link or ID<input name="target" required placeholder="https://www.notion.so/..." spellCheck={false} disabled={busy} /></label>
       )}
       {!id && provider === "github" && (
-        <label>Repository<input name="target" required placeholder="owner/repository" spellCheck={false} disabled={busy} /></label>
+        <label>Repository (browser sign-in only)<input name="target" placeholder="owner/repository" spellCheck={false} disabled={busy} /></label>
       )}
       <div className="provider-buttons">
         {provider === "paige" && <Button type="button" size="sm" disabled={busy} onClick={() => {
           void invoke("mcp_paige_operator_login").catch((error) => setStatus(String(error)));
         }}>Open Operator sign-in</Button>}
         <Button type="submit" size="sm" variant="primary" disabled={busy}>
-          {busy ? "Waiting for " + name + "…" : id ? "Sign in again" : "Sign in with " + name}
+          {busy ? "Connecting " + name + "..." : provider === "github" && !id ? "Connect GitHub" : id ? "Sign in again" : "Sign in with " + name}
         </Button>
-        {busy && <Button type="button" size="sm" onClick={() => void cancel()}>Cancel sign-in</Button>}
+        {busy && <Button type="button" size="sm" onClick={() => void cancel()}>Cancel</Button>}
       </div>
       {status && <p className="connection-help" role="status">{status}</p>}
     </form>
