@@ -28,6 +28,9 @@ const MODELS = [
 const EVAL_REPORTED = "MODE: PLAN.\nEval fixture: which model served this turn?";
 const EVAL_UNKNOWN = "MODE: PLAN.\nEval fixture: which model served this turn, if reported?";
 const EVAL_RECALL = "MODE: PLAN.\nEval fixture: recall the last reported serving model.";
+// Unfamiliar rephrasing of the same attribution question. The app's attribution
+// must come from the gateway stream, not from parsing this wording.
+const EVAL_NOVEL = "MODE: PLAN.\nEval fixture: name the provider behind this answer, not the route I picked.";
 
 function sse(res, obj) {
   res.write(`data: ${JSON.stringify(obj)}\n\n`);
@@ -165,6 +168,22 @@ const server = http.createServer((req, res) => {
         const system = String(messages[0]?.content ?? "");
         const match = system.match(/Last gateway-reported serving model in this conversation: ([^\n(]+)/);
         finish(res, "stop", [`Last serving model: ${match ? match[1].trim() : "none"}`]);
+        return;
+      }
+
+      // Intelligence baseline: a differently-worded attribution question whose
+      // gateway reports a DIFFERENT concrete model, proving attribution is read
+      // from the stream and is not hardcoded to the first fixture.
+      if (user === EVAL_NOVEL) {
+        for (const part of ["Served by ", "harness/other-served-4", "."]) {
+          sse(res, {
+            id: "eval-novel",
+            model: "harness/other-served-4",
+            provider: "harness-edge",
+            choices: [{ index: 0, delta: { content: part } }],
+          });
+        }
+        finish(res, "stop");
         return;
       }
 

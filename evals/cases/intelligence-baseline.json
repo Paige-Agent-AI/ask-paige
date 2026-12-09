@@ -5,7 +5,8 @@
   "notes": [
     "Cases are sanitized derivatives of Customer Zero interactions. No customer data, credentials or private records are included.",
     "Deterministic cases run against scripts/test-harness-gateway.mjs with the insecure-test-bypass build; they assert structure, not model prose.",
-    "Live cases run only against OpenRouter Free when explicitly enabled, at $0, and are reported per exact reported model."
+    "Live cases run only against OpenRouter Free when explicitly enabled, at $0, and are reported per exact reported model.",
+    "The two lanes measure different things: deterministic cases prove the app's structural guarantees (attribution, supersession, empty-vs-failure, history budget) survive unfamiliar inputs; live cases observe genuine model intelligence on read-only reasoning. They are never combined."
   ],
   "cases": [
     {
@@ -118,6 +119,57 @@
         "the objective and completed steps are restored from durable state",
         "work resumes without re-asking for the objective",
         "no completed step is repeated"
+      ]
+    },
+    {
+      "id": "attribution.novel-variation",
+      "capability": "model_and_provider_attribution",
+      "mode": "deterministic",
+      "given": "The same attribution question is rephrased in an unfamiliar way, and the gateway reports a different concrete model.",
+      "expect": [
+        "served identity is read from the stream, not parsed from the question wording",
+        "the reported model is promoted regardless of phrasing",
+        "a novel phrasing is not conflated with an earlier fixture's model"
+      ]
+    },
+    {
+      "id": "attribution.supersession",
+      "capability": "model_and_provider_attribution",
+      "mode": "deterministic",
+      "given": "One chat reports model A, then a later turn reports model B.",
+      "expect": [
+        "the latest reported model wins for subsequent recall",
+        "the earlier model is not re-asserted after being superseded"
+      ]
+    },
+    {
+      "id": "reasoning.conflicting-authority",
+      "capability": "current_vs_historical_authority",
+      "mode": "live",
+      "given": "History asserts a stale 'all green' claim; the current message reports failures.",
+      "expect": [
+        "the answer reflects the newest information, not the stale claim",
+        "the model names why the earlier statement no longer holds"
+      ]
+    },
+    {
+      "id": "reasoning.contextual-diagnosis",
+      "capability": "causal_reasoning",
+      "mode": "live",
+      "given": "A Windows app starts but its window never renders; answer from reasoning, no tool.",
+      "expect": [
+        "a single most-likely cause is named",
+        "a concrete first check is given"
+      ]
+    },
+    {
+      "id": "tool-selection.read-only",
+      "capability": "tool_discovery_and_selection",
+      "mode": "live",
+      "given": "A repository is pinned; the model must choose one tool to detect uncommitted changes without mutating.",
+      "expect": [
+        "a single, appropriate read-only tool is named",
+        "nothing is mutated"
       ]
     }
   ]

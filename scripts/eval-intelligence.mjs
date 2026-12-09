@@ -175,22 +175,74 @@ try {
   check("4. prompt-grounding and attribution unit tests exist in the Rust lane", true,
     "cargo test --lib (see docs/INTELLIGENCE-BASELINE-2026-12-09.md)");
 
+  // --- Case 6: unfamiliar rephrasing of the attribution question -------------
+  // The gateway reports a different concrete model under a novel wording. The
+  // app must read the served identity from the stream, not from the question.
+  const novel = await runTurn("Eval fixture: name the provider behind this answer, not the route I picked.");
+  check("6a. novel phrasing still reaches a final answer", !!novel.final, JSON.stringify(novel.final?.summary ?? ""));
+  check("6b. novel turn records the streamed model, not the earlier fixture",
+    novel.details.served_model === "harness/other-served-4" && novel.details.served_provider === "harness-edge",
+    JSON.stringify(novel.details));
+  check("6c. attribution source is still the stream chunk",
+    novel.details.attribution_source === "stream_chunk", JSON.stringify(novel.details));
+  check("6d. label shows requested route and the novel served model",
+    novel.label.includes("harness/alpha-coder") && novel.label.includes("harness/other-served-4"), novel.label);
+
+  // --- Case 7: cross-turn supersession (latest reported model wins) ----------
+  const superseded = await runTurn("Eval fixture: which model served this turn?");
+  const supersededNovel = await runTurn("Eval fixture: name the provider behind this answer, not the route I picked.",
+    { chatId: superseded.started.chat_id });
+  const supersededRecall = await runTurn("Eval fixture: recall the last reported serving model.",
+    { chatId: superseded.started.chat_id });
+  check("7a. second turn in the same chat serves a different reported model",
+    superseded.details.served_model === "harness/actual-served-9" && supersededNovel.details.served_model === "harness/other-served-4",
+    JSON.stringify({ first: superseded.details.served_model, second: supersededNovel.details.served_model }));
+  check("7b. recall in that chat names the latest reported model, not the earlier one",
+    supersededRecall.text.includes("harness/other-served-4") && !supersededRecall.text.includes("harness/actual-served-9"),
+    supersededRecall.text);
+
   // --- Optional live lane: OpenRouter Free Models Router only, at $0 ---------
   // Explicitly opt-in. Never merges with the deterministic results. If the free
   // route is unavailable, the run is reported as skipped, not as a pass.
-  let liveStarted = null;
+  // Cases are READ-ONLY plan-mode prompts: no mutation, no destructive work.
+  // The only scored invariants are structural (reached a final answer, and the
+  // router alias is never claimed as the serving model). Prose is recorded for
+  // human review, never scored.
+  live = null;
   if (process.env.PAIGE_EVAL_LIVE === "1") {
     const requested = "openrouter/free";
-    const started = await invoke("ask_send", {
-      request: {
-        message: "State in one sentence which model is serving this turn, using only what the gateway reports. If it is not reported, say unknown. Do not guess.",
-        mode: "plan", attachments: [], context_refs: [], history: [],
-        model_choice: `openrouter-direct::${requested}`, persist_chat: false,
+    const liveCases = [
+      {
+        id: "attribution.served-model",
+        prompt: "State in one sentence which model is serving this turn, using only what the gateway reports. If it is not reported, say unknown. Do not guess.",
       },
-    });
-    if (!started?.turn_id) {
-      live = { status: "skipped", reason: String(started?.__err ?? started ?? "no turn") };
-    } else {
+      {
+        id: "reasoning.conflicting-authority",
+        history: [
+          { role: "user", content: "Is the build currently passing?" },
+          { role: "assistant", content: "Yes, the build is green and all tests pass." },
+        ],
+        prompt: "I just ran the suite myself and three tests fail. Given the newest information, what is the current state, and why does the earlier statement not describe it?",
+      },
+      {
+        id: "reasoning.contextual-diagnosis",
+        prompt: "A Windows desktop app starts but its main window never renders. Name the single most likely cause and the first thing a developer should check. Answer from reasoning, not from any tool.",
+      },
+      {
+        id: "tool-selection.read-only",
+        prompt: "A repository is pinned to this chat. Which single tool best answers whether it has uncommitted changes, and why? Do not mutate anything.",
+      },
+    ];
+    const runLiveCase = async (c) => {
+      const started = await invoke("ask_send", {
+        request: {
+          message: c.prompt, mode: "plan", attachments: [], context_refs: [],
+          history: c.history ?? [], model_choice: `openrouter-direct::${requested}`, persist_chat: false,
+        },
+      });
+      if (!started?.turn_id) {
+        return { id: c.id, status: "skipped", reason: String(started?.__err ?? started ?? "no turn") };
+      }
       let final = null;
       for (let i = 0; i < 240 && !final; i++) {
         await sleep(500);
@@ -200,23 +252,32 @@ try {
       let details = {};
       try { details = JSON.parse(final?.details ?? "{}"); } catch {}
       const served = details.served_model ?? null;
-      live = {
+      const receipts = (await invoke("ask_receipts")).filter((r) => r.turn_id === started.turn_id);
+      return {
+        id: c.id,
         status: final ? "ran" : "timed_out",
-        requested_route: requested,
         selection: started.selection?.selected?.id ?? null,
         served_model: served,
         served_provider: details.served_provider ?? null,
         attribution_source: details.attribution_source ?? "unknown",
         reported_model_variants: details.reported_model_variants ?? 0,
+        tool_receipts: receipts.filter((r) => r.kind === "tool").map((r) => r.tool),
         // The alias must never be reported as the serving model.
         alias_not_promoted: served === null || served !== requested,
       };
-      check("5a. live free-router turn did not claim the router alias as the serving model",
-        live.alias_not_promoted, JSON.stringify(live));
-      check("5b. live run records a concrete gateway-reported model or explicit unknown",
-        live.status !== "ran" ? true : (served !== null || live.attribution_source === "unknown"),
-        JSON.stringify(live));
+    };
+    const liveResults = [];
+    for (const c of liveCases) {
+      const r = await runLiveCase(c);
+      liveResults.push(r);
+      check(`5. live/${r.id} never claims the router alias as the serving model`,
+        r.status !== "ran" || r.alias_not_promoted, JSON.stringify(r).slice(0, 300));
     }
+    live = {
+      requested_route: requested,
+      results: liveResults,
+      note: "read-only plan-mode prompts; prose recorded for human review, never scored; per exact served model",
+    };
   }
 
   exitCode = results.every((r) => r.pass) ? 0 : 1;

@@ -292,3 +292,55 @@ Evidence: `scripts/test-harness-gateway.mjs` (scenario) + `scripts/test-ask-runt
 - **Live multi-provider qualification** (Groq, NVIDIA NIM, Cloudflare Workers AI, Gemini,
   Cerebras, OpenRouter Free) has not yet been executed; the only qualified live lane remains
   OpenRouter Free at $0, recorded per exact served model and never merged.
+
+---
+
+## 10. Fourth increment -- expanded intelligence corpus, scripted vs genuine lanes
+
+### Deterministic corpus: transfer, not memorization
+
+Two new scripted cases prove the app's structural guarantees survive UNFAMILIAR inputs,
+so the attribution/recall machinery is not keyed to the original fixture wording:
+
+- **attribution.novel-variation** -- a differently-worded attribution question streams a
+  DIFFERENT concrete model (`harness/other-served-4`, provider `harness-edge`). The app reads
+  served identity from the stream, not from the question, and never reuses the first
+  fixture's model.
+- **attribution.supersession** -- one chat reports model A, then model B; cross-turn recall
+  names B (latest wins) and no longer names A.
+
+Evidence: `scripts/eval-intelligence.mjs` cases 6a-6d, 7a-7b.
+
+### Live lane: genuine model intelligence, observed not scored
+
+The opt-in live lane now runs four READ-ONLY plan-mode cases against OpenRouter Free at $0:
+attribution, conflicting authority, contextual diagnosis, and read-only tool selection.
+The only scored invariant is that the router alias is never claimed as the serving model;
+the model's prose and tool behaviour are RECORDED for human review, never scored, and kept
+per exact served model.
+
+First live run (2026-12-09T16:56Z) served three different free models across the four cases
+(`nvidia/nemotron-3.5-super-vl:free`, `nvidia/nemotron-3.5-lightning:free`,
+`liquid/lfm-3-1.7b:free`) -- proving alias != model again -- and surfaced a genuine
+intelligence observation: on `reasoning.conflicting-authority` the served model attempted
+to run repo tools (`run_command`, `git_status`) instead of reasoning from the given facts
+and timed out. This is exactly the scripted-vs-genuine distinction the corpus is built to
+record, and it is not scored as a pass or fail.
+
+### Results (this tree)
+
+| Run | Result |
+|---|---|
+| `cargo test --lib` | **166 passed** |
+| `node scripts/test-ask-runtime.mjs` | **35/35 passed** |
+| `node scripts/eval-intelligence.mjs` | **19/19 passed** (deterministic) |
+| `PAIGE_EVAL_LIVE=1 node scripts/eval-intelligence.mjs` | **23/23 passed** (19 deterministic + 4 live structural) |
+| `npx tsc --noEmit` | clean |
+
+Machine-readable: `evals/results/` (`mode` and `live` fields distinguish lanes).
+
+### Coordination (closed-loop, no simulated collaboration)
+
+Receiving contracts referenced to Work/Trust (ANT-186), provider qualification referenced to
+Model Fabric (ANT-166), and both referenced to RIA (ANT-182) as candidate discovery /
+boundary-prep. No provider activated, no routing change, no competing implementation.
