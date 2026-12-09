@@ -120,6 +120,7 @@ pub fn run() {
             mcp::mcp_paige_oauth,
             provider_oauth::mcp_paige_operator_login,
             mcp::mcp_github_oauth,
+            mcp::mcp_github_pat,
             provider_oauth::mcp_oauth_cancel,
             mcp::mcp_connect,
             mcp::mcp_disconnect,

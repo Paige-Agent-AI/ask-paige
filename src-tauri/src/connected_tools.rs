@@ -200,6 +200,16 @@ pub(crate) fn supabase_project(resource: &str) -> Option<String> {
     known_scope.then_some(project)
 }
 
+/// GitHub's official hosted (remote) MCP endpoint. A `Remote` MCP transport at
+/// this URL is recognized as the managed GitHub service, so it inherits the
+/// GitHub tool allowlist, result verification, and approval gating — but with no
+/// single-repository binding (multi-repository, repository-optional).
+pub(crate) const GITHUB_REMOTE_MCP_URL: &str = "https://api.githubcopilot.com/mcp";
+
+pub(crate) fn is_github_remote_url(url: &str) -> bool {
+    url.trim_end_matches('/') == GITHUB_REMOTE_MCP_URL
+}
+
 pub(crate) fn github_repository(repository: &str) -> Option<(&str, &str)> {
     let (owner, repo) = repository.split_once('/')?;
     if owner.is_empty()

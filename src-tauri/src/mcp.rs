@@ -95,6 +95,9 @@ impl McpTransport {
             Self::Remote { url, linear_oauth: None, supabase_oauth: None, notion_oauth: None, paige_oauth: Some(_),
                 notion_page: None, auth_header: None, auth_token: None }
                 if url == provider_oauth::PAIGE_RESOURCE => Some(Service::Paige),
+            Self::Remote { url, linear_oauth: None, supabase_oauth: None, notion_oauth: None, paige_oauth: None,
+                notion_page: None, .. }
+                if connected_tools::is_github_remote_url(url) => Some(Service::GitHub),
             Self::Stdio { github_repository: Some(repository), .. }
                 if connected_tools::github_repository(repository).is_some() => Some(Service::GitHub),
             _ => None,
@@ -119,6 +122,8 @@ impl McpTransport {
                 }
                 s
             }
+            McpTransport::Remote { url, .. } if connected_tools::is_github_remote_url(url) =>
+                "github.com (remote MCP)".to_string(),
             McpTransport::Remote { notion_page: Some(page), .. } if self.service() == Some(Service::Notion) =>
                 crate::notion_lookup::page_url(page),
             McpTransport::Remote { url, .. } => url.clone(),
@@ -1155,7 +1160,11 @@ fn connect_with_sign_in(
             return Err("MCP connection changed before scheduled reconnect".to_string());
         }
         let service = conn.config.transport.service();
-        if service == Some(Service::GitHub) && sign_in.is_none() {
+        // The local stdio GitHub server needs the one-time browser sign-in; the
+        // remote GitHub MCP (PAT in an Authorization header) reconnects from its
+        // persisted credential without a SignIn.
+        let github_stdio = matches!(conn.config.transport, McpTransport::Stdio { .. });
+        if service == Some(Service::GitHub) && github_stdio && sign_in.is_none() {
             return Err("Use Sign in with GitHub to open the browser.".into());
         }
         if let Some(sign_in) = sign_in {
@@ -1670,6 +1679,40 @@ pub(crate) async fn mcp_github_oauth(
     }).await.map_err(|_| "GitHub sign-in stopped unexpectedly.")?
 }
 
+/// Connect GitHub through the official hosted MCP endpoint using a fine-grained
+/// PAT (no repository entry required). The PAT is stored DPAPI-protected and the
+/// connection auto-reconnects on restart. Multi-repository access follows the
+/// token's scopes; repository restriction stays available as a separate control.
+#[tauri::command]
+pub fn mcp_github_pat(
+    app: AppHandle,
+    state: State<'_, Mutex<McpState>>,
+    pat: String,
+) -> Result<McpServerStatus, String> {
+    let pat = pat.trim().to_string();
+    if pat.is_empty() {
+        return Err("Enter a GitHub fine-grained personal access token.".to_string());
+    }
+    let existing = {
+        let s = state.lock().unwrap();
+        s.connections.values()
+            .find(|conn| conn.config.transport.service() == Some(Service::GitHub))
+            .map(|conn| (conn.config.id.clone(), conn.config.registration.clone()))
+    };
+    let transport = McpTransport::Remote {
+        url: format!("{}/", connected_tools::GITHUB_REMOTE_MCP_URL),
+        auth_header: Some(format!("Bearer {pat}")),
+        auth_token: None,
+        linear_oauth: None,
+        supabase_oauth: None,
+        notion_oauth: None,
+        paige_oauth: None,
+        notion_page: None,
+    };
+    let id = save_managed_connection(state.inner(), Service::GitHub, existing, transport)?;
+    do_connect(app, state.inner(), &id, None)
+}
+
 async fn sign_in_remote(
     app: AppHandle,
     service: Service,
@@ -1766,12 +1809,14 @@ fn save_managed_connection(
         }
         id
     };
+    let github_remote = service == Service::GitHub
+        && matches!(&transport, McpTransport::Remote { url, .. } if connected_tools::is_github_remote_url(url));
     let server = McpServerConfig {
         id: id.clone(),
         name: service.name().into(),
         registration: new_registration()?,
         transport,
-        auto_connect: service.remote_oauth().is_some(),
+        auto_connect: service.remote_oauth().is_some() || github_remote,
     };
     config.servers.retain(|entry| entry.id != id);
     config.servers.push(server.clone());
@@ -2058,6 +2103,8 @@ pub(crate) fn provider_routes(state: &Mutex<McpState>) -> HashMap<&'static str, 
                 (format!("Project {}", connected_tools::supabase_project(url)?), None),
             McpTransport::Stdio { github_repository: Some(repository), .. } =>
                 (format!("github.com/{repository}"), Some(repository.clone())),
+            McpTransport::Remote { url, .. } if service == Service::GitHub && connected_tools::is_github_remote_url(url) =>
+                ("github.com (remote MCP)".into(), None),
             McpTransport::Remote { notion_page: Some(page), .. } if service == Service::Notion =>
                 (crate::notion_lookup::page_url(page), None),
             _ => ("Signed-in Linear workspace".into(), None),
@@ -2327,7 +2374,12 @@ pub(crate) fn reconnect_saved_oauth(app: AppHandle) {
         let pending = {
             let s = state.lock().unwrap();
             s.connections.values()
-                .filter(|conn| conn.config.auto_connect && conn.config.transport.service().and_then(Service::remote_oauth).is_some())
+                .filter(|conn| conn.config.auto_connect && conn.config.transport.service().is_some_and(|service|
+                    // OAuth services reconnect by refresh; a remote GitHub MCP
+                    // (PAT) reconnects from its persisted Authorization header.
+                    Service::remote_oauth(service).is_some()
+                        || (service == Service::GitHub && matches!(conn.config.transport, McpTransport::Remote { .. }))
+                ))
                 .map(|conn| (conn.config.id.clone(), conn.cancel_health.clone()))
                 .collect::<Vec<_>>()
         };
@@ -2527,5 +2579,21 @@ mod tests {
         // A non-read tool name is not classified as a read tool.
         let unknown = serde_json::json!({"name": "create_pull_request", "arguments": {}});
         assert!(matches!(GitHubResult::for_request(&unknown), GitHubResult::Unknown));
+    }
+
+    #[test]
+    fn remote_github_mcp_url_is_recognized_as_github_service() {
+        let remote = |url: &str| McpTransport::Remote {
+            url: url.into(),
+            auth_header: Some("Bearer pat".into()),
+            auth_token: None,
+            linear_oauth: None, supabase_oauth: None, notion_oauth: None, paige_oauth: None, notion_page: None,
+        };
+        let github = remote("https://api.githubcopilot.com/mcp/");
+        assert_eq!(github.service(), Some(Service::GitHub));
+        assert_eq!(github.display(), "github.com (remote MCP)");
+        // A trailing-slash variant and a different host both classify correctly.
+        assert_eq!(remote("https://api.githubcopilot.com/mcp").service(), Some(Service::GitHub));
+        assert_ne!(remote("https://example.com/mcp").service(), Some(Service::GitHub));
     }
 }
