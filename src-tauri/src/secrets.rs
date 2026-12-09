@@ -137,6 +137,27 @@ impl Default for GatewayConfig {
     }
 }
 
+/// Test-only: read the inference credential from the environment once and then
+/// remove it from the process environment so no child process (terminal, git,
+/// MCP) can inherit it. The production build has no reference to this variable.
+#[cfg(feature = "insecure-test-bypass")]
+fn openrouter_env_key() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static KEY: OnceLock<Option<String>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let key = std::env::var("PAIGE_OPENROUTER_KEY")
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        // Prevent inheritance by child processes; the value stays cached here.
+        // SAFETY: this runs once at process start before any thread reads the
+        // environment concurrently (the key is read exactly here, then removed).
+        unsafe { std::env::remove_var("PAIGE_OPENROUTER_KEY") };
+        key
+    })
+    .as_deref()
+}
+
 impl GatewayConfig {
     fn path() -> Result<PathBuf, String> {
         Ok(config_dir()?.join("gateways.json"))
@@ -157,6 +178,15 @@ impl GatewayConfig {
     }
 
     pub fn openrouter_key(&self) -> Result<Option<String>, String> {
+        // Test-only override so a live evaluation can use an isolated config
+        // directory while still providing an inference credential via the
+        // environment. The credential is read once and then removed from the
+        // process environment so no child process (terminal, git, or MCP)
+        // inherits it. The production build ignores this variable entirely.
+        #[cfg(feature = "insecure-test-bypass")]
+        if let Some(key) = openrouter_env_key() {
+            return Ok(Some(key.to_string()));
+        }
         match &self.openrouter_key_protected {
             None => Ok(None),
             Some(b64) => {

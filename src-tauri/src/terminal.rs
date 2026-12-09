@@ -213,6 +213,14 @@ const SAFE_BRANCH_FLAGS: &[&str] = &[
 ];
 const SAFE_TAG_FLAGS: &[&str] = &["-l", "--list", "-n"];
 const SAFE_REMOTE_FLAGS: &[&str] = &["-v", "--verbose"];
+// `ls-remote` lists refs from a remote without downloading objects or mutating
+// anything, so it is read-only. Only these display/selection flags are allowed;
+// any other flag (notably --upload-pack, which names an executable to run on the
+// remote, and --server-option) is rejected. Positional remote/ref arguments are
+// permitted so the model can inspect a specific remote or repository URL.
+const SAFE_LS_REMOTE_FLAGS: &[&str] = &[
+    "--heads", "--tags", "--refs", "--symref", "--get-url", "-q", "--quiet", "--exit-code",
+];
 // Global git flags that consume the next argument as a value.
 const GIT_VALUE_FLAGS: &[&str] = &[
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
@@ -255,6 +263,7 @@ fn git_subcommand_is_read_only(args: &[String]) -> bool {
         "branch" => rest.iter().all(|a| SAFE_BRANCH_FLAGS.contains(&a.as_str())),
         "tag" => rest.iter().all(|a| SAFE_TAG_FLAGS.contains(&a.as_str())),
         "remote" => rest.iter().all(|a| SAFE_REMOTE_FLAGS.contains(&a.as_str())),
+        "ls-remote" => rest.iter().all(|a| !a.starts_with('-') || SAFE_LS_REMOTE_FLAGS.contains(&a.as_str())),
         _ => false,
     }
 }
@@ -997,6 +1006,18 @@ mod tests {
         assert_eq!(classify_command("git", &["branch".into(), "-a".into()]), TerminalRisk::Read);
         assert_eq!(classify_command("git", &["tag".into(), "-l".into()]), TerminalRisk::Read);
         assert_eq!(classify_command("git", &["remote".into(), "-v".into()]), TerminalRisk::Read);
+        // Remote ref listing is read-only and available in PLAN mode.
+        assert_eq!(classify_command("git", &["ls-remote".into(), "--heads".into()]), TerminalRisk::Read);
+        assert_eq!(classify_command("git", &["ls-remote".into(), "--heads".into(), "origin".into()]), TerminalRisk::Read);
+        assert_eq!(classify_command("git", &["ls-remote".into(), "https://github.com/owner/repo".into(), "--heads".into()]), TerminalRisk::Read);
+    }
+
+    #[test]
+    fn classify_git_ls_remote_rejects_non_inspection_flags() {
+        // Any flag outside the read-only set — notably --upload-pack, which names
+        // an executable to run on the remote — must not classify as read-only.
+        assert_eq!(classify_command("git", &["ls-remote".into(), "--upload-pack=evil".into()]), TerminalRisk::StandardWrite);
+        assert_eq!(classify_command("git", &["ls-remote".into(), "--server-option=x".into()]), TerminalRisk::StandardWrite);
     }
 
     #[test]

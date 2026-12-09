@@ -24,9 +24,13 @@ in the ordinary profile.
 
 - `test-ask-runtime.mjs` and `eval-intelligence.mjs` now set `PAIGE_TEST_CONFIG_DIR` to a
   dedicated directory under `paige-desktop-lab`, fully isolating chats/projects/mcp/scope/
-  gateways. The deterministic eval now reports every integration as `not connected` (no
-  owner connection state leaks into results); the opt-in live lane keeps the real config dir
-  because it reads the owner's OpenRouter key and already uses `persist_chat: false`.
+  gateways in BOTH the deterministic and the opt-in live lane. The live lane supplies its
+  inference credential via `PAIGE_OPENROUTER_KEY` (honored only by the `insecure-test-bypass`
+  build), never from the owner's stored configuration, so no test activity reads or writes the
+  owner's ordinary profile.
+- The credential is read once and immediately removed from the process environment, so no
+  child process (terminal engine, git, GitHub MCP) can inherit it; the test harness gateway
+  also strips it. The production build ignores `PAIGE_OPENROUTER_KEY` entirely.
 - The engineering fixture uses a fresh `mkdtemp` directory per run so it never collides with
   a directory the installed app may hold open (the prior fixed `git-repo` path caused an
   `EPERM` on cleanup once the owner's app referenced it).

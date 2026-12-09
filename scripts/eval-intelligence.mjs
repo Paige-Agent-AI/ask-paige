@@ -40,7 +40,11 @@ if (!fs.existsSync(exe)) {
   process.exit(2);
 }
 
-const harness = spawn("node", [path.join(root, "scripts", "test-harness-gateway.mjs")], { stdio: "ignore" });
+// The harness gateway needs no credential; strip the test inference credential
+// so it is never inherited by this subprocess.
+const harnessEnv = { ...process.env };
+delete harnessEnv.PAIGE_OPENROUTER_KEY;
+const harness = spawn("node", [path.join(root, "scripts", "test-harness-gateway.mjs")], { env: harnessEnv, stdio: "ignore" });
 await sleep(700);
 const child = spawn(exe, [], {
   env: {
@@ -50,13 +54,12 @@ const child = spawn(exe, [], {
     // Use a dedicated WebView2 profile so the eval never contends with an
     // already-running PAIGE Desktop instance for the default user-data folder.
     WEBVIEW2_USER_DATA_FOLDER: path.join(root, "..", "paige-desktop-lab", "webview-eval"),
-    // Isolate the app's file-based config in deterministic mode so eval chats
-    // never appear in the owner's profile. The opt-in live lane reads the
-    // owner's OpenRouter key and uses persist_chat:false, so it keeps the real
-    // config dir.
-    ...(process.env.PAIGE_EVAL_LIVE === "1"
-      ? {}
-      : { PAIGE_TEST_CONFIG_DIR: path.join(root, "..", "paige-desktop-lab", "test-config-eval") }),
+    // Always isolate the app's file-based config so no test activity (chats,
+    // grants, gateways, MCP) touches the owner's ordinary profile. The opt-in
+    // live lane supplies its inference credential via PAIGE_OPENROUTER_KEY
+    // (honored only by the insecure-test-bypass build), never from the owner's
+    // stored configuration.
+    PAIGE_TEST_CONFIG_DIR: path.join(root, "..", "paige-desktop-lab", "test-config-eval"),
     PAIGE_TEST_GATEWAY: "1",
     PAIGE_BROKER_TEST_MODE: "1",
   },
