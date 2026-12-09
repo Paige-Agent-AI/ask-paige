@@ -243,19 +243,25 @@ try {
       if (!started?.turn_id) {
         return { id: c.id, status: "skipped", reason: String(started?.__err ?? started ?? "no turn") };
       }
-      let final = null;
-      for (let i = 0; i < 240 && !final; i++) {
+      let terminal = null;
+      for (let i = 0; i < 240 && !terminal; i++) {
         await sleep(500);
         const receipts = await invoke("ask_receipts");
-        final = (receipts ?? []).find((r) => r.turn_id === started.turn_id && r.tool === "final_answer");
+        // A turn ends one of three ways: a final answer, a clean failure
+        // (turn_ended with a failed outcome), or a pause. Treating only
+        // `final_answer` as terminal mis-reports a clean failure as a timeout.
+        terminal = (receipts ?? []).find((r) => r.turn_id === started.turn_id &&
+          (r.tool === "final_answer" || r.tool === "turn_ended" || r.tool === "task_paused"));
       }
       let details = {};
-      try { details = JSON.parse(final?.details ?? "{}"); } catch {}
+      try { details = JSON.parse(terminal?.details ?? "{}"); } catch {}
       const served = details.served_model ?? null;
       const receipts = (await invoke("ask_receipts")).filter((r) => r.turn_id === started.turn_id);
       return {
         id: c.id,
-        status: final ? "ran" : "timed_out",
+        status: terminal ? (terminal.tool === "final_answer" ? "answered" : terminal.outcome) : "timed_out",
+        terminal_tool: terminal?.tool ?? null,
+        terminal_summary: terminal?.summary ?? "",
         selection: started.selection?.selected?.id ?? null,
         served_model: served,
         served_provider: details.served_provider ?? null,
@@ -271,7 +277,7 @@ try {
       const r = await runLiveCase(c);
       liveResults.push(r);
       check(`5. live/${r.id} never claims the router alias as the serving model`,
-        r.status !== "ran" || r.alias_not_promoted, JSON.stringify(r).slice(0, 300));
+        r.status !== "answered" || r.alias_not_promoted, JSON.stringify(r).slice(0, 300));
     }
     live = {
       requested_route: requested,
