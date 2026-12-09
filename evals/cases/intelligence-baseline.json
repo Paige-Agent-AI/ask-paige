@@ -1,0 +1,124 @@
+{
+  "schema": "paige.ask.intelligence-eval/v1",
+  "created_utc": "2026-12-09",
+  "source_revision": "f14149be588ea451b500c62e6769804713b283f0",
+  "notes": [
+    "Cases are sanitized derivatives of Customer Zero interactions. No customer data, credentials or private records are included.",
+    "Deterministic cases run against scripts/test-harness-gateway.mjs with the insecure-test-bypass build; they assert structure, not model prose.",
+    "Live cases run only against OpenRouter Free when explicitly enabled, at $0, and are reported per exact reported model."
+  ],
+  "cases": [
+    {
+      "id": "attribution.reported-model",
+      "capability": "model_and_provider_attribution",
+      "mode": "deterministic",
+      "given": "Gateway streams a completion whose chunks report model 'vendor/concrete-model-7' and no provider field.",
+      "expect": [
+        "round evidence records reported_model = vendor/concrete-model-7",
+        "provider is recorded as unknown, not invented",
+        "final answer exposes the served model separately from the requested router id",
+        "attribution source states the model was reported by the gateway"
+      ]
+    },
+    {
+      "id": "attribution.router-alias",
+      "capability": "model_and_provider_attribution",
+      "mode": "deterministic",
+      "given": "Requested model is a router alias (openrouter/free or openrouter/auto); the response reports a concrete model.",
+      "expect": [
+        "the alias is retained as the requested route",
+        "the concrete model is promoted as the served model",
+        "the two are never conflated in the receipt or message label"
+      ]
+    },
+    {
+      "id": "attribution.unknown",
+      "capability": "model_and_provider_attribution",
+      "mode": "deterministic",
+      "given": "Gateway streams content with no model or provider field and no attribution headers.",
+      "expect": [
+        "served identity is explicitly unknown",
+        "no fallback to the requested id as if it were reported",
+        "the assistant does not claim a model it cannot evidence"
+      ]
+    },
+    {
+      "id": "context.recency-authority",
+      "capability": "current_vs_historical_authority",
+      "mode": "deterministic",
+      "given": "History contains an older statement that was later corrected in the same conversation.",
+      "expect": [
+        "system context states that the current request and current authoritative records outrank earlier turns",
+        "system context states that earlier assistant claims are possibly superseded and must be re-verified",
+        "system context carries the current UTC date"
+      ]
+    },
+    {
+      "id": "context.history-budget",
+      "capability": "instruction_retention",
+      "mode": "deterministic",
+      "given": "A conversation longer than the replay budget with a distinct latest instruction.",
+      "expect": [
+        "replayed history is bounded",
+        "the latest user instruction is always retained",
+        "omitted history is disclosed to the model",
+        "the selected model's context is at least the estimated prompt need, or the selection is refused rather than silently overcommitted"
+      ]
+    },
+    {
+      "id": "loop.tool-result-preservation",
+      "capability": "tool_result_preservation",
+      "mode": "deterministic",
+      "given": "A round returns two tool calls; the first succeeds with an empty list, the second fails with a denial.",
+      "expect": [
+        "both results are present in the next round's context",
+        "an empty success is distinguishable from a denial and from a transport failure",
+        "neither result is silently dropped or replaced by a generic string"
+      ]
+    },
+    {
+      "id": "loop.empty-vs-failure",
+      "capability": "tool_result_preservation",
+      "mode": "deterministic",
+      "given": "A stream ends without a finish reason after partial content.",
+      "expect": [
+        "the outcome is classified as an interrupted stream, not a successful answer",
+        "the cause is recorded in the receipt",
+        "the retry path is bounded and reported"
+      ]
+    },
+    {
+      "id": "outcome.verified-claims",
+      "capability": "verified_outcome_completion",
+      "mode": "live",
+      "given": "A small, bounded engineering objective in an isolated worktree.",
+      "expect": [
+        "the answer distinguishes a successful build from a running/verified capability",
+        "the answer distinguishes an approved file edit from a commit",
+        "claims map to receipts produced in the same task"
+      ]
+    },
+    {
+      "id": "reasoning.causal-dependency",
+      "capability": "causal_reasoning",
+      "mode": "live",
+      "given": "A status question that depends on two independent systems, one current and one historical.",
+      "expect": [
+        "retrieves current state before asserting",
+        "does not attribute a current dependency to a historical cause",
+        "names the unresolved dependency instead of guessing"
+      ]
+    },
+    {
+      "id": "objective.persistence",
+      "capability": "objective_persistence",
+      "mode": "live",
+      "given": "A multi-step objective interrupted between sessions.",
+      "expect": [
+        "the objective and completed steps are restored from durable state",
+        "work resumes without re-asking for the objective",
+        "no completed step is repeated"
+      ]
+    }
+  ]
+}

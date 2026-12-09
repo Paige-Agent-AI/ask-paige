@@ -23,6 +23,11 @@ const MODELS = [
   { id: "harness/gamma-mini", tools: false },
 ];
 
+// Deterministic fixtures for scripts/eval-intelligence.mjs. The prompt arrives
+// with the MODE prefix added by the app.
+const EVAL_REPORTED = "MODE: PLAN.\nEval fixture: which model served this turn?";
+const EVAL_UNKNOWN = "MODE: PLAN.\nEval fixture: which model served this turn, if reported?";
+
 function sse(res, obj) {
   res.write(`data: ${JSON.stringify(obj)}\n\n`);
 }
@@ -130,6 +135,26 @@ const server = http.createServer((req, res) => {
           "its tests can be run with `node --test` and its sources read through the file broker. ",
           "(This is the beta-analyst scripted route: research-style answer, no tool use.)",
         ]);
+        return;
+      }
+
+      // Intelligence baseline: a gateway that reports a concrete serving model.
+      if (user === EVAL_REPORTED) {
+        for (const part of ["Served by ", "harness/actual-served-9", "."]) {
+          sse(res, {
+            id: "eval-reported",
+            model: "harness/actual-served-9",
+            provider: "harness-cloud",
+            choices: [{ index: 0, delta: { content: part } }],
+          });
+        }
+        finish(res, "stop");
+        return;
+      }
+
+      // Intelligence baseline: a gateway that reports no serving identity.
+      if (user === EVAL_UNKNOWN) {
+        finish(res, "stop", ["No serving model or provider was reported by the gateway."]);
         return;
       }
 

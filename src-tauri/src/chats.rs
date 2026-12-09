@@ -180,6 +180,48 @@ pub(crate) struct ProjectMemoryEntry {
     verified_steps: Vec<String>,
 }
 
+/// The conversation history replayed into a model prompt for this chat.
+///
+/// Failed turns, connector turns, teammate handoffs and non-Desktop handoffs are
+/// excluded. Kept in one place so the prompt actually sent and the selection-time
+/// context estimate can never drift apart.
+fn replay_history(chat: &Chat) -> Vec<serde_json::Value> {
+    let failed: std::collections::HashSet<_> = chat.execution.iter()
+        .filter(|event| event.tool == "turn_ended" && event.outcome == "failed")
+        .filter_map(|event| event.turn_id.as_deref())
+        .collect();
+    let completed: std::collections::HashSet<_> = chat.messages.iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| m.turn_id.as_deref())
+        .filter(|turn| !failed.contains(turn))
+        .collect();
+    let local_or_handoff_turns: std::collections::HashSet<_> = chat.execution.iter()
+        .filter(|event| matches!(event.gateway.as_str(), "notion-mcp" | "github-mcp" | crate::web_search::ROUTE) || event.kind == "team_turn"
+            || (event.kind == "handoff" && event.tool != crate::team::DESKTOP_DELEGATE))
+        .filter_map(|event| event.turn_id.as_deref())
+        .collect();
+    chat.messages.iter()
+        .filter(|m| !m.turn_id.as_deref().is_some_and(|turn| local_or_handoff_turns.contains(turn)))
+        .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+        .filter(|m| m.turn_id.as_deref().is_none_or(|turn| completed.contains(turn)))
+        .map(|m| {
+            let text = if m.role == "assistant" {
+                crate::ask::repeated_answer(&m.text).unwrap_or(&m.text)
+            } else { &m.text };
+            serde_json::json!({ "role": m.role, "content": text })
+        })
+        .collect()
+}
+
+/// A gateway-reported serving identity, kept so a later turn can answer
+/// "which model served that?" from evidence instead of guessing.
+#[derive(Clone, Debug, Serialize)]
+pub struct ServingNote {
+    pub model: String,
+    pub provider: Option<String>,
+    pub turn_id: String,
+}
+
 impl ChatsStore {
     pub fn lock_turn() -> Result<fs::File, String> {
         let lock = OpenOptions::new().create(true).read(true).write(true).truncate(false)
@@ -629,31 +671,7 @@ impl ChatsStore {
             if chat.archived {
                 return Err("Unarchive the conversation before sending a message.".into());
             }
-            let failed: std::collections::HashSet<_> = chat.execution.iter()
-                .filter(|event| event.tool == "turn_ended" && event.outcome == "failed")
-                .filter_map(|event| event.turn_id.as_deref())
-                .collect();
-            let completed: std::collections::HashSet<_> = chat.messages.iter()
-                .filter(|m| m.role == "assistant")
-                .filter_map(|m| m.turn_id.as_deref())
-                .filter(|turn| !failed.contains(turn))
-                .collect();
-            let local_or_handoff_turns: std::collections::HashSet<_> = chat.execution.iter()
-                .filter(|event| matches!(event.gateway.as_str(), "notion-mcp" | "github-mcp" | crate::web_search::ROUTE) || event.kind == "team_turn"
-                    || (event.kind == "handoff" && event.tool != crate::team::DESKTOP_DELEGATE))
-                .filter_map(|event| event.turn_id.as_deref())
-                .collect();
-            let history = chat.messages.iter()
-                .filter(|m| !m.turn_id.as_deref().is_some_and(|turn| local_or_handoff_turns.contains(turn)))
-                .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
-                .filter(|m| m.turn_id.as_deref().is_none_or(|turn| completed.contains(turn)))
-                .map(|m| {
-                    let text = if m.role == "assistant" {
-                        crate::ask::repeated_answer(&m.text).unwrap_or(&m.text)
-                    } else { &m.text };
-                    serde_json::json!({ "role": m.role, "content": text })
-                })
-                .collect();
+            let history = replay_history(chat);
             chat.title_from_request(&text);
             if let Some(request) = workflow {
                 chat.workflow_runs.push(WorkflowRun {
@@ -669,6 +687,39 @@ impl ChatsStore {
             Ok((id, history))
         })
     }
+
+    /// Bytes the replayed conversation history would add to a prompt for this
+    /// chat. Used before model selection so a model whose context cannot hold
+    /// the real prompt is not chosen silently.
+    pub fn replay_bytes(id: Option<&str>) -> Result<u64, String> {
+        let Some(id) = id else { return Ok(0) };
+        Self::access(false, |store| {
+            let Some(chat) = store.find(id) else { return Ok(0) };
+            Ok(replay_history(chat).iter()
+                .map(|message| message["content"].as_str().map_or(0, |text| text.len() as u64) + 32)
+                .sum())
+        })
+    }
+
+    /// The most recent gateway-reported serving identity in this chat, read back
+    /// from persisted round receipts.
+    pub fn latest_serving(id: &str) -> Result<Option<ServingNote>, String> {
+        Self::access(false, |store| {
+            let Some(chat) = store.find(id) else { return Ok(None) };
+            for event in chat.execution.iter().rev() {
+                if event.tool != "model_round" { continue; }
+                let Ok(details) = serde_json::from_str::<serde_json::Value>(&event.details) else { continue };
+                let Some(model) = details["reported_model"].as_str().filter(|model| !model.is_empty()) else { continue };
+                return Ok(Some(ServingNote {
+                    model: model.to_string(),
+                    provider: details["provider"].as_str().filter(|provider| !provider.is_empty()).map(str::to_owned),
+                    turn_id: event.turn_id.clone().unwrap_or_default(),
+                }));
+            }
+            Ok(None)
+        })
+    }
+
     // The caller checks the live read grant. Recheck the persisted chat
     // binding under the store lock before inspecting any conversation.
     pub(crate) fn project_memory(id: &str, root: &str) -> Result<Vec<ProjectMemoryEntry>, String> {

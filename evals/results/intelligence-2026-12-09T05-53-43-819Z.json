@@ -1,0 +1,67 @@
+{
+  "schema": "paige.ask.intelligence-eval-result/v1",
+  "mode": "deterministic-scripted-gateway",
+  "inference_spend_usd": 0,
+  "model_attribution": "per round, gateway-reported; unknown stated as unknown",
+  "live_model_results": "not run (non-deterministic; must be reported per reported model)",
+  "ran_utc": "2026-12-09T05:53:43.818Z",
+  "passed": 11,
+  "total": 11,
+  "results": [
+    {
+      "name": "1a. final answer reached",
+      "pass": true,
+      "detail": "\"Served by harness/actual-served-9.\""
+    },
+    {
+      "name": "1b. served model is the gateway-reported model",
+      "pass": true,
+      "detail": "{\"attribution_source\":\"stream_chunk\",\"reported_model_variants\":1,\"rounds\":0,\"served_model\":\"harness/actual-served-9\",\"served_provider\":\"harness-cloud\",\"usage\":{\"completion_tokens\":64,\"prompt_tokens\":128,\"total_tokens\":192}}"
+    },
+    {
+      "name": "1c. served provider is the gateway-reported provider",
+      "pass": true,
+      "detail": "{\"attribution_source\":\"stream_chunk\",\"reported_model_variants\":1,\"rounds\":0,\"served_model\":\"harness/actual-served-9\",\"served_provider\":\"harness-cloud\",\"usage\":{\"completion_tokens\":64,\"prompt_tokens\":128,\"total_tokens\":192}}"
+    },
+    {
+      "name": "1d. attribution source names the stream chunk",
+      "pass": true,
+      "detail": "{\"attribution_source\":\"stream_chunk\",\"reported_model_variants\":1,\"rounds\":0,\"served_model\":\"harness/actual-served-9\",\"served_provider\":\"harness-cloud\",\"usage\":{\"completion_tokens\":64,\"prompt_tokens\":128,\"total_tokens\":192}}"
+    },
+    {
+      "name": "1e. requested route is recorded separately from the served model",
+      "pass": true,
+      "detail": "{\"requested\":\"harness/alpha-coder\",\"reported\":\"harness/actual-served-9\"}"
+    },
+    {
+      "name": "1f. assistant label shows requested route and served model",
+      "pass": true,
+      "detail": "harness/alpha-coder (test-harness) → harness/actual-served-9 · harness-cloud"
+    },
+    {
+      "name": "2a. final answer reached",
+      "pass": true,
+      "detail": "\"No serving model or provider was reported by the gateway.\""
+    },
+    {
+      "name": "2b. unreported model stays unknown (never the requested alias)",
+      "pass": true,
+      "detail": "{\"attribution_source\":\"unknown\",\"reported_model_variants\":0,\"rounds\":0,\"served_model\":null,\"served_provider\":null,\"usage\":{\"completion_tokens\":64,\"prompt_tokens\":128,\"total_tokens\":192}}"
+    },
+    {
+      "name": "2c. attribution source is explicitly unknown",
+      "pass": true,
+      "detail": "{\"attribution_source\":\"unknown\",\"reported_model_variants\":0,\"rounds\":0,\"served_model\":null,\"served_provider\":null,\"usage\":{\"completion_tokens\":64,\"prompt_tokens\":128,\"total_tokens\":192}}"
+    },
+    {
+      "name": "2d. assistant label states the served model is unknown and does not claim the alias",
+      "pass": true,
+      "detail": "harness/alpha-coder (test-harness) · served model unknown"
+    },
+    {
+      "name": "3. prompt-grounding and attribution unit tests exist in the Rust lane",
+      "pass": true,
+      "detail": "cargo test --lib (see docs/INTELLIGENCE-BASELINE-2026-12-09.md)"
+    }
+  ]
+}

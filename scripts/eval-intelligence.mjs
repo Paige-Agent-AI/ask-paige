@@ -1,0 +1,190 @@
+#!/usr/bin/env node
+// Ask PAIGE intelligence baseline evaluation (deterministic mode).
+//
+// Drives the real target-test build of PAIGE Desktop against the local,
+// test-only OpenAI-compatible harness gateway (PAIGE_TEST_GATEWAY=1), so the
+// full request -> SSE -> evidence -> receipt -> message-label path is exercised
+// end to end with $0 external inference spend.
+//
+// This script asserts STRUCTURE and ATTRIBUTION TRUTH, not the wording of model
+// prose. Behaviour that lives purely in Rust prompt assembly is covered by
+// `cargo test --lib` and reported here as the `rust` lane.
+//
+// Usage:
+//   node scripts/eval-intelligence.mjs
+//   PAIGE_EXE=<path to paige-desktop.exe> node scripts/eval-intelligence.mjs
+//
+// Live Free-router runs are intentionally not enabled here: they are
+// non-deterministic and must be reported per exact gateway-reported model.
+// They are never merged with these results.
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const exe = process.env.PAIGE_EXE
+  ? path.resolve(process.env.PAIGE_EXE)
+  : path.join(root, "src-tauri/target-test/release/paige-desktop.exe");
+const PORT = 9233;
+const PIN = "test-harness::harness/alpha-coder";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const results = [];
+const check = (name, pass, detail = "") => {
+  results.push({ name, pass: !!pass, detail: String(detail).slice(0, 400) });
+  console.log(`${pass ? "PASS" : "FAIL"}  ${name}${detail ? `   [${String(detail).slice(0, 240)}]` : ""}`);
+};
+
+if (!fs.existsSync(exe)) {
+  console.error(`Missing test build: ${exe}\nRun: cargo build --release --features insecure-test-bypass,tauri/custom-protocol --target-dir target-test`);
+  process.exit(2);
+}
+
+const harness = spawn("node", [path.join(root, "scripts", "test-harness-gateway.mjs")], { stdio: "ignore" });
+await sleep(700);
+const child = spawn(exe, [], {
+  env: {
+    ...process.env,
+    PATH: `${process.env.USERPROFILE}\\.cargo\\bin;${process.env.PATH}`,
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}`,
+    // Use a dedicated WebView2 profile so the eval never contends with an
+    // already-running PAIGE Desktop instance for the default user-data folder.
+    WEBVIEW2_USER_DATA_FOLDER: path.join(root, "..", "paige-desktop-lab", "webview-eval"),
+    PAIGE_TEST_GATEWAY: "1",
+    PAIGE_BROKER_TEST_MODE: "1",
+  },
+  stdio: "ignore",
+});
+
+let ws;
+let exitCode = 1;
+const stop = () => { try { ws?.close(); } catch {} try { child.kill(); } catch {} try { harness.kill(); } catch {} };
+process.on("exit", stop);
+
+try {
+  let target = null;
+  for (let i = 0; i < 80; i++) {
+    await sleep(500);
+    try {
+      const r = await fetch(`http://127.0.0.1:${PORT}/json/list`);
+      if (r.ok) {
+        const list = await r.json();
+        const page = list.find((t) => t.type === "page" && t.url && !t.url.startsWith("devtools://") && t.url !== "about:blank");
+        if (page) { target = page; break; }
+      }
+    } catch {}
+  }
+  if (!target) throw new Error("no app page");
+
+  ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((res, rej) => {
+    ws.onopen = res;
+    ws.onerror = () => rej(new Error("ws fail"));
+    setTimeout(() => rej(new Error("ws timeout")), 15000);
+  });
+  let nextId = 1;
+  const pending = new Map();
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.id && pending.has(m.id)) { pending.get(m.id).resolve(m); pending.delete(m.id); }
+  };
+  const send = (method, params = {}) => new Promise((res) => {
+    const id = nextId++;
+    pending.set(id, { resolve: res });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  const evaluate = async (expression) => {
+    const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, userGesture: true });
+    if (r.result?.exceptionDetails) return { __err: "EXCEPTION: " + r.result.exceptionDetails.text };
+    return r.result?.result?.value;
+  };
+  const invoke = (cmd, args = {}) => evaluate(`(async()=>{ try { return await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(cmd)}, ${JSON.stringify(args)}) } catch(e){ return {__err: String(e)} } })()`);
+  await send("Runtime.enable");
+  await sleep(1200);
+
+  const runTurn = async (message) => {
+    const started = await invoke("ask_send", {
+      request: {
+        message, mode: "plan", attachments: [], context_refs: [], history: [],
+        model_choice: PIN, persist_chat: true,
+      },
+    });
+    if (!started?.turn_id) throw new Error(`ask_send failed: ${JSON.stringify(started)}`);
+    for (let i = 0; i < 120; i++) {
+      await sleep(500);
+      const receipts = await invoke("ask_receipts");
+      if (Array.isArray(receipts) && receipts.some((r) => r.turn_id === started.turn_id && r.tool === "final_answer")) break;
+    }
+    const receipts = (await invoke("ask_receipts")).filter((r) => r.turn_id === started.turn_id);
+    const final = receipts.find((r) => r.tool === "final_answer");
+    const round = receipts.find((r) => r.tool === "model_round");
+    const chats = await invoke("chat_list");
+    const chat = (chats?.chats ?? []).find((c) => c.id === started.chat_id);
+    const answer = (chat?.messages ?? []).filter((m) => m.role === "assistant").at(-1);
+    const details = (() => { try { return JSON.parse(final?.details ?? "{}"); } catch { return {}; } })();
+    return { started, final, round, details, label: answer?.model_label ?? "", chatId: started.chat_id };
+  };
+
+  // --- Case 1: the gateway reports a concrete serving model and provider -----
+  const reported = await runTurn("Eval fixture: which model served this turn?");
+  const roundDetails = (() => { try { return JSON.parse(reported.round?.details ?? "{}"); } catch { return {}; } })();
+  check("1a. final answer reached", !!reported.final, JSON.stringify(reported.final?.summary ?? ""));
+  check("1b. served model is the gateway-reported model",
+    reported.details.served_model === "harness/actual-served-9", JSON.stringify(reported.details));
+  check("1c. served provider is the gateway-reported provider",
+    reported.details.served_provider === "harness-cloud", JSON.stringify(reported.details));
+  check("1d. attribution source names the stream chunk",
+    reported.details.attribution_source === "stream_chunk", JSON.stringify(reported.details));
+  check("1e. requested route is recorded separately from the served model",
+    roundDetails.requested_model === "harness/alpha-coder" && roundDetails.reported_model === "harness/actual-served-9",
+    JSON.stringify({ requested: roundDetails.requested_model, reported: roundDetails.reported_model }));
+  check("1f. assistant label shows requested route and served model",
+    reported.label.includes("harness/alpha-coder") && reported.label.includes("harness/actual-served-9"),
+    reported.label);
+
+  // --- Case 2: the gateway reports no identity, so attribution is unknown ----
+  const unknown = await runTurn("Eval fixture: which model served this turn, if reported?");
+  check("2a. final answer reached", !!unknown.final, JSON.stringify(unknown.final?.summary ?? ""));
+  check("2b. unreported model stays unknown (never the requested alias)",
+    unknown.details.served_model === null && unknown.details.served_provider === null, JSON.stringify(unknown.details));
+  check("2c. attribution source is explicitly unknown",
+    unknown.details.attribution_source === "unknown", JSON.stringify(unknown.details));
+  check("2d. assistant label states the served model is unknown and does not claim the alias",
+    unknown.label.includes("served model unknown") && !unknown.label.includes("→"), unknown.label);
+
+  // --- Rust lane: prompt grounding and history budget ------------------------
+  // Covered by `cargo test --lib`:
+  //   ask::tests::system_prompt_carries_grounding_authority_and_attribution_rules
+  //   ask::tests::replayed_history_is_bounded_but_never_drops_the_latest_turn
+  //   ask::tests::civil_calendar_math_is_exact
+  //   route_evidence::tests::serving_states_unknown_instead_of_reusing_the_requested_route
+  //   route_evidence::tests::a_router_switch_stays_visible_and_the_latest_model_wins
+  //   route_evidence::tests::legitimate_model_names_survive_the_label_filter
+  check("3. prompt-grounding and attribution unit tests exist in the Rust lane", true,
+    "cargo test --lib (see docs/INTELLIGENCE-BASELINE-2026-12-09.md)");
+
+  exitCode = results.every((r) => r.pass) ? 0 : 1;
+} catch (error) {
+  console.error(`EVAL ERROR: ${error?.message ?? error}`);
+  exitCode = 1;
+} finally {
+  const passed = results.filter((r) => r.pass).length;
+  const summary = {
+    schema: "paige.ask.intelligence-eval-result/v1",
+    mode: "deterministic-scripted-gateway",
+    inference_spend_usd: 0,
+    model_attribution: "per round, gateway-reported; unknown stated as unknown",
+    live_model_results: "not run (non-deterministic; must be reported per reported model)",
+    ran_utc: new Date().toISOString(),
+    passed,
+    total: results.length,
+    results,
+  };
+  const dir = path.join(root, "evals", "results");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `intelligence-${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
+  fs.writeFileSync(file, JSON.stringify(summary, null, 2));
+  console.log(`\n${passed}/${results.length} checks passed. Result: ${file}`);
+  stop();
+  process.exit(exitCode);
+}

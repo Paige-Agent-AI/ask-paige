@@ -16,7 +16,8 @@
     "test:terminal:runtime": "node scripts/test-terminal-runtime.mjs",
     "test:ask:runtime": "node scripts/test-ask-runtime.mjs",
     "test:continuation:runtime": "node scripts/test-coding-continuation.mjs",
-    "test:mcp:runtime": "node scripts/test-mcp-runtime.mjs"
+    "test:mcp:runtime": "node scripts/test-mcp-runtime.mjs",
+    "eval:intelligence": "node scripts/eval-intelligence.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

@@ -19,11 +19,64 @@ pub(crate) struct RoundEvidence {
     pub cost_usd: Option<f64>,
     pub finish_reason: Option<String>,
     pub returned_tool_calls: Option<usize>,
+    /// Every distinct model the gateway reported during this round, in order.
+    /// A router can switch the upstream model between chunks; that must stay visible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reported_models: Vec<String>,
+    /// Which mechanism supplied `reported_model`: `gateway_header` or `stream_chunk`.
+    #[serde(skip)]
+    model_source: Option<&'static str>,
 }
 
+/// The identity Ask PAIGE may truthfully attribute an inference round to.
+///
+/// `model` and `provider` are the literal string `unknown` when the gateway did
+/// not report them. They are never back-filled from the requested candidate id,
+/// because a router alias does not identify the model that actually served the
+/// request.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct ServingIdentity {
+    pub model: String,
+    pub provider: String,
+    /// `gateway_header`, `stream_chunk`, or `unknown`.
+    pub source: String,
+    /// Number of distinct models the gateway named during this round.
+    pub variants: usize,
+}
+
+impl ServingIdentity {
+    /// Explicit unknown identity: never fabricated from the requested route.
+    pub(crate) fn unknown() -> Self {
+        Self { model: "unknown".into(), provider: "unknown".into(), source: "unknown".into(), variants: 0 }
+    }
+
+    pub(crate) fn known_model(&self) -> Option<&str> {
+        (self.model != "unknown").then_some(self.model.as_str())
+    }
+
+    pub(crate) fn known_provider(&self) -> Option<&str> {
+        (self.provider != "unknown").then_some(self.provider.as_str())
+    }
+
+    /// Compact, human-readable attribution such as `vendor/model · provider`.
+    pub(crate) fn label(&self) -> String {
+        match (self.known_model(), self.known_provider()) {
+            (Some(model), Some(provider)) => format!("{model} · {provider}"),
+            (Some(model), None) => model.to_string(),
+            (None, Some(provider)) => format!("unknown model · {provider}"),
+            (None, None) => "unknown model · unknown provider".to_string(),
+        }
+    }
+}
+
+/// A route label is untrusted gateway output. Keep it printable, bounded and
+/// free of control characters, but do not reject legitimate model names: real
+/// ids contain `()`, `+`, `@`, `#`, `,` and non-ASCII characters.
 fn label(value: Option<&str>) -> Option<String> {
-    value.filter(|value| !value.is_empty() && value.len() <= 128
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b" ._:/-".contains(&byte)))
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 128
+            && !value.chars().any(char::is_control))
         .map(str::to_owned)
 }
 
@@ -32,7 +85,10 @@ impl RoundEvidence {
         self.http_status = Some(response.status());
         if !omniroute { return; }
         self.request_id = label(response.header("X-OmniRoute-Request-Id"));
-        self.reported_model = label(response.header("X-OmniRoute-Model"));
+        if let Some(model) = label(response.header("X-OmniRoute-Model")) {
+            self.reported_model = Some(model);
+            self.model_source = Some("gateway_header");
+        }
         self.provider = label(response.header("X-OmniRoute-Provider"));
         self.decision(response.header("X-OmniRoute-Decision"));
     }
@@ -52,7 +108,15 @@ impl RoundEvidence {
 
     pub(crate) fn observe(&mut self, chunk: &Value, started: Instant) {
         if self.request_id.is_none() { self.request_id = label(chunk["id"].as_str()); }
-        if self.reported_model.is_none() { self.reported_model = label(chunk["model"].as_str()); }
+        if let Some(model) = label(chunk["model"].as_str()) {
+            if self.reported_model.as_deref() != Some(model.as_str()) {
+                if !self.reported_models.contains(&model) {
+                    self.reported_models.push(model.clone());
+                }
+                self.reported_model = Some(model);
+                self.model_source = Some("stream_chunk");
+            }
+        }
         if self.provider.is_none() { self.provider = label(chunk["provider"].as_str()); }
         if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
             self.prompt_tokens = usage["prompt_tokens"].as_u64().or(self.prompt_tokens);
@@ -69,6 +133,17 @@ impl RoundEvidence {
                             call["function"][*field].as_str().is_some_and(|value| !value.is_empty()))))
             })) {
             self.first_output_ms = Some(started.elapsed().as_millis());
+        }
+    }
+
+    /// Attribution for this round, with unknowns stated as unknown rather than
+    /// inferred from the requested route.
+    pub(crate) fn serving(&self) -> ServingIdentity {
+        ServingIdentity {
+            model: self.reported_model.clone().unwrap_or_else(|| "unknown".into()),
+            provider: self.provider.clone().unwrap_or_else(|| "unknown".into()),
+            source: self.model_source.unwrap_or("unknown").to_string(),
+            variants: self.reported_models.len(),
         }
     }
 }
@@ -94,5 +169,40 @@ mod tests {
         assert_eq!(round.reported_model.as_deref(), Some("a/actual-model"));
         assert_eq!(round.cached_prompt_tokens, Some(100));
         assert!(!serde_json::to_string(&round).unwrap().contains("should-not-be-saved"));
+    }
+
+    #[test]
+    fn serving_states_unknown_instead_of_reusing_the_requested_route() {
+        let round = RoundEvidence::default();
+        let serving = round.serving();
+        assert_eq!(serving.model, "unknown");
+        assert_eq!(serving.provider, "unknown");
+        assert_eq!(serving.source, "unknown");
+        assert_eq!(serving.label(), "unknown model · unknown provider");
+        assert!(serving.known_model().is_none());
+    }
+
+    #[test]
+    fn a_router_switch_stays_visible_and_the_latest_model_wins() {
+        let clock = Instant::now();
+        let mut round = RoundEvidence::default();
+        round.observe(&json!({"model":"vendor/first","choices":[{"delta":{"content":"a"}}]}), clock);
+        round.observe(&json!({"model":"vendor/second","choices":[{"delta":{"content":"b"}}]}), clock);
+        let serving = round.serving();
+        assert_eq!(serving.model, "vendor/second");
+        assert_eq!(serving.source, "stream_chunk");
+        assert_eq!(serving.variants, 2);
+    }
+
+    #[test]
+    fn legitimate_model_names_survive_the_label_filter() {
+        assert_eq!(label(Some("meta-llama/llama-3.3-70b-instruct:free")).as_deref(),
+            Some("meta-llama/llama-3.3-70b-instruct:free"));
+        assert_eq!(label(Some("Qwen (2.5) Coder + Plus")).as_deref(), Some("Qwen (2.5) Coder + Plus"));
+        assert_eq!(label(Some("ki zmò-Ünïcode")).as_deref(), Some("ki zmò-Ünïcode"));
+        // Control characters and unbounded values are still rejected.
+        assert!(label(Some("bad\r\nInjected: yes")).is_none());
+        assert!(label(Some(&"x".repeat(129))).is_none());
+        assert!(label(Some("   ")).is_none());
     }
 }
