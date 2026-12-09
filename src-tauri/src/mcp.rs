@@ -1264,21 +1264,40 @@ fn connect_with_sign_in(
             return Err(error);
         }
         if service == Service::GitHub {
+            // Remote (hosted) GitHub MCP is multi-repo and may be connected with a
+            // read-only PAT: probe with a repo-agnostic read (get_me) and accept a
+            // verified read result. The stdio path keeps the bound-repo issue probe.
+            let is_remote = {
+                let s = state.lock().unwrap();
+                s.connections.get(connection_id).is_some_and(|c| matches!(&c.config.transport, McpTransport::Remote { url, .. } if connected_tools::is_github_remote_url(url)))
+            };
+            let (probe_name, probe_args) = if is_remote {
+                ("get_me", serde_json::json!({}))
+            } else {
+                ("list_issues", serde_json::json!({"perPage": 1, "fields": ["number"]}))
+            };
             let verified = send_request_bound(&app, state, connection_id, "tools/call", serde_json::json!({
-                "name": "list_issues", "arguments": {"perPage": 1, "fields": ["number"]},
+                "name": probe_name, "arguments": probe_args,
             }), 180, RequestBinding {
                 attempt: Some(&cancel), github_sign_in_probe: true, ..Default::default()
             });
             if cancel.load(Ordering::Relaxed) {
                 return Err("GitHub sign-in was cancelled.".into());
             }
-            match verified {
-                Ok(result) if github_probe_succeeded(&result) => {}
+            let ok = match &verified {
+                Ok(result) if is_remote => github_probe_succeeded(result) || GitHubResult::ReadTool.verifies(result),
+                Ok(result) => github_probe_succeeded(result),
                 Err(error) if error == "MCP tools/call timed out" => {
                     return Err("GitHub sign-in timed out before the repository check completed. Start sign-in again and finish the browser prompt.".into());
                 }
-                Err(error) => return Err(error),
-                Ok(_) => return Err("GitHub did not return a verified issue list for the selected repository.".into()),
+                Err(error) => return Err(error.clone()),
+            };
+            if !ok {
+                return Err(if is_remote {
+                    "GitHub did not return a verified identity/read response for this token.".into()
+                } else {
+                    "GitHub did not return a verified issue list for the selected repository.".into()
+                });
             }
         }
     }
@@ -1916,8 +1935,17 @@ pub struct McpCallToolRequest {
 fn provider_read_write_ready(service: Service, capabilities: &McpCapabilities) -> bool {
     let (read, write) = service.required_tools();
     let exposes_read = capabilities.tools.iter().any(|tool|
-        tool.name == read || (service == Service::Linear && tool.name == "list_issues"));
-    exposes_read && write.is_none_or(|required| capabilities.tools.iter().any(|tool| tool.name == required))
+        tool.name == read || (service == Service::Linear && tool.name == "list_issues")
+            // Remote GitHub MCP (read-only fine-grained PAT) may expose repo/discovery
+            // reads without the issue tools. Accept any known read-first GitHub tool.
+            || (service == Service::GitHub && is_github_read_tool(tool.name.as_str()))
+            || (service == Service::GitHub && tool.name == "get_me"));
+    // GitHub write is optional: a read-only PAT is a legitimate, qualified read
+    // connection (writes remain blocked by the allowlist + approval). Other
+    // providers keep the original read+write contract.
+    let write_ok = service == Service::GitHub
+        || write.is_none_or(|required| capabilities.tools.iter().any(|tool| tool.name == required));
+    exposes_read && write_ok
 }
 
 enum GitHubResult {
@@ -1935,9 +1963,12 @@ enum GitHubResult {
 
 /// Repository-scoped, read-only engineering tools added alongside the issue set.
 /// Names verified against the bundled github-mcp-server v2.2.0 `list-scopes`.
+/// Includes repo-agnostic discovery reads (get_me, search_repositories) used by
+/// the remote multi-repo PAT path.
 fn is_github_read_tool(name: &str) -> bool {
     matches!(name,
-        "get_file_contents" | "get_repository_tree" | "list_branches" | "list_commits"
+        "get_me" | "search_repositories"
+        | "get_file_contents" | "get_repository_tree" | "list_branches" | "list_commits"
         | "get_commit" | "get_file_blame" | "search_code" | "list_pull_requests"
         | "pull_request_read" | "search_pull_requests" | "actions_list" | "actions_get"
         | "get_job_logs" | "list_tags" | "list_releases")
@@ -2595,5 +2626,25 @@ mod tests {
         // A trailing-slash variant and a different host both classify correctly.
         assert_eq!(remote("https://api.githubcopilot.com/mcp").service(), Some(Service::GitHub));
         assert_ne!(remote("https://example.com/mcp").service(), Some(Service::GitHub));
+    }
+
+    #[test]
+    fn read_only_github_pat_is_not_rejected_by_write_readiness() {
+        fn t(name: &str) -> McpTool {
+            McpTool { name: name.into(), description: None, input_schema: serde_json::json!({"type":"object"}) }
+        }
+        // A read-only fine-grained PAT exposes read tools but not issue_write.
+        let mut capabilities = McpCapabilities {
+            tools: vec![t("get_me"), t("search_repositories"), t("get_file_contents"), t("list_issues")],
+            resources: vec![], prompts: vec![],
+        };
+        // The original readiness contract required a write tool; the remote read-only
+        // lane must still be accepted so PAT-scoped reads connect.
+        assert!(provider_read_write_ready(Service::GitHub, &capabilities));
+        capabilities.tools.retain(|x| x.name != "list_issues");
+        assert!(provider_read_write_ready(Service::GitHub, &capabilities));
+        // But a token that exposes nothing useful is still rejected.
+        let empty = McpCapabilities { tools: vec![t("issue_write")], resources: vec![], prompts: vec![] };
+        assert!(!provider_read_write_ready(Service::GitHub, &empty));
     }
 }

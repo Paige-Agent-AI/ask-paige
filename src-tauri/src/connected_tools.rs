@@ -70,41 +70,44 @@ const SUPABASE: &[Tool] = &[
     ),
 ];
 const GITHUB: &[Tool] = &[
+    // Discovery/identity (repo-agnostic). Safe read-only; used by the remote MCP
+    // path to find authorized repos without a pre-bound repository.
+    Tool::read("get_me", "Read the authenticated GitHub identity for the connected token."),
+    Tool::read("search_repositories", "Search GitHub repositories within the token's authorized scope."),
     Tool::read(
         "list_issues",
-        "List GitHub issues in the connected repository.",
+        "List GitHub issues in a repository.",
     ),
     Tool::read(
         "issue_read",
-        "Read a GitHub issue in the connected repository.",
+        "Read a GitHub issue in a repository.",
     ),
     Tool::write(
         "issue_write",
-        "Create or update a GitHub issue in the connected repository.",
+        "Create or update a GitHub issue in a repository.",
     ),
     Tool::write(
         "add_issue_comment",
-        "Add a GitHub issue comment in the connected repository.",
+        "Add a GitHub issue comment in a repository.",
     ),
-    // Read-first engineering tools. Every one is repository-scoped and
-    // read-only; the connected repository binding still applies, and none of
-    // these needs native approval. Names verified against the bundled
-    // github-mcp-server v2.2.0 `list-scopes` output.
-    Tool::read("get_file_contents", "Read a file from the connected GitHub repository."),
-    Tool::read("get_repository_tree", "List the file tree of the connected GitHub repository."),
-    Tool::read("list_branches", "List branches in the connected GitHub repository."),
-    Tool::read("list_commits", "List commits in the connected GitHub repository."),
-    Tool::read("get_commit", "Read a commit in the connected GitHub repository."),
-    Tool::read("get_file_blame", "Read blame information for a file in the connected repository."),
-    Tool::read("search_code", "Search code in the connected GitHub repository."),
-    Tool::read("list_pull_requests", "List pull requests in the connected GitHub repository."),
-    Tool::read("pull_request_read", "Read a pull request in the connected GitHub repository."),
-    Tool::read("search_pull_requests", "Search pull requests in the connected GitHub repository."),
-    Tool::read("actions_list", "List GitHub Actions workflows and runs for the connected repository."),
-    Tool::read("actions_get", "Read a GitHub Actions workflow, run, or job for the connected repository."),
-    Tool::read("get_job_logs", "Read GitHub Actions job logs for the connected repository."),
-    Tool::read("list_tags", "List tags in the connected GitHub repository."),
-    Tool::read("list_releases", "List releases in the connected GitHub repository."),
+    // Read-first engineering tools. Read-only; no native approval. For the
+    // single-repo stdio binding the owner/repo is enforced by the connection;
+    // for the remote multi-repo path the token's own authorization is the scope.
+    Tool::read("get_file_contents", "Read a file from a GitHub repository."),
+    Tool::read("get_repository_tree", "List the file tree of a GitHub repository."),
+    Tool::read("list_branches", "List branches in a GitHub repository."),
+    Tool::read("list_commits", "List commits in a GitHub repository."),
+    Tool::read("get_commit", "Read a commit in a GitHub repository."),
+    Tool::read("get_file_blame", "Read blame information for a file in a repository."),
+    Tool::read("search_code", "Search code in a GitHub repository."),
+    Tool::read("list_pull_requests", "List pull requests in a GitHub repository."),
+    Tool::read("pull_request_read", "Read a pull request in a GitHub repository."),
+    Tool::read("search_pull_requests", "Search pull requests in a GitHub repository."),
+    Tool::read("actions_list", "List GitHub Actions workflows and runs for a repository."),
+    Tool::read("actions_get", "Read a GitHub Actions workflow, run, or job for a repository."),
+    Tool::read("get_job_logs", "Read GitHub Actions job logs for a repository."),
+    Tool::read("list_tags", "List tags in a GitHub repository."),
+    Tool::read("list_releases", "List releases in a GitHub repository."),
 ];
 
 const NOTION: &[Tool] = &[
