@@ -51,7 +51,7 @@ export interface UseAskResult {
   settledTurn: string | null;
   hostedReply: HostedReply | null;
   activeTurnId: string | null;
-  send: (message: string, composer: ComposerState, chatId: string | null) => Promise<AskTurnStarted | null>;
+  send: (message: string, composer: ComposerState, chatId: string | null, expectedHostedScope?: string) => Promise<AskTurnStarted | null>;
   resume: (chatId: string, workspaceRoot?: string, useOpenrouterFree?: boolean, afterRestart?: boolean) => Promise<AskTurnStarted | null>;
   observeHostedReply: (turn: AcceptedTurn) => boolean;
   cancel: () => Promise<void>;
@@ -197,7 +197,8 @@ export function useAsk(): UseAskResult {
   );
 
   const send = useCallback(
-    (message: string, composer: ComposerState, chatId: string | null) => start(() => invoke<AskTurnStarted>("ask_send", {
+    (message: string, composer: ComposerState, chatId: string | null, expectedHostedScope?: string) => start(() => invoke<AskTurnStarted>("ask_send", {
+      ...(expectedHostedScope === undefined ? {} : { expectedHostedScope }),
       request: {
         message, mode: composer.mode, attachments: composer.attachments.map((path) => ({ path })),
         context_refs: composer.contextRefs, chat_id: chatId, persist_chat: true, model_choice: composer.modelChoice,

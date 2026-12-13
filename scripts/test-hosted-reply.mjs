@@ -256,6 +256,26 @@ test("a refused or incorrectly scoped acceptance never opens a feed", async () =
   assert.equal(web.hasPendingHostedSend(chatId), true);
 });
 
+test("an already opened website draft cannot send after a newer workspace is verified", async () => {
+  const { web, respond, requests } = browser();
+  await authorize(web, respond);
+  const expectedHostedScope = web.getHostedConversationScope();
+  assert.equal(expectedHostedScope, accountScope);
+  const send = () => web.webHostAdapter.invoke("ask_send", {
+    request: { chat_id: null, message: "Bound draft" }, expectedHostedScope,
+  });
+  respond(200, [summary], true, { [scopeHeader]: otherScope });
+  await web.webHostAdapter.invoke("chat_list");
+  const before = requests.length;
+  await assert.rejects(send(), { code: "UNAUTHORIZED" });
+  assert.equal(requests.length, before);
+
+  await authorize(web, respond);
+  assert.deepEqual(await send(), accepted);
+  assert.equal(requests.at(-1).options.headers[scopeHeader], accountScope);
+  assert.deepEqual(requests.at(-1).body, { command: "ask_send", args: { chatId: null, message: "Bound draft" } });
+});
+
 test("another accepted conversation uses a fresh stream and ignores callbacks from the old stream", async () => {
   const { web, respond, sources } = browser();
   await authorize(web, respond);

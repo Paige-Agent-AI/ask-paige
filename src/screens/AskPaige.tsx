@@ -416,6 +416,15 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     activeWebsiteDraft.current = null;
     if (draft) finishWebsiteDraft(draft);
   };
+  const recheckActiveWebsiteDraft = () => {
+    const draft = activeWebsiteDraft.current;
+    const scope = getHostedConversationScope();
+    if (!draft || draft.scope === scope) return true;
+    activeWebsiteDraft.current = null;
+    setInput("");
+    setWebsiteDraftRecovery({ reason: scope ? 403 : "retry", expiresAt: draft.expiresAt });
+    return false;
+  };
   const [websiteHistoryAttempt, setWebsiteHistoryAttempt] = useState(0);
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
@@ -504,7 +513,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
 
   const refreshChats = async (preferredId = activeChatId, expected?: HostedReply): Promise<ChatListResult> => {
     const request = ++historyRead.current;
-    const res = await readChatList(preferredId, expected);
+    const res = await readChatList(preferredId, expected).finally(recheckActiveWebsiteDraft);
     if (!hosted || request === historyRead.current) {
       // The original read hydrates exactly one conversation. Keep the other
       // visible conversations’ previously read messages on this session.
@@ -878,6 +887,8 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     if (staged.pending || staged.entries.length) return;
     const text = input.trim();
     if (!canSubmit || !historyLoaded || !text || projectPicker || ask.busy || runningChatId || activeChat?.archived) return;
+    if (!recheckActiveWebsiteDraft()) return;
+    const expectedHostedScope = activeWebsiteDraft.current?.scope ?? undefined;
     const detectedIntent = !hosted && !savedTask && !workflowDraft && (!selectedSkill || selectedSkill.design) && skipIntentText !== text
       ? resolveChatIntent(text, { skills: skills.filter((skill) => enabledSkills.includes(skill.id)),
         specialists: activeChat?.specialists ?? [], attachments: [...attachments, ...contextRefs] })
@@ -948,7 +959,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     setApprovalPreview(null);
     setOpeningApproval(null);
     setApprovalError(null);
-    const started = await ask.send(text, composer, activeChat?.id ?? null);
+    const started = await ask.send(text, composer, activeChat?.id ?? null, expectedHostedScope);
     if (started?.chat_id) {
       finishActiveWebsiteDraft();
       const startedId = started.chat_id;
@@ -987,6 +998,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
       setChatQuery("");
     } else {
       setRunningChatId(null);
+      recheckActiveWebsiteDraft();
     }
     if (hosted) {
       if (started?.chat_id) await refreshChats(started.chat_id);
@@ -1143,6 +1155,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
   };
 
   const handleInputChange = (value: string) => {
+    if (!recheckActiveWebsiteDraft()) return;
     if (workflowIntentText && workflowIntentText !== value.trim()) {
       setWorkflowDraft(null);
       setWorkflowIntentText(null);

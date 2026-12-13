@@ -370,6 +370,10 @@ export const webHostAdapter: HostAdapter = {
     if (cmd === "ask_send" && !sendScope) {
       throw new HostAdapterError("UNAUTHORIZED", "Reload conversations to verify this workspace before sending.", cmd);
     }
+    if (cmd === "ask_send" && args && typeof args === "object" && "expectedHostedScope" in args
+      && args.expectedHostedScope !== sendScope) {
+      throw new HostAdapterError("UNAUTHORIZED", "Your account changed. Return to the original workspace to open this draft.", cmd);
+    }
     const key = sendScope && (chatId === null || (typeof chatId === "string" && originalId.test(chatId)))
       ? await pendingSendKey(sendScope, chatId, body)
       : idempotencyKey();
