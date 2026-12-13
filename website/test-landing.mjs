@@ -33,6 +33,21 @@ test('the account release makes signup and sign-in available without a chat rout
   assert.doesNotMatch(renderSite(templates)['account.html'], /data-account-session|account-session\.mjs/);
 });
 
+test('Get access starts signup and downloads has its own destination', () => {
+  for (const release of [authOnlyRoutes, accountRoutes]) {
+    const pages = renderSite(templates, release);
+    for (const name of ['index.html', 'access.html', 'account.html', 'developers.html']) {
+      assert.match(pages[name], /class="button header-access" href="https:\/\/ask\.paigeagent\.ai\/signup">Get access/);
+      assert.match(pages[name], /href="\.\/access\.html"(?: aria-current="page")?>Downloads<\/a>/);
+      assert.doesNotMatch(pages[name], /href="\.\/access\.html"(?: aria-current="page")?>Get access<\/a>/);
+    }
+    assert.match(pages['access.html'], /<h1 id="page-title">Downloads and availability<\/h1>/);
+  }
+  const websiteOnly = renderSite(templates);
+  assert.match(websiteOnly['index.html'], /class="button header-access" href="\.\/access\.html">Get access/);
+  assert.doesNotMatch(websiteOnly['index.html'], /https:\/\/ask\.paigeagent\.ai\/signup/);
+});
+
 test('account-release configuration requires both exact account routes and rejects chat', () => {
   const requireAccounts = { requireAccounts: true };
   for (const config of [{}, { signInUrl: accountRoutes.signInUrl }, { ...authOnlyRoutes, appUrl: accountRoutes.appUrl }, accountRoutes]) {

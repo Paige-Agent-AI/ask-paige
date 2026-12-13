@@ -164,8 +164,9 @@ function releaseContent(release, { requireChat, requireAccounts }) {
     accountEntry: accountsOnly ? ' data-account-session' : '',
     accountStatus: accountsOnly ? ' data-account-status role="status" tabindex="-1"' : '',
     accountGuestActions: accountsOnly ? ' data-account-guest' : '',
-    accountsOnly,
+    signupUrl: hasAccountRoutes ? signUpUrl : '',
     accountSession,
+    accessHeading: hasAccountRoutes ? 'Downloads and availability' : 'Get Ask PAIGE',
     webStatus: webUrl ? 'Sign in to use Ask PAIGE on the web.'
       : requestAccessUrl ? 'Access requests are open.' : 'Web chat is coming.',
     accessWebAction: accountsOnly ? accountActions : webAction || button('./use-cases.html', 'Explore Ask PAIGE use cases', 'secondary'),
@@ -215,15 +216,17 @@ export function renderSite({ layout, bodies }, release = {}, { requireChat = fal
     for (const item of sitePages.filter((item) => item.nav)) {
       const active = item.file === page.file ? ' aria-current="page"' : '';
       const href = `href="./${item.file}"${active}`;
-      if (item.file === 'access.html' && !content.accountsOnly) {
+      if (item.file === 'access.html' && !content.signupUrl) {
         headerAccess = `<a class="button header-access" ${href}>${item.label}</a>`;
       } else {
-        navigation.push(`<a ${href}>${item.label}</a>`);
+        const label = item.file === 'access.html' ? 'Downloads' : item.label;
+        navigation.push(`<a ${href}>${label}</a>`);
       }
     }
-    if (content.accountsOnly) {
+    if (content.signupUrl) {
       const active = page.file === 'account.html' ? ' aria-current="page"' : '';
-      headerAccess = `<a class="button header-access" href="./account.html"${active}>Account</a>`;
+      navigation.push(`<a href="./account.html"${active}>Account</a>`);
+      headerAccess = `<a class="button header-access" href="${content.signupUrl}">Get access</a>`;
     }
     return [page.file, fill(layout, {
       title: escapeHtml(page.title ?? `${page.label} | Ask PAIGE`),
