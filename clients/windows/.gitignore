@@ -1,0 +1,7 @@
+artifacts/
+bin/
+obj/
+.feed/
+.dotnet*/
+.packages/
+.test-packages/
