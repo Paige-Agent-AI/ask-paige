@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { HostAdapterError, invoke } from "../adapter/core";
 import { hostAdapter } from "../adapter";
-import type { HostedReply } from "../adapter/web";
+import { hasPendingHostedSend, startNewHostedDraft, type HostedReply } from "../adapter/web";
 import { downloadBlob } from "../browserDownload";
 import Markdown from "react-markdown";
 import { Composer } from "../ask/Composer";
@@ -499,9 +499,9 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     : broker.status?.read ? "Wrong workspace authorized"
     : "Access needed";
 
-  const refreshChats = async (preferredId = activeChatId, expected?: HostedReply): Promise<ChatListResult> => {
+  const refreshChats = async (preferredId = activeChatId, expected?: HostedReply, indexOnly = false): Promise<ChatListResult> => {
     const request = ++historyRead.current;
-    const res = await readChatList(preferredId, expected);
+    const res = await readChatList(preferredId, expected, indexOnly);
     if (!hosted || request === historyRead.current) {
       // The original read hydrates exactly one conversation. Keep the other
       // visible conversations’ previously read messages on this session.
@@ -575,7 +575,10 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     (async () => {
       try {
         const preferredId = hosted && !fromWebsite ? readHostedChatSelection() : null;
-        const res = await readChatList(preferredId, undefined, fromWebsite);
+        // A dropped first-send acknowledgement can make the new chat appear in
+        // history before this tab knows its ID. Keep the original draft target.
+        const recoveringDraft = hosted && preferredId === null && hasPendingHostedSend(null);
+        const res = await readChatList(preferredId, undefined, fromWebsite || recoveringDraft);
         if (!mounted) return;
         setChats(res.chats);
         if (fromWebsite) {
@@ -588,7 +591,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
         const byId = res.chats.find((c) => c.id === res.active_id);
         const fallback = res.chats.find((c) => !c.archived);
         startupRecovery.current = byId?.resume?.restart_ready ? byId.id : null;
-        const id = byId?.id ?? fallback?.id ?? null;
+        const id = recoveringDraft ? null : byId?.id ?? fallback?.id ?? null;
         setActiveChatId(id);
         const pending = hosted && id ? pendingHostedReply(id) : null;
         if (pending && ask.observeHostedReply(pending)) setRunningChatId(pending.chat_id);
@@ -827,7 +830,9 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     }
     void withChatAction(async () => {
       const expected = missingHostedReply.current;
-      const loaded = await refreshChats(activeChatId ?? (hosted ? readHostedChatSelection() : null), expected ?? undefined);
+      const preferredId = activeChatId ?? (hosted ? readHostedChatSelection() : null);
+      const recoveringDraft = hosted && !expected && preferredId === null && hasPendingHostedSend(null);
+      const loaded = await refreshChats(preferredId, expected ?? undefined, recoveringDraft);
       if (missingHostedReply.current === expected) missingHostedReply.current = null;
       if (loaded.reply_unconfirmed) setChatError("The saved reply couldn’t be confirmed in this conversation.");
       if (hosted && !activeChatId && !chats.length) setActiveChatId(loaded.active_id);
@@ -1259,7 +1264,10 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     if (compactHistory) setLeftOpen(false);
     setNewChatModel(null);
     setActiveChatId(null);
-    if (hosted) rememberHostedChatSelection(null);
+    if (hosted) {
+      rememberHostedChatSelection(null);
+      startNewHostedDraft();
+    }
     setPendingWorkspace(null);
     setTeamPicker(false);
     setInspectTurn(null);
@@ -1876,6 +1884,10 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
                 : "Checking the conversation service…"}</span>
               {ask.statusFailure && <Button variant="ghost" size="sm" onClick={() => void ask.refresh()}>Retry</Button>}
             </div>}
+            {hosted && canSendOnHost && historyLoaded && !chatError && !ask.busy && !chatPending &&
+              hasPendingHostedSend(activeChatId) && <div className="ask-hosted-status" role="status">
+                A previous send wasn’t confirmed. Enter the same message and send it again to recover that request.
+              </div>}
             {showLiveReply && <section className="ask-run-progress" aria-label="Task progress">
               <div className="ask-run-summary" role="status" aria-atomic="true">
                 <span className="ask-run-indicator" data-tone={pendingApproval ? "warning" : "neutral"} aria-hidden="true" />

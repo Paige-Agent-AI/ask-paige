@@ -167,6 +167,62 @@ function idempotencyKey(): string {
   return `web-${Date.now()}-${Math.floor(Math.random() * 0xffffffff).toString(16)}`;
 }
 
+interface PendingHostedSend {
+  chatId: string | null;
+  bodyHash: string;
+  key: string;
+}
+
+const pendingSendStorage = "paige.hosted.pending-sends.v1";
+let pendingSends: PendingHostedSend[] | undefined;
+
+function readPendingSends(): PendingHostedSend[] {
+  if (pendingSends) return pendingSends;
+  try {
+    const value: unknown = JSON.parse(sessionStorage.getItem(pendingSendStorage) ?? "null");
+    if (Array.isArray(value)) {
+      pendingSends = value.filter((item) => item &&
+        (item.chatId === null || (typeof item.chatId === "string" && originalId.test(item.chatId))) &&
+        typeof item.bodyHash === "string" && /^[0-9a-f]{64}$/.test(item.bodyHash) &&
+        typeof item.key === "string" && originalId.test(item.key));
+    }
+  } catch {
+    // In-memory recovery still applies if the browser disables session storage.
+  }
+  pendingSends ??= [];
+  return pendingSends;
+}
+
+function writePendingSends(value: PendingHostedSend[]): void {
+  pendingSends = value;
+  try {
+    if (value.length) sessionStorage.setItem(pendingSendStorage, JSON.stringify(value));
+    else sessionStorage.removeItem(pendingSendStorage);
+  } catch {
+    // Use the same key for a retry within the current page.
+  }
+}
+
+export function hasPendingHostedSend(chatId: string | null): boolean {
+  return readPendingSends().some((send) => send.chatId === chatId);
+}
+
+export function startNewHostedDraft(): void {
+  if (hasPendingHostedSend(null)) writePendingSends(readPendingSends().filter((send) => send.chatId !== null));
+}
+
+async function pendingSendKey(chatId: string | null, body: string): Promise<string> {
+  // Keep the exact wire payload bound without storing the message text in the tab.
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
+  const bodyHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const entries = readPendingSends();
+  const previous = entries.find((send) => send.chatId === chatId && send.bodyHash === bodyHash);
+  if (previous) return previous.key;
+  const key = crypto.randomUUID();
+  writePendingSends([...entries, { chatId, bodyHash, key }]);
+  return key;
+}
+
 function hostedErrorDetail(payload: unknown, fallback: string): string {
   const detail = payload as { error?: unknown; message?: unknown } | null | undefined;
   const error = typeof detail?.error === "string" ? detail.error : "";
@@ -299,16 +355,21 @@ export const webHostAdapter: HostAdapter = {
       );
     }
     const hostedArgs = toHostedArgs(cmd, args);
+    const body = JSON.stringify({ command: cmd, args: hostedArgs });
+    const chatId = hostedArgs.chatId ?? null;
+    const key = cmd === "ask_send" && (chatId === null || (typeof chatId === "string" && originalId.test(chatId)))
+      ? await pendingSendKey(chatId, body)
+      : idempotencyKey();
     let response: Response;
     try {
       response = await fetch(COMMANDS_PATH, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Idempotency-Key": idempotencyKey(),
+          "Idempotency-Key": key,
         },
         credentials: "include",
-        body: JSON.stringify({ command: cmd, args: hostedArgs }),
+        body,
       });
     } catch {
       throw new HostAdapterError("FAILED", `Could not reach PAIGE Cloud for "${cmd}".`, cmd);
@@ -327,12 +388,12 @@ export const webHostAdapter: HostAdapter = {
         response.status,
       );
     }
-    const text = await response.text();
     let payload: unknown;
     try {
+      const text = await response.text();
       payload = text ? JSON.parse(text) : undefined;
     } catch {
-      throw new HostAdapterError("FAILED", `PAIGE Cloud returned a non-JSON response for "${cmd}".`, cmd);
+      throw new HostAdapterError("FAILED", `PAIGE Cloud returned an incomplete or non-JSON response for "${cmd}".`, cmd);
     }
     if (cmd === "engineering_work_start") {
       const receipt = payload as { operationId?: unknown; workId?: unknown; status?: unknown } | null;
@@ -350,6 +411,7 @@ export const webHostAdapter: HostAdapter = {
         || (typeof hostedArgs.chatId === "string" && receipt.chat_id !== hostedArgs.chatId)) {
         throw new HostAdapterError("FAILED", hostedErrorDetail(payload, "PAIGE Cloud did not confirm that this turn started."), cmd);
       }
+      if (cmd === "ask_send") writePendingSends(readPendingSends().filter((send) => send.key !== key));
       followAcceptedTurn({ turn_id: receipt.turn_id, chat_id: receipt.chat_id });
     }
     return payload as T;
