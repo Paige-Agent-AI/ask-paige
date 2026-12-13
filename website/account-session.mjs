@@ -1,0 +1,91 @@
+const sessionPath = '/api/cloud/auth/session';
+const signOutPath = '/api/cloud/auth/sign-out';
+const messages = {
+  checking: 'Checking your sign-in…',
+  'signed-in': 'You’re signed in. Web chat is coming.',
+  'signed-out': 'You’re signed out.',
+  unavailable: 'We couldn’t check your sign-in.',
+};
+
+export function mountAccountSession(view, request = fetch) {
+  const find = (name) => view.querySelector(`[data-account-${name}]`);
+  const status = find('status');
+  const guest = find('guest');
+  const signedIn = find('signed-in');
+  const retry = find('retry');
+  const endSession = find('sign-out');
+  if (!status || !guest || !signedIn || !retry || !endSession) return;
+
+  let state;
+  function show(next, message = messages[next]) {
+    state = next;
+    status.textContent = message;
+    guest.hidden = next === 'signed-in' || next === 'checking';
+    signedIn.hidden = next !== 'signed-in';
+    retry.hidden = next !== 'unavailable';
+  }
+
+  async function statusFor(path, method) {
+    const abort = new AbortController();
+    const timeout = setTimeout(() => abort.abort(), 10_000);
+    try {
+      const response = await request(path, {
+        method,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error',
+        signal: abort.signal,
+      });
+      if (!response.redirected) return response.status;
+    } catch {
+      // A dropped or timed-out request provides no evidence of session state.
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async function readSession(afterSignOut = false) {
+    const code = await statusFor(sessionPath, 'GET');
+    if (code === 204) {
+      show('signed-in', afterSignOut ? 'We couldn’t sign you out.' : undefined);
+    } else if (code === 401) {
+      show('signed-out');
+    } else {
+      show('unavailable');
+    }
+  }
+
+  async function refresh() {
+    if (state === 'checking') return;
+    show('checking');
+    await readSession();
+  }
+
+  async function signOut() {
+    if (state !== 'signed-in') return;
+    show('checking', 'Signing out…');
+    await statusFor(signOutPath, 'POST');
+    await readSession(true);
+  }
+
+  retry.addEventListener('click', () => {
+    status.focus();
+    void refresh();
+  });
+  endSession.addEventListener('click', () => {
+    status.focus();
+    void signOut();
+  });
+  return { refresh, signOut };
+}
+
+const view = typeof document !== 'undefined' && document.querySelector('[data-account-session]');
+if (view) {
+  const session = mountAccountSession(view);
+  if (session) {
+    void session.refresh();
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) void session.refresh();
+    });
+  }
+}

@@ -72,7 +72,7 @@ const releaseDestinations = {
     query: /^\?id=[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/i,
   },
 };
-const assets = ['landing.css', 'start-chat.mjs', 'paige-command-mark.svg', 'favicon.png', 'instrument-sans.woff2', 'instrument-sans-OFL.txt'];
+const assets = ['landing.css', 'start-chat.mjs', 'account-session.mjs', 'paige-command-mark.svg', 'favicon.png', 'instrument-sans.woff2', 'instrument-sans-OFL.txt'];
 const stableFileTime = new Date('2000-01-01T00:00:00Z');
 
 function escapeHtml(text) {
@@ -91,7 +91,7 @@ function releaseUrl(value, field) {
   return escapeHtml(url.href);
 }
 
-function releaseContent(release, requireChat) {
+function releaseContent(release, { requireChat, requireAccounts }) {
   if (!release || typeof release !== 'object' || Array.isArray(release)
     || Object.keys(release).some((key) => !fields.has(key))) {
     throw new Error(`Release configuration supports these fields: ${[...fields].join(', ')}.`);
@@ -106,6 +106,11 @@ function releaseContent(release, requireChat) {
   }
   const button = (url, label, style = 'primary') => `<a class="button ${style}" href="${url}">${label}</a>`;
   const webUrl = appUrl ?? startChatUrl;
+  const hasAccountRoutes = Boolean(signInUrl && signUpUrl);
+  const accountsOnly = hasAccountRoutes && !webUrl;
+  if (requireAccounts && !accountsOnly) {
+    throw new Error('The account release requires both Ask sign-in and signup routes and must omit appUrl and startChatUrl.');
+  }
   const webAction = webUrl ? button(webUrl, 'Open Ask PAIGE')
     : requestAccessUrl ? button(requestAccessUrl, 'Request access') : '';
   const windowsAction = windowsDownloadUrl ? button(windowsDownloadUrl, 'Download for Windows') : '';
@@ -113,6 +118,9 @@ function releaseContent(release, requireChat) {
   const iosAction = iosAppStoreUrl ? button(iosAppStoreUrl, 'View on the App Store') : '';
   const androidAction = androidPlayStoreUrl ? button(androidPlayStoreUrl, 'View on Google Play') : '';
   const accessAction = button('./access.html', 'Check availability', webAction ? 'secondary' : 'primary');
+  const accountActions = hasAccountRoutes
+    ? button(signUpUrl, 'Create an account') + button(signInUrl, 'Sign in', 'secondary')
+    : accessAction;
   const workspaceActions = startChatUrl ? button('./index.html#start-chat', 'Start with a request') : accessAction;
   const startChat = startChatUrl
     ? `<section class="start-panel" id="start-chat" aria-label="Start a conversation">
@@ -131,14 +139,17 @@ function releaseContent(release, requireChat) {
     </section>`
     : `<section class="start-panel start-availability" id="start-chat" aria-label="Web access">
       <p>${webUrl ? 'Open Ask PAIGE to start working.' : 'Web chat is coming.'}</p>
-      <div class="page-actions">${webAction}${accessAction}</div>
+      <div class="page-actions">${accountsOnly ? accountActions : webAction + accessAction}</div>
     </section>`;
-  const accountActions = signInUrl && signUpUrl
-    ? button(signUpUrl, 'Create an account') + button(signInUrl, 'Sign in', 'secondary')
-    : accessAction;
-  const accountMessage = signInUrl && signUpUrl
-    ? 'Sign in or create an account to continue. Return in this tab to open any draft you brought from the homepage.'
-    : 'Web chat and account access are coming. Check availability for each device.';
+  const accountMessage = accountsOnly ? 'Web chat is coming.'
+    : hasAccountRoutes ? 'Sign in or create an account to continue. Return in this tab to open any draft you brought from the homepage.'
+      : 'Web chat and account access are coming. Check availability for each device.';
+  const accountSession = accountsOnly ? `
+  <div class="page-actions" data-account-signed-in hidden>
+    <button class="button secondary" type="button" data-account-sign-out>Sign out</button>
+  </div>
+  <button class="button secondary" type="button" data-account-retry hidden>Check sign-in again</button>
+  <script type="module" src="./account-session.mjs"></script>` : '';
   const resourceLinks = [
     [pricingUrl, 'Pricing'], [supportUrl, 'Support'], [privacyUrl, 'Privacy'],
     [termsUrl, 'Terms of use'], [securityUrl, 'Security'], [statusUrl, 'Service status'],
@@ -149,9 +160,15 @@ function releaseContent(release, requireChat) {
     workspaceActions,
     accountActions,
     accountMessage,
+    accountHeading: accountsOnly ? 'Your Ask PAIGE account' : 'Continue to Ask PAIGE',
+    accountEntry: accountsOnly ? ' data-account-session' : '',
+    accountStatus: accountsOnly ? ' data-account-status role="status" tabindex="-1"' : '',
+    accountGuestActions: accountsOnly ? ' data-account-guest' : '',
+    accountsOnly,
+    accountSession,
     webStatus: webUrl ? 'Sign in to use Ask PAIGE on the web.'
       : requestAccessUrl ? 'Access requests are open.' : 'Web chat is coming.',
-    accessWebAction: webAction || button('./use-cases.html', 'Explore Ask PAIGE use cases', 'secondary'),
+    accessWebAction: accountsOnly ? accountActions : webAction || button('./use-cases.html', 'Explore Ask PAIGE use cases', 'secondary'),
     windowsStatus: windowsDownloadUrl ? 'Available for Windows x64.' : 'The Windows installer is in preparation.',
     windowsAction,
     macStatus: macDownloadUrl ? 'Available for macOS.' : 'The Mac app is planned.',
@@ -190,19 +207,23 @@ export async function readSiteTemplates() {
   return { layout, bodies: Object.fromEntries(sitePages.map((page, index) => [page.file, bodies[index]])) };
 }
 
-export function renderSite({ layout, bodies }, release = {}, { requireChat = false } = {}) {
-  const content = releaseContent(release, requireChat);
+export function renderSite({ layout, bodies }, release = {}, { requireChat = false, requireAccounts = false } = {}) {
+  const content = releaseContent(release, { requireChat, requireAccounts });
   return Object.fromEntries(sitePages.map((page) => {
     const navigation = [];
     let headerAccess = '';
     for (const item of sitePages.filter((item) => item.nav)) {
       const active = item.file === page.file ? ' aria-current="page"' : '';
       const href = `href="./${item.file}"${active}`;
-      if (item.file === 'access.html') {
+      if (item.file === 'access.html' && !content.accountsOnly) {
         headerAccess = `<a class="button header-access" ${href}>${item.label}</a>`;
       } else {
         navigation.push(`<a ${href}>${item.label}</a>`);
       }
+    }
+    if (content.accountsOnly) {
+      const active = page.file === 'account.html' ? ' aria-current="page"' : '';
+      headerAccess = `<a class="button header-access" href="./account.html"${active}>Account</a>`;
     }
     return [page.file, fill(layout, {
       title: escapeHtml(page.title ?? `${page.label} | Ask PAIGE`),
@@ -221,10 +242,10 @@ export function renderSite({ layout, bodies }, release = {}, { requireChat = fal
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-async function build(configPath, requireChat) {
+async function build(configPath, options) {
   const config = configPath === undefined ? {} : JSON.parse(await readFile(configPath, 'utf8'));
   const generated = {
-    ...renderSite(await readSiteTemplates(), config, { requireChat }),
+    ...renderSite(await readSiteTemplates(), config, options),
     'sitemap.xml': `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${sitePages.filter((page) => page.index !== false).map((page) => `  <url><loc>${canonicalPage(page)}</loc></url>`).join('\n')}\n</urlset>\n`,
     'robots.txt': `User-agent: *\nSitemap: ${publicOrigin}/sitemap.xml\n`,
   };
@@ -257,9 +278,10 @@ async function build(configPath, requireChat) {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const args = process.argv.slice(2);
   const requireChat = args.includes('--require-chat');
-  const paths = args.filter((arg) => arg !== '--require-chat');
-  if (paths.length > 1 || paths[0]?.startsWith('-') || (requireChat && !paths[0])) {
-    throw new Error('Usage: node website/build.mjs [release.json] (a release file is required with --require-chat).');
+  const requireAccounts = args.includes('--require-accounts');
+  const paths = args.filter((arg) => arg !== '--require-chat' && arg !== '--require-accounts');
+  if (paths.length > 1 || paths[0]?.startsWith('-') || (requireChat && requireAccounts) || ((requireChat || requireAccounts) && !paths[0])) {
+    throw new Error('Usage: node website/build.mjs [release.json] (a release file is required with --require-chat or --require-accounts).');
   }
-  await build(paths[0], requireChat);
+  await build(paths[0], { requireChat, requireAccounts });
 }

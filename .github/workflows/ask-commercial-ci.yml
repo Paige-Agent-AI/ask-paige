@@ -43,7 +43,6 @@ jobs:
           [[ "$GITHUB_REPOSITORY_ID" == '1474828190' ]]
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
-          test ! -e website/production.release.json
           if [[ "$GITHUB_EVENT_NAME" == 'push' ]]; then
             [[ "${GITHUB_REPOSITORY,,}" == 'paige-agent-ai/ask-paige' ]]
             [[ "$GITHUB_REF" == 'refs/heads/ask-production' && "$GITHUB_REF_PROTECTED" == 'true' ]]
@@ -63,7 +62,7 @@ jobs:
       - name: Build and verify the public website package
         run: |
           set -euo pipefail
-          node website/build.mjs
+          node website/build.mjs website/production.release.json --require-accounts
           git diff --exit-code HEAD
           grep -Fq 'Web chat is coming.' website/dist/index.html
           site_package="$RUNNER_TEMP/ask-commercial-site"
