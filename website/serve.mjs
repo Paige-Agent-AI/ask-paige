@@ -8,6 +8,7 @@ const members = new Map([
   ...sitePages.map((page) => [`/${page.file}`, [page.file, htmlType]]),
   ['/landing.css', ['landing.css', 'text/css; charset=utf-8']],
   ['/start-chat.mjs', ['start-chat.mjs', 'text/javascript; charset=utf-8']],
+  ['/account-session.mjs', ['account-session.mjs', 'text/javascript; charset=utf-8']],
   ['/paige-command-mark.svg', ['paige-command-mark.svg', 'image/svg+xml']],
   ['/favicon.png', ['favicon.png', 'image/png']],
   ['/instrument-sans.woff2', ['instrument-sans.woff2', 'font/woff2']],

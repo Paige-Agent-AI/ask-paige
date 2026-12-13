@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { mountAccountSession } from './account-session.mjs';
 import { readSiteTemplates, renderSite, sitePages } from './build.mjs';
 import { maxDraftLength, publicDraftKey, stagePublicDraft } from './start-chat.mjs';
 
@@ -14,6 +15,96 @@ const accountRoutes = {
   signInUrl: origin + '/sign-in',
   signUpUrl: origin + '/signup',
 };
+const authOnlyRoutes = { signInUrl: accountRoutes.signInUrl, signUpUrl: accountRoutes.signUpUrl };
+
+test('the account release makes signup and sign-in available without a chat route', () => {
+  const pages = renderSite(templates, authOnlyRoutes, { requireAccounts: true });
+  for (const name of ['index.html', 'access.html', 'account.html']) {
+    assert.match(pages[name], /href="https:\/\/ask\.paigeagent\.ai\/signup">Create an account/);
+    assert.match(pages[name], /href="https:\/\/ask\.paigeagent\.ai\/sign-in">Sign in/);
+    assert.doesNotMatch(pages[name], /start-chat-form|href="https:\/\/ask\.paigeagent\.ai\/app/);
+    assert.match(pages[name], /href="\.\/access\.html"/);
+  }
+  assert.match(pages['index.html'], /href="\.\/account\.html">Account/);
+  assert.match(pages['account.html'], /href="\.\/account\.html" aria-current="page">Account/);
+  assert.match(pages['account.html'], /data-account-status role="status"/);
+  assert.match(pages['account.html'], /data-account-signed-in hidden/);
+  assert.match(pages['account.html'], /type="module" src="\.\/account-session\.mjs"/);
+  assert.doesNotMatch(renderSite(templates)['account.html'], /data-account-session|account-session\.mjs/);
+});
+
+test('account-release configuration requires both exact account routes and rejects chat', () => {
+  const requireAccounts = { requireAccounts: true };
+  for (const config of [{}, { signInUrl: accountRoutes.signInUrl }, { ...authOnlyRoutes, appUrl: accountRoutes.appUrl }, accountRoutes]) {
+    assert.throws(() => renderSite(templates, config, requireAccounts), /account release requires/);
+  }
+  for (const [field, value] of [
+    ['signInUrl', origin + '/help.html'],
+    ['signInUrl', origin + '/sign-in?return=//elsewhere.example'],
+    ['signUpUrl', 'https://elsewhere.example/signup'],
+  ]) {
+    assert.throws(() => renderSite(templates, { ...authOnlyRoutes, [field]: value }, requireAccounts), /direct release URL/);
+  }
+});
+
+function accountFixture(...responses) {
+  const nodes = Object.fromEntries(['status', 'guest', 'signed-in', 'retry', 'sign-out'].map((name) => [name, new EventTarget()]));
+  const requests = [];
+  const view = { querySelector: (selector) => nodes[selector.slice(14, -1)] };
+  const session = mountAccountSession(view, async (path, options) => {
+    requests.push([path, options]);
+    const response = responses.shift();
+    if (response instanceof Error) throw response;
+    return response;
+  });
+  return { nodes, requests, ...session };
+}
+
+test('account state is re-read after sign-out and a new visit', async () => {
+  const { nodes, requests, refresh, signOut } = accountFixture(
+    { status: 204 }, { status: 204 }, { status: 401 }, { status: 401 },
+  );
+  await refresh();
+  assert.equal(nodes['signed-in'].hidden, false);
+  assert.equal(nodes.guest.hidden, true);
+  await signOut();
+  assert.match(nodes.status.textContent, /^You’re signed out/);
+  await refresh();
+  assert.equal(nodes['signed-in'].hidden, true);
+  assert.equal(nodes.guest.hidden, false);
+  assert.equal(nodes.retry.hidden, true);
+  assert.deepEqual(requests.map(([path, options]) => [path, options.method]), [
+    ['/api/cloud/auth/session', 'GET'], ['/api/cloud/auth/sign-out', 'POST'],
+    ['/api/cloud/auth/session', 'GET'], ['/api/cloud/auth/session', 'GET'],
+  ]);
+  for (const [, options] of requests) {
+    assert.equal(options.credentials, 'same-origin');
+    assert.equal(options.cache, 'no-store');
+    assert.equal(options.redirect, 'error');
+  }
+});
+
+test('unexpected session evidence shows recovery without asserting a session', async () => {
+  for (const response of [{ status: 200 }, { status: 204, redirected: true }, { status: 403 }, { status: 503 }, new Error('offline')]) {
+    const { nodes, refresh } = accountFixture(response);
+    await refresh();
+    assert.equal(nodes['signed-in'].hidden, true);
+    assert.equal(nodes.guest.hidden, false);
+    assert.equal(nodes.retry.hidden, false);
+    assert.match(nodes.status.textContent, /couldn’t check your sign-in/);
+  }
+});
+
+test('a lost sign-out reply is reconciled once and never claims success if still signed in', async () => {
+  const { nodes, requests, refresh, signOut } = accountFixture(
+    { status: 204 }, new Error('connection interrupted'), { status: 204 },
+  );
+  await refresh();
+  await Promise.all([signOut(), signOut()]);
+  assert.equal(requests.filter(([, request]) => request.method === 'POST').length, 1);
+  assert.equal(nodes['signed-in'].hidden, false);
+  assert.match(nodes.status.textContent, /couldn’t sign you out/);
+});
 
 test('public entry shows access without a simulated app or an unqualified form', () => {
   const site = renderSite(templates);

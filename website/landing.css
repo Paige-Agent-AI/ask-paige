@@ -98,6 +98,9 @@ section[id] { scroll-margin-block-start: 20px; }
 .page-intro { margin-block: clamp(26px, 5.5vw, 64px) 24px; }
 .page-intro h1 { font-size: clamp(1.875rem, 3.8vw, 2.85rem); }
 .page-intro.account-intro { margin-block-end: 64px; }
+.account-intro[data-account-session] h1 { font-size: clamp(1.5rem, 3.1vw, 2rem); }
+.account-intro [hidden] { display: none; }
+.account-intro [data-account-retry] { margin-block-start: 8px; }
 .page-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-block-start: 15px; }
 .button {
   display: inline-flex;
