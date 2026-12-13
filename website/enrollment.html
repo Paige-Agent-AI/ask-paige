@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="theme-color" content="#f2ebfa">
+  <title>{{title}} | Ask PAIGE</title>
+  <link rel="icon" href="/favicon.png" type="image/png" sizes="256x256">
+  <link rel="stylesheet" href="/landing.css">
+  <script type="module" src="/account-enrollment.mjs"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="page header-row">
+      <a class="wordmark" href="/" aria-label="Ask PAIGE home">
+        <img src="/paige-command-mark.svg" alt="" width="30" height="30">
+        <span>Ask <strong>PAIGE</strong></span>
+      </a>
+      <a class="button header-access" href="/sign-in">Sign in</a>
+    </div>
+  </header>
+  <main class="page enrollment-main" id="main" tabindex="-1">
+    <section class="enrollment-card" data-enrollment="{{view}}" aria-labelledby="enrollment-heading">
+      <h1 id="enrollment-heading" tabindex="-1">{{title}}</h1>
+      {{body}}
+      <p class="enrollment-status" data-enrollment-status role="status"></p>
+      <p class="enrollment-error" data-enrollment-error role="alert"></p>
+      <noscript><p>Enable JavaScript to continue with your Ask PAIGE account.</p></noscript>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -73,6 +73,11 @@ const releaseDestinations = {
   },
 };
 const assets = ['landing.css', 'start-chat.mjs', 'account-session.mjs', 'paige-command-mark.svg', 'favicon.png', 'instrument-sans.woff2', 'instrument-sans-OFL.txt'];
+const enrollmentPages = [
+  { file: 'signup.html', view: 'signup', title: 'Create your account' },
+  { file: 'verify-email.html', view: 'verify', title: 'Verify your email' },
+];
+const enrollmentScript = 'account-enrollment.mjs';
 const stableFileTime = new Date('2000-01-01T00:00:00Z');
 
 function escapeHtml(text) {
@@ -202,15 +207,16 @@ const websiteIdentity = JSON.stringify({
 
 export async function readSiteTemplates() {
   const read = (name) => readFile(new URL(name, source), 'utf8');
-  const [layout, ...bodies] = await Promise.all(
-    [read('index.html'), ...sitePages.map((page) => read(`pages/${page.file}`))],
+  const pages = [...sitePages, ...enrollmentPages];
+  const [layout, enrollmentLayout, ...bodies] = await Promise.all(
+    [read('index.html'), read('enrollment.html'), ...pages.map((page) => read(`pages/${page.file}`))],
   );
-  return { layout, bodies: Object.fromEntries(sitePages.map((page, index) => [page.file, bodies[index]])) };
+  return { layout, enrollmentLayout, bodies: Object.fromEntries(pages.map((page, index) => [page.file, bodies[index]])) };
 }
 
-export function renderSite({ layout, bodies }, release = {}, { requireChat = false, requireAccounts = false } = {}) {
+export function renderSite({ layout, enrollmentLayout, bodies }, release = {}, { requireChat = false, requireAccounts = false } = {}) {
   const content = releaseContent(release, { requireChat, requireAccounts });
-  return Object.fromEntries(sitePages.map((page) => {
+  const pages = Object.fromEntries(sitePages.map((page) => {
     const navigation = [];
     let headerAccess = '';
     for (const item of sitePages.filter((item) => item.nav)) {
@@ -241,6 +247,16 @@ export function renderSite({ layout, bodies }, release = {}, { requireChat = fal
       body: fill(bodies[page.file], content),
     })];
   }));
+  if (content.signupUrl) {
+    for (const page of enrollmentPages) {
+      pages[page.file] = fill(enrollmentLayout, {
+        title: page.title,
+        view: page.view,
+        body: bodies[page.file],
+      });
+    }
+  }
+  return pages;
 }
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -256,6 +272,12 @@ async function build(configPath, options) {
   const archive = new URL('ask-paige-public-landing.zip', source);
   await mkdir(dist, { recursive: true });
   const files = [...Object.keys(generated), ...assets];
+  if (Object.hasOwn(generated, 'signup.html')) {
+    files.push(enrollmentScript);
+  } else {
+    const previousEnrollment = [...enrollmentPages.map(({ file }) => file), enrollmentScript];
+    await Promise.all(previousEnrollment.map((file) => rm(new URL(file, dist), { force: true })));
+  }
   const members = [];
   for (const path of files) {
     const bytes = Object.hasOwn(generated, path) ? Buffer.from(generated[path]) : await readFile(new URL(path, source));

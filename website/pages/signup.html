@@ -1,0 +1,22 @@
+<form method="post" data-register hidden>
+  <p>We’ll email you a link to verify your address.</p>
+  <div class="enrollment-name">
+    <label for="first-name">First name
+      <input id="first-name" name="firstName" autocomplete="given-name" maxlength="240" required>
+    </label>
+    <label for="last-name">Last name
+      <input id="last-name" name="lastName" autocomplete="family-name" maxlength="240" required>
+    </label>
+  </div>
+  <label for="signup-email">Email address
+    <input id="signup-email" name="email" type="email" autocomplete="email" maxlength="254" required>
+  </label>
+  <button class="button primary" type="submit">Send verification link</button>
+</form>
+<div class="enrollment-check" data-check-email hidden>
+  <p>Look for a verification link at <strong data-email-address></strong>. Open it to set your password.</p>
+  <div class="page-actions">
+    <button class="button secondary" type="button" data-resend-link>Resend link</button>
+    <button class="button secondary" type="button" data-change-email>Use a different email</button>
+  </div>
+</div>
