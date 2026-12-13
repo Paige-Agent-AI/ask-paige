@@ -111,7 +111,8 @@ function mountEnrollment(root, browser) {
     return;
   }
 
-  let link = readVerificationLink(browser);
+  let link = '';
+  let pendingLink = '';
   const passwordForm = find('[data-set-password]');
   const passwordButton = passwordForm.querySelector('button');
   const resendForm = find('[data-request-link]');
@@ -124,16 +125,9 @@ function mountEnrollment(root, browser) {
     recovery.hidden = resend;
     changeHeading(message);
   }
-  if (link) {
-    heading.textContent = 'Set your password';
-    passwordForm.hidden = false;
-  } else {
-    showRecovery('Your verification link is missing', true);
-  }
-  browser.addEventListener('hashchange', () => {
-    const next = readVerificationLink(browser);
-    if (!next || passwordButton.disabled) return;
+  function showPassword(next) {
     link = next;
+    pendingLink = '';
     passwordForm.reset();
     resendForm.hidden = true;
     recovery.hidden = true;
@@ -141,6 +135,16 @@ function mountEnrollment(root, browser) {
     error.textContent = '';
     passwordForm.hidden = false;
     changeHeading('Set your password');
+  }
+  const initialLink = readVerificationLink(browser);
+  if (initialLink) showPassword(initialLink);
+  else showRecovery('Your verification link is missing', true);
+
+  browser.addEventListener('hashchange', () => {
+    const next = readVerificationLink(browser);
+    if (!next) return;
+    if (passwordButton.disabled) pendingLink = next;
+    else showPassword(next);
   });
 
   passwordForm.addEventListener('submit', (event) => {
@@ -148,7 +152,9 @@ function mountEnrollment(root, browser) {
     if (!link) return;
     const password = new FormData(passwordForm).get('password');
     void submit(passwordButton, 'complete', { link, password }, (result) => {
-      if (result === 'verified') {
+      if (pendingLink) {
+        showPassword(pendingLink);
+      } else if (result === 'verified') {
         link = '';
         passwordForm.reset();
         browser.location.replace('/sign-in');
@@ -169,6 +175,7 @@ function mountEnrollment(root, browser) {
     event.preventDefault();
     const email = new FormData(resendForm).get('email');
     void submit(resendForm.querySelector('button'), 'resend', { email }, (result) => {
+      if (resendForm.hidden) return;
       if (result === 'check_email') status.textContent = checkInbox;
       else showMailError(error, result);
     });

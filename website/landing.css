@@ -60,7 +60,7 @@ section[id] { scroll-margin-block-start: 20px; }
 .skip-link:focus { transform: none; color: var(--violet-ink); }
 
 .site-header { border-block-end: 1px solid var(--line); background: var(--ground); }
-.header-row { min-block-size: 65px; display: flex; gap: 14px; align-items: center; justify-content: space-between; }
+.header-row, .enrollment-header-row { min-block-size: 65px; display: flex; gap: 14px; align-items: center; justify-content: space-between; }
 .wordmark { display: inline-flex; flex: none; gap: 10px; align-items: center; min-block-size: 44px; color: var(--ink); text-decoration: none; }
 .wordmark span { font-size: 1.0625rem; white-space: nowrap; }
 .wordmark strong { font-weight: 700; }
