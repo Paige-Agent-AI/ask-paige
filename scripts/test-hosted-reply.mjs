@@ -8,6 +8,9 @@ const newerChat = "22222222-2222-4222-8222-222222222222";
 const intentId = "33333333-3333-4333-8333-333333333333";
 const userId = "44444444-4444-4444-8444-444444444444";
 const replyId = "55555555-5555-4555-8555-555555555555";
+const scopeHeader = "X-Paige-Conversation-Scope";
+const accountScope = "a".repeat(64);
+const otherScope = "b".repeat(64);
 const accepted = { chat_id: chatId, turn_id: intentId, turnId: intentId };
 const terminal = { chat_id: chatId, turn_id: intentId, state: "FINAL", rowId: replyId };
 const assistant = { id: replyId, role: "assistant", content: "Hello from the saved conversation.", seq: 2,
@@ -32,6 +35,7 @@ function browser(receive) {
   let status = 202;
   let result = accepted;
   let json = true;
+  let headers;
   const EventSource = class extends EventTarget {
     static CLOSED = 2;
     readyState = 0;
@@ -49,7 +53,7 @@ function browser(receive) {
     const request = { path, options, body: JSON.parse(options.body) };
     requests.push(request);
     if (receive) return receive(request);
-    return json ? Response.json(result, { status }) : new Response(result, { status });
+    return json ? Response.json(result, { status, headers }) : new Response(result, { status, headers });
   };
   const storage = new Map();
   const sessionStorage = { getItem: (key) => storage.get(key) ?? null,
@@ -57,11 +61,18 @@ function browser(receive) {
   const reloadWeb = () => load("../src/adapter/web.ts", { EventSource, fetch, sessionStorage });
   const web = reloadWeb();
   const reloadHistory = () => load("../src/ask/hostedHistory.ts", { require: () => web, sessionStorage });
-  return { web, reloadWeb, history: reloadHistory(), reloadHistory, requests, sources, storage, respond(code, payload, asJSON = true) {
+  return { web, reloadWeb, history: reloadHistory(), reloadHistory, requests, sources, storage, respond(code, payload, asJSON = true, responseHeaders) {
     status = code;
     result = payload;
     json = asJSON;
+    headers = responseHeaders;
   } };
+}
+
+async function authorize(web, respond) {
+  respond(200, [summary], true, { [scopeHeader]: accountScope });
+  await web.webHostAdapter.invoke("chat_list");
+  respond(202, accepted);
 }
 
 test("a website draft can acknowledge the signed-in index without restoring any conversation", async () => {
@@ -75,16 +86,19 @@ test("a website draft can acknowledge the signed-in index without restoring any 
 });
 
 test("one accepted send opens an authenticated event feed for the exact conversation and intent", async () => {
-  const { web, requests, sources } = browser();
+  const { web, requests, sources, respond } = browser();
+  await authorize(web, respond);
   const received = [];
   await web.webHostAdapter.listen(web.HOSTED_CONVERSATION_EVENT, ({ payload }) => received.push(payload));
   assert.equal(sources.length, 0);
   assert.deepEqual(await web.webHostAdapter.invoke("ask_send", { request: { chat_id: null, message: "Hello, PAIGE." } }), accepted);
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0].path, "/api/ask/v1/commands");
-  assert.equal(requests[0].options.credentials, "include");
-  assert.ok(requests[0].options.headers["Idempotency-Key"]);
-  assert.deepEqual(requests[0].body, { command: "ask_send", args: { chatId: null, message: "Hello, PAIGE." } });
+  assert.equal(requests.length, 2);
+  const sent = requests[1];
+  assert.equal(sent.path, "/api/ask/v1/commands");
+  assert.equal(sent.options.credentials, "include");
+  assert.ok(sent.options.headers["Idempotency-Key"]);
+  assert.equal(sent.options.headers[scopeHeader], accountScope);
+  assert.deepEqual(sent.body, { command: "ask_send", args: { chatId: null, message: "Hello, PAIGE." } });
   const [source] = sources;
   assert.deepEqual(source.options, { withCredentials: true });
   assert.equal(source.url, `/api/ask/v1/events?chat_id=${chatId}&intent_id=${intentId}`);
@@ -100,7 +114,7 @@ test("one accepted send opens an authenticated event feed for the exact conversa
   source.frame("FINAL", frame);
   assert.deepEqual(received, [terminal]);
   assert.equal(source.readyState, 2);
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, 2);
 });
 
 test("an explicit first-send retry after reload recovers the accepted Work with the same key and body", async () => {
@@ -108,8 +122,9 @@ test("an explicit first-send retry after reload recovers the accepted Work with 
   let acceptedKey;
   let creates = 0;
   const browserTab = browser(({ options, body }) => {
-    if (body.command === "chat_list") return Response.json([summary]);
+    if (body.command === "chat_list") return Response.json([summary], { headers: { [scopeHeader]: accountScope } });
     assert.deepEqual(body, { command: "ask_send", args: { chatId: null, message } });
+    assert.equal(options.headers[scopeHeader], accountScope);
     const key = options.headers["Idempotency-Key"];
     if (!acceptedKey) {
       acceptedKey = key;
@@ -121,15 +136,17 @@ test("an explicit first-send retry after reload recovers the accepted Work with 
     return Response.json({ chat_id: newerChat, turn_id: userId }, { status: 202 });
   });
   const send = (web) => web.webHostAdapter.invoke("ask_send", { request: { chat_id: null, message } });
+  await browserTab.web.webHostAdapter.invoke("chat_list");
   await assert.rejects(send(browserTab.web), /Could not reach PAIGE Cloud/);
   assert.equal(browserTab.web.hasPendingHostedSend(null), true);
   assert.equal(browserTab.storage.size, 1);
   assert.equal([...browserTab.storage.values()].some((value) => value.includes(message)), false);
 
   const cold = browserTab.reloadWeb();
-  assert.equal(cold.hasPendingHostedSend(null), true);
+  assert.equal(cold.hasPendingHostedSend(null), false);
   await cold.webHostAdapter.listen(cold.HOSTED_CONVERSATION_EVENT, () => {});
   assert.deepEqual(await cold.webHostAdapter.invoke("chat_list"), [summary]);
+  assert.equal(cold.hasPendingHostedSend(null), true);
   assert.equal(browserTab.requests.filter((request) => request.body.command === "ask_send").length, 1);
   assert.equal(browserTab.sources.length, 0);
 
@@ -147,14 +164,18 @@ test("an explicit first-send retry after reload recovers the accepted Work with 
 });
 
 test("edits, another conversation and an explicit new draft receive distinct send keys", async () => {
-  const { web, reloadWeb, requests } = browser(() => Response.json({ error: "acknowledgement unavailable" }, { status: 409 }));
+  const { web, reloadWeb, requests } = browser(({ body }) => body.command === "chat_list"
+    ? Response.json([summary], { headers: { [scopeHeader]: accountScope } })
+    : Response.json({ error: "acknowledgement unavailable" }, { status: 409 }));
   const rejectedSend = (adapter, target, message) => assert.rejects(adapter.webHostAdapter.invoke("ask_send", {
     request: { chat_id: target, message },
   }), /acknowledgement unavailable/);
+  await web.webHostAdapter.invoke("chat_list");
   await rejectedSend(web, null, "Original");
   await rejectedSend(web, null, "Edited");
   await rejectedSend(web, chatId, "Original");
   const cold = reloadWeb();
+  await cold.webHostAdapter.invoke("chat_list");
   await rejectedSend(cold, null, "Original");
   await rejectedSend(cold, chatId, "Original");
   cold.startNewHostedDraft();
@@ -162,15 +183,62 @@ test("edits, another conversation and an explicit new draft receive distinct sen
   assert.equal(cold.hasPendingHostedSend(chatId), true);
   await rejectedSend(cold, null, "Original");
 
-  const keys = requests.map((request) => request.options.headers["Idempotency-Key"]);
+  const keys = requests.filter((request) => request.body.command === "ask_send")
+    .map((request) => request.options.headers["Idempotency-Key"]);
   assert.equal(new Set(keys.slice(0, 3)).size, 3);
   assert.equal(keys[3], keys[0]);
   assert.equal(keys[4], keys[2]);
   assert.equal(keys.slice(0, 5).includes(keys[5]), false);
 });
 
+test("a signed-in account change cannot expose or replay another account’s pending draft", async () => {
+  let scope = accountScope;
+  let allowed = true;
+  let includeScope = true;
+  const tab = browser(({ body, options }) => {
+    if (body.command === "chat_list") {
+      if (!allowed) return Response.json({}, { status: 403, headers: { [scopeHeader]: scope } });
+      return Response.json([], { headers: includeScope ? { [scopeHeader]: scope } : {} });
+    }
+    if (options.headers[scopeHeader] !== scope) return Response.json({ error: "workspace changed" }, { status: 403 });
+    throw new TypeError("response lost after original acceptance");
+  });
+  const submit = (web) => web.webHostAdapter.invoke("ask_send", { request: { chat_id: null, message: "Hello" } });
+  await tab.web.webHostAdapter.invoke("chat_list");
+  await assert.rejects(submit(tab.web), /Could not reach PAIGE Cloud/);
+  assert.equal(tab.web.hasPendingHostedSend(null), true);
+  const originalKey = tab.requests.at(-1).options.headers["Idempotency-Key"];
+
+  scope = otherScope;
+  await assert.rejects(submit(tab.web), /workspace changed/);
+  assert.equal(tab.web.hasPendingHostedSend(null), false);
+  const second = tab.reloadWeb();
+  await second.webHostAdapter.invoke("chat_list");
+  assert.equal(second.hasPendingHostedSend(null), false);
+  await assert.rejects(submit(second), /Could not reach PAIGE Cloud/);
+  assert.notEqual(tab.requests.at(-1).options.headers["Idempotency-Key"], originalKey);
+
+  scope = accountScope;
+  allowed = false;
+  await assert.rejects(second.webHostAdapter.invoke("chat_list"), { httpStatus: 403 });
+  assert.equal(second.hasPendingHostedSend(null), false);
+  allowed = true;
+  includeScope = false;
+  await second.webHostAdapter.invoke("chat_list");
+  assert.equal(second.hasPendingHostedSend(null), false);
+  const beforeUnverifiedSend = tab.requests.length;
+  await assert.rejects(submit(second), { code: "UNAUTHORIZED" });
+  assert.equal(tab.requests.length, beforeUnverifiedSend);
+  includeScope = true;
+  await second.webHostAdapter.invoke("chat_list");
+  assert.equal(second.hasPendingHostedSend(null), true);
+  await assert.rejects(submit(second), /Could not reach PAIGE Cloud/);
+  assert.equal(tab.requests.at(-1).options.headers["Idempotency-Key"], originalKey);
+});
+
 test("a refused or incorrectly scoped acceptance never opens a feed", async () => {
   const { web, respond, sources } = browser();
+  await authorize(web, respond);
   await web.webHostAdapter.listen(web.HOSTED_CONVERSATION_EVENT, () => assert.fail("unexpected terminal"));
   const send = () => web.webHostAdapter.invoke("ask_send", { request: { chat_id: chatId, message: "Hello" } });
   respond(200, { error: "original_refusal" });
@@ -190,6 +258,7 @@ test("a refused or incorrectly scoped acceptance never opens a feed", async () =
 
 test("another accepted conversation uses a fresh stream and ignores callbacks from the old stream", async () => {
   const { web, respond, sources } = browser();
+  await authorize(web, respond);
   const received = [];
   const release = await web.webHostAdapter.listen(web.HOSTED_CONVERSATION_EVENT, ({ payload }) => received.push(payload));
   await web.webHostAdapter.invoke("ask_send");
@@ -204,7 +273,8 @@ test("another accepted conversation uses a fresh stream and ignores callbacks fr
 });
 
 test("finite replay can reconnect while a closed feed signals recovery without replaying the send", async () => {
-  const { web, requests, sources } = browser();
+  const { web, requests, sources, respond } = browser();
+  await authorize(web, respond);
   const received = [];
   await web.webHostAdapter.listen(web.HOSTED_CONVERSATION_EVENT, ({ payload }) => received.push(payload));
   await web.webHostAdapter.invoke("ask_send");
@@ -214,7 +284,7 @@ test("finite replay can reconnect while a closed feed signals recovery without r
   source.close();
   source.dispatchEvent(new Event("error"));
   assert.deepEqual(received, [{ chat_id: chatId, turn_id: intentId, state: "disconnected" }]);
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, 2);
 });
 
 test("same saved conversation reopens with one authorized select even when another is newer", async () => {

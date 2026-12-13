@@ -173,15 +173,21 @@ interface PendingHostedSend {
   key: string;
 }
 
-const pendingSendStorage = "paige.hosted.pending-sends.v1";
-let pendingSends: PendingHostedSend[] | undefined;
+const conversationScopeHeader = "X-Paige-Conversation-Scope";
+const conversationScopePattern = /^[0-9a-f]{64}$/;
+const pendingSendStorage = "paige.hosted.pending-sends.v2";
+const pendingSends = new Map<string, PendingHostedSend[]>();
+let verifiedSendScope: string | null = null;
+let historyReadVersion = 0;
 
-function readPendingSends(): PendingHostedSend[] {
-  if (pendingSends) return pendingSends;
+function readPendingSends(scope: string): PendingHostedSend[] {
+  const cached = pendingSends.get(scope);
+  if (cached) return cached;
+  let entries: PendingHostedSend[] = [];
   try {
-    const value: unknown = JSON.parse(sessionStorage.getItem(pendingSendStorage) ?? "null");
+    const value: unknown = JSON.parse(sessionStorage.getItem(`${pendingSendStorage}.${scope}`) ?? "null");
     if (Array.isArray(value)) {
-      pendingSends = value.filter((item) => item &&
+      entries = value.filter((item) => item &&
         (item.chatId === null || (typeof item.chatId === "string" && originalId.test(item.chatId))) &&
         typeof item.bodyHash === "string" && /^[0-9a-f]{64}$/.test(item.bodyHash) &&
         typeof item.key === "string" && originalId.test(item.key));
@@ -189,37 +195,43 @@ function readPendingSends(): PendingHostedSend[] {
   } catch {
     // In-memory recovery still applies if the browser disables session storage.
   }
-  pendingSends ??= [];
-  return pendingSends;
+  pendingSends.set(scope, entries);
+  return entries;
 }
 
-function writePendingSends(value: PendingHostedSend[]): void {
-  pendingSends = value;
+function writePendingSends(scope: string, value: PendingHostedSend[]): void {
+  pendingSends.set(scope, value);
+  const storageKey = `${pendingSendStorage}.${scope}`;
   try {
-    if (value.length) sessionStorage.setItem(pendingSendStorage, JSON.stringify(value));
-    else sessionStorage.removeItem(pendingSendStorage);
+    if (value.length) sessionStorage.setItem(storageKey, JSON.stringify(value));
+    else sessionStorage.removeItem(storageKey);
   } catch {
     // Use the same key for a retry within the current page.
   }
 }
 
+export function hasVerifiedHostedSendScope(): boolean {
+  return verifiedSendScope !== null;
+}
+
 export function hasPendingHostedSend(chatId: string | null): boolean {
-  return readPendingSends().some((send) => send.chatId === chatId);
+  return verifiedSendScope !== null && readPendingSends(verifiedSendScope).some((send) => send.chatId === chatId);
 }
 
 export function startNewHostedDraft(): void {
-  if (hasPendingHostedSend(null)) writePendingSends(readPendingSends().filter((send) => send.chatId !== null));
+  const scope = verifiedSendScope;
+  if (scope && hasPendingHostedSend(null)) writePendingSends(scope, readPendingSends(scope).filter((send) => send.chatId !== null));
 }
 
-async function pendingSendKey(chatId: string | null, body: string): Promise<string> {
+async function pendingSendKey(scope: string, chatId: string | null, body: string): Promise<string> {
   // Keep the exact wire payload bound without storing the message text in the tab.
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
   const bodyHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-  const entries = readPendingSends();
+  const entries = readPendingSends(scope);
   const previous = entries.find((send) => send.chatId === chatId && send.bodyHash === bodyHash);
   if (previous) return previous.key;
   const key = crypto.randomUUID();
-  writePendingSends([...entries, { chatId, bodyHash, key }]);
+  writePendingSends(scope, [...entries, { chatId, bodyHash, key }]);
   return key;
 }
 
@@ -357,24 +369,42 @@ export const webHostAdapter: HostAdapter = {
     const hostedArgs = toHostedArgs(cmd, args);
     const body = JSON.stringify({ command: cmd, args: hostedArgs });
     const chatId = hostedArgs.chatId ?? null;
-    const key = cmd === "ask_send" && (chatId === null || (typeof chatId === "string" && originalId.test(chatId)))
-      ? await pendingSendKey(chatId, body)
+    const sendScope = cmd === "ask_send" ? verifiedSendScope : null;
+    if (cmd === "ask_send" && !sendScope) {
+      throw new HostAdapterError("UNAUTHORIZED", "Reload conversations to verify this workspace before sending.", cmd);
+    }
+    const key = sendScope && (chatId === null || (typeof chatId === "string" && originalId.test(chatId)))
+      ? await pendingSendKey(sendScope, chatId, body)
       : idempotencyKey();
+    if (sendScope && sendScope !== verifiedSendScope) {
+      throw new HostAdapterError("UNAUTHORIZED", "Your account changed. Reload to continue with the current workspace.", cmd);
+    }
+    const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": key };
+    // The receiver can compare this opaque scope with the current account before dispatch.
+    if (sendScope) headers[conversationScopeHeader] = sendScope;
+    const historyRead = cmd === "chat_list" ? ++historyReadVersion : null;
+    const rememberHistoryScope = (scope: string | null = null) => {
+      if (historyRead === historyReadVersion) verifiedSendScope = scope && conversationScopePattern.test(scope) ? scope : null;
+    };
     let response: Response;
     try {
       response = await fetch(COMMANDS_PATH, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": key,
-        },
+        headers,
         credentials: "include",
         body,
       });
     } catch {
+      rememberHistoryScope();
       throw new HostAdapterError("FAILED", `Could not reach PAIGE Cloud for "${cmd}".`, cmd);
     }
     if (!response.ok) {
+      rememberHistoryScope();
+      const unauthorized = response.status === 401 || response.status === 403;
+      if (unauthorized && sendScope && verifiedSendScope === sendScope) {
+        verifiedSendScope = null;
+        historyReadVersion++;
+      }
       let detail = `PAIGE Cloud returned HTTP ${response.status} for "${cmd}".`;
       try {
         detail = hostedErrorDetail(await response.json(), detail);
@@ -382,7 +412,7 @@ export const webHostAdapter: HostAdapter = {
         /* non-JSON error body: keep the status detail */
       }
       throw new HostAdapterError(
-        response.status === 401 || response.status === 403 ? "UNAUTHORIZED" : "FAILED",
+        unauthorized ? "UNAUTHORIZED" : "FAILED",
         detail,
         cmd,
         response.status,
@@ -393,8 +423,11 @@ export const webHostAdapter: HostAdapter = {
       const text = await response.text();
       payload = text ? JSON.parse(text) : undefined;
     } catch {
+      rememberHistoryScope();
       throw new HostAdapterError("FAILED", `PAIGE Cloud returned an incomplete or non-JSON response for "${cmd}".`, cmd);
     }
+    if (historyRead !== null) rememberHistoryScope(response.status === 200 && Array.isArray(payload)
+      ? response.headers.get(conversationScopeHeader) : null);
     if (cmd === "engineering_work_start") {
       const receipt = payload as { operationId?: unknown; workId?: unknown; status?: unknown } | null;
       if (response.status !== 202 || receipt?.operationId !== hostedArgs.operationId
@@ -411,7 +444,7 @@ export const webHostAdapter: HostAdapter = {
         || (typeof hostedArgs.chatId === "string" && receipt.chat_id !== hostedArgs.chatId)) {
         throw new HostAdapterError("FAILED", hostedErrorDetail(payload, "PAIGE Cloud did not confirm that this turn started."), cmd);
       }
-      if (cmd === "ask_send") writePendingSends(readPendingSends().filter((send) => send.key !== key));
+      if (sendScope) writePendingSends(sendScope, readPendingSends(sendScope).filter((send) => send.key !== key));
       followAcceptedTurn({ turn_id: receipt.turn_id, chat_id: receipt.chat_id });
     }
     return payload as T;

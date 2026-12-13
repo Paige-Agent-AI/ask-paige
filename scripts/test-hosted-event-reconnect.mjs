@@ -36,6 +36,7 @@ const savedTurns = [
   { id: "33333333-3333-4333-8333-333333333333", role: "assistant", content: "Hello from original", seq: 2 },
 ];
 const intentId = "44444444-4444-4444-8444-444444444444";
+const conversationScope = "a".repeat(64);
 const activityId = "55555555-5555-4555-8555-555555555555";
 const assistantId = savedTurns[1].id;
 const accepted = { chat_id: savedConversation.id, turn_id: intentId, turnId: intentId };
@@ -77,16 +78,17 @@ const server = http.createServer(async (req, res) => {
     let parsed;
     try { parsed = JSON.parse(body); } catch { parsed = null; }
     commandsSeen.push(parsed);
-    const ok = (data, status = 200) => {
+    const ok = (data, status = 200, headers = {}) => {
       const text = JSON.stringify(data);
-      res.writeHead(status, { "content-type": "application/json", "cache-control": "private, no-store" });
+      res.writeHead(status, { "content-type": "application/json", "cache-control": "private, no-store", ...headers });
       res.end(text);
     };
-    if (parsed?.command === "chat_list") return ok([{ id: savedConversation.id, title: savedConversation.title }]);
+    if (parsed?.command === "chat_list") return ok([savedConversation], 200, { "x-paige-conversation-scope": conversationScope });
     if (parsed?.command === "chat_select") {
       return parsed.args?.id === savedConversation.id ? ok(savedTurns) : ok({ error: "not_found" }, 404);
     }
     if (parsed?.command === "ask_send") {
+      if (req.headers["x-paige-conversation-scope"] !== conversationScope) return ok({ error: "scope_mismatch" }, 403);
       return parsed.args?.chatId === savedConversation.id && parsed.args?.message === "Hello"
         ? ok(accepted, 202)
         : ok({ error: "invalid_request" }, 400);
@@ -127,6 +129,7 @@ try {
   unsubscribes.push(await adapter.listen("ask-activity", event => activities.push(event.payload)));
   unsubscribes.push(await adapter.listen(HOSTED_CONVERSATION_EVENT, event => terminal.push(event.payload)));
   assert.deepEqual(eventRequests, []);
+  assert.deepEqual(await adapter.invoke("chat_list"), [savedConversation]);
   assert.deepEqual(await adapter.invoke("ask_send", { request: { message: "Hello", chat_id: savedConversation.id } }), accepted);
   await waitFor(() => activities.length > 0, 5000);
   assert.deepEqual(activities, [activity]);
@@ -144,6 +147,7 @@ try {
   const selected = await adapter.invoke("chat_select", { id: savedConversation.id });
   assert.deepEqual(selected, savedTurns);
   assert.deepEqual(commandsSeen, [
+    { command: "chat_list", args: {} },
     { command: "ask_send", args: { chatId: savedConversation.id, message: "Hello" } },
     { command: "chat_list", args: {} },
     { command: "chat_select", args: { id: savedConversation.id } },
