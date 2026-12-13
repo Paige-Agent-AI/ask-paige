@@ -1,0 +1,41 @@
+name: Ask Windows installer checks
+
+on:
+  pull_request:
+    branches: ['ask-production']
+    paths:
+      - '.github/workflows/ask-windows-installer.yml'
+      - 'clients/windows/**'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-installer:
+    name: Ask Windows installer checks
+    if: github.repository_id == '1474828190'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out the exact public Windows client source
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid pull request revision.' }
+          git init --quiet
+          git remote add origin https://github.com/Paige-Agent-AI/ask-paige.git
+          git fetch --no-tags --no-recurse-submodules --depth=1 origin $env:SOURCE_SHA
+          git sparse-checkout set --cone clients/windows
+          git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA) { throw 'Unexpected source revision.' }
+
+      - name: Test and verify the unsigned installer candidate
+        working-directory: clients/windows
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./build-windows.ps1 -ApplicationPath /app -OutputDirectory (Join-Path $env:RUNNER_TEMP 'ask-unsigned-windows')
+          git diff --exit-code HEAD

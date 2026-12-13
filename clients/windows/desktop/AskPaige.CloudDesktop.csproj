@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <AssemblyName>AskPaige</AssemblyName>
+    <RootNamespace>AskPaige.CloudDesktop</RootNamespace>
+    <ApplicationIcon>AskPaige.ico</ApplicationIcon>
+    <Company>PAIGE Agent AI Inc.</Company>
+    <Product>Ask PAIGE</Product>
+    <Version>0.1.0</Version>
+    <DebugType>none</DebugType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <AskApplicationPath Condition="'$(AskApplicationPath)' == ''">/app</AskApplicationPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="[1.0.4370.26]" />
+    <AssemblyMetadata Include="AskApplicationPath" Value="$(AskApplicationPath)" />
+  </ItemGroup>
+  <Target Name="UseWinFormsWebView2" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference->WithMetadataValue('FileName','Microsoft.Web.WebView2.Wpf'))" />
+    </ItemGroup>
+  </Target>
+</Project>
