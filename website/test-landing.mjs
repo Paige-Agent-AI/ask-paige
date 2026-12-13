@@ -235,6 +235,25 @@ test('the homepage capability choices each control one worked example', () => {
   }
 });
 
+test('the homepage carries the full product tour through to a working closing action', () => {
+  const home = renderSite(templates)['index.html'];
+  const story = [...home.matchAll(/<section class="home-story[^"]*"(?: id="([\w-]+)")? aria-labelledby="(home-[\w-]+-title)">/g)];
+  assert.deepEqual(story.map(([, id, headingId]) => [id, headingId]), [
+    ['conversation', 'home-conversation-title'],
+    ['teach', 'home-teach-title'],
+    ['work', 'home-work-title'],
+    ['skills', 'home-skills-title'],
+    ['solutions', 'home-solutions-title'],
+    ['trust', 'home-trust-title'],
+    [undefined, 'home-closing-title'],
+  ]);
+  assert.match(home, /href="#capabilities">Explore the possibilities/);
+  assert.match(renderSite(templates, authOnlyRoutes)['index.html'],
+    /aria-labelledby="home-closing-title">[\s\S]*?href="https:\/\/ask\.paigeagent\.ai\/signup">Get access/);
+  assert.match(renderSite(templates, accountRoutes)['index.html'],
+    /aria-labelledby="home-closing-title">[\s\S]*?href="#start-chat">Start a conversation/);
+});
+
 test('all navigation, footers and calls to action lead to real pages or anchors', () => {
   const site = renderSite(templates);
   for (const page of sitePages) {
