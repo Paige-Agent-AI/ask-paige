@@ -17,6 +17,12 @@ jobs:
     name: Ask commercial web checks
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      app_subject_name: ${{ steps.production_subjects.outputs.app_subject_name }}
+      app_subject_digest: ${{ steps.production_subjects.outputs.app_subject_digest }}
+      site_subject_name: ${{ steps.production_subjects.outputs.site_subject_name }}
+      site_subject_digest: ${{ steps.production_subjects.outputs.site_subject_digest }}
+      build_attempt: ${{ steps.production_subjects.outputs.build_attempt }}
     defaults:
       run:
         shell: bash
@@ -63,6 +69,7 @@ jobs:
             scripts/test-cloud-envelope.mjs \
             scripts/test-hosted-engineering-work.mjs \
             scripts/test-hosted-reply.mjs \
+            scripts/test-production-build-subjects.mjs \
             scripts/test-website-draft.mjs \
             scripts/test-workbench-progress.mjs \
             scripts/test-workbench-versions.mjs
@@ -75,7 +82,12 @@ jobs:
 
       - name: Check the public website in pull requests
         if: github.event_name == 'pull_request'
-        run: node website/build.mjs
+        run: |
+          if [[ -f website/production.release.json ]]; then
+            node website/build.mjs website/production.release.json --require-chat
+          else
+            node website/build.mjs
+          fi
 
       - name: Build the functional production website
         if: github.event_name == 'push'
@@ -106,18 +118,73 @@ jobs:
 
       - name: Retain the reviewed app build
         if: github.event_name == 'push'
+        id: app_artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ask-commercial-app-${{ env.SOURCE_SHA }}
+          name: ask-commercial-app-${{ env.SOURCE_SHA }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ask-commercial-app/
           if-no-files-found: error
           retention-days: 14
 
       - name: Retain the public website build
         if: github.event_name == 'push'
+        id: site_artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ask-commercial-site-${{ env.SOURCE_SHA }}
+          name: ask-commercial-site-${{ env.SOURCE_SHA }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ask-commercial-site/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Bind the production upload outputs
+        if: github.event_name == 'push'
+        id: production_subjects
+        env:
+          APP_ARTIFACT_ID: ${{ steps.app_artifact.outputs.artifact-id }}
+          APP_ARTIFACT_DIGEST: ${{ steps.app_artifact.outputs.artifact-digest }}
+          SITE_ARTIFACT_ID: ${{ steps.site_artifact.outputs.artifact-id }}
+          SITE_ARTIFACT_DIGEST: ${{ steps.site_artifact.outputs.artifact-digest }}
+        run: node scripts/production-build-subjects.mjs
+
+  attest-production:
+    name: Attest the Ask production app and website
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ask-production' && github.repository_id == '1474828190'
+    needs: commercial-web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check that both subjects came from this build attempt
+        env:
+          BUILD_ATTEMPT: ${{ needs.commercial-web.outputs.build_attempt }}
+          APP_NAME: ${{ needs.commercial-web.outputs.app_subject_name }}
+          APP_DIGEST: ${{ needs.commercial-web.outputs.app_subject_digest }}
+          SITE_NAME: ${{ needs.commercial-web.outputs.site_subject_name }}
+          SITE_DIGEST: ${{ needs.commercial-web.outputs.site_subject_digest }}
+        run: |
+          set -euo pipefail
+          [[ -n "$BUILD_ATTEMPT" && "$BUILD_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]]
+          [[ -n "$APP_NAME" && -n "$APP_DIGEST" && -n "$SITE_NAME" && -n "$SITE_DIGEST" ]]
+
+      - name: Attest the production app upload digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.commercial-web.outputs.app_subject_name }}
+          subject-digest: ${{ needs.commercial-web.outputs.app_subject_digest }}
+          push-to-registry: false
+          create-storage-record: false
+
+      - name: Attest the production website upload digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.commercial-web.outputs.site_subject_name }}
+          subject-digest: ${{ needs.commercial-web.outputs.site_subject_digest }}
+          push-to-registry: false
+          create-storage-record: false
