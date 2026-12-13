@@ -44,9 +44,18 @@ test('Get access starts signup and downloads has its own destination', () => {
     }
     assert.match(pages['access.html'], /<h1 id="page-title">Downloads and availability<\/h1>/);
   }
-  const websiteOnly = renderSite(templates);
-  assert.match(websiteOnly['index.html'], /class="button header-access" href="\.\/access\.html">Get access/);
-  assert.doesNotMatch(websiteOnly['index.html'], /https:\/\/ask\.paigeagent\.ai\/signup/);
+});
+
+test('the downloads page is labeled Downloads while signup is closed', () => {
+  for (const release of [{}, { signInUrl: authOnlyRoutes.signInUrl }, { signUpUrl: authOnlyRoutes.signUpUrl }]) {
+    const pages = renderSite(templates, release);
+    for (const { file } of sitePages) {
+      const html = pages[file];
+      assert.equal([...html.matchAll(/class="button header-access" href="\.\/access\.html"(?: aria-current="page")?>Downloads<\/a>/g)].length, 2, file);
+      assert.doesNotMatch(html, />Get access<\/a>|https:\/\/ask\.paigeagent\.ai\/signup/, file);
+    }
+    assert.match(pages['access.html'], /<h1 id="page-title">Downloads and availability<\/h1>/);
+  }
 });
 
 test('account-release configuration requires both exact account routes and rejects chat', () => {

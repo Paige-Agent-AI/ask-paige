@@ -40,7 +40,7 @@ export const sitePages = [
     description: 'See how Ask PAIGE uses workspace roles, connection permissions, approvals, and saved evidence to support oversight of AI work.',
   },
   {
-    file: 'access.html', label: 'Get access', title: 'Ask PAIGE Downloads and Access | Web, Desktop and Mobile', nav: true,
+    file: 'access.html', label: 'Downloads', title: 'Ask PAIGE Downloads and Access | Web, Desktop and Mobile', nav: true,
     description: 'Check Ask PAIGE access in a browser, including Chromebooks and Linux, and see availability for Windows, Mac, iOS, and Android.',
   },
   {
@@ -171,7 +171,6 @@ function releaseContent(release, { requireChat, requireAccounts }) {
     accountGuestActions: accountsOnly ? ' data-account-guest' : '',
     signupUrl: hasAccountRoutes ? signUpUrl : '',
     accountSession,
-    accessHeading: hasAccountRoutes ? 'Downloads and availability' : 'Get Ask PAIGE',
     webStatus: webUrl ? 'Sign in to use Ask PAIGE on the web.'
       : requestAccessUrl ? 'Access requests are open.' : 'Web chat is coming.',
     accessWebAction: accountsOnly ? accountActions : webAction || button('./use-cases.html', 'Explore Ask PAIGE use cases', 'secondary'),
@@ -225,8 +224,7 @@ export function renderSite({ layout, enrollmentLayout, bodies }, release = {}, {
       if (item.file === 'access.html' && !content.signupUrl) {
         headerAccess = `<a class="button header-access" ${href}>${item.label}</a>`;
       } else {
-        const label = item.file === 'access.html' ? 'Downloads' : item.label;
-        navigation.push(`<a ${href}>${label}</a>`);
+        navigation.push(`<a ${href}>${item.label}</a>`);
       }
     }
     if (content.signupUrl) {
@@ -271,12 +269,13 @@ async function build(configPath, options) {
   const dist = new URL('./dist/', source);
   const archive = new URL('ask-paige-public-landing.zip', source);
   await mkdir(dist, { recursive: true });
-  const files = [...Object.keys(generated), ...assets];
-  if (Object.hasOwn(generated, 'signup.html')) {
+  const includesAccounts = Object.hasOwn(generated, 'signup.html');
+  const files = [...Object.keys(generated), ...assets.filter((asset) => includesAccounts || asset !== 'account-session.mjs')];
+  if (includesAccounts) {
     files.push(enrollmentScript);
   } else {
-    const previousEnrollment = [...enrollmentPages.map(({ file }) => file), enrollmentScript];
-    await Promise.all(previousEnrollment.map((file) => rm(new URL(file, dist), { force: true })));
+    const previousAccountFiles = [...enrollmentPages.map(({ file }) => file), enrollmentScript, 'account-session.mjs'];
+    await Promise.all(previousAccountFiles.map((file) => rm(new URL(file, dist), { force: true })));
   }
   const members = [];
   for (const path of files) {

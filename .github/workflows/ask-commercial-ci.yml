@@ -62,9 +62,13 @@ jobs:
       - name: Build and verify the public website package
         run: |
           set -euo pipefail
-          node website/build.mjs website/production.release.json --require-accounts
+          node website/build.mjs website/production.release.json
           git diff --exit-code HEAD
           grep -Fq 'Web chat is coming.' website/dist/index.html
+          grep -Fq 'href="./access.html">Downloads</a>' website/dist/index.html
+          for file in signup.html verify-email.html account-enrollment.mjs account-session.mjs; do
+            test ! -e "website/dist/$file"
+          done
           site_package="$RUNNER_TEMP/ask-commercial-site"
           mkdir "$site_package"
           cp -R website/dist "$site_package/dist"
