@@ -1,0 +1,241 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import { readSiteTemplates, renderSite, sitePages } from './build.mjs';
+import { maxDraftLength, publicDraftKey, stagePublicDraft } from './start-chat.mjs';
+
+const templates = await readSiteTemplates();
+const origin = 'https://ask.paigeagent.ai';
+const appStoreFixture = 'https://apps.apple.com/us/app/sample/id1234567890';
+const googlePlayFixture = 'https://play.google.com/store/apps/details?id=com.example.test';
+const accountRoutes = {
+  appUrl: origin + '/app',
+  startChatUrl: origin + '/app/new',
+  signInUrl: origin + '/sign-in',
+  signUpUrl: origin + '/signup',
+};
+
+test('public entry shows access without a simulated app or an unqualified form', () => {
+  const site = renderSite(templates);
+  assert.match(site['index.html'], /<h1 id="hero-title">Let PAIGE take work off your hands\.<\/h1>/);
+  assert.match(site['index.html'], /href="\.\/access\.html">Check availability/);
+  assert.match(site['index.html'], /Public web access is in preparation/);
+  assert.doesNotMatch(site['workspace.html'], /Start with a request/);
+  for (const html of Object.values(site)) {
+    assert.doesNotMatch(html, /Field Notes Studio|Illustrative workspace|start-chat-form|Download for Windows|private preview|\{\{\w+\}\}/);
+  }
+});
+
+test('all navigation, footers and calls to action lead to real pages or anchors', () => {
+  const site = renderSite(templates);
+  for (const page of sitePages) {
+    const html = site[page.file];
+    assert.equal([...html.matchAll(/<h1[\s>]/g)].length, 1, page.file);
+    assert.equal([...html.matchAll(/<link rel="canonical"/g)].length, 1, page.file);
+    assert.match(html, /aria-label="Site directory"/, page.file);
+    assert.match(html, /href="\.\/sdks\.html">SDKs and tools/, page.file);
+    const primary = [...html.matchAll(/<nav class="(?:site|compact)-nav" aria-label="Main navigation">([\s\S]*?)<\/nav>/g)];
+    assert.equal(primary.length, 2, page.file);
+    for (const [, nav] of primary) {
+      for (const item of sitePages.filter((entry) => entry.nav)) {
+        assert.equal(nav.split(`href="./${item.file}"`).length - 1, 1, page.file);
+      }
+      assert.equal([...nav.matchAll(/aria-current="page"/g)].length, page.nav ? 1 : 0, page.file);
+      if (page.nav) assert.ok(nav.includes(`href="./${page.file}" aria-current="page"`), page.file);
+    }
+    const ids = [...html.matchAll(/ id="([\w-]+)"/g)].map((match) => match[1]);
+    assert.equal(new Set(ids).size, ids.length, page.file);
+    for (const [, path] of html.matchAll(/href="((?:\.\/|#)[^"]+)"/g)) {
+      if (['./landing.css', './instrument-sans.woff2', './paige-command-mark.svg', './favicon.png'].includes(path)) continue;
+      const link = new URL(path, origin + '/' + page.file);
+      const found = site[link.pathname.slice(1)];
+      assert.ok(found, page.file + ' -> ' + path);
+      if (link.hash) assert.ok(found.includes(' id="' + link.hash.slice(1) + '"'), page.file + ' -> ' + path);
+    }
+  }
+  assert.match(site['account.html'], /name="robots" content="noindex"/);
+});
+
+test('indexable pages have distinct search metadata, a canonical URL and the approved favicon', async () => {
+  const site = renderSite(templates);
+  const titles = new Set();
+  const descriptions = new Set();
+  for (const page of sitePages.filter((entry) => entry.index !== false)) {
+    const html = site[page.file];
+    titles.add(html.match(/<title>([^<]+)<\/title>/)?.[1]);
+    descriptions.add(html.match(/<meta name="description" content="([^"]+)"\s*>/)?.[1]);
+    const path = page.file === 'index.html' ? '/' : '/' + page.file;
+    assert.ok(html.includes(`rel="canonical" href="${origin}${path}"`));
+    assert.ok(html.includes(`property="og:image" content="${origin}/favicon.png"`));
+    assert.match(html, /rel="icon" href="\.\/favicon\.png" type="image\/png" sizes="256x256"/);
+    assert.doesNotMatch(html, /name="keywords"|name="robots" content="noindex"/);
+  }
+  assert.equal(titles.size, 10);
+  assert.equal(descriptions.size, 10);
+  assert.ok(!titles.has(undefined) && !descriptions.has(undefined));
+  assert.match(site['index.html'], /<script type="application\/ld\+json">\{[^<]*"@type":"WebSite"/);
+  const icon = await readFile(new URL('favicon.png', import.meta.url));
+  assert.equal(icon.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.equal(icon.readUInt32BE(16), 256);
+  assert.equal(icon.readUInt32BE(20), 256);
+});
+
+test('developer and SDK pages link to qualified documentation and read-only tools', () => {
+  const site = renderSite(templates);
+  assert.match(site['developers.html'], /paigecloud\.tech\/sign-in\?from=integrations/);
+  assert.match(site['developers.html'].replaceAll('<wbr>', ''), /GET \/api\/cloud\/v1\/organizations\/\{organization\}\/projects\/\{project\}\/applications\/\{application\}\/environments\/\{environment\}\/services/);
+  assert.match(site['developers.html'], /<dt>404 · Operation unavailable<\/dt><dd>Check the operation catalog/);
+  assert.match(site['developers.html'], /<dt>429 · Request limit reached<\/dt><dd>Wait, then retry the read\./);
+  for (const page of ['developers.html', 'integrations.html']) {
+    assert.match(site[page], /PAIGE Cloud is still testing self-service production deployment and rollback\./);
+  }
+  assert.match(site['developers.html'], /X-Paige-Engineering-Agent/);
+  assert.match(site['sdks.html'], /Node\.js 22 or later/);
+  assert.match(site['sdks.html'], /read_service_catalog/);
+  assert.match(site['sdks.html'], /Package publication is pending/);
+  assert.doesNotMatch(site['sdks.html'], /npm install|pip install/);
+});
+
+test('the published access list names separate web, desktop and mobile options', () => {
+  const access = renderSite(templates)['access.html'];
+  for (const heading of ['Web', 'Desktop', 'Windows', 'macOS', 'Mobile', 'iOS', 'Android']) {
+    assert.match(access, new RegExp('<h[34]>' + heading + '</h[34]>'));
+  }
+  assert.match(access, /Chromebooks and Linux laptops/);
+  assert.match(access, /Planned for the App Store/);
+  assert.match(access, /Planned for Google Play/);
+  assert.match(access, /Plans and pricing will be listed here when they’re published/);
+  assert.match(access, /href="\.\/use-cases\.html">Explore Ask PAIGE use cases/);
+  assert.doesNotMatch(access, /Windows desktop|View on Google Play|View on the App Store|Download for Mac/);
+});
+
+test('individual platform releases and access requests never enable other products', () => {
+  const web = renderSite(templates, { appUrl: origin + '/app' });
+  assert.match(web['access.html'], /Open Ask PAIGE/);
+  assert.doesNotMatch(web['access.html'], /Explore Ask PAIGE use cases/);
+  assert.doesNotMatch(web['index.html'], /start-chat-form/);
+
+  const releases = [
+    ['windowsDownloadUrl', origin + '/downloads/Ask-PAIGE.msix', 'Download for Windows'],
+    ['macDownloadUrl', origin + '/downloads/Ask-PAIGE.dmg', 'Download for Mac'],
+    ['iosAppStoreUrl', appStoreFixture, 'View on the App Store'],
+    ['androidPlayStoreUrl', googlePlayFixture, 'View on Google Play'],
+    ['requestAccessUrl', origin + '/request-access', 'Request access'],
+  ];
+  for (const [field, url, label] of releases) {
+    const access = renderSite(templates, { [field]: url })['access.html'];
+    assert.ok(access.includes('href="' + url + '">' + label));
+    assert.doesNotMatch(access, /Open Ask PAIGE/);
+    assert.equal(access.includes('Explore Ask PAIGE use cases'), field !== 'requestAccessUrl');
+    for (const [otherField, , otherLabel] of releases) {
+      if (otherField !== field) assert.ok(!access.includes(otherLabel), field + ' showed ' + otherLabel);
+    }
+  }
+});
+
+test('a qualified protected entry and both account choices enable the real form', () => {
+  const site = renderSite(templates, accountRoutes);
+  assert.match(site['index.html'], /<form id="start-chat-form" action="https:\/\/ask\.paigeagent\.ai\/app\/new"/);
+  assert.match(site['index.html'], /src="\.\/start-chat\.mjs"/);
+  assert.match(site['index.html'], /id="start-chat-account" href="\.\/account\.html">Sign in or create an account/);
+  assert.match(site['workspace.html'], /href="\.\/index\.html#start-chat">Start with a request/);
+  assert.doesNotMatch(site['index.html'], /<textarea[^>]+name=/);
+  assert.match(site['account.html'], /href="https:\/\/ask\.paigeagent\.ai\/signup">Create an account/);
+  assert.match(site['account.html'], /href="https:\/\/ask\.paigeagent\.ai\/sign-in">Sign in/);
+  assert.throws(() => renderSite(templates, { startChatUrl: accountRoutes.startChatUrl }));
+  assert.throws(() => renderSite(templates, { ...accountRoutes, signInUrl: accountRoutes.signUpUrl }));
+});
+
+test('the production build cannot render an information-only site or incomplete account choices', () => {
+  const options = { requireChat: true };
+  assert.throws(() => renderSite(templates, {}, options), /needs startChatUrl/);
+  for (const field of ['startChatUrl', 'signInUrl', 'signUpUrl']) {
+    const incomplete = { ...accountRoutes };
+    delete incomplete[field];
+    assert.throws(() => renderSite(templates, incomplete, options), /needs startChatUrl/);
+  }
+  assert.throws(() => renderSite(templates, {
+    ...accountRoutes, signInUrl: accountRoutes.signUpUrl,
+  }, options), /signInUrl must be a direct release URL/);
+  assert.throws(() => renderSite(templates, {
+    ...accountRoutes, signUpUrl: 'https://elsewhere.example/account',
+  }, options), /direct release URL/);
+  assert.deepEqual(renderSite(templates, accountRoutes, options), renderSite(templates, accountRoutes));
+});
+
+test('ordinary site pages cannot stand in for protected production routes', () => {
+  for (const [field, path] of [
+    ['appUrl', '/workspace.html'],
+    ['startChatUrl', '/help.html'],
+    ['signInUrl', '/trust.html'],
+    ['signUpUrl', '/access.html'],
+  ]) {
+    assert.throws(() => renderSite(templates, { ...accountRoutes, [field]: origin + path }, {
+      requireChat: true,
+    }), new RegExp(`${field} must be a direct release URL`));
+  }
+});
+
+test('a same-tab draft stores text without putting it in the destination URL', () => {
+  const storage = new Map();
+  const setItem = storage.set.bind(storage);
+  const now = 1_797_125_270_000;
+  const text = 'Please review "Budget" & prepare a decision.';
+  const url = stagePublicDraft('  ' + text + '  ', accountRoutes.startChatUrl, origin + '/', { setItem }, now);
+  assert.equal(url, origin + '/app/new?entry=website');
+  assert.deepEqual(JSON.parse(storage.get(publicDraftKey)), { text, createdAt: now });
+  assert.equal(storage.size, 1);
+});
+
+test('invalid drafts and foreign or ambiguous targets are rejected before writing storage', () => {
+  const storage = { setItem() { assert.fail('Invalid input was stored'); } };
+  for (const text of [' ', 'x'.repeat(maxDraftLength + 1)]) {
+    assert.throws(() => stagePublicDraft(text, accountRoutes.startChatUrl, origin, storage), /invalid_draft/);
+  }
+  for (const target of ['https://elsewhere.example/app', 'blob:' + origin + '/app', origin + '/app?x=y', origin + '/', origin + '/app#resume']) {
+    assert.throws(() => stagePublicDraft('Start a chat', target, origin, storage), /invalid_destination/);
+  }
+  assert.throws(() => stagePublicDraft('Keep my text', accountRoutes.startChatUrl, origin, {
+    setItem() { throw new Error('storage denied'); },
+  }), /storage denied/);
+});
+
+test('qualified pricing, policy, status and release notes use real footer links', () => {
+  const resources = [
+    ['pricingUrl', '/pricing', 'Pricing'], ['supportUrl', '/support', 'Support'],
+    ['privacyUrl', '/privacy', 'Privacy'], ['termsUrl', '/terms', 'Terms of use'],
+    ['securityUrl', '/security', 'Security'], ['statusUrl', '/status', 'Service status'],
+    ['releaseNotesUrl', '/release-notes', 'Release notes'],
+  ];
+  const config = Object.fromEntries(resources.map(([field, path]) => [field, origin + path]));
+  const site = renderSite(templates, config);
+  for (const [, path, label] of resources) {
+    assert.ok(site['index.html'].includes('href="' + origin + path + '">' + label + '<'));
+  }
+  assert.match(site['access.html'], /See the published Ask PAIGE plans and pricing/);
+});
+
+test('release links accept only direct and expected HTTPS destinations', () => {
+  const invalid = [
+    { appUrl: 'https://preview.example.com/sign-in' },
+    { appUrl: 'https://ask.paigeagent.ai.example.com/app' },
+    { appUrl: origin + '/' },
+    { appUrl: origin + '/app?token=preview' },
+    { appUrl: origin + '/#access' },
+    { appUrl: 'http://ask.paigeagent.ai/app' },
+    { appUrl: 'https://name@ask.paigeagent.ai/app' },
+    { appUrl: 'javascript:alert(1)' },
+    { windowsDownloadUrl: origin + '/downloads/' },
+    { windowsDownloadUrl: 'blob:' + origin + '/App.msix' },
+    { macDownloadUrl: origin + '/downloads/Ask-PAIGE.exe' },
+    { iosAppStoreUrl: 'https://apps.apple.com/us/developer/sample/id1234567890' },
+    { iosAppStoreUrl: appStoreFixture + '?ref=campaign' },
+    { androidPlayStoreUrl: 'https://play.google.com/store/search?q=sample' },
+    { androidPlayStoreUrl: googlePlayFixture + '&id=com.example.duplicate' },
+    { androidPlayStoreUrl: googlePlayFixture + '&token=private' },
+    { supportUrl: 'mailto:someone@example.com' },
+    { privacyUrl: 42 },
+    { signupUrl: origin + '/signup' },
+  ];
+  for (const options of invalid) assert.throws(() => renderSite(templates, options));
+});

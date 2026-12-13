@@ -1,0 +1,265 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, utimes, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const source = new URL('./', import.meta.url);
+const publicOrigin = 'https://ask.paigeagent.ai';
+export const sitePages = [
+  {
+    file: 'index.html', label: 'Home', title: 'Ask PAIGE | AI Workspace for People and Teams',
+    description: 'Tell PAIGE what you need, show her how you work, or teach her a process. Explore an AI workspace designed for collaboration and authorized delegation.',
+  },
+  {
+    file: 'workspace.html', label: 'Workspace', title: 'AI Workspace and Workbench | Ask PAIGE', nav: true,
+    description: 'See how Ask PAIGE connects conversation, work in progress, versions, approvals, and saved work in one workspace.',
+  },
+  {
+    file: 'use-cases.html', label: 'Use cases', title: 'AI Use Cases for Research, Coding and Team Work | Ask PAIGE', nav: true,
+    description: 'Explore ways to use Ask PAIGE to compare sources, review a website or code change, teach a workflow, and delegate work over time.',
+  },
+  {
+    file: 'integrations.html', label: 'Integrations', title: 'AI Integrations, GitHub and Connected Tools | Ask PAIGE', nav: true,
+    description: 'Explore how Ask PAIGE connects to authorized sources and PAIGE applications, and see GitHub repository and delivery availability in PAIGE Cloud.',
+  },
+  {
+    file: 'connections.html', label: 'Connection setup', title: 'Connect Accounts and Tools | Ask PAIGE',
+    description: 'Learn to choose an account and workspace, review permissions, verify a connection, and reconnect or revoke access in Ask PAIGE.',
+  },
+  {
+    file: 'developers.html', label: 'Developers', title: 'PAIGE Cloud Developer Platform and API | Ask PAIGE', nav: true,
+    description: 'Find PAIGE Cloud developer access, a scoped REST API example, GitHub connection guidance, and the permissions your application or agent needs.',
+  },
+  {
+    file: 'sdks.html', label: 'SDKs', title: 'PAIGE Cloud SDK, CLI, MCP and REST API | Ask PAIGE', nav: true,
+    description: 'Explore the PAIGE Cloud JavaScript SDK source, CLI, stdio MCP adapter, and REST API. Check availability and find the first service catalog example.',
+  },
+  {
+    file: 'trust.html', label: 'Trust', title: 'AI Permissions, Approvals and Trust | Ask PAIGE', nav: true,
+    description: 'See how Ask PAIGE uses workspace roles, connection permissions, approvals, and saved evidence to support oversight of AI work.',
+  },
+  {
+    file: 'access.html', label: 'Get access', title: 'Ask PAIGE Downloads and Access | Web, Desktop and Mobile', nav: true,
+    description: 'Check Ask PAIGE access in a browser, including Chromebooks and Linux, and see availability for Windows, Mac, iOS, and Android.',
+  },
+  {
+    file: 'help.html', label: 'Help', title: 'Ask PAIGE Help | Accounts, Connections and Saved Work',
+    description: 'Get help with Ask PAIGE access, Workbench, expired connections, saved work, and account or workspace privacy controls.',
+  },
+  { file: 'account.html', label: 'Your account', description: 'Sign in or create an Ask PAIGE account.', index: false },
+];
+const fields = new Set([
+  'appUrl', 'startChatUrl', 'signInUrl', 'signUpUrl', 'requestAccessUrl', 'windowsDownloadUrl', 'macDownloadUrl',
+  'iosAppStoreUrl', 'androidPlayStoreUrl', 'pricingUrl', 'supportUrl',
+  'privacyUrl', 'termsUrl', 'securityUrl', 'statusUrl', 'releaseNotesUrl',
+]);
+const directHost = { origin: publicOrigin, path: /^\/.+/ };
+const releaseDestinations = {
+  appUrl: { ...directHost, path: /^\/app\/?$/ },
+  startChatUrl: { ...directHost, path: /^\/app\/new$/ },
+  signInUrl: { ...directHost, path: /^\/sign-in$/ },
+  signUpUrl: { ...directHost, path: /^\/signup$/ },
+  windowsDownloadUrl: { ...directHost, path: /\.(?:exe|msi|msix|msixbundle)$/i },
+  macDownloadUrl: { ...directHost, path: /\.(?:dmg|pkg)$/i },
+  iosAppStoreUrl: {
+    origin: 'https://apps.apple.com',
+    path: /^\/(?:[a-z]{2}\/)?app\/(?:[a-z0-9-]+\/)?id\d+\/?$/i,
+  },
+  androidPlayStoreUrl: {
+    origin: 'https://play.google.com',
+    path: /^\/store\/apps\/details$/,
+    query: /^\?id=[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/i,
+  },
+};
+const assets = ['landing.css', 'start-chat.mjs', 'paige-command-mark.svg', 'favicon.png', 'instrument-sans.woff2', 'instrument-sans-OFL.txt'];
+const stableFileTime = new Date('2000-01-01T00:00:00Z');
+
+function escapeHtml(text) {
+  return text.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+}
+
+function releaseUrl(value, field) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') throw new Error(`${field} must be a public HTTPS URL.`);
+  const url = URL.parse(value);
+  const { origin, path, query = /^$/ } = releaseDestinations[field] ?? directHost;
+  if (url?.protocol !== 'https:' || url.origin !== origin || url.username || url.password || url.hash
+    || !path.test(url.pathname) || !query.test(url.search)) {
+    throw new Error(`${field} must be a direct release URL on ${origin}.`);
+  }
+  return escapeHtml(url.href);
+}
+
+function releaseContent(release, requireChat) {
+  if (!release || typeof release !== 'object' || Array.isArray(release)
+    || Object.keys(release).some((key) => !fields.has(key))) {
+    throw new Error(`Release configuration supports these fields: ${[...fields].join(', ')}.`);
+  }
+  const urls = Object.fromEntries([...fields].map((field) => [field, releaseUrl(release[field], field)]));
+  const {
+    appUrl, startChatUrl, signInUrl, signUpUrl, requestAccessUrl, windowsDownloadUrl, macDownloadUrl, iosAppStoreUrl,
+    androidPlayStoreUrl, pricingUrl, supportUrl, privacyUrl, termsUrl, securityUrl, statusUrl, releaseNotesUrl,
+  } = urls;
+  if ((requireChat || startChatUrl) && (!startChatUrl || !signInUrl || !signUpUrl)) {
+    throw new Error('The public chat entry needs startChatUrl and distinct signInUrl and signUpUrl destinations.');
+  }
+  const button = (url, label, style = 'primary') => `<a class="button ${style}" href="${url}">${label}</a>`;
+  const webUrl = appUrl ?? startChatUrl;
+  const webAction = webUrl ? button(webUrl, 'Open Ask PAIGE')
+    : requestAccessUrl ? button(requestAccessUrl, 'Request access') : '';
+  const windowsAction = windowsDownloadUrl ? button(windowsDownloadUrl, 'Download for Windows') : '';
+  const macAction = macDownloadUrl ? button(macDownloadUrl, 'Download for Mac') : '';
+  const iosAction = iosAppStoreUrl ? button(iosAppStoreUrl, 'View on the App Store') : '';
+  const androidAction = androidPlayStoreUrl ? button(androidPlayStoreUrl, 'View on Google Play') : '';
+  const accessAction = button('./access.html', 'Check availability', webAction ? 'secondary' : 'primary');
+  const workspaceActions = startChatUrl ? button('./index.html#start-chat', 'Start with a request') : accessAction;
+  const startChat = startChatUrl
+    ? `<section class="start-panel" id="start-chat" aria-label="Start a conversation">
+      <form id="start-chat-form" action="${startChatUrl}" method="get">
+        <label for="start-chat-text">What would you like PAIGE to help with?</label>
+        <textarea id="start-chat-text" rows="3" maxlength="8000" required aria-describedby="start-chat-help"></textarea>
+        <div class="start-panel-footer">
+          <p id="start-chat-help">Your message opens as an editable draft in a new chat.</p>
+          <button class="button primary" type="submit" disabled>Start a chat</button>
+        </div>
+        <p class="start-feedback" role="alert" hidden></p>
+      </form>
+      <a class="start-account-link" id="start-chat-account" href="./account.html">Sign in or create an account</a>
+      <noscript><p>${button(webUrl, 'Open Ask PAIGE')}</p></noscript>
+      <script type="module" src="./start-chat.mjs"></script>
+    </section>`
+    : `<section class="start-panel start-availability" id="start-chat" aria-label="Web access">
+      <p>${webUrl ? 'Open Ask PAIGE to start working.' : 'Public web access is in preparation.'}</p>
+      <div class="page-actions">${webAction}${accessAction}</div>
+    </section>`;
+  const accountActions = signInUrl && signUpUrl
+    ? button(signUpUrl, 'Create an account') + button(signInUrl, 'Sign in', 'secondary')
+    : accessAction;
+  const accountMessage = signInUrl && signUpUrl
+    ? 'Sign in or create an account to continue. Return in this tab to open any draft you brought from the homepage.'
+    : 'Check availability for the Ask PAIGE web app.';
+  const resourceLinks = [
+    [pricingUrl, 'Pricing'], [supportUrl, 'Support'], [privacyUrl, 'Privacy'],
+    [termsUrl, 'Terms of use'], [securityUrl, 'Security'], [statusUrl, 'Service status'],
+    [releaseNotesUrl, 'Release notes'],
+  ].filter(([url]) => url).map(([url, label]) => `<a href="${url}">${label}</a>`).join('\n          ');
+  return {
+    startChat,
+    workspaceActions,
+    accountActions,
+    accountMessage,
+    webStatus: webUrl ? 'Sign in to use Ask PAIGE on the web.'
+      : requestAccessUrl ? 'Access requests are open.' : 'Public web access is in preparation.',
+    accessWebAction: webAction || button('./use-cases.html', 'Explore Ask PAIGE use cases', 'secondary'),
+    windowsStatus: windowsDownloadUrl ? 'Available for Windows x64.' : 'The Windows installer is in preparation.',
+    windowsAction,
+    macStatus: macDownloadUrl ? 'Available for macOS.' : 'The Mac app is planned.',
+    macAction,
+    iosStatus: iosAppStoreUrl ? 'Available on the App Store.' : 'Planned for the App Store.',
+    iosAction,
+    androidStatus: androidPlayStoreUrl ? 'Available on Google Play.' : 'Planned for Google Play.',
+    androidAction,
+    pricingAnswer: pricingUrl ? `<a href="${pricingUrl}">See the published Ask PAIGE plans and pricing.</a>`
+      : 'Plans and pricing will be listed here when they’re published.',
+    resourceLinks,
+  };
+}
+
+function fill(template, entries) {
+  return template.replace(/\{\{(\w+)\}\}/g, (_, name) => {
+    if (!Object.hasOwn(entries, name)) throw new Error(`Unknown page field ${name}.`);
+    return entries[name];
+  });
+}
+
+const canonicalPage = (page) => new URL(page.file === 'index.html' ? '/' : page.file, publicOrigin).href;
+const websiteIdentity = JSON.stringify({
+  '@context': 'https://schema.org',
+  '@type': 'WebSite',
+  name: 'Ask PAIGE',
+  url: `${publicOrigin}/`,
+  publisher: { '@type': 'Organization', name: 'PAIGE Agent AI Inc.', url: 'https://paigeagent.ai/' },
+});
+
+export async function readSiteTemplates() {
+  const read = (name) => readFile(new URL(name, source), 'utf8');
+  const [layout, ...bodies] = await Promise.all(
+    [read('index.html'), ...sitePages.map((page) => read(`pages/${page.file}`))],
+  );
+  return { layout, bodies: Object.fromEntries(sitePages.map((page, index) => [page.file, bodies[index]])) };
+}
+
+export function renderSite({ layout, bodies }, release = {}, { requireChat = false } = {}) {
+  const content = releaseContent(release, requireChat);
+  return Object.fromEntries(sitePages.map((page) => {
+    const navigation = [];
+    let headerAccess = '';
+    for (const item of sitePages.filter((item) => item.nav)) {
+      const active = item.file === page.file ? ' aria-current="page"' : '';
+      const href = `href="./${item.file}"${active}`;
+      if (item.file === 'access.html') {
+        headerAccess = `<a class="button header-access" ${href}>${item.label}</a>`;
+      } else {
+        navigation.push(`<a ${href}>${item.label}</a>`);
+      }
+    }
+    return [page.file, fill(layout, {
+      title: escapeHtml(page.title ?? `${page.label} | Ask PAIGE`),
+      description: escapeHtml(page.description),
+      canonical: canonicalPage(page),
+      robots: page.index === false ? '<meta name="robots" content="noindex">' : '',
+      socialImage: `${publicOrigin}/favicon.png`,
+      siteIdentity: page.file === 'index.html' ? `<script type="application/ld+json">${websiteIdentity}</script>` : '',
+      navigation: navigation.join('\n        '),
+      headerAccess,
+      resourceLinks: content.resourceLinks,
+      body: fill(bodies[page.file], content),
+    })];
+  }));
+}
+
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+async function build(configPath, requireChat) {
+  const config = configPath === undefined ? {} : JSON.parse(await readFile(configPath, 'utf8'));
+  const generated = {
+    ...renderSite(await readSiteTemplates(), config, { requireChat }),
+    'sitemap.xml': `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${sitePages.filter((page) => page.index !== false).map((page) => `  <url><loc>${canonicalPage(page)}</loc></url>`).join('\n')}\n</urlset>\n`,
+    'robots.txt': `User-agent: *\nSitemap: ${publicOrigin}/sitemap.xml\n`,
+  };
+  const dist = new URL('./dist/', source);
+  const archive = new URL('ask-paige-public-landing.zip', source);
+  await mkdir(dist, { recursive: true });
+  const files = [...Object.keys(generated), ...assets];
+  const members = [];
+  for (const path of files) {
+    const bytes = Object.hasOwn(generated, path) ? Buffer.from(generated[path]) : await readFile(new URL(path, source));
+    const asset = new URL(path, dist);
+    await writeFile(asset, bytes);
+    await utimes(asset, stableFileTime, stableFileTime);
+    members.push({ path, bytes: bytes.length, sha256: sha256(bytes) });
+  }
+  const windows = process.platform === 'win32';
+  const result = windows
+    ? spawnSync('tar', ['-a', '-cf', fileURLToPath(archive), '-C', fileURLToPath(dist), ...files])
+    : spawnSync('zip', ['-q', '-X', '-', ...files], { cwd: fileURLToPath(dist) });
+  if (result.error || result.status !== 0) {
+    throw new Error(result.stderr?.toString().trim() || result.error?.message || 'Could not package the landing site.');
+  }
+  if (!windows) await writeFile(archive, result.stdout);
+  const bytes = await readFile(archive);
+  const manifest = { archive: 'ask-paige-public-landing.zip', bytes: bytes.length, sha256: sha256(bytes), members };
+  await writeFile(new URL('landing-build.json', source), `${JSON.stringify(manifest, null, 2)}\n`);
+  console.log(`${manifest.archive} SHA-256 ${manifest.sha256}`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const args = process.argv.slice(2);
+  const requireChat = args.includes('--require-chat');
+  const paths = args.filter((arg) => arg !== '--require-chat');
+  if (paths.length > 1 || paths[0]?.startsWith('-') || (requireChat && !paths[0])) {
+    throw new Error('Usage: node website/build.mjs [release.json] (a release file is required with --require-chat).');
+  }
+  await build(paths[0], requireChat);
+}

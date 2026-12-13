@@ -1,0 +1,27 @@
+<section class="page-intro" aria-labelledby="page-title">
+  <h1 id="page-title">SDKs and developer tools</h1>
+  <p>Choose the interface for your environment. The current source tools share a scoped, read-only service catalog operation.</p>
+  <div class="page-actions">
+    <a class="button primary" href="https://github.com/Paige-Agent-AI/paige-cloud/blob/main/developer-platform/README.md">Read the Cloud source guide</a>
+    <a class="button secondary" href="./developers.html#catalog">See the API operation</a>
+  </div>
+</section>
+
+<section class="content-section" aria-labelledby="tool-title">
+  <div class="section-intro"><h2 id="tool-title">Choose an interface</h2><p>Start with the interface your software already uses and check current Cloud access in Developer Platform.</p></div>
+  <dl class="reference-list">
+    <div><dt>JavaScript SDK</dt><dd>The v0.1.0 source package uses ESM on server-side Node.js 22 or later. The guide shows <code>createPaigeCloudClient</code> and <code>readServiceCatalog</code>. Package publication is pending.</dd></div>
+    <div><dt>CLI</dt><dd>The checkout includes <code>paige-cloud services list</code>. The source guide provides shell and PowerShell examples. Supply the eligible credential through standard input.</dd></div>
+    <div><dt>MCP for compatible tools</dt><dd>The v0.1.0 source adapter runs as a local stdio server and exposes <code>read_service_catalog</code> for one fixed environment. Hosted HTTP MCP and live credential renewal are still in qualification.</dd></div>
+    <div><dt>HTTPS API</dt><dd>Use the documented request and error contract directly from a server in any language that supports HTTPS. Review the scoped operation in Developer Platform.</dd></div>
+  </dl>
+</section>
+
+<section class="content-section" aria-labelledby="sample-title">
+  <div class="section-intro"><h2 id="sample-title">Try the source example</h2></div>
+  <div class="article-copy">
+    <p>Use a reviewed source checkout on a supported Node.js runtime. With an eligible Cloud workload credential, request the catalog for a known environment and verify its returned scope before using it in your application.</p>
+    <p>These interfaces read service information. Operation permissions for builds, deployments, and data changes are intentionally granted separately in Cloud.</p>
+    <a href="https://paigecloud.tech/sign-in?from=integrations">Check access in Developer Platform</a>
+  </div>
+</section>

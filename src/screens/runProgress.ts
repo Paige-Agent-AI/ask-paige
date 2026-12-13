@@ -19,12 +19,30 @@ function testCommand(command: unknown) {
   return typeof command === "string" && /(?:^|[/\\\s])(?:cargo(?:\.exe)?\s+test\b|npm(?:\.cmd)?\s+(?:run\s+)?test\b|node(?:\.exe)?\s+--test\b|pytest\b|go\s+test\b|dotnet\s+test\b)/i.test(command);
 }
 
-function countPassing(output: unknown) {
-  if (typeof output !== "string") return undefined;
-  const suites = [...output.matchAll(/test result:\s*ok\.\s*(\d+) passed\b/g)];
-  if (suites.length) return suites.reduce((total, match) => total + Number(match[1]), 0);
-  const node = output.match(/^# pass\s+(\d+)\s*$/m);
-  if (node) return Number(node[1]);
+function testSummary(output: string): { passed?: number; failed?: boolean } {
+  const cargo = [...output.matchAll(/^test result:[ \t]*([^\r\n]*)/gm)].map(([, summary]) => summary);
+  const node = [...output.matchAll(/^(?:#|ℹ)[ \t]+(tests|pass|fail|cancelled|skipped|todo)[ \t]+(\d+)[ \t]*\r?$/gm)];
+  const cargoFailure = /^(?:FAILED\b|ok\.[ \t]+\d+ passed;[ \t]+[1-9]\d* failed\b)/;
+  if (cargo.some((summary) => cargoFailure.test(summary))
+    || node.some(([, label, count]) => label === "fail" && Number(count) > 0)) return { failed: true };
+  if (cargo.length && node.length) return {};
+  if (cargo.length) {
+    const suiteCounts = /^ok\.[ \t]+(\d+) passed;[ \t]+0 failed;/;
+    const suiteEnd = /^[ \t]+\d+ ignored;[ \t]+\d+ measured;[ \t]+\d+ filtered out;[ \t]+finished in \d+(?:\.\d+)?s[ \t]*$/;
+    let passed = 0;
+    for (const summary of cargo) {
+      const counts = summary.match(suiteCounts);
+      if (!counts || !suiteEnd.test(summary.slice(counts[0].length))) return {};
+      passed += Number(counts[1]);
+    }
+    return Number.isSafeInteger(passed) ? { passed } : {};
+  }
+  const counts = new Map(node.map(([, label, count]) => [label, Number(count)]));
+  if (counts.size !== node.length || [...counts.values()].some((count) => !Number.isSafeInteger(count))) return {};
+  const tests = counts.get("tests");
+  const passed = counts.get("pass");
+  if (tests === undefined || passed === undefined || counts.get("fail") !== 0 || (counts.get("cancelled") ?? 0) > 0) return {};
+  return tests === passed + (counts.get("skipped") ?? 0) + (counts.get("todo") ?? 0) ? { passed } : {};
 }
 
 export function runStep(event: ExecutionEvent): RunStep | undefined {
@@ -35,7 +53,7 @@ export function runStep(event: ExecutionEvent): RunStep | undefined {
     return { title: "Edit verified", detail: typeof path === "string" ? path : undefined, tone: "success", tab: "Changes" };
   }
   if (event.kind === "tool" && event.tool === "run_command") {
-    const { command, exit_code: code, stdout, timed_out: timedOut, visual_css_verified: visualVerified } = facts(event);
+    const { command, exit_code: code, stdout, stderr, timed_out: timedOut, visual_css_verified: visualVerified } = facts(event);
     const tests = testCommand(command);
     if (typeof code !== "number" || timedOut)
       return { title: timedOut ? "Command timed out" : "Command result recorded", tone: timedOut || event.outcome === "error" ? "error" : "neutral", tab: "Terminal" };
@@ -43,17 +61,15 @@ export function runStep(event: ExecutionEvent): RunStep | undefined {
       return { title: "Test file verification failed", detail: "Exit code " + code, tone: "error", tab: "Terminal" };
     if (code === 0 && event.outcome === "error")
       return { title: "Command reported an error", detail: "Exit code 0", tone: "error", tab: "Terminal" };
-    const passed = code === 0;
-    const count = tests && passed ? countPassing(stdout) : undefined;
-    const title = tests
-      ? passed ? count === 0 ? "Test command exited without passing tests" : "Test command passed" : "Test command failed"
-      : passed ? "Command finished" : "Command failed";
-    return {
-      title,
-      detail: count && count > 0 ? String(count) + " passed · Exit code " + code : "Exit code " + code,
-      tone: passed ? count === 0 ? "warning" : "success" : "error",
-      tab: "Terminal",
-    };
+    const detail = `Exit code ${code}`;
+    if (code !== 0) return { title: tests ? "Test command failed" : "Command failed", detail, tone: "error", tab: "Terminal" };
+    if (!tests) return { title: "Command finished", detail, tone: "success", tab: "Terminal" };
+    const output = [stdout, stderr].filter((part): part is string => typeof part === "string").join("\n");
+    const { passed, failed } = testSummary(output);
+    if (failed) return { title: "Test output reports failures", detail, tone: "error", tab: "Terminal" };
+    if (passed === undefined) return { title: "Test results unverified", detail: `No complete test summary · ${detail}`, tone: "warning", tab: "Terminal" };
+    if (passed === 0) return { title: "No passing tests reported", detail, tone: "warning", tab: "Terminal" };
+    return { title: "Tests reported passing", detail: `${passed.toLocaleString()} passed · ${detail}`, tone: "success", tab: "Terminal" };
   }
   if (event.kind === "tool" && event.tool === "git_diff" && event.outcome === "ok")
     return { title: "Diff recorded", tone: "success", tab: "Changes" };

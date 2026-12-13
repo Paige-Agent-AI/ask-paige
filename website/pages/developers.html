@@ -1,0 +1,42 @@
+<section class="page-intro" aria-labelledby="page-title">
+  <h1 id="page-title">Build on PAIGE Cloud</h1>
+  <p>Find the API operations your application or agent can use. Start with a scoped read from a known environment.</p>
+  <div class="page-actions">
+    <a class="button primary" href="https://paigecloud.tech/sign-in?from=integrations">Sign in to Developer Platform</a>
+    <a class="button secondary" href="./sdks.html">Explore SDKs and tools</a>
+  </div>
+</section>
+
+<section class="content-section" aria-labelledby="start-title">
+  <div class="section-intro"><h2 id="start-title">Start with your environment</h2></div>
+  <ol class="reference-list numbered">
+    <li><h3>Open Developer Platform.</h3><p>Sign in to PAIGE Cloud, select your organization, project, application, and environment, then check the operation and its permission.</p></li>
+    <li><h3>Use the identity for the caller.</h3><p>Use your Cloud session in the Console. For software, use an eligible scoped Engineering Agent credential held server-side. Account creation and workload authorization are separate steps.</p></li>
+    <li><h3>Read the service catalog.</h3><p>Compare the returned scope and operation permissions with the environment you selected. A service can exist in the catalog while configuration or permission is still pending for your account.</p></li>
+  </ol>
+</section>
+
+<section class="content-section" id="catalog" aria-labelledby="catalog-title">
+  <div class="section-intro"><h2 id="catalog-title">Example API operation</h2><p>A read-only catalog request for an eligible Cloud workload.</p></div>
+  <div class="article-copy">
+    <pre class="api-example"><code>GET /api/cloud/v1/<wbr>organizations/{organization}/<wbr>projects/{project}/<wbr>applications/{application}/<wbr>environments/{environment}/<wbr>services</code></pre>
+    <p>Use <code>https://paigecloud.tech</code> and replace the four selectors with your authorized scope. The source client sends the credential in <code>X-Paige-Engineering-Agent</code> and validates the returned catalog and scope.</p>
+    <dl class="reference-list">
+      <div><dt>401 or 403</dt><dd>Check the credential's eligibility and the permission for the selected environment.</dd></div>
+      <div><dt>404 · Operation unavailable</dt><dd>Check the operation catalog for the environment you selected.</dd></div>
+      <div><dt>429 · Request limit reached</dt><dd>Wait, then retry the read.</dd></div>
+    </dl>
+    <p><a href="https://github.com/Paige-Agent-AI/paige-cloud/blob/main/developer-platform/README.md">Open the Cloud developer source guide</a></p>
+  </div>
+</section>
+
+<section class="content-section" aria-labelledby="delivery-title">
+  <div class="section-intro"><h2 id="delivery-title">Source and delivery</h2></div>
+  <div class="article-copy">
+    <p>Review GitHub repository binding for the selected environment in PAIGE Cloud. Building a commit and serving a release need separate delivery authority. PAIGE Cloud is still testing self-service production deployment and rollback.</p>
+    <div class="page-actions">
+      <a class="button secondary" href="./integrations.html#github">Explore GitHub connectivity</a>
+      <a class="button secondary" href="https://paigecloud.tech/signup?from=get-started">Create a PAIGE Cloud account</a>
+    </div>
+  </div>
+</section>

@@ -1,4 +1,30 @@
-# PAIGE Desktop
+# Ask PAIGE
+
+This repository contains the Ask PAIGE public website and the hosted workspace.
+The website serves from the public root, and the signed-in workspace serves
+from `/app/`. PAIGE Cloud provides account and workspace services.
+
+## Build the web application
+
+Use Node.js 24.18.0 and the checked-in npm lockfile.
+
+```sh
+npm ci
+npm run build -- --base=/app/
+node website/build.mjs
+node --test website/test-landing.mjs
+```
+
+The app build is in `dist/`, and the public site is in `website/dist/`. Run
+`node website/serve.mjs` to browse the local public site. Production builds
+require a reviewed `website/production.release.json` with the same-origin
+chat entry, sign-in, and sign-up routes. The `ask-production` workflow
+retains the app and website as separate artifacts.
+
+<details>
+<summary>Historical Desktop prototype notes</summary>
+
+## PAIGE Desktop
 
 Windows-first local execution surface for PAIGE - a governed command center
 where one accountable lead agent coordinates bounded coding, research and
@@ -109,3 +135,5 @@ lists as prompt-only. The client rechecks the roster before dispatch. Runtime
 scope is ultimately enforced by the connected server, and a transport failure
 can leave a dispatched outcome unverified. Reopening a chat does not replay
 handoffs.
+
+</details>

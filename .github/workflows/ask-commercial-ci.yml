@@ -1,0 +1,190 @@
+name: Ask commercial web CI
+
+on:
+  pull_request:
+    branches: ['ask-production']
+  push:
+    branches: ['ask-production']
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  commercial-web:
+    name: Ask commercial web checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      app_subject_name: ${{ steps.production_subjects.outputs.app_subject_name }}
+      app_subject_digest: ${{ steps.production_subjects.outputs.app_subject_digest }}
+      site_subject_name: ${{ steps.production_subjects.outputs.site_subject_name }}
+      site_subject_digest: ${{ steps.production_subjects.outputs.site_subject_digest }}
+      build_attempt: ${{ steps.production_subjects.outputs.build_attempt }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out the exact source revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify and record the source revision
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY_ID" == '1474828190' ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          {
+            printf '### Ask commercial web checks\n\n'
+            printf -- '- Source commit: `%s`\n' "$SOURCE_SHA"
+            printf -- '- Workflow commit: `%s`\n' "$GITHUB_WORKFLOW_SHA"
+            printf -- '- Event: `%s`\n' "$GITHUB_EVENT_NAME"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Use the qualified Node.js version
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.18.0'
+          package-manager-cache: false
+
+      - name: Install locked root dependencies
+        run: npm ci
+
+      - name: Build the signed-in app
+        run: |
+          npm run build -- --base=/app/
+          grep -Fq 'src="/app/assets/' dist/index.html
+
+      - name: Test the hosted app
+        run: |
+          node --test \
+            scripts/test-ask-status.mjs \
+            scripts/test-cloud-envelope.mjs \
+            scripts/test-hosted-engineering-work.mjs \
+            scripts/test-hosted-reply.mjs \
+            scripts/test-production-build-subjects.mjs \
+            scripts/test-website-draft.mjs \
+            scripts/test-workbench-progress.mjs \
+            scripts/test-workbench-versions.mjs
+
+      - name: Test hosted event reconnection
+        run: node --experimental-eventsource --test scripts/test-hosted-event-reconnect.mjs
+
+      - name: Test the public website
+        run: node --test website/test-landing.mjs
+
+      - name: Check the public website in pull requests
+        if: github.event_name == 'pull_request'
+        run: |
+          if [[ -f website/production.release.json ]]; then
+            node website/build.mjs website/production.release.json --require-chat
+          else
+            node website/build.mjs
+          fi
+
+      - name: Build the functional production website
+        if: github.event_name == 'push'
+        run: node website/build.mjs website/production.release.json --require-chat
+
+      - name: Verify build inputs and package the separate outputs
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          git diff --exit-code HEAD
+          test -f website/dist/index.html
+          test -f website/landing-build.json
+
+          app_package="$RUNNER_TEMP/ask-commercial-app"
+          site_package="$RUNNER_TEMP/ask-commercial-site"
+          mkdir "$app_package" "$site_package"
+          cp -R dist "$app_package/dist"
+          cp -R website/dist "$site_package/dist"
+          cp website/landing-build.json website/ask-paige-public-landing.zip "$site_package/"
+          for package in "$app_package" "$site_package"; do
+            (
+              cd "$package"
+              printf '%s\n' "$SOURCE_SHA" > SOURCE_SHA
+              find . -type f ! -path './SHA256SUMS' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+              sha256sum --check --strict SHA256SUMS
+            )
+          done
+
+      - name: Retain the reviewed app build
+        if: github.event_name == 'push'
+        id: app_artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ask-commercial-app-${{ env.SOURCE_SHA }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ask-commercial-app/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Retain the public website build
+        if: github.event_name == 'push'
+        id: site_artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ask-commercial-site-${{ env.SOURCE_SHA }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ask-commercial-site/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Bind the production upload outputs
+        if: github.event_name == 'push'
+        id: production_subjects
+        env:
+          APP_ARTIFACT_ID: ${{ steps.app_artifact.outputs.artifact-id }}
+          APP_ARTIFACT_DIGEST: ${{ steps.app_artifact.outputs.artifact-digest }}
+          SITE_ARTIFACT_ID: ${{ steps.site_artifact.outputs.artifact-id }}
+          SITE_ARTIFACT_DIGEST: ${{ steps.site_artifact.outputs.artifact-digest }}
+        run: node scripts/production-build-subjects.mjs
+
+  attest-production:
+    name: Attest the Ask production app and website
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ask-production' && github.repository_id == '1474828190'
+    needs: commercial-web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check that both subjects came from this build attempt
+        env:
+          BUILD_ATTEMPT: ${{ needs.commercial-web.outputs.build_attempt }}
+          APP_NAME: ${{ needs.commercial-web.outputs.app_subject_name }}
+          APP_DIGEST: ${{ needs.commercial-web.outputs.app_subject_digest }}
+          SITE_NAME: ${{ needs.commercial-web.outputs.site_subject_name }}
+          SITE_DIGEST: ${{ needs.commercial-web.outputs.site_subject_digest }}
+        run: |
+          set -euo pipefail
+          [[ -n "$BUILD_ATTEMPT" && "$BUILD_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]]
+          [[ -n "$APP_NAME" && -n "$APP_DIGEST" && -n "$SITE_NAME" && -n "$SITE_DIGEST" ]]
+
+      - name: Attest the production app upload digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.commercial-web.outputs.app_subject_name }}
+          subject-digest: ${{ needs.commercial-web.outputs.app_subject_digest }}
+          push-to-registry: false
+          create-storage-record: false
+
+      - name: Attest the production website upload digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.commercial-web.outputs.site_subject_name }}
+          subject-digest: ${{ needs.commercial-web.outputs.site_subject_digest }}
+          push-to-registry: false
+          create-storage-record: false

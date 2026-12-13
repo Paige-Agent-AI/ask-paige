@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="{{description}}">
+  {{robots}}
+  <meta name="theme-color" content="#f2ebfa">
+  <meta property="og:title" content="{{title}}">
+  <meta property="og:description" content="{{description}}">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Ask PAIGE">
+  <meta property="og:url" content="{{canonical}}">
+  <meta property="og:image" content="{{socialImage}}">
+  <meta property="og:image:alt" content="Ask PAIGE rose and lilac Command Mark">
+  <meta property="og:image:width" content="256">
+  <meta property="og:image:height" content="256">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="{{title}}">
+  <meta name="twitter:description" content="{{description}}">
+  <meta name="twitter:image" content="{{socialImage}}">
+  <title>{{title}}</title>
+  <link rel="canonical" href="{{canonical}}">
+  <link rel="icon" href="./favicon.png" type="image/png" sizes="256x256">
+  <link rel="icon" href="./paige-command-mark.svg" type="image/svg+xml" sizes="any">
+  <link rel="apple-touch-icon" href="./favicon.png">
+  <link rel="preload" href="./instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./landing.css">
+  {{siteIdentity}}
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="page header-row">
+      <a class="wordmark" href="./index.html" aria-label="Ask PAIGE home">
+        <img src="./paige-command-mark.svg" alt="" width="30" height="30">
+        <span>Ask <strong>PAIGE</strong></span>
+      </a>
+      <nav class="site-nav" aria-label="Main navigation">
+        {{navigation}}
+        {{headerAccess}}
+      </nav>
+      <nav class="compact-nav" aria-label="Main navigation">
+        <details class="site-menu">
+          <summary>Menu</summary>
+          <div class="site-menu-links">
+            {{navigation}}
+          </div>
+        </details>
+        {{headerAccess}}
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="page" tabindex="-1">
+    {{body}}
+  </main>
+
+  <footer class="site-footer">
+    <div class="page footer-layout">
+      <a class="wordmark footer-brand" href="./index.html" aria-label="Ask PAIGE home">
+        <img src="./paige-command-mark.svg" alt="" width="30" height="30">
+        <span>Ask <strong>PAIGE</strong></span>
+      </a>
+      <nav class="footer-directory" aria-label="Site directory">
+        <div class="footer-group">
+          <p>Product</p>
+          <a href="./workspace.html">Workspace</a>
+          <a href="./use-cases.html">Use cases</a>
+          <a href="./access.html">Downloads and availability</a>
+        </div>
+        <div class="footer-group">
+          <p>Build with PAIGE</p>
+          <a href="./integrations.html">Integrations</a>
+          <a href="./connections.html">Connection setup</a>
+          <a href="./developers.html">Developers</a>
+          <a href="./sdks.html">SDKs and tools</a>
+        </div>
+        <div class="footer-group">
+          <p>Resources</p>
+          <a href="./trust.html">Security and control</a>
+          <a href="./help.html">Help and answers</a>
+          <a href="https://paigeagent.ai/">PAIGE Agent AI Inc.</a>
+          {{resourceLinks}}
+        </div>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

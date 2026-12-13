@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
+import { hostAdapter } from "../adapter";
 import { invoke } from "../adapter/core";
 import { Button } from "../components/Button";
 import type { Appearance, StartupExperience } from "../App";
@@ -199,6 +200,7 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
   onInstalled: (skill: InstalledSkill) => void;
   onUseInstalled: (skill: InstalledSkill) => void;
 }) {
+  const native = hostAdapter.isNative;
   const skillGroups = [
     { name: "Installed from GitHub", entries: skills.filter((skill) => skill.repository) },
     { name: "Design", entries: skills.filter((skill) => skill.design) },
@@ -208,13 +210,13 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
   const [category, setCategory] = useState<"appearance" | "general" | "skills" | "trust" | "personal" | "about">("appearance");
   useEffect(() => {
     let mounted = true;
-    if (typeof window !== "undefined" && (window as unknown as { __TAURI__?: unknown }).__TAURI__) {
+    if (native) {
       void getVersion().then((value) => { if (mounted) setVersion(value); }).catch(() => {});
     } else {
       setVersion("web");
     }
     return () => { mounted = false; };
-  }, []);
+  }, [native]);
 
   const categories: { id: typeof category; label: string; group: string }[] = [
     { id: "personal", label: "Personalization", group: "Personal" },
@@ -242,7 +244,7 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
       <section className="settings-section" aria-labelledby="settings-appearance">
         <div className="settings-section-title">
           <h2 id="settings-appearance">Appearance</h2>
-          <p>One theme choice, and an optional preference to follow Windows.</p>
+          <p>Choose a theme or follow your system’s appearance.</p>
         </div>
         <div className="settings-row">
           <strong>Theme</strong>
@@ -255,9 +257,9 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
           </div>
         </div>
         <div className="settings-row">
-          <strong>Match Windows automatically</strong>
+          <strong>{native ? "Match Windows automatically" : "Match system theme automatically"}</strong>
           <Button size="sm" variant={appearance.auto ? "primary" : "ghost"} aria-pressed={appearance.auto}
-            title="Follow your Windows theme instead of the choice above."
+            title={native ? "Follow your Windows theme" : "Follow your system theme"}
             onClick={() => onAppearanceChange(appearance.auto
               ? { mode: document.documentElement.dataset.theme === "light" ? "light" : "dark", auto: false }
               : { mode: appearance.mode, auto: true })}>
@@ -299,7 +301,8 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
         <p className="settings-value">Personality never overrides Trust, permissions or factual integrity. Implementation is authorized for a later stage.</p>
       </section>)}
 
-      {category === "skills" && (
+      {category === "skills" && !native && <p role="status">Skill discovery and attachment are unavailable in this Preview.</p>}
+      {category === "skills" && native && (
       <section className="settings-section" aria-labelledby="settings-skills">
         <div className="settings-section-title">
           <h2 id="settings-skills">Skills</h2>
@@ -338,7 +341,7 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
       <section className="settings-section" aria-labelledby="settings-workspace">
         <div className="settings-section-title">
           <h2 id="settings-workspace">Workspace access</h2>
-          <p>Projects is the home for folders, workspaces and My Computer.</p>
+          <p>{native ? "Projects is the home for folders, workspaces and My Computer." : "Project access is governed by PAIGE Cloud."}</p>
         </div>
         <div className="settings-row">
           <strong>Projects and workspaces</strong>
@@ -347,7 +350,7 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
           </Button>
         </div>
       </section>
-      <ComputerAccess />
+      {native && <ComputerAccess />}
       </>)}
 
       {category === "about" && (

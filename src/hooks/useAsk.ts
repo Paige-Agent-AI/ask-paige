@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { hostAdapter, HostAdapterError } from "../adapter";
 import { invoke, listen, type UnlistenFn } from "../adapter/core";
+import { followAcceptedTurn, HOSTED_CONVERSATION_EVENT, type AcceptedTurn, type HostedConversationEvent, type HostedReply } from "../adapter/web";
+import { guardHostedReply } from "../ask/hostedHistory";
+import { hasRenderableModelStatus } from "../types/ask";
 import type {
   AskReceipt,
   AskStatus,
@@ -12,6 +16,15 @@ import type {
 } from "../types/ask";
 
 import type { WorkflowRequest } from "../types/chats";
+
+const hostedReplyErrors: Record<HostedConversationEvent["state"], string | null> = {
+  FINAL: null,
+  REFUSED: "PAIGE Cloud declined the request.",
+  WITHHELD: "PAIGE Cloud held the response.",
+  INTERRUPTED: "The PAIGE response was interrupted.",
+  LIMIT_REACHED: "The PAIGE response reached its limit.",
+  disconnected: "Reply updates disconnected. Refresh to check for a saved reply.",
+};
 
 export type AskMode = "plan" | "build";
 
@@ -27,6 +40,7 @@ export interface ComposerState {
 
 export interface UseAskResult {
   status: AskStatus | null;
+  statusFailure: "access" | "unavailable" | null;
   busy: boolean;
   error: string | null;
   clearError: () => void;
@@ -35,9 +49,11 @@ export interface UseAskResult {
   receipts: AskReceipt[];
   liveActivity: AskReceipt[];
   settledTurn: string | null;
+  hostedReply: HostedReply | null;
   activeTurnId: string | null;
   send: (message: string, composer: ComposerState, chatId: string | null) => Promise<AskTurnStarted | null>;
   resume: (chatId: string, workspaceRoot?: string, useOpenrouterFree?: boolean, afterRestart?: boolean) => Promise<AskTurnStarted | null>;
+  observeHostedReply: (turn: AcceptedTurn) => boolean;
   cancel: () => Promise<void>;
   refresh: () => Promise<void>;
   connectOpenrouter: (key: string) => Promise<boolean>;
@@ -49,6 +65,7 @@ export interface UseAskResult {
 
 export function useAsk(): UseAskResult {
   const [status, setStatus] = useState<AskStatus | null>(null);
+  const [statusFailure, setStatusFailure] = useState<UseAskResult["statusFailure"]>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const clearError = useCallback(() => setError(null), []);
@@ -57,6 +74,7 @@ export function useAsk(): UseAskResult {
   const [receipts, setReceipts] = useState<AskReceipt[]>([]);
   const [liveActivity, setLiveActivity] = useState<AskReceipt[]>([]);
   const [settledTurn, setSettledTurn] = useState<string | null>(null);
+  const [hostedReply, setHostedReply] = useState<HostedReply | null>(null);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const turnRef = useRef<string | null>(null);
   const earlyEvents = useRef<Array<(turnId: string) => void> | null>(null);
@@ -64,10 +82,22 @@ export function useAsk(): UseAskResult {
 
   const refresh = useCallback(async () => {
     try {
-      const s = (await invoke("ask_status")) as AskStatus;
+      const s = await invoke<AskStatus>("ask_status");
+      if (!hasRenderableModelStatus(s)) throw new Error("Invalid model status.");
+      if (!hostAdapter.isNative && (!s.gateways.some((gateway) => gateway.gateway === "paige_cloud"
+        && gateway.reachable === true && gateway.authenticated === true)
+        || !s.catalog.some((model) => model.gateway === "paige_cloud" && model.id.trim()))) {
+        throw new Error("The PAIGE Cloud model route is unavailable.");
+      }
       setStatus(s);
+      setStatusFailure(null);
     } catch (e) {
-      setError("Gateway probe failed: " + String(e));
+      if (hostAdapter.isNative) {
+        setError("Gateway probe failed: " + String(e));
+      } else {
+        setStatus(null);
+        setStatusFailure(e instanceof HostAdapterError && e.code === "UNAUTHORIZED" ? "access" : "unavailable");
+      }
     }
   }, []);
 
@@ -77,9 +107,10 @@ export function useAsk(): UseAskResult {
     async function subscribe<T extends { turn_id: string }>(name: string, accept: (payload: T) => void) {
       const unsubscribe = await listen<T>(name, ({ payload }) => {
         if (!mounted) return;
+        if (!payload?.turn_id) return;
         if (payload.turn_id === turnRef.current) accept(payload);
         else earlyEvents.current?.push((turnId) => {
-          if (payload.turn_id === turnId) accept(payload);
+          if (turnRef.current === turnId && payload.turn_id === turnId) accept(payload);
         });
       });
       if (mounted) subs.push(unsubscribe);
@@ -91,7 +122,7 @@ export function useAsk(): UseAskResult {
       turnRef.current = null;
       setActiveTurnId(null);
     };
-    listenersReady.current = Promise.all([
+    const subscriptions = [
       subscribe<{ turn_id: string; tool: string }>("ask-tool-start", (payload) => {
         setToolEvents((prev) => [...prev, { tool: payload.tool, ok: true, summary: "Started", timestamp: Date.now() }]);
       }),
@@ -101,12 +132,26 @@ export function useAsk(): UseAskResult {
       subscribe<AskReceipt>("ask-activity", (payload) => {
         setLiveActivity((previous) => [...previous, payload]);
       }),
-      subscribe<{ turn_id: string }>("ask-done", (payload) => settle(payload.turn_id)),
-      subscribe<{ turn_id: string; message: string; reply_saved?: boolean }>("ask-error", (payload) => {
-        setError(payload.reply_saved ? null : payload.message);
+    ];
+    if (hostAdapter.isNative) {
+      subscriptions.push(
+        subscribe<{ turn_id: string }>("ask-done", (payload) => settle(payload.turn_id)),
+        subscribe<{ turn_id: string; message: string; reply_saved?: boolean }>("ask-error", (payload) => {
+          setError(payload.reply_saved ? null : payload.message);
+          settle(payload.turn_id);
+        }),
+      );
+    } else {
+      subscriptions.push(subscribe<HostedConversationEvent>(HOSTED_CONVERSATION_EVENT, (payload) => {
+        setError(hostedReplyErrors[payload.state]);
+        if (payload.state !== "disconnected") {
+          guardHostedReply(payload, payload);
+          setHostedReply(payload);
+        }
         settle(payload.turn_id);
-      }),
-    ]).then(() => {});
+      }));
+    }
+    listenersReady.current = Promise.all(subscriptions).then(() => {});
     void listenersReady.current.catch(() => {});
     return () => {
       mounted = false;
@@ -126,14 +171,18 @@ export function useAsk(): UseAskResult {
       setBusy(true);
       setError(null);
       setSettledTurn(null);
+      setHostedReply(null);
       setToolEvents([]);
       setLiveActivity([]);
       try {
         await listenersReady.current;
         const started = await invokeTurn();
+        if (!hostAdapter.isNative && started.chat_id) {
+          guardHostedReply({ chat_id: started.chat_id, turn_id: started.turn_id });
+        }
         turnRef.current = started.turn_id;
         setActiveTurnId(started.turn_id);
-        setSelection(started.selection);
+        setSelection(started.selection ?? null);
         earlyEvents.current.forEach((replay) => replay(started.turn_id));
         return started;
       } catch (e) {
@@ -171,6 +220,24 @@ export function useAsk(): UseAskResult {
     } catch {
       /* non-fatal */
     }
+  }, []);
+
+  const observeHostedReply = useCallback((turn: AcceptedTurn) => {
+    if (hostAdapter.isNative || turnRef.current || earlyEvents.current) return false;
+    turnRef.current = turn.turn_id;
+    setActiveTurnId(turn.turn_id);
+    setBusy(true);
+    void listenersReady.current?.then(() => {
+      if (turnRef.current === turn.turn_id) followAcceptedTurn(turn);
+    }, () => {
+      if (turnRef.current !== turn.turn_id) return;
+      turnRef.current = null;
+      setActiveTurnId(null);
+      setBusy(false);
+      setError(hostedReplyErrors.disconnected);
+      setSettledTurn(turn.turn_id);
+    });
+    return true;
   }, []);
 
   const connectOpenrouter = useCallback(
@@ -232,6 +299,7 @@ export function useAsk(): UseAskResult {
 
   return {
     status,
+    statusFailure,
     busy,
     error,
     clearError,
@@ -240,9 +308,11 @@ export function useAsk(): UseAskResult {
     receipts,
     liveActivity,
     settledTurn,
+    hostedReply,
     activeTurnId,
     send,
     resume,
+    observeHostedReply,
     cancel,
     refresh,
     connectOpenrouter,

@@ -34,11 +34,48 @@
   background: var(--pd-accent-dim);
   box-shadow: inset 0 0 0 1px var(--pd-border-strong);
 }
-.rail-command-glyph { height: 20px; color: var(--pd-gold); }
-.rail-command-glyph .pcm-slash { fill: var(--pd-gold); }
-.rail-command-glyph .pcm-orb { fill: var(--pd-gold-bright); }
+.rail-command-glyph { height: 20px; }
+
+.rail-new-conversation {
+  margin-block-end: var(--pd-space-1);
+  background: var(--pd-action);
+  color: #ffffff;
+}
+.rail-new-conversation:hover:not(:disabled) { background: var(--pd-action-hover); color: #ffffff; }
+.rail-new-conversation:disabled { opacity: .55; cursor: default; }
 
 .rail-end { margin-top: auto; display: flex; flex-direction: column; align-items: center; gap: var(--pd-space-2); }
+
+.rail-account-toggle {
+  border: 1px solid var(--pd-border);
+  background: var(--pd-bg-panel);
+}
+.rail-account-panel {
+  position: fixed;
+  inset-block: auto var(--pd-space-3);
+  inset-inline: calc(var(--pd-rail-width) + var(--pd-space-2)) auto;
+  inline-size: min(15rem, calc(100vw - var(--pd-rail-width) - var(--pd-space-6)));
+  margin: 0;
+  padding: var(--pd-space-1);
+  border: 1px solid var(--pd-border);
+  border-radius: var(--pd-radius-lg);
+  background: var(--pd-bg-panel);
+  color: var(--pd-text);
+  box-shadow: 0 8px 24px rgba(7, 13, 23, .22);
+}
+.rail-account-action {
+  display: flex;
+  align-items: center;
+  gap: var(--pd-space-2);
+  inline-size: 100%;
+  min-block-size: 40px;
+  padding: var(--pd-space-2) var(--pd-space-3);
+  border-radius: var(--pd-radius);
+  color: var(--pd-text);
+  text-align: start;
+}
+.rail-account-action svg { inline-size: 16px; block-size: 16px; flex: none; color: var(--pd-text-muted); }
+.rail-account-action:hover { background: var(--pd-bg-input); }
 
 .rail-dot {
   width: 8px;
@@ -62,15 +99,17 @@
   transition: background-color var(--pd-transition-fast), color var(--pd-transition-fast);
 }
 .rail-stop:hover { background: var(--pd-danger); color: var(--pd-bg-elevated); }
+.rail-stop-mark { width: 9px; height: 9px; border-radius: 1px; background: currentColor; }
 
 /* Keyboard focus is always visible (game-ui-ux: focus distinct from hover). */
 .rail-item:focus-visible,
+.rail-account-action:focus-visible,
 .rail-stop:focus-visible {
   outline: 2px solid var(--pd-focus);
   outline-offset: 2px;
 }
 
 @media (max-width: 560px) {
-  .rail { width: 52px; }
+  .rail { --pd-rail-width: 52px; }
   .rail-item { width: 36px; height: 36px; }
 }

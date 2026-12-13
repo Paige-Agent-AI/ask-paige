@@ -1,5 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none">
-  <rect width="48" height="48" rx="12" fill="#17141f"/>
-  <polygon points="21,13.6 30.5,13.6 21,34.4 11.5,34.4" fill="#e9a83a" stroke="#e9a83a" stroke-width="3.2" stroke-linejoin="round"/>
-  <circle cx="34.5" cy="30.5" r="5.5" fill="#f5c266"/>
+  <defs>
+    <linearGradient id="ask-plum" x2="1" y2="1">
+      <stop stop-color="#483255"/>
+      <stop offset="1" stop-color="#2b1d34"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="47" height="47" rx="12" fill="url(#ask-plum)" stroke="#705780"/>
+  <polygon points="21,13.6 30.5,13.6 21,34.4 11.5,34.4" fill="#f4a6bb" stroke="#f4a6bb" stroke-width="3.2" stroke-linejoin="round"/>
+  <circle cx="34.5" cy="30.5" r="5.5" fill="#ecd2fa"/>
 </svg>
