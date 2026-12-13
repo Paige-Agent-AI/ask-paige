@@ -23,28 +23,37 @@
 .app-conversation { height: 100%; }
 .app-content-work { padding: 0; }
 
-.app-shell-tools {
-  --tool-chrome: #18191e;
-  --tool-paper: #14151a;
-  --tool-surface: #1b1d24;
-  --tool-row: #22242d;
-  --tool-line: #30323d;
-  --tool-edge: #424451;
-  --pd-border: var(--tool-line);
-  --pd-border-strong: var(--tool-edge);
-  --pd-bg-elevated: var(--tool-chrome);
-  --pd-bg-panel: var(--tool-surface);
-  --pd-bg-input: var(--tool-row);
-  --pd-font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  font-family: var(--pd-font-sans);
+.app-shell[data-surface="hosted"] {
+  display: grid;
+  grid-template: 54px minmax(0, 1fr) / var(--pd-rail-width) minmax(0, 1fr);
 }
-[data-theme="light"] .app-shell-tools {
-  --tool-chrome: #f0eef5;
-  --tool-paper: #fcfbfe;
-  --tool-surface: #f6f4fa;
-  --tool-row: #eeebf5;
-  --tool-line: #ddd8e8;
-  --tool-edge: #c4bbd3;
+.app-masthead {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pd-space-2);
+  padding-inline: var(--pd-space-4);
+  background: var(--pd-bg-elevated);
+  border-bottom: 1px solid var(--pd-border);
+}
+.app-masthead-brand { display: inline-flex; align-items: center; gap: var(--pd-space-2); }
+.app-masthead-brand .pcm { height: 24px; }
+.app-shell[data-surface="hosted"] .rail { background: var(--pd-bg); }
+.app-shell[data-surface="hosted"] .app-main { min-height: 0; }
+
+@media (max-width: 560px) {
+  .app-shell[data-surface="hosted"] { --pd-rail-width: 52px; }
+  .app-masthead { padding-inline: var(--pd-space-3); }
+}
+
+.app-shell-tools {
+  --tool-chrome: var(--pd-bg-elevated);
+  --tool-paper: var(--pd-bg);
+  --tool-surface: var(--pd-bg-panel);
+  --tool-row: var(--pd-bg-input);
+  --tool-line: var(--pd-border);
+  --tool-edge: var(--pd-border-strong);
 }
 .app-shell-tools .app-main, .app-shell-tools .app-header { background: var(--tool-paper); }
 .app-shell-tools .app-header { min-height: 52px; }
@@ -58,7 +67,7 @@
 
 
 /* ---- Stage 1B: the Ask PAIGE cinematic awakening ------------------------- *
- * One gold light, the actual Command Mark, the wordmark. Presentational
+ * One rose light, the Ask PAIGE Command Mark, and the wordmark. Presentational
  * only: the shell initializes underneath and the overlay auto-enters.
  * Frequencies: cinematic ~4s, express ~1.2s, instant none. Skip/Esc enter
  * now. Reduced motion: the same information as calm crossfades (the shared
@@ -66,16 +75,16 @@
 .app-awakening {
   position: fixed; inset: 0; z-index: 200;
   display: grid; place-items: center;
-  background: radial-gradient(120% 90% at 50% 62%, #14161d 0%, #0a0c10 55%, #060709 100%);
+  background: radial-gradient(120% 90% at 50% 62%, #32233c 0%, #211826 55%, #19121d 100%);
 }
 [data-theme="light"] .app-awakening {
-  background: radial-gradient(120% 90% at 50% 62%, #fbfaf6 0%, #f1eee6 55%, #e7e3d8 100%);
+  background: radial-gradient(120% 90% at 50% 62%, #fcfbff 0%, #f2ebfa 55%, #ece2f6 100%);
 }
 .awakening-atmosphere { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .awakening-core {
   position: absolute; width: 640px; height: 640px; left: calc(50% - 320px); top: calc(50% - 430px);
   border-radius: 50%; opacity: 0;
-  background: radial-gradient(circle, rgba(212,166,67,.20) 0%, rgba(212,166,67,.05) 42%, transparent 70%);
+  background: radial-gradient(circle, #f4a6bb35 0%, #f4a6bb0d 42%, transparent 70%);
   animation: awakening-breath 3.6s var(--pd-ease-out) .1s forwards;
 }
 .awakening-haze {
@@ -87,13 +96,11 @@
 .awakening-stage { position: relative; display: grid; justify-items: center; gap: 0; transform: translateY(-4vh); }
 .awakening-mark { width: 96px; height: 96px; }
 .awakening-slash, .awakening-orb { opacity: 0; }
-.awakening-slash { fill: var(--pd-gold); animation: awakening-slash .9s var(--pd-ease-out) .9s forwards; }
-.awakening-orb { fill: var(--pd-gold-bright); animation: awakening-orb .7s var(--pd-ease-out) 1.75s forwards; }
+.awakening-slash { fill: var(--pd-mark-slash); animation: awakening-slash .9s var(--pd-ease-out) .9s forwards; }
+.awakening-orb { fill: var(--pd-mark-orb); animation: awakening-orb .7s var(--pd-ease-out) 1.75s forwards; }
 .awakening-name { margin-top: 26px; font-size: 30px; font-weight: 250; letter-spacing: .3px; opacity: 0;
   animation: awakening-settle .9s var(--pd-ease-out) 2.35s forwards; }
 .awakening-name b { font-weight: 650; }
-.awakening-tag { margin-top: 10px; color: var(--pd-text-muted); font-size: 13.5px; opacity: 0;
-  animation: awakening-rise .8s var(--pd-ease-out) 2.85s forwards; }
 .awakening-actions { position: absolute; bottom: 34px; left: 0; right: 0; display: flex; justify-content: center; opacity: 0;
   animation: awakening-rise .6s var(--pd-ease-out) 3.3s forwards; }
 .awakening-actions button {
@@ -109,7 +116,6 @@
 .mode-express .awakening-slash { animation-delay: .1s; animation-duration: .4s; }
 .mode-express .awakening-orb { animation-delay: .35s; animation-duration: .35s; }
 .mode-express .awakening-name { animation-delay: .5s; animation-duration: .5s; }
-.mode-express .awakening-tag { animation-delay: .7s; animation-duration: .5s; }
 .mode-express .awakening-actions { animation-delay: .75s; animation-duration: .4s; }
 
 @keyframes awakening-breath { 0% { opacity: 0; transform: scale(.86); } 55% { opacity: 1; } 100% { opacity: .85; transform: scale(1.04); } }
@@ -123,7 +129,6 @@
   .app-awakening .awakening-slash { animation: awakening-fade .5s ease forwards; }
   .app-awakening .awakening-orb { animation: awakening-fade .5s ease .2s forwards; }
   .app-awakening .awakening-name { animation: awakening-fade .5s ease .35s forwards; letter-spacing: .3px; }
-  .app-awakening .awakening-tag { animation: awakening-fade .5s ease .45s forwards; }
   .app-awakening .awakening-actions { animation: awakening-fade .5s ease .5s forwards; }
 }
 @keyframes awakening-fade { from { opacity: 0; } to { opacity: 1; } }

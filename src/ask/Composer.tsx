@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { ArrowUpIcon } from "../components/Icons";
+import { ArrowUpIcon, MicIcon, PaperclipIcon } from "../components/Icons";
 import "./composer.css";
 
 /**
@@ -19,6 +19,7 @@ import "./composer.css";
  * local references until the owner sends.
  */
 export function Composer({
+  hosted,
   topNode,
   paletteNode,
   chipsNode,
@@ -48,6 +49,7 @@ export function Composer({
   accessFull,
   accessTitle,
 }: {
+  hosted: boolean;
   topNode?: ReactNode;
   paletteNode?: ReactNode;
   chipsNode?: ReactNode;
@@ -99,7 +101,7 @@ export function Composer({
   return (
     <div className="ap-composer">
       {topNode}
-      <div className="ap-ctxline">
+      {!hosted && <div className="ap-ctxline">
         <button type="button" className="ap-ctx" onClick={onWorkspaceOpen}
           title="Execution environment and project for this conversation"
           aria-haspopup="dialog" aria-expanded={projectPickerOpen}>
@@ -107,7 +109,7 @@ export function Composer({
         </button>
         <span className={`ap-access ${accessFull ? "gold" : ""}`} title={accessTitle}>{accessLabel}</span>
         <span className="ap-note">files stay on this computer until you send</span>
-      </div>
+      </div>}
       {paletteNode}
       {chipsNode}
       {menuNode}
@@ -119,14 +121,26 @@ export function Composer({
           placeholder={inputPlaceholder}
           value={input}
           onChange={(e) => onInputChange(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); onSend(); } }}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+            e.preventDefault();
+            if (!sendDisabled && !busy) onSend();
+          }}
           disabled={inputDisabled}
           rows={2}
         />
       </div>
       <div className="ap-controls">
         {menuTriggerNode}
-        <div className="ap-menu-anchor" ref={styleRef}>
+        {hosted && <>
+          <button type="button" className="ap-btn ap-attachment-button" aria-disabled="true" aria-label="File uploads unavailable" title="File uploads unavailable">
+            <PaperclipIcon width={16} height={16} aria-hidden />
+          </button>
+          <button type="button" className="ap-btn ap-mic" aria-disabled="true" aria-label="Dictation unavailable" title="Dictation unavailable">
+            <MicIcon width={16} height={16} aria-hidden />
+          </button>
+        </>}
+        {!hosted && <div className="ap-menu-anchor" ref={styleRef}>
           <button type="button" className="ap-btn icon" title="Working style — how Ask PAIGE executes"
             aria-label="Working style" aria-haspopup="menu" aria-expanded={styleOpen}
             onClick={() => setStyleOpen((open) => !open)}>⚙</button>
@@ -144,7 +158,7 @@ export function Composer({
               </button>
             </div>
           )}
-        </div>
+        </div>}
         {modelNode}
         {healthNode}
         {busy ? (
