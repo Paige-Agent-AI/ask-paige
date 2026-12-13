@@ -94,6 +94,13 @@ export function workSelector(search: string): string | null {
   return values.length === 1 ? values[0] : "";
 }
 
+export function acceptsHostedWorkRead(previous: WorkIdentity | null, current: WorkIdentity): boolean {
+  if (!previous || previous.operationId !== current.operationId) return true;
+  return current.workId === previous.workId
+    && current.workVersion >= previous.workVersion
+    && (current.workVersion !== previous.workVersion || current.workAttempt === previous.workAttempt);
+}
+
 export function decodeHostedEngineeringWork(value: unknown, operationId: string): HostedEngineeringWork {
   const work = value as (WorkIdentity & {
     status: unknown; dispatchMarked?: boolean;

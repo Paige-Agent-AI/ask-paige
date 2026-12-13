@@ -56,6 +56,10 @@ const fields = new Set([
 ]);
 const directHost = { origin: publicOrigin, path: /^\/.+/ };
 const releaseDestinations = {
+  appUrl: { ...directHost, path: /^\/app\/?$/ },
+  startChatUrl: { ...directHost, path: /^\/app\/new$/ },
+  signInUrl: { ...directHost, path: /^\/sign-in$/ },
+  signUpUrl: { ...directHost, path: /^\/signup$/ },
   windowsDownloadUrl: { ...directHost, path: /\.(?:exe|msi|msix|msixbundle)$/i },
   macDownloadUrl: { ...directHost, path: /\.(?:dmg|pkg)$/i },
   iosAppStoreUrl: {
@@ -97,7 +101,7 @@ function releaseContent(release, requireChat) {
     appUrl, startChatUrl, signInUrl, signUpUrl, requestAccessUrl, windowsDownloadUrl, macDownloadUrl, iosAppStoreUrl,
     androidPlayStoreUrl, pricingUrl, supportUrl, privacyUrl, termsUrl, securityUrl, statusUrl, releaseNotesUrl,
   } = urls;
-  if ((requireChat || startChatUrl) && (!startChatUrl || !signInUrl || !signUpUrl || signInUrl === signUpUrl)) {
+  if ((requireChat || startChatUrl) && (!startChatUrl || !signInUrl || !signUpUrl)) {
     throw new Error('The public chat entry needs startChatUrl and distinct signInUrl and signUpUrl destinations.');
   }
   const button = (url, label, style = 'primary') => `<a class="button ${style}" href="${url}">${label}</a>`;

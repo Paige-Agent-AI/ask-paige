@@ -11,8 +11,8 @@ const googlePlayFixture = 'https://play.google.com/store/apps/details?id=com.exa
 const accountRoutes = {
   appUrl: origin + '/app',
   startChatUrl: origin + '/app/new',
-  signInUrl: origin + '/account/sign-in',
-  signUpUrl: origin + '/account/sign-up',
+  signInUrl: origin + '/sign-in',
+  signUpUrl: origin + '/signup',
 };
 
 test('public entry shows access without a simulated app or an unqualified form', () => {
@@ -140,8 +140,8 @@ test('a qualified protected entry and both account choices enable the real form'
   assert.match(site['index.html'], /id="start-chat-account" href="\.\/account\.html">Sign in or create an account/);
   assert.match(site['workspace.html'], /href="\.\/index\.html#start-chat">Start with a request/);
   assert.doesNotMatch(site['index.html'], /<textarea[^>]+name=/);
-  assert.match(site['account.html'], /href="https:\/\/ask\.paigeagent\.ai\/account\/sign-up">Create an account/);
-  assert.match(site['account.html'], /href="https:\/\/ask\.paigeagent\.ai\/account\/sign-in">Sign in/);
+  assert.match(site['account.html'], /href="https:\/\/ask\.paigeagent\.ai\/signup">Create an account/);
+  assert.match(site['account.html'], /href="https:\/\/ask\.paigeagent\.ai\/sign-in">Sign in/);
   assert.throws(() => renderSite(templates, { startChatUrl: accountRoutes.startChatUrl }));
   assert.throws(() => renderSite(templates, { ...accountRoutes, signInUrl: accountRoutes.signUpUrl }));
 });
@@ -156,11 +156,24 @@ test('the production build cannot render an information-only site or incomplete 
   }
   assert.throws(() => renderSite(templates, {
     ...accountRoutes, signInUrl: accountRoutes.signUpUrl,
-  }, options), /distinct signInUrl/);
+  }, options), /signInUrl must be a direct release URL/);
   assert.throws(() => renderSite(templates, {
     ...accountRoutes, signUpUrl: 'https://elsewhere.example/account',
   }, options), /direct release URL/);
   assert.deepEqual(renderSite(templates, accountRoutes, options), renderSite(templates, accountRoutes));
+});
+
+test('ordinary site pages cannot stand in for protected production routes', () => {
+  for (const [field, path] of [
+    ['appUrl', '/workspace.html'],
+    ['startChatUrl', '/help.html'],
+    ['signInUrl', '/trust.html'],
+    ['signUpUrl', '/access.html'],
+  ]) {
+    assert.throws(() => renderSite(templates, { ...accountRoutes, [field]: origin + path }, {
+      requireChat: true,
+    }), new RegExp(`${field} must be a direct release URL`));
+  }
 });
 
 test('a same-tab draft stores text without putting it in the destination URL', () => {

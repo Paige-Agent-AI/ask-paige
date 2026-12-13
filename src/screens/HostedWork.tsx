@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "../adapter/core";
 import { HostAdapterError, originalId } from "../adapter/web";
-import { decodeHostedEngineeringWork, hostedAppPath, type HostedEngineeringArtifacts, type HostedEngineeringWork } from "../ask/hostedEngineeringWork";
+import {
+  acceptsHostedWorkRead, decodeHostedEngineeringWork, hostedAppPath,
+  type HostedEngineeringArtifacts, type HostedEngineeringWork,
+} from "../ask/hostedEngineeringWork";
 import "./HostedWork.css";
 
 type ReadState = { work: HostedEngineeringWork } | { error: string; signIn?: boolean } | null;
-type WorkReadIdentity = Pick<HostedEngineeringWork, "operationId" | "workId" | "workVersion">;
+type WorkReadIdentity = Pick<HostedEngineeringWork, "operationId" | "workId" | "workVersion" | "workAttempt">;
 
 const workStatusText: Record<HostedEngineeringWork["status"], string> = {
   claimed: "Work accepted. Waiting for the saved change and test results.",
@@ -37,12 +40,11 @@ export function HostedWork({ operationId }: { operationId: string }) {
       if (!current) return;
       try {
         const work = decodeHostedEngineeringWork(payload, operationId);
-        const previous = lastRead.current;
-        if (previous?.operationId === operationId
-          && (work.workId !== previous.workId || work.workVersion < previous.workVersion)) {
+        if (!acceptsHostedWorkRead(lastRead.current, work)) {
           throw new Error("The saved Work could not be verified.");
         }
-        lastRead.current = { operationId, workId: work.workId, workVersion: work.workVersion };
+        const { workId, workVersion, workAttempt } = work;
+        lastRead.current = { operationId, workId, workVersion, workAttempt };
         setState({ work });
       } catch (error) {
         setState({ error: error instanceof Error ? error.message : "The saved Work could not be verified." });

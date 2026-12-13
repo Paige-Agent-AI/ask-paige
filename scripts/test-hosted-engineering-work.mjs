@@ -75,6 +75,24 @@ test("read denial and malformed or ambiguous links cannot load saved evidence", 
   }
 });
 
+test("a saved Work recheck refuses a conflicting attempt at the same version", () => {
+  const web = client(() => assert.fail("checking Work continuity must not make a request"));
+  const previous = web.decodeHostedEngineeringWork(settled, operationId);
+  const conflictingAttempt = web.decodeHostedEngineeringWork({
+    ...settled, workAttempt: 2, result: { ...result, workAttempt: 2 },
+  }, operationId);
+  const laterAttempt = web.decodeHostedEngineeringWork({
+    ...settled, workVersion: 4, workAttempt: 2,
+    result: { ...result, workVersion: 3, workAttempt: 2 },
+  }, operationId);
+  const earlierVersion = web.decodeHostedEngineeringWork({ ...identity, workVersion: 2, status: "claimed" }, operationId);
+
+  assert.equal(web.acceptsHostedWorkRead(previous, conflictingAttempt), false);
+  assert.equal(web.acceptsHostedWorkRead(previous, earlierVersion), false);
+  assert.equal(web.acceptsHostedWorkRead(previous, previous), true);
+  assert.equal(web.acceptsHostedWorkRead(previous, laterAttempt), true);
+});
+
 test("an accepted Work stays pending and a retained failure stays failed", () => {
   const web = client(() => assert.fail("decoding evidence must not make a request"));
   const pending = { ...identity, status: "claimed" };
