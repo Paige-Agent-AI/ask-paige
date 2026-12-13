@@ -211,6 +211,7 @@ test('a lost sign-out reply is reconciled once and never claims success if still
 test('public entry shows access without a simulated app or an unqualified form', () => {
   const site = renderSite(templates);
   assert.match(site['index.html'], /<h1 id="hero-title"><span>Go beyond answers\.<\/span> <span>Accomplish more\.<\/span><\/h1>/);
+  assert.match(site['index.html'], /<p class="hero-subtitle"><span>Meet Ask PAIGE\. A new vision for intelligent work\.<\/span> <span>Think, research, create, and move things forward—all through conversation\.<\/span><\/p>/);
   assert.match(site['index.html'], /href="#capabilities">Explore capabilities/);
   assert.match(site['index.html'], /href="\.\/access\.html">Check availability/);
   assert.match(site['index.html'], /Web chat is coming/);
@@ -247,6 +248,9 @@ test('the homepage carries the full product tour through to a working closing ac
     ['trust', 'home-trust-title'],
     [undefined, 'home-closing-title'],
   ]);
+  const tour = home.match(/<nav class="home-tour" aria-label="On this page">([\s\S]*?)<\/nav>/)?.[1] ?? '';
+  assert.deepEqual([...tour.matchAll(/href="#([\w-]+)"/g)].map(([, id]) => id),
+    story.flatMap(([, id]) => id ? [id] : []));
   assert.match(home, /href="#capabilities">Explore the possibilities/);
   assert.match(renderSite(templates, authOnlyRoutes)['index.html'],
     /aria-labelledby="home-closing-title">[\s\S]*?href="https:\/\/ask\.paigeagent\.ai\/signup">Get access/);
