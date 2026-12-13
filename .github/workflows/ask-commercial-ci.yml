@@ -26,12 +26,16 @@ jobs:
         shell: bash
 
     steps:
-      - name: Check out the exact source revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.SOURCE_SHA }}
-          persist-credentials: false
-          fetch-depth: 1
+      - name: Check out the exact public website source
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY_ID" == '1474828190' ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init --quiet
+          git remote add origin https://github.com/Paige-Agent-AI/ask-paige.git
+          git fetch --no-tags --no-recurse-submodules --depth=1 origin "$SOURCE_SHA"
+          git sparse-checkout set --cone website
+          git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
 
       - name: Verify the public website source
         run: |
