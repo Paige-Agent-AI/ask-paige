@@ -23,6 +23,7 @@ import { Files } from "./Files";
 import { Terminal } from "./Terminal";
 import { ApprovalCard, hasWritePreview, ModelRoundFacts, ProposedAction, readReceipt, SearchResults } from "./WorkbenchReview";
 import { isWorkbenchPlan, WorkbenchPlan } from "./WorkbenchPlan";
+import { WorkbenchVersions } from "./WorkbenchVersions";
 import { SkillDiscovery, type SkillSearch } from "../components/SkillDiscovery";
 import type { InstalledSkill, SkillInfo } from "../skills";
 import { TeamPicker } from "./TeamPicker";
@@ -122,7 +123,8 @@ const SLASH_COMMANDS: { cmd: string; label: string; prompt: string }[] = [
   { cmd: "/supabase-logs", label: "Check Supabase logs", prompt: "/supabase-logs postgres 15" },
 ];
 
-const workbenchTabs = ["Plan", "Changes", "Files", "Terminal", "Activity"] as const;
+const nativeWorkbenchTabs = ["Plan", "Changes", "Files", "Terminal", "Activity"] as const;
+const hostedWorkbenchTabs = ["Plan", "Changes", "Versions", "Files", "Terminal", "Activity"] as const;
 const websiteDraftRecoveryCopy = {
   401: { message: "Sign in again to open your draft. Your draft is still in this tab.", action: "Continue to sign in" },
   403: { message: "This account cannot open the draft in this workspace. Choose another account to continue.", action: "Choose an account" },
@@ -131,7 +133,7 @@ const websiteDraftRecoveryCopy = {
 };
 type WebsiteDraftRecovery = { reason: 401 | 403 | "retry"; expiresAt: number } | { reason: "expired" };
 const expiredWebsiteDraft = { reason: "expired" } as const;
-type WorkbenchTab = typeof workbenchTabs[number];
+type WorkbenchTab = typeof hostedWorkbenchTabs[number];
 type ComposerMenu = "options" | "skills" | "workflows";
 type ChatDraft = {
   input: string;
@@ -335,6 +337,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
   onDraftAvailability: (available: boolean) => void;
 }) {
   const hosted = !hostAdapter.isNative;
+  const workbenchTabs: readonly WorkbenchTab[] = hosted ? hostedWorkbenchTabs : nativeWorkbenchTabs;
   const ask = useAsk();
   const canSendOnHost = !hosted || (!!ask.status && hasVerifiedHostedSendScope());
   const broker = useBroker();
@@ -2254,6 +2257,10 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
             <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Plan" aria-labelledby="workbench-tab-Plan" hidden={workbenchTab !== "Plan"}>
               <WorkbenchPlan events={evidence} preparing={runVisible && ask.busy} />
             </div>
+            {hosted && <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Versions"
+              aria-labelledby="workbench-tab-Versions" hidden={workbenchTab !== "Versions"}>
+              <WorkbenchVersions key={activeChatId ?? `draft-${draftGeneration}`} />
+            </div>}
             <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Files" aria-labelledby="workbench-tab-Files" hidden={workbenchTab !== "Files"}>
               {grantedWorkspace && rightOpen && workbenchTab === "Files"
                 ? <Files key={grantedWorkspace} workspaceRoot={grantedWorkspace} />
