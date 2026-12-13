@@ -27,6 +27,7 @@ export interface UseMcpResult {
   addRemote: (id: string, name: string, url: string, authHeader?: string, authToken?: string, autoConnect?: boolean) => Promise<McpServerStatus>;
   signIn: (provider: OAuthProvider, id?: string, target?: string) => Promise<McpServerStatus>;
   cancelSignIn: () => Promise<void>;
+  connectGithubPat: (pat: string) => Promise<McpServerStatus>;
   connect: (id: string) => Promise<McpServerStatus>;
   disconnect: (id: string) => Promise<void>;
   reconnect: (id: string) => Promise<McpServerStatus>;
@@ -181,6 +182,11 @@ export function useMcp(): UseMcpResult {
     [refresh, loadReceipts],
   );
 
+  const connectGithubPat = useCallback(
+    (pat: string) => withRefresh(invoke<McpServerStatus>("mcp_github_pat", { pat })),
+    [refresh, loadReceipts],
+  );
+
   return {
     servers,
     receipts,
@@ -192,6 +198,7 @@ export function useMcp(): UseMcpResult {
     addRemote,
     signIn,
     cancelSignIn: () => invoke<void>("mcp_oauth_cancel"),
+    connectGithubPat,
     connect,
     disconnect,
     reconnect,

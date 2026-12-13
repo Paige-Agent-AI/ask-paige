@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
 import { invoke } from "../adapter/core";
+import { hostAdapter } from "../adapter";
 import { PaigeCommandMark } from "./brand/PaigeCommandMark";
-import { CpuIcon, FolderIcon, SettingsIcon } from "./Icons";
+import { ConversationIcon, CpuIcon, FolderIcon, LinkIcon, SettingsIcon } from "./Icons";
 import type { Screen } from "./Layout";
 import "./Rail.css";
 
@@ -24,8 +25,15 @@ const modeDot: Record<ScopeMode, { className: string; title: string }> = {
  * brand mark, and the global trust status with an always-reachable emergency
  * stop (the existing native scope revoke; no new authority surface).
  */
-export function Rail({ active, onNavigate }: { active: Screen; onNavigate: (s: Screen) => void }) {
+export function Rail({ active, onNavigate, canOpenConversation, onNewConversation }: {
+  active: Screen;
+  onNavigate: (s: Screen) => void;
+  canOpenConversation: boolean;
+  onNewConversation: () => void;
+}) {
   const [mode, setMode] = useState<ScopeMode | null>(null);
+  const accountMenu = useId();
+  const nativeComputerAccess = hostAdapter.isNative;
 
   const refreshStatus = useCallback(() => {
     void invoke<{ mode: ScopeMode }>("scope_status")
@@ -34,6 +42,7 @@ export function Rail({ active, onNavigate }: { active: Screen; onNavigate: (s: S
   }, []);
 
   useEffect(() => {
+    if (!nativeComputerAccess) return;
     refreshStatus();
     const handler = () => refreshStatus();
     window.addEventListener("paige-navigate", handler);
@@ -42,7 +51,7 @@ export function Rail({ active, onNavigate }: { active: Screen; onNavigate: (s: S
       window.removeEventListener("paige-navigate", handler);
       window.removeEventListener("paige-scope-changed", handler);
     };
-  }, [refreshStatus]);
+  }, [nativeComputerAccess, refreshStatus]);
 
   const emergencyStop = () => {
     if (window.confirm("Stop PAIGE's file and terminal access now? This switches to Observe mode and stops running terminal work. Granted workspaces stay listed in Projects; their permissions return if you switch back.")) {
@@ -54,20 +63,27 @@ export function Rail({ active, onNavigate }: { active: Screen; onNavigate: (s: S
 
   return (
     <nav className="rail" aria-label="Ask PAIGE">
-      <div className="rail-brand">
+      {nativeComputerAccess && <div className="rail-brand">
         <PaigeCommandMark className="rail-command-mark" label="Ask PAIGE" />
-      </div>
+      </div>}
       <div className="rail-items">
+        {!nativeComputerAccess && <button type="button" className="rail-item rail-new-conversation" aria-label="New conversation"
+          title="New conversation" disabled={!canOpenConversation} onClick={onNewConversation}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+        </button>}
         {navItems.map((item) => {
-          const Icon = item.icon;
+          const Icon = !nativeComputerAccess && item.id === "ask" ? ConversationIcon
+            : !nativeComputerAccess && item.id === "models" ? LinkIcon : item.icon;
           const isActive = active === item.id;
+          const label = !nativeComputerAccess && item.id === "projects" ? "Projects & Workspace" : item.label;
           return (
             <button
               key={item.id}
+              type="button"
               className={`rail-item ${isActive ? "active" : ""}`}
               onClick={() => onNavigate(item.id)}
-              title={item.label}
-              aria-label={item.label}
+              title={label}
+              aria-label={label}
               aria-current={isActive ? "page" : undefined}
             >
               <Icon />
@@ -76,24 +92,37 @@ export function Rail({ active, onNavigate }: { active: Screen; onNavigate: (s: S
         })}
       </div>
       <div className="rail-end">
+        {nativeComputerAccess && <>
+          <span className={dot.className} title={dot.title} aria-label={dot.title} role="img" />
+          <button
+            type="button"
+            className="rail-stop"
+            onClick={emergencyStop}
+            title="Emergency stop — revoke PAIGE's active file and terminal access"
+            aria-label="Emergency stop — revoke active access"
+          >
+            <span className="rail-stop-mark" aria-hidden="true" />
+          </button>
+        </>}
         <button
-          className="rail-item"
-          onClick={() => onNavigate("settings")}
-          title="Profile and Settings"
-          aria-label="Profile and Settings"
-          aria-current={active === "settings" ? "page" : undefined}
+          type="button"
+          className={`rail-item rail-account-toggle${active === "settings" ? " active" : ""}`}
+          popoverTarget={accountMenu}
+          aria-label="Account options"
+          title="Account options"
         >
-          <SettingsIcon />
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" aria-hidden="true">
+            <circle cx="12" cy="8" r="3.1" />
+            <path d="M5.5 19v-.6a6.5 6.5 0 0 1 13 0v.6" />
+          </svg>
         </button>
-        <span className={dot.className} title={dot.title} aria-label={dot.title} role="img" />
-        <button
-          className="rail-stop"
-          onClick={emergencyStop}
-          title="Emergency stop — revoke PAIGE's active file and terminal access"
-          aria-label="Emergency stop — revoke active access"
-        >
-          <span aria-hidden>⏹</span>
-        </button>
+        <div id={accountMenu} className="rail-account-panel" popover="auto" role="group" aria-label="Account options">
+          <button type="button" className="rail-account-action" popoverTarget={accountMenu}
+            popoverTargetAction="hide" onClick={() => onNavigate("settings")}
+            aria-current={active === "settings" ? "page" : undefined} autoFocus>
+            <SettingsIcon aria-hidden="true" /> Settings
+          </button>
+        </div>
       </div>
     </nav>
   );

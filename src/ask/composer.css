@@ -63,15 +63,18 @@
 .ap-btn:active:not(:disabled) { transform: scale(0.97); }
 .ap-btn:focus-visible { outline: 2px solid var(--pd-focus); outline-offset: 2px; }
 .ap-btn.icon { padding: 5px 9px; font-size: 13px; }
-.ap-btn.on { color: var(--pd-gold); border-color: var(--pd-gold); }
+.ap-btn.on { color: var(--pd-accent); border-color: var(--pd-accent); }
+.ap-btn[aria-disabled="true"] { color: var(--pd-text-dim); cursor: not-allowed; }
+.ap-attachment-button, .ap-mic { inline-size: 34px; block-size: 34px; padding: 0; }
 
 .ap-send {
   margin-left: auto; display: inline-flex; align-items: center; justify-content: center;
   width: 34px; height: 34px; border-radius: 10px; cursor: pointer;
-  background: var(--pd-gold); color: #171204; border: 0;
+  background: var(--pd-action); color: #ffffff; border: 0;
   transition: transform var(--pd-transition-fast), opacity var(--pd-transition-fast);
 }
 .ap-send:active:not(:disabled) { transform: scale(0.96); }
+.ap-send:hover:not(:disabled) { background: var(--pd-action-hover); }
 .ap-send:disabled { opacity: 0.45; cursor: not-allowed; }
 .ap-send:focus-visible { outline: 2px solid var(--pd-focus); outline-offset: 2px; }
 
