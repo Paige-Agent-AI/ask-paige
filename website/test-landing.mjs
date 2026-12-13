@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { readVerificationLink, requestEnrollment } from './account-enrollment.mjs';
+import { mountEnrollment, readVerificationLink, requestEnrollment } from './account-enrollment.mjs';
 import { mountAccountSession } from './account-session.mjs';
 import { readSiteTemplates, renderSite, sitePages } from './build.mjs';
 import { maxDraftLength, publicDraftKey, stagePublicDraft } from './start-chat.mjs';
@@ -146,6 +146,74 @@ test('link completion recognizes recoverable failures and never retries an unkno
   assert.equal(result, 'unavailable');
   assert.equal(requests, 1);
   assert.equal(await requestEnrollment('complete', {}, async () => ({ redirected: true, status: 204 })), 'unavailable');
+});
+
+test('replacing a verification link clears the previous resend address and ignores its late reply', async () => {
+  function form() {
+    const button = { disabled: false };
+    return Object.assign(new EventTarget(), {
+      data: new FormData(),
+      hidden: true,
+      querySelector: () => button,
+      reset() { this.data = new FormData(); },
+    });
+  }
+  const password = form();
+  const resend = form();
+  const heading = { focus() {} };
+  const status = {};
+  const error = {};
+  const elements = {
+    h1: heading,
+    '[data-enrollment-status]': status,
+    '[data-enrollment-error]': error,
+    '[data-set-password]': password,
+    '[data-request-link]': resend,
+    '[data-account-recovery]': { hidden: true },
+  };
+  const location = { hash: '', pathname: '/verify-email' };
+  const firstResend = Promise.withResolvers();
+  const replies = [firstResend.promise, Response.json({ error: 'invalid_enrollment_link' }, { status: 400 }),
+    Response.json({ next: 'check_email' }, { status: 202 })];
+  const requests = [];
+  const browser = Object.assign(new EventTarget(), {
+    location,
+    history: { replaceState() { location.hash = ''; } },
+    FormData: function FixtureFormData(element) { return element.data; },
+    async fetch(path, { body }) {
+      requests.push([path, JSON.parse(body)]);
+      return replies.shift();
+    },
+  });
+  const settle = () => new Promise(setImmediate);
+  const submit = (element, name, value) => {
+    element.data.set(name, value);
+    element.dispatchEvent(new Event('submit', { cancelable: true }));
+  };
+
+  mountEnrollment({ dataset: { enrollment: 'verify' }, querySelector: (selector) => elements[selector] }, browser);
+  submit(resend, 'email', 'old@example.test');
+  location.hash = '#enrollment=replacement-link';
+  browser.dispatchEvent(new Event('hashchange'));
+  submit(password, 'password', 'fixture-passphrase');
+  await settle();
+  assert.equal(heading.textContent, 'This verification link can’t be used');
+  assert.equal(resend.hidden, false);
+
+  firstResend.resolve(Response.json({ next: 'check_email' }, { status: 202 }));
+  await settle();
+  assert.equal(status.textContent, '');
+  assert.equal(error.textContent, '');
+  assert.equal(resend.data.get('email'), null);
+
+  submit(resend, 'email', 'new@example.test');
+  await settle();
+  assert.equal(status.textContent, 'Look in your inbox for a new verification link.');
+  assert.deepEqual(requests, [
+    ['/api/cloud/auth/register/resend', { email: 'old@example.test' }],
+    ['/api/cloud/auth/register/complete', { link: 'replacement-link', password: 'fixture-passphrase' }],
+    ['/api/cloud/auth/register/resend', { email: 'new@example.test' }],
+  ]);
 });
 
 function accountFixture(...responses) {
