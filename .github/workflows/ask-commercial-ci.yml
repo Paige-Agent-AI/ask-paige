@@ -1,0 +1,135 @@
+name: Ask commercial web CI
+
+on:
+  pull_request:
+    branches: ['ask-production']
+  push:
+    branches: ['ask-production']
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  commercial-web:
+    name: Ask commercial web checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      site_subject_name: ${{ steps.production_subject.outputs.name }}
+      site_subject_digest: ${{ steps.production_subject.outputs.digest }}
+      build_attempt: ${{ steps.production_subject.outputs.attempt }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out the exact public website source
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY_ID" == '1474828190' ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init --quiet
+          git remote add origin https://github.com/Paige-Agent-AI/ask-paige.git
+          git fetch --no-tags --no-recurse-submodules --depth=1 origin "$SOURCE_SHA"
+          git sparse-checkout set --cone website
+          git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
+
+      - name: Verify the public website source
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY_ID" == '1474828190' ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          test ! -e website/production.release.json
+          if [[ "$GITHUB_EVENT_NAME" == 'push' ]]; then
+            [[ "${GITHUB_REPOSITORY,,}" == 'paige-agent-ai/ask-paige' ]]
+            [[ "$GITHUB_REF" == 'refs/heads/ask-production' && "$GITHUB_REF_PROTECTED" == 'true' ]]
+            [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/ask-commercial-ci.yml@$GITHUB_REF" ]]
+            [[ "$GITHUB_WORKFLOW_SHA" == "$SOURCE_SHA" && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          fi
+
+      - name: Use the qualified Node.js version
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.18.0'
+          package-manager-cache: false
+
+      - name: Test the public website
+        run: node --test website/test-landing.mjs
+
+      - name: Build and verify the public website package
+        run: |
+          set -euo pipefail
+          node website/build.mjs
+          git diff --exit-code HEAD
+          grep -Fq 'Web chat is coming.' website/dist/index.html
+          site_package="$RUNNER_TEMP/ask-commercial-site"
+          mkdir "$site_package"
+          cp -R website/dist "$site_package/dist"
+          cp website/landing-build.json website/ask-paige-public-landing.zip "$site_package/"
+          cd "$site_package"
+          printf '%s\n' "$SOURCE_SHA" > SOURCE_SHA
+          find . -type f ! -path './SHA256SUMS' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Retain the public website build
+        if: github.event_name == 'push'
+        id: site_artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ask-commercial-site-${{ env.SOURCE_SHA }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ask-commercial-site/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Bind the website upload to this build attempt
+        if: github.event_name == 'push'
+        id: production_subject
+        env:
+          SITE_ARTIFACT_ID: ${{ steps.site_artifact.outputs.artifact-id }}
+          SITE_ARTIFACT_DIGEST: ${{ steps.site_artifact.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          [[ "$SITE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$SITE_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          node -e 'if (!Number.isSafeInteger(Number(process.env.SITE_ARTIFACT_ID))) process.exit(1)'
+          printf 'name=paige-cloud/site/%s\ndigest=sha256:%s\nattempt=%s\n' \
+            "$SITE_ARTIFACT_ID" "$SITE_ARTIFACT_DIGEST" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  attest-production:
+    name: Attest the Ask production website
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ask-production' && github.repository_id == '1474828190'
+    needs: commercial-web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Verify the website subject is from this build attempt
+        env:
+          BUILD_ATTEMPT: ${{ needs.commercial-web.outputs.build_attempt }}
+          SITE_NAME: ${{ needs.commercial-web.outputs.site_subject_name }}
+          SITE_DIGEST: ${{ needs.commercial-web.outputs.site_subject_digest }}
+        run: |
+          set -euo pipefail
+          [[ -n "$BUILD_ATTEMPT" && "$BUILD_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]]
+          [[ "$SITE_NAME" =~ ^paige-cloud/site/[1-9][0-9]*$ ]]
+          [[ "$SITE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+      - name: Attest the production website upload digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.commercial-web.outputs.site_subject_name }}
+          subject-digest: ${{ needs.commercial-web.outputs.site_subject_digest }}
+          push-to-registry: false
+          create-storage-record: false
