@@ -142,7 +142,7 @@ function mountEnrollment(root, browser) {
 
   browser.addEventListener('hashchange', () => {
     const next = readVerificationLink(browser);
-    if (!next) return;
+    if (!next || next === link) return;
     if (passwordButton.disabled) pendingLink = next;
     else showPassword(next);
   });
