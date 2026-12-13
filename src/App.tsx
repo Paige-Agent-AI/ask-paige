@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "./adapter/core";
 import { hostAdapter } from "./adapter";
+import { workSelector } from "./ask/hostedEngineeringWork";
 import { Layout, type Screen } from "./components/Layout";
 import { AskPaige } from "./screens/AskPaige";
+import { HostedWork } from "./screens/HostedWork";
 import { Projects } from "./screens/Projects";
 import { ModelsConnections } from "./screens/ModelsConnections";
 import { Settings } from "./screens/Settings";
@@ -37,6 +39,7 @@ const screenTitles: Record<Screen, { title: string; subtitle?: string }> = {
 };
 
 function App() {
+  const work = hostAdapter.isNative ? null : workSelector(window.location.search);
   const [screen, setScreen] = useState<Screen>("ask");
   const [newConversationRequest, setNewConversationRequest] = useState(0);
   const [canOpenConversation, setCanOpenConversation] = useState(false);
@@ -149,14 +152,15 @@ function App() {
           </div>
         </div>
       )}
-      <div className="app-conversation" hidden={screen !== "ask"}>
-        <AskPaige visible={screen === "ask"} enabledSkills={enabledSkills} skills={skills}
-          onInstalled={registerInstalled} onUseInstalled={useInstalledInChat}
-          newConversationRequest={newConversationRequest} onDraftAvailability={setCanOpenConversation}
-          requestedSkillId={requestedSkillId} onSkillRequestHandled={finishSkillRequest}
-          onNavigate={setScreen}
-          onToggleTheme={toggleTheme} />
-      </div>
+      {work !== null ? screen === "ask" && <HostedWork key={work} operationId={work} /> :
+        <div className="app-conversation" hidden={screen !== "ask"}>
+          <AskPaige visible={screen === "ask"} enabledSkills={enabledSkills} skills={skills}
+            onInstalled={registerInstalled} onUseInstalled={useInstalledInChat}
+            newConversationRequest={newConversationRequest} onDraftAvailability={setCanOpenConversation}
+            requestedSkillId={requestedSkillId} onSkillRequestHandled={finishSkillRequest}
+            onNavigate={setScreen}
+            onToggleTheme={toggleTheme} />
+        </div>}
       {screen !== "ask" && <main>
         {screen === "projects" && <Projects />}
         {screen === "models" && <ModelsConnections />}

@@ -16,9 +16,9 @@
  *
  * The qualified command set mirrors the recovered Cloud receiver exactly
  * (hosted-ask-transport: ask_status, ask_receipts, chat_list, chat_select,
- * ask_send, ask_resume, ask_cancel) and args are filtered to the fields
- * the receiver admits. Commands without a qualified receiver contract —
- * chat_new/chat_search, desktop-local broker/terminal/MCP capabilities —
+ * ask_send, ask_resume, ask_cancel, engineering_work_read) and args are
+ * filtered to the fields the receiver admits. Commands without a qualified
+ * receiver contract — chat_new/chat_search and desktop-local broker/terminal/MCP —
  * throw HostAdapterError("UNAVAILABLE") honestly instead of fabricating
  * a hosted path. Client-side adapter selection is never authorization,
  * identity, or execution authority: the Cloud receiver authenticates and
@@ -111,6 +111,7 @@ export const originalId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a
  *  - ask_cancel: { turnId } (turn_id accepted as input alias).
  *  - chat_select: { id } when present.
  *  - chat_list / ask_status / ask_receipts: {}.
+ *  - engineering_work_read: { operationId } only.
  */
 export function toHostedArgs(cmd: string, args: unknown): Record<string, unknown> {
   const obj: Record<string, unknown> =
@@ -143,6 +144,7 @@ export function toHostedArgs(cmd: string, args: unknown): Record<string, unknown
     if ("id" in obj) out.id = obj.id;
     return out;
   }
+  if (cmd === "engineering_work_read") return { operationId: obj.operationId };
   return {};
 }
 
@@ -150,6 +152,7 @@ export function toHostedArgs(cmd: string, args: unknown): Record<string, unknown
 const HOSTED_COMMANDS = new Set([
   "chat_list", "chat_select",
   "ask_send", "ask_resume", "ask_cancel", "ask_status", "ask_receipts",
+  "engineering_work_read",
 ]);
 
 function idempotencyKey(): string {
@@ -364,6 +367,10 @@ export const webHostAdapter: HostAdapter = {
       );
     }
     const hostedArgs = toHostedArgs(cmd, args);
+    const readSavedWork = cmd === "engineering_work_read";
+    if (readSavedWork && (typeof hostedArgs.operationId !== "string" || !originalId.test(hostedArgs.operationId))) {
+      throw new HostAdapterError("FAILED", "This Work link is invalid.", cmd);
+    }
     const body = JSON.stringify({ command: cmd, args: hostedArgs });
     const chatId = hostedArgs.chatId ?? null;
     const sendScope = cmd === "ask_send" ? verifiedSendScope : null;
@@ -394,6 +401,7 @@ export const webHostAdapter: HostAdapter = {
         headers,
         credentials: "include",
         body,
+        ...(readSavedWork ? { cache: "no-store", redirect: "error" } : {}),
       });
     } catch {
       rememberHistoryScope();
@@ -418,6 +426,9 @@ export const webHostAdapter: HostAdapter = {
         cmd,
         response.status,
       );
+    }
+    if (readSavedWork && (response.status !== 200 || response.redirected)) {
+      throw new HostAdapterError("FAILED", "The saved Work could not be verified.", cmd, response.status);
     }
     let payload: unknown;
     try {
