@@ -1,0 +1,17 @@
+<form method="post" data-set-password hidden>
+  <p>Set a password to finish verifying your email and create your account.</p>
+  <label for="signup-password">Password
+    <input id="signup-password" name="password" type="password" autocomplete="new-password" minlength="15" maxlength="256" aria-describedby="password-hint" required>
+  </label>
+  <p class="enrollment-hint" id="password-hint">Use 15 to 256 characters without spaces.</p>
+  <button class="button primary" type="submit">Set password</button>
+</form>
+<form method="post" data-request-link hidden>
+  <p>Open the link in your email, or request a new one.</p>
+  <label for="resend-email">Email address
+    <input id="resend-email" name="email" type="email" autocomplete="email" maxlength="254" required>
+  </label>
+  <button class="button primary" type="submit">Send a new link</button>
+  <a href="/signup">Create an account</a>
+</form>
+<p data-account-recovery hidden>Try signing in, or <a href="/recover">reset your password</a> if you can’t sign in.</p>

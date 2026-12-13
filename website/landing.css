@@ -60,7 +60,7 @@ section[id] { scroll-margin-block-start: 20px; }
 .skip-link:focus { transform: none; color: var(--violet-ink); }
 
 .site-header { border-block-end: 1px solid var(--line); background: var(--ground); }
-.header-row { min-block-size: 65px; display: flex; gap: 14px; align-items: center; justify-content: space-between; }
+.header-row, .enrollment-header-row { min-block-size: 65px; display: flex; gap: 14px; align-items: center; justify-content: space-between; }
 .wordmark { display: inline-flex; flex: none; gap: 10px; align-items: center; min-block-size: 44px; color: var(--ink); text-decoration: none; }
 .wordmark span { font-size: 1.0625rem; white-space: nowrap; }
 .wordmark strong { font-weight: 700; }
@@ -122,6 +122,50 @@ section[id] { scroll-margin-block-start: 20px; }
 .button.secondary:hover { background: var(--raised); }
 button.button { cursor: pointer; }
 button.button:disabled { cursor: wait; background: var(--raised); border-color: var(--line); color: var(--muted); }
+
+.enrollment-main {
+  max-inline-size: 32rem;
+  padding-block: clamp(24px, 7vh, 60px) 32px;
+}
+.enrollment-card {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: clamp(16px, 4.5vw, 32px);
+  background: var(--surface);
+}
+.enrollment-card h1 {
+  font-size: clamp(1.55rem, 3.15vw, 2rem);
+  font-weight: 650;
+  letter-spacing: -.025em;
+  line-height: 1.15;
+}
+.enrollment-card > :not(h1, [hidden], :empty) { margin-block-start: 16px; }
+.enrollment-card form { display: grid; gap: 14px; }
+.enrollment-card [hidden] { display: none; }
+.enrollment-card label { display: block; font-weight: 600; }
+.enrollment-card input {
+  display: block;
+  inline-size: 100%;
+  min-block-size: 44px;
+  margin-block-start: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--input-line);
+  border-radius: 7px;
+  background: var(--ground);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 400;
+}
+.enrollment-name { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.enrollment-card form p, .enrollment-check p { color: var(--muted); }
+.enrollment-check strong { color: var(--ink); overflow-wrap: anywhere; }
+.enrollment-card .enrollment-hint { margin-block-start: -8px; font-size: var(--text-supporting); }
+.enrollment-status { color: var(--muted); }
+.enrollment-error { color: var(--error); }
+
+@media (max-width: 420px) {
+  .enrollment-name { grid-template-columns: minmax(0, 1fr); }
+}
 
 .start-panel {
   max-inline-size: 47rem;

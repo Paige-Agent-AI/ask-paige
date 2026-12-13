@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { readVerificationLink, requestEnrollment } from './account-enrollment.mjs';
 import { mountAccountSession } from './account-session.mjs';
 import { readSiteTemplates, renderSite, sitePages } from './build.mjs';
 import { maxDraftLength, publicDraftKey, stagePublicDraft } from './start-chat.mjs';
@@ -33,6 +34,21 @@ test('the account release makes signup and sign-in available without a chat rout
   assert.doesNotMatch(renderSite(templates)['account.html'], /data-account-session|account-session\.mjs/);
 });
 
+test('Get access starts signup and downloads has its own destination', () => {
+  for (const release of [authOnlyRoutes, accountRoutes]) {
+    const pages = renderSite(templates, release);
+    for (const name of ['index.html', 'access.html', 'account.html', 'developers.html']) {
+      assert.match(pages[name], /class="button header-access" href="https:\/\/ask\.paigeagent\.ai\/signup">Get access/);
+      assert.match(pages[name], /href="\.\/access\.html"(?: aria-current="page")?>Downloads<\/a>/);
+      assert.doesNotMatch(pages[name], /href="\.\/access\.html"(?: aria-current="page")?>Get access<\/a>/);
+    }
+    assert.match(pages['access.html'], /<h1 id="page-title">Downloads and availability<\/h1>/);
+  }
+  const websiteOnly = renderSite(templates);
+  assert.match(websiteOnly['index.html'], /class="button header-access" href="\.\/access\.html">Get access/);
+  assert.doesNotMatch(websiteOnly['index.html'], /https:\/\/ask\.paigeagent\.ai\/signup/);
+});
+
 test('account-release configuration requires both exact account routes and rejects chat', () => {
   const requireAccounts = { requireAccounts: true };
   for (const config of [{}, { signInUrl: accountRoutes.signInUrl }, { ...authOnlyRoutes, appUrl: accountRoutes.appUrl }, accountRoutes]) {
@@ -45,6 +61,82 @@ test('account-release configuration requires both exact account routes and rejec
   ]) {
     assert.throws(() => renderSite(templates, { ...authOnlyRoutes, [field]: value }, requireAccounts), /direct release URL/);
   }
+});
+
+test('configured account releases include dedicated signup and verification screens', () => {
+  for (const release of [authOnlyRoutes, accountRoutes]) {
+    const pages = renderSite(templates, release);
+    const signup = pages['signup.html'];
+    const verify = pages['verify-email.html'];
+    assert.match(signup, /name="firstName"[^>]+autocomplete="given-name"/);
+    assert.match(signup, /name="lastName"[^>]+autocomplete="family-name"/);
+    assert.match(signup, /name="email"[^>]+autocomplete="email"/);
+    assert.doesNotMatch(signup, /type="password"|name="code"/);
+    assert.match(verify, /name="password"[^>]+autocomplete="new-password"/);
+    assert.doesNotMatch(verify, /name="code"|one-time-code/);
+    for (const page of [signup, verify]) {
+      assert.match(page, /referrer" content="no-referrer"/);
+      assert.match(page, /robots" content="noindex"/);
+      assert.match(page, /type="module" src="\/account-enrollment\.mjs"/);
+      assert.doesNotMatch(page, /<form[^>]+method="get"|<script[^>]+src="https?:/);
+    }
+  }
+  for (const release of [{}, { signUpUrl: accountRoutes.signUpUrl }]) {
+    const pages = renderSite(templates, release);
+    assert.equal(pages['signup.html'], undefined);
+    assert.equal(pages['verify-email.html'], undefined);
+  }
+});
+
+test('email verification clears the fragment and keeps only one link in memory', () => {
+  const changes = [];
+  const read = (hash) => readVerificationLink({
+    location: { hash, pathname: '/verify-email' },
+    history: { replaceState(...args) { changes.push(args); } },
+  });
+  assert.equal(read('#enrollment=fixture-link'), 'fixture-link');
+  assert.equal(read('#enrollment=first&enrollment=second'), '');
+  assert.equal(read('#main'), '');
+  assert.deepEqual(changes, [[null, '', '/verify-email'], [null, '', '/verify-email']]);
+});
+
+test('enrollment uses fixed same-origin requests and exact acknowledgements', async () => {
+  const calls = [];
+  const run = (action, fields, reply) => requestEnrollment(action, fields, async (path, options) => {
+    calls.push([path, options]);
+    return reply;
+  });
+  const profile = { firstName: 'Maya', lastName: 'García', email: 'maya@example.test' };
+  const proof = { link: 'fixture-link', password: 'fixture-passphrase' };
+  assert.equal(await run('register', profile, Response.json({ next: 'check_email' }, { status: 202 })), 'check_email');
+  assert.equal(await run('resend', { email: profile.email }, Response.json({ next: 'unknown' }, { status: 202 })), 'unavailable');
+  assert.equal(await run('complete', proof, new Response(null, { status: 204 })), 'verified');
+  assert.deepEqual(calls.map(([path, { body }]) => [path, JSON.parse(body)]), [
+    ['/api/cloud/auth/register', profile],
+    ['/api/cloud/auth/register/resend', { email: profile.email }],
+    ['/api/cloud/auth/register/complete', proof],
+  ]);
+  for (const [, options] of calls) {
+    assert.equal(options.method, 'POST');
+    assert.equal(options.credentials, 'same-origin');
+    assert.equal(options.cache, 'no-store');
+    assert.equal(options.redirect, 'error');
+  }
+});
+
+test('link completion recognizes recoverable failures and never retries an unknown result', async () => {
+  for (const [status, error] of [[400, 'invalid_enrollment_link'], [400, 'invalid_password'],
+    [429, 'try_again_later'], [503, 'enrollment_password_unverified']]) {
+    assert.equal(await requestEnrollment('complete', {}, async () => Response.json({ error }, { status })), error);
+  }
+  let requests = 0;
+  const result = await requestEnrollment('complete', {}, async () => {
+    requests += 1;
+    throw new Error('lost acknowledgement');
+  });
+  assert.equal(result, 'unavailable');
+  assert.equal(requests, 1);
+  assert.equal(await requestEnrollment('complete', {}, async () => ({ redirected: true, status: 204 })), 'unavailable');
 });
 
 function accountFixture(...responses) {
