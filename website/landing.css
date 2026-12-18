@@ -197,6 +197,37 @@ button.button:disabled { cursor: wait; background: var(--raised); border-color: 
 .home-section-intro p { margin-block-start: 8px; color: var(--muted); }
 .home-capabilities > .home-section-intro { margin-block-end: 17px; }
 
+.beta-waitlist {
+  display: grid;
+  grid-template-columns: minmax(0, .95fr) minmax(0, 1.05fr);
+  gap: clamp(16px, 4vw, 48px);
+  margin-block-end: clamp(42px, 6vw, 78px);
+  padding: clamp(18px, 3.5vw, 40px);
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--panel);
+}
+.beta-waitlist form { display: grid; gap: 6px; }
+.beta-waitlist form label { font-weight: 650; }
+.beta-waitlist form label span, .beta-waitlist form p { color: var(--muted); font-size: var(--text-supporting); }
+.beta-waitlist form input {
+  inline-size: 100%;
+  min-block-size: 44px;
+  padding: 8px 12px;
+  margin-block-end: 7px;
+  border: 1px solid var(--input-line);
+  border-radius: 7px;
+  font: inherit;
+  color: var(--ink);
+  background: var(--surface);
+}
+.beta-waitlist form .button { justify-self: start; margin-block-start: 8px; }
+.beta-waitlist-status:empty { display: none; }
+.beta-waitlist .beta-waitlist-status[data-error] { color: var(--error); }
+@media (max-width: 620px) {
+  .beta-waitlist { grid-template-columns: minmax(0, 1fr); }
+}
+
 .capability-explorer {
   min-inline-size: 0;
   margin: 0;

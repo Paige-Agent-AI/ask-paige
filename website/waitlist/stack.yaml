@@ -1,0 +1,177 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private storage and email delivery for the Ask PAIGE beta waitlist.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+Parameters:
+  ArtifactBucket: {Type: String}
+  ArtifactKey: {Type: String}
+  ArtifactVersion: {Type: String}
+  DistributionArn: {Type: String}
+  TeamInbox: {Type: String, NoEcho: true}
+  SignupLimit: {Type: Number, MinValue: 1}
+  HourlyViewerLimit: {Type: Number, MinValue: 1, Default: 5}
+  PublicSignupOpen: {Type: String, AllowedValues: ['false', 'true'], Default: 'false'}
+Resources:
+  Entries:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AttributeDefinitions: [{AttributeName: id, AttributeType: S}]
+      KeySchema: [{AttributeName: id, KeyType: HASH}]
+      BillingMode: PAY_PER_REQUEST
+      OnDemandThroughput: {MaxReadRequestUnits: 10, MaxWriteRequestUnits: 12}
+      SSESpecification: {SSEEnabled: true}
+      StreamSpecification: {StreamViewType: KEYS_ONLY}
+      TimeToLiveSpecification: {AttributeName: expires, Enabled: true}
+  SignupLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-signup'
+      RetentionInDays: 7
+  DeliveryLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-delivery'
+      RetentionInDays: 7
+  SignupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: WaitlistAdmission
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['dynamodb:PutItem', 'dynamodb:UpdateItem']
+                Resource: !GetAtt Entries.Arn
+                Condition:
+                  StringEquals: {'dynamodb:EnclosingOperation': TransactWriteItems}
+              - Effect: Allow
+                Action: 'dynamodb:GetItem'
+                Resource: !GetAtt Entries.Arn
+              - Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !GetAtt SignupLogs.Arn
+  DeliveryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: WaitlistDelivery
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'dynamodb:UpdateItem'
+                Resource: !GetAtt Entries.Arn
+                Condition:
+                  'ForAllValues:StringLike': {'dynamodb:LeadingKeys': ['signup#*']}
+              - Effect: Allow
+                Action: ['dynamodb:DescribeStream', 'dynamodb:GetRecords', 'dynamodb:GetShardIterator', 'dynamodb:ListStreams']
+                Resource: !GetAtt Entries.StreamArn
+              - Effect: Allow
+                Action: 'ses:SendEmail'
+                Resource: !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/ask.paigeagent.ai'
+                Condition:
+                  StringEquals: {'ses:FromAddress': 'beta@ask.paigeagent.ai'}
+              - Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !GetAtt DeliveryLogs.Arn
+  Signup:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-signup'
+      Role: !GetAtt SignupRole.Arn
+      Runtime: nodejs24.x
+      Handler: aws.signup
+      Timeout: 8
+      MemorySize: 128
+      Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Ref ArtifactKey, S3ObjectVersion: !Ref ArtifactVersion}
+      Environment:
+        Variables:
+          WAITLIST_TABLE: !Ref Entries
+          WAITLIST_SIGNUP_LIMIT: !Ref SignupLimit
+          WAITLIST_HOURLY_LIMIT: !Ref HourlyViewerLimit
+          WAITLIST_OPEN: !Ref PublicSignupOpen
+  Delivery:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-delivery'
+      Role: !GetAtt DeliveryRole.Arn
+      Runtime: nodejs24.x
+      Handler: aws.notify
+      Timeout: 20
+      MemorySize: 128
+      Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Ref ArtifactKey, S3ObjectVersion: !Ref ArtifactVersion}
+      Environment:
+        Variables:
+          WAITLIST_TABLE: !Ref Entries
+          WAITLIST_SIGNUP_LIMIT: !Ref SignupLimit
+          WAITLIST_HOURLY_LIMIT: !Ref HourlyViewerLimit
+          WAITLIST_FROM: 'Ask PAIGE <beta@ask.paigeagent.ai>'
+          WAITLIST_TEAM_INBOX: !Ref TeamInbox
+  DeliveryMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt Entries.StreamArn
+      FunctionName: !GetAtt Delivery.Arn
+      StartingPosition: TRIM_HORIZON
+      BatchSize: 5
+      MaximumRetryAttempts: 4
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName":["INSERT"],"dynamodb":{"Keys":{"id":{"S":[{"prefix":"signup#"}]}}}}'
+  WaitlistUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt Signup.Arn
+      AuthType: AWS_IAM
+  WaitlistUrlAccess:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt Signup.Arn
+      Action: 'lambda:InvokeFunctionUrl'
+      FunctionUrlAuthType: AWS_IAM
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Ref DistributionArn
+  WaitlistInvocation:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt Signup.Arn
+      Action: 'lambda:InvokeFunction'
+      InvokedViaFunctionUrl: true
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Ref DistributionArn
+  WaitlistOriginControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-origin'
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  WaitlistRequestPolicy:
+    Type: AWS::CloudFront::OriginRequestPolicy
+    Properties:
+      OriginRequestPolicyConfig:
+        Name: !Sub '${AWS::StackName}-origin-headers'
+        CookiesConfig: {CookieBehavior: none}
+        QueryStringsConfig: {QueryStringBehavior: none}
+        HeadersConfig:
+          HeaderBehavior: whitelist
+          Headers: [Origin, Content-Type, x-amz-content-sha256, CloudFront-Viewer-Address]
+Outputs:
+  WaitlistOriginDomain:
+    Value: !Select [2, !Split ['/', !GetAtt WaitlistUrl.FunctionUrl]]
+  WaitlistOriginAccessControl:
+    Value: !GetAtt WaitlistOriginControl.Id
+  WaitlistOriginRequestPolicy:
+    Value: !Ref WaitlistRequestPolicy

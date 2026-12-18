@@ -52,7 +52,7 @@ export const sitePages = [
 const fields = new Set([
   'appUrl', 'startChatUrl', 'signInUrl', 'signUpUrl', 'requestAccessUrl', 'windowsDownloadUrl', 'macDownloadUrl',
   'iosAppStoreUrl', 'androidPlayStoreUrl', 'pricingUrl', 'supportUrl',
-  'privacyUrl', 'termsUrl', 'securityUrl', 'statusUrl', 'releaseNotesUrl',
+  'privacyUrl', 'termsUrl', 'securityUrl', 'statusUrl', 'releaseNotesUrl', 'waitlistUrl',
 ]);
 const directHost = { origin: publicOrigin, path: /^\/.+/ };
 const releaseDestinations = {
@@ -60,6 +60,7 @@ const releaseDestinations = {
   startChatUrl: { ...directHost, path: /^\/app\/new$/ },
   signInUrl: { ...directHost, path: /^\/sign-in$/ },
   signUpUrl: { ...directHost, path: /^\/signup$/ },
+  waitlistUrl: { ...directHost, path: /^\/api\/beta-waitlist$/ },
   windowsDownloadUrl: { ...directHost, path: /\.(?:exe|msi|msix|msixbundle)$/i },
   macDownloadUrl: { ...directHost, path: /\.(?:dmg|pkg)$/i },
   iosAppStoreUrl: {
@@ -104,7 +105,7 @@ function releaseContent(release, { requireChat, requireAccounts }) {
   const urls = Object.fromEntries([...fields].map((field) => [field, releaseUrl(release[field], field)]));
   const {
     appUrl, startChatUrl, signInUrl, signUpUrl, requestAccessUrl, windowsDownloadUrl, macDownloadUrl, iosAppStoreUrl,
-    androidPlayStoreUrl, pricingUrl, supportUrl, privacyUrl, termsUrl, securityUrl, statusUrl, releaseNotesUrl,
+    androidPlayStoreUrl, pricingUrl, supportUrl, privacyUrl, termsUrl, securityUrl, statusUrl, releaseNotesUrl, waitlistUrl,
   } = urls;
   if ((requireChat || startChatUrl) && (!startChatUrl || !signInUrl || !signUpUrl)) {
     throw new Error('The public chat entry needs startChatUrl and distinct signInUrl and signUpUrl destinations.');
@@ -158,14 +159,35 @@ function releaseContent(release, { requireChat, requireAccounts }) {
   </div>
   <button class="button secondary" type="button" data-account-retry hidden>Check sign-in again</button>
   <script type="module" src="./account-session.mjs"></script>` : '';
+  const waitlistLabel = 'Join the Beta Waitlist';
+  const waitlistEntry = waitlistUrl ? button('#beta-waitlist', waitlistLabel) : '';
+  const betaWaitlist = waitlistUrl ? `<section class="beta-waitlist" id="beta-waitlist" aria-labelledby="beta-waitlist-title">
+    <div class="home-section-intro">
+      <h2 id="beta-waitlist-title">${waitlistLabel}</h2>
+      <p>Leave your email and we’ll let you know when Ask PAIGE beta access opens.</p>
+    </div>
+    <form action="${waitlistUrl}" method="post" data-beta-waitlist aria-describedby="beta-waitlist-use">
+      <label for="beta-email">Email address</label>
+      <input id="beta-email" name="email" type="email" maxlength="254" autocomplete="email" required>
+      <label for="beta-name">Name <span>(optional)</span></label>
+      <input id="beta-name" name="name" type="text" maxlength="120" autocomplete="name">
+      <label for="beta-company">Company <span>(optional)</span></label>
+      <input id="beta-company" name="company" type="text" maxlength="120" autocomplete="organization">
+      <p id="beta-waitlist-use">We’ll use your email to contact you about the Ask PAIGE beta.</p>
+      <button class="button primary" type="submit" disabled>${waitlistLabel}</button>
+      <p class="beta-waitlist-status" role="status" tabindex="-1"></p>
+      <noscript><p>Enable JavaScript to join the waitlist.</p></noscript>
+    </form>
+  </section><script type="module" src="./beta-waitlist.mjs"></script>` : '';
   const resourceLinks = [
     [pricingUrl, 'Pricing'], [supportUrl, 'Support'], [privacyUrl, 'Privacy'],
     [termsUrl, 'Terms of use'], [securityUrl, 'Security'], [statusUrl, 'Service status'],
     [releaseNotesUrl, 'Release notes'],
   ].filter(([url]) => url).map(([url, label]) => `<a href="${url}">${label}</a>`).join('\n          ');
   return {
-    homePrimary: homeEntry || button('#capabilities', 'Explore capabilities'),
-    closingPrimary: homeEntry || button('./use-cases.html#case-compare', 'See an example result'),
+    homePrimary: homeEntry || waitlistEntry || button('#capabilities', 'Explore capabilities'),
+    closingPrimary: homeEntry || waitlistEntry || button('./use-cases.html#case-compare', 'See an example result'),
+    betaWaitlist,
     startChat,
     workspaceActions,
     accountActions,
@@ -184,7 +206,8 @@ function releaseContent(release, { requireChat, requireAccounts }) {
       ? 'Find the web, desktop, or mobile option for your device.'
       : 'Web chat and app downloads are in development. See what’s planned for your device.',
     accessWebAction: accountsOnly ? accountActions
-      : webAction || button('./use-cases.html#case-compare', 'See an example result', 'secondary'),
+      : webAction || (waitlistUrl ? button('./index.html#beta-waitlist', waitlistLabel)
+        : button('./use-cases.html#case-compare', 'See an example result', 'secondary')),
     windowsStatus: windowsDownloadUrl ? 'Available for Windows x64.' : 'The Windows installer is in preparation.',
     windowsAction,
     macStatus: macDownloadUrl ? 'Available for macOS.' : 'The Mac app is planned.',
@@ -289,6 +312,12 @@ async function build(configPath, options) {
   } else {
     const previousAccountFiles = [...enrollmentPages.map(({ file }) => file), enrollmentScript, 'account-session.mjs'];
     await Promise.all(previousAccountFiles.map((file) => rm(new URL(file, dist), { force: true })));
+  }
+  const waitlistScript = 'beta-waitlist.mjs';
+  if (config.waitlistUrl) {
+    files.push(waitlistScript);
+  } else {
+    await rm(new URL(waitlistScript, dist), { force: true });
   }
   const members = [];
   for (const path of files) {

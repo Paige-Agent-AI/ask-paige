@@ -346,6 +346,22 @@ test('the published access list names separate web, desktop and mobile options',
   assert.doesNotMatch(access, /Windows desktop|View on Google Play|View on the App Store|Download for Mac/);
 });
 
+test('the beta waitlist is advertised only for the exact configured endpoint without opening account signup', () => {
+  const route = origin + '/api/beta-waitlist';
+  const site = renderSite(templates, { waitlistUrl: route });
+  assert.match(site['index.html'], /href="#beta-waitlist">Join the Beta Waitlist/);
+  assert.match(site['index.html'], /form action="https:\/\/ask\.paigeagent\.ai\/api\/beta-waitlist" method="post"/);
+  assert.match(site['index.html'], /name="email" type="email"[^>]*required/);
+  assert.match(site['index.html'], /name="name" type="text"[^>]*autocomplete="name"/);
+  assert.match(site['index.html'], /name="company" type="text"[^>]*autocomplete="organization"/);
+  assert.match(site['index.html'], /src="\.\/beta-waitlist\.mjs"/);
+  assert.doesNotMatch(site['index.html'], /start-chat-form|https:\/\/ask\.paigeagent\.ai\/signup/);
+  assert.doesNotMatch(renderSite(templates)['index.html'], /data-beta-waitlist|Join the Beta Waitlist/);
+  for (const unsafe of [origin + '/signup', route + '?debug=1', 'https://other.example/api/beta-waitlist']) {
+    assert.throws(() => renderSite(templates, { waitlistUrl: unsafe }), /direct release URL/);
+  }
+});
+
 test('individual platform releases and access requests never enable other products', () => {
   const web = renderSite(templates, { appUrl: origin + '/app' });
   assert.match(web['access.html'], /Open Ask PAIGE/);
