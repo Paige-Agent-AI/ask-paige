@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createOwnerAuth } from './service.mjs';
+
+const origin = 'https://ask.paigeagent.ai';
+const owner = 'owner@example.test';
+const subject = '00000000-0000-4000-8000-000000000001';
+const client = 'ask-sign-in';
+const issuer = 'https://cognito-idp.us-east-2.amazonaws.com/fixture';
+const access = (claims = {}) => `test.${Buffer.from(JSON.stringify({ iss: issuer, sub: subject, client_id: client, token_use: 'access', ...claims })).toString('base64url')}.test`;
+const token = access();
+const signedIn = { AuthenticationResult: { AccessToken: token, RefreshToken: 'renewal.fixture' } };
+const expected = { sub: subject, email: owner, email_verified: 'true' };
+const credentials = { email: owner, password: 'fixture-password' };
+const request = (path, data, cookies = []) => ({
+  rawPath: `/api/ask-owner/auth/${path}`, cookies, headers: { origin, 'content-type': 'application/json' },
+  requestContext: { http: { method: path === 'session' ? 'GET' : 'POST' } }, body: JSON.stringify(data),
+});
+
+function fixture(overrides = {}) {
+  const calls = [];
+  const provider = {
+    signIn: (...args) => { calls.push(['login', ...args]); return signedIn; },
+    verify: (...args) => { calls.push(['verify', ...args]); return signedIn; },
+    user: () => expected,
+    revoke: (value) => { calls.push(['revoke', value]); },
+    ...overrides,
+  };
+  return { calls, handle: createOwnerAuth({ owner, subject, client, issuer, provider }) };
+}
+
+test('owner sign-in closes the path to unrelated email addresses, foreign origins, and account creation', async () => {
+  const { handle, calls } = fixture();
+  const local = request('sign-in', credentials);
+  assert.equal((await handle({ ...local, headers: { ...local.headers, origin: 'https://wrong.test' } })).statusCode, 403);
+  assert.equal((await handle(request('sign-in', { ...credentials, email: 'someone@else.test' }))).statusCode, 401);
+  assert.equal((await handle(request('register', credentials))).statusCode, 404);
+  assert.deepEqual(calls, []);
+});
+
+test('only the pinned provider account and exact app token establish a session', async () => {
+  const attempts = [
+    { user: () => ({ ...expected, sub: 'different' }) },
+    { user: () => ({ ...expected, email_verified: 'false' }) },
+    { signIn: () => ({ AuthenticationResult: { ...signedIn.AuthenticationResult, AccessToken: access({ client_id: 'other-client' }) } }) },
+    { signIn: () => ({ AuthenticationResult: { ...signedIn.AuthenticationResult, AccessToken: access({ iss: 'https://other.test' }) } }) },
+  ];
+  for (const overrides of attempts) {
+    const { handle } = fixture(overrides);
+    const result = await handle(request('sign-in', credentials));
+    assert.equal(result.statusCode, 401);
+    assert.ok(result.cookies.every((cookie) => cookie.includes('Max-Age=0')));
+  }
+  const { handle, calls } = fixture();
+  const signed = await handle(request('sign-in', credentials));
+  assert.equal(signed.statusCode, 204);
+  assert.equal(signed.body, undefined);
+  assert.ok(signed.cookies.every((cookie) => cookie.includes('Path=/') && cookie.includes('HttpOnly; Secure; SameSite=Lax')));
+  const cookies = signed.cookies.map((value) => value.split(';')[0]);
+  assert.equal((await handle(request('session', undefined, cookies))).statusCode, 204);
+  assert.equal((await handle(request('session', undefined, [...cookies, cookies[0]]))).statusCode, 401);
+  const signedOut = await handle(request('sign-out', undefined, cookies));
+  assert.equal(signedOut.statusCode, 204);
+  assert.ok(signedOut.cookies.every((cookie) => cookie.includes('Max-Age=0')));
+  assert.equal((await handle(request('session'))).statusCode, 401);
+  assert.deepEqual(calls.at(-1), ['revoke', 'renewal.fixture']);
+});
+
+test('Cognito challenge stays in a short secure cookie and requires a verified provider response', async () => {
+  const { handle, calls } = fixture({ signIn: () => ({ ChallengeName: 'SOFTWARE_TOKEN_MFA', Session: 'upstream.fixture' }) });
+  const login = await handle(request('sign-in', credentials));
+  assert.equal(login.statusCode, 202);
+  assert.deepEqual(JSON.parse(login.body), { status: 'app' });
+  assert.match(login.cookies[0], /Max-Age=180; HttpOnly; Secure; SameSite=Lax/);
+  assert.equal((await handle(request('verify-code', { code: '123456' }))).statusCode, 400);
+  const cookies = [login.cookies[0].split(';')[0]];
+  assert.equal((await handle(request('verify-code', { code: 'wrong' }, cookies))).statusCode, 400);
+  assert.equal((await handle(request('verify-code', { code: '123456' }, cookies))).statusCode, 204);
+  assert.deepEqual(calls, [['verify', owner, 'SOFTWARE_TOKEN_MFA', '123456', 'upstream.fixture']]);
+});

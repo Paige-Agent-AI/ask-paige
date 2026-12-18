@@ -75,6 +75,22 @@ test('account-release configuration requires both exact account routes and rejec
   }
 });
 
+test('the existing account page hosts enabled owner sign-in without opening public enrollment', () => {
+  const ownerAuthUrl = origin + '/api/ask-owner/auth';
+  const pages = renderSite(templates, { ownerAuthUrl });
+  assert.match(pages['index.html'], /href="\.\/account\.html">Sign in<\/a>/);
+  assert.match(pages['account.html'], /<h1 id="page-title">Sign in to Ask PAIGE<\/h1>/);
+  assert.match(pages['account.html'], /data-owner-password action="https:\/\/ask\.paigeagent\.ai\/api\/ask-owner\/auth\/sign-in" method="post"/);
+  assert.match(pages['account.html'], /type="password" name="password" autocomplete="current-password"/);
+  assert.match(pages['account.html'], /data-owner-code[^>]*hidden/);
+  assert.match(pages['account.html'], /src="\.\/owner-sign-in\.mjs"/);
+  assert.equal(pages['signup.html'], undefined);
+  assert.doesNotMatch(renderSite(templates)['account.html'], /type="password"|owner-sign-in\.mjs/);
+  for (const invalid of [ownerAuthUrl + 'path', ownerAuthUrl + '?other=1', 'https://elsewhere.test/api/ask-owner/auth']) {
+    assert.throws(() => renderSite(templates, { ownerAuthUrl: invalid }), /direct release URL/);
+  }
+});
+
 test('configured account releases include dedicated signup and verification screens', () => {
   for (const release of [authOnlyRoutes, accountRoutes]) {
     const pages = renderSite(templates, release);
