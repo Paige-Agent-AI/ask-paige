@@ -1,15 +1,28 @@
 /**
  * Web/Cloud implementation of the PAIGE host adapter.
  *
- * This adapter targets PAIGE Cloud endpoints. All command invocation and
- * event subscription against PAIGE Cloud is currently UNAVAILABLE because
- * no qualified Cloud contract has been established by the original Cloud
- * custodian (ANT-169/176). Do not treat client-side adapter selection as
- * authorization, identity, or execution authority.
+ * This adapter targets the PAIGE Cloud hosted-application receiver on the
+ * same origin as the served bundle (ANT-168/169/176):
+ *   - POST /api/ask/v1/commands  { command, args } with an Idempotency-Key
+ *   - GET  /api/ask/v1/events    Server-Sent Events (one demuxed stream)
  *
- * Capability states are honest:
- *   - throw HostAdapterError("UNAVAILABLE") for unimplemented commands
- *   - throw HostAdapterError("UNAVAILABLE") for event subscriptions
+ * URLs are same-origin relative on purpose: the identical bundle runs on
+ * any customer domain the Cloud receiver serves, and the HttpOnly
+ * __Host-paige_cloud_session cookie rides same-origin requests via
+ * credentials: "include". JavaScript never reads the cookie and sends no
+ * Authorization/apikey headers. There is no build-time cloud URL override:
+ * a cross-origin or absolute base would silently break receiver origin
+ * admission, so the adapter cannot express one.
+ *
+ * The qualified command set mirrors the recovered Cloud receiver exactly
+ * (hosted-ask-transport: ask_status, ask_receipts, chat_list, chat_select,
+ * ask_send, ask_resume, ask_cancel) and args are filtered to the fields
+ * the receiver admits. Commands without a qualified receiver contract —
+ * chat_new/chat_search, desktop-local broker/terminal/MCP capabilities —
+ * throw HostAdapterError("UNAVAILABLE") honestly instead of fabricating
+ * a hosted path. Client-side adapter selection is never authorization,
+ * identity, or execution authority: the Cloud receiver authenticates and
+ * scopes every dispatch.
  *
  * Browser file selection and browser drag-drop are implemented through
  * appropriate browser APIs (HTML input[type=file], DragEvent) behind
@@ -27,6 +40,7 @@ export class HostAdapterError extends Error {
     public readonly code: "UNAVAILABLE" | "UNAUTHORIZED" | "FAILED",
     message: string,
     public readonly command?: string,
+    public readonly httpStatus?: number,
   ) {
     super(message);
     this.name = "HostAdapterError";
@@ -78,28 +92,380 @@ export function getCurrentWebview() {
   };
 }
 
+/** Same-origin hosted receiver routes (recovered Cloud transport contract). */
+const COMMANDS_PATH = "/api/ask/v1/commands";
+const EVENTS_PATH = "/api/ask/v1/events";
+export const originalId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/**
+ * Map a desktop (Tauri) invoke payload to the hosted receiver args.
+ * Pure and exported for verification:
+ *  - ask_send: unwrap the nested `{ request: {...} }` envelope and admit
+ *    only { chatId, message } (chat_id -> chatId; null chatId = new chat).
+ *    Richer desktop fields (mode, attachments, context_refs, model_choice,
+ *    workflow, skill_id, specialist_handle) are not admitted by the
+ *    recovered receiver and must not be forwarded — the receiver rejects
+ *    unknown arg fields before dispatch. They await a receiver contract
+ *    extension; desktop/Tauri is unaffected.
+ *  - ask_resume: { chatId } only (chat_id accepted as input alias).
+ *  - ask_cancel: { turnId } (turn_id accepted as input alias).
+ *  - chat_select: { id } when present.
+ *  - chat_list / ask_status / ask_receipts: {}.
+ */
+export function toHostedArgs(cmd: string, args: unknown): Record<string, unknown> {
+  const obj: Record<string, unknown> =
+    args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+  if (cmd === "ask_send") {
+    const req: Record<string, unknown> =
+      obj.request && typeof obj.request === "object"
+        ? (obj.request as Record<string, unknown>)
+        : obj;
+    const out: Record<string, unknown> = {};
+    if ("message" in req) out.message = req.message;
+    if ("chatId" in req) out.chatId = req.chatId;
+    else if ("chat_id" in req) out.chatId = req.chat_id;
+    return out;
+  }
+  if (cmd === "ask_resume") {
+    const out: Record<string, unknown> = {};
+    if ("chatId" in obj) out.chatId = obj.chatId;
+    else if ("chat_id" in obj) out.chatId = obj.chat_id;
+    return out;
+  }
+  if (cmd === "ask_cancel") {
+    const out: Record<string, unknown> = {};
+    if ("turnId" in obj) out.turnId = obj.turnId;
+    else if ("turn_id" in obj) out.turnId = obj.turn_id;
+    return out;
+  }
+  if (cmd === "chat_select") {
+    const out: Record<string, unknown> = {};
+    if ("id" in obj) out.id = obj.id;
+    return out;
+  }
+  return {};
+}
+
+/** Commands admitted by the recovered hosted receiver (no others forward). */
+const HOSTED_COMMANDS = new Set([
+  "chat_list", "chat_select",
+  "ask_send", "ask_resume", "ask_cancel", "ask_status", "ask_receipts",
+]);
+
+function idempotencyKey(): string {
+  const cryptoObject = (globalThis as { crypto?: Crypto }).crypto;
+  if (cryptoObject && typeof cryptoObject.randomUUID === "function") {
+    return cryptoObject.randomUUID();
+  }
+  return `web-${Date.now()}-${Math.floor(Math.random() * 0xffffffff).toString(16)}`;
+}
+
+interface PendingHostedSend {
+  chatId: string | null;
+  bodyHash: string;
+  key: string;
+}
+
+const conversationScopeHeader = "X-Paige-Conversation-Scope";
+const conversationScopePattern = /^[0-9a-f]{64}$/;
+const pendingSendStorage = "paige.hosted.pending-sends.v2";
+const pendingSends = new Map<string, PendingHostedSend[]>();
+let verifiedSendScope: string | null = null;
+let historyReadVersion = 0;
+
+function readPendingSends(scope: string): PendingHostedSend[] {
+  const cached = pendingSends.get(scope);
+  if (cached) return cached;
+  let entries: PendingHostedSend[] = [];
+  try {
+    const value: unknown = JSON.parse(sessionStorage.getItem(`${pendingSendStorage}.${scope}`) ?? "null");
+    if (Array.isArray(value)) {
+      entries = value.filter((item) => item &&
+        (item.chatId === null || (typeof item.chatId === "string" && originalId.test(item.chatId))) &&
+        typeof item.bodyHash === "string" && /^[0-9a-f]{64}$/.test(item.bodyHash) &&
+        typeof item.key === "string" && originalId.test(item.key));
+    }
+  } catch {
+    // In-memory recovery still applies if the browser disables session storage.
+  }
+  pendingSends.set(scope, entries);
+  return entries;
+}
+
+function writePendingSends(scope: string, value: PendingHostedSend[]): void {
+  pendingSends.set(scope, value);
+  const storageKey = `${pendingSendStorage}.${scope}`;
+  try {
+    if (value.length) sessionStorage.setItem(storageKey, JSON.stringify(value));
+    else sessionStorage.removeItem(storageKey);
+  } catch {
+    // Use the same key for a retry within the current page.
+  }
+}
+
+export function hasVerifiedHostedSendScope(): boolean {
+  return verifiedSendScope !== null;
+}
+
+export function getHostedConversationScope(): string | null {
+  return verifiedSendScope;
+}
+
+export function hasPendingHostedSend(chatId: string | null): boolean {
+  return verifiedSendScope !== null && readPendingSends(verifiedSendScope).some((send) => send.chatId === chatId);
+}
+
+export function startNewHostedDraft(): void {
+  const scope = verifiedSendScope;
+  if (scope && hasPendingHostedSend(null)) writePendingSends(scope, readPendingSends(scope).filter((send) => send.chatId !== null));
+}
+
+async function pendingSendKey(scope: string, chatId: string | null, body: string): Promise<string> {
+  // Keep the exact wire payload bound without storing the message text in the tab.
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
+  const bodyHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const entries = readPendingSends(scope);
+  const previous = entries.find((send) => send.chatId === chatId && send.bodyHash === bodyHash);
+  if (previous) return previous.key;
+  const key = crypto.randomUUID();
+  writePendingSends(scope, [...entries, { chatId, bodyHash, key }]);
+  return key;
+}
+
+function hostedErrorDetail(payload: unknown, fallback: string): string {
+  const detail = payload as { error?: unknown; message?: unknown } | null | undefined;
+  const error = typeof detail?.error === "string" ? detail.error : "";
+  if (error === "original_refusal") return "PAIGE Cloud declined the request.";
+  if (error === "answer_required") return "PAIGE needs your input before this work can continue.";
+  return error || (typeof detail?.message === "string" ? detail.message : "") || fallback;
+}
+
+export const HOSTED_CONVERSATION_EVENT = "hosted-conversation";
+const terminalStates = ["FINAL", "REFUSED", "WITHHELD", "INTERRUPTED", "LIMIT_REACHED"] as const;
+type TerminalState = (typeof terminalStates)[number];
+
+export interface AcceptedTurn {
+  turn_id: string; // Original accepted intent, distinct from an original assistant row.
+  chat_id: string;
+}
+
+export type HostedReply = AcceptedTurn & { state: TerminalState; rowId: string };
+export type HostedConversationEvent = HostedReply | (AcceptedTurn & { state: "disconnected" });
+
+type PayloadHandler = (e: { payload: unknown }) => void;
+
+const eventSubscribers = new Map<string, Set<PayloadHandler>>();
+const attachedEvents = new Set<string>(); // Names attached to the current EventSource.
+const turnEvents = new Set([HOSTED_CONVERSATION_EVENT, "ask-tool-start", "ask-tool-result", "ask-activity"]);
+let eventSource: EventSource | null = null;
+let pendingTurn: AcceptedTurn | null = null;
+
+function deliver(name: string, payload: unknown): void {
+  eventSubscribers.get(name)?.forEach((handler) => {
+    try {
+      handler({ payload });
+    } catch {
+      /* a throwing subscriber must not break delivery to the others */
+    }
+  });
+}
+
+function closeEventSource(): void {
+  eventSource?.close();
+  eventSource = null;
+  attachedEvents.clear();
+}
+
+function finishTurn(outcome: HostedConversationEvent): void {
+  pendingTurn = null;
+  closeEventSource();
+  deliver(HOSTED_CONVERSATION_EVENT, outcome);
+}
+
+function attachEvent(source: EventSource, name: string): void {
+  if (attachedEvents.has(name)) return;
+  attachedEvents.add(name);
+  if (name === HOSTED_CONVERSATION_EVENT) {
+    for (const state of terminalStates) {
+      source.addEventListener(state, (event: MessageEvent) => {
+        if (source !== eventSource || !pendingTurn) return;
+        let record: { role?: string; turn_id?: string; thread_id?: string; interactive_intent_id?: string } | null;
+        try {
+          record = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (record?.role !== "assistant" || !originalId.test(event.lastEventId) || record.turn_id !== event.lastEventId
+          || (record.thread_id !== undefined && record.thread_id !== pendingTurn.chat_id)
+          || record.interactive_intent_id !== pendingTurn.turn_id) return;
+        finishTurn({ ...pendingTurn, state, rowId: record.turn_id });
+      });
+    }
+    return;
+  }
+  source.addEventListener(name, (event: MessageEvent) => {
+    if (source !== eventSource) return;
+    let payload: unknown = event.data;
+    try {
+      payload = JSON.parse(String(event.data));
+    } catch {
+      /* non-JSON event data: deliver the raw string as the payload */
+    }
+    deliver(name, payload);
+  });
+}
+
+function ensureEventSource(): EventSource {
+  if (typeof EventSource === "undefined") {
+    throw new HostAdapterError("FAILED", "This browser does not support EventSource streaming.");
+  }
+  if (eventSource && eventSource.readyState !== EventSource.CLOSED) return eventSource;
+  closeEventSource();
+  const path = pendingTurn ? `${EVENTS_PATH}?${new URLSearchParams({
+    chat_id: pendingTurn.chat_id, intent_id: pendingTurn.turn_id,
+  })}` : EVENTS_PATH;
+  const source = new EventSource(path, { withCredentials: true });
+  eventSource = source;
+  eventSubscribers.forEach((_handlers, name) => attachEvent(source, name));
+  source.addEventListener("error", () => {
+    // A finite successful page reconnects natively with its original cursor.
+    if (source === eventSource && pendingTurn && source.readyState === EventSource.CLOSED) {
+      finishTurn({ ...pendingTurn, state: "disconnected" });
+    }
+  });
+  return source;
+}
+
+export function followAcceptedTurn(turn: AcceptedTurn): void {
+  if (!eventSubscribers.has(HOSTED_CONVERSATION_EVENT)) return;
+  // A new acceptance can select a new original thread. A fresh source cannot
+  // apply a prior thread's Last-Event-ID to it. Subsequent page replays use
+  // the browser's normal cursor until the matching original row lands.
+  closeEventSource();
+  pendingTurn = turn;
+  try {
+    ensureEventSource();
+  } catch {
+    finishTurn({ ...turn, state: "disconnected" });
+  }
+}
+
 /** Web/Cloud implementation of the PAIGE host adapter. */
 export const webHostAdapter: HostAdapter = {
-  async invoke<T>(_cmd: string, _args?: unknown): Promise<T> {
-    // All Cloud command invocation is UNAVAILABLE until the original Cloud
-    // custodian supplies actual versioned contracts (ANT-169/176).
-    throw new HostAdapterError(
-      "UNAVAILABLE",
-      `Cloud command is not yet qualified against PAIGE Cloud. Coordinate actual versioned contracts through ANT-169/176 before use.`,
-    );
+  async invoke<T>(cmd: string, args?: unknown): Promise<T> {
+    if (!HOSTED_COMMANDS.has(cmd)) {
+      // Honest capability state: commands outside the recovered receiver's
+      // admitted set (incl. chat_new/chat_search, broker/terminal/MCP and
+      // provider-connection commands) have no qualified hosted contract.
+      throw new HostAdapterError(
+        "UNAVAILABLE",
+        `Cloud command "${cmd}" is not yet qualified against PAIGE Cloud. Coordinate actual versioned contracts through ANT-169/176 before use.`,
+        cmd,
+      );
+    }
+    const hostedArgs = toHostedArgs(cmd, args);
+    const body = JSON.stringify({ command: cmd, args: hostedArgs });
+    const chatId = hostedArgs.chatId ?? null;
+    const sendScope = cmd === "ask_send" ? verifiedSendScope : null;
+    if (cmd === "ask_send" && !sendScope) {
+      throw new HostAdapterError("UNAUTHORIZED", "Reload conversations to verify this workspace before sending.", cmd);
+    }
+    if (cmd === "ask_send" && args && typeof args === "object" && "expectedHostedScope" in args
+      && args.expectedHostedScope !== sendScope) {
+      throw new HostAdapterError("UNAUTHORIZED", "Your account changed. Return to the original workspace to open this draft.", cmd);
+    }
+    const key = sendScope && (chatId === null || (typeof chatId === "string" && originalId.test(chatId)))
+      ? await pendingSendKey(sendScope, chatId, body)
+      : idempotencyKey();
+    if (sendScope && sendScope !== verifiedSendScope) {
+      throw new HostAdapterError("UNAUTHORIZED", "Your account changed. Reload to continue with the current workspace.", cmd);
+    }
+    const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": key };
+    // The receiver can compare this opaque scope with the current account before dispatch.
+    if (sendScope) headers[conversationScopeHeader] = sendScope;
+    const historyRead = cmd === "chat_list" ? ++historyReadVersion : null;
+    const rememberHistoryScope = (scope: string | null = null) => {
+      if (historyRead === historyReadVersion) verifiedSendScope = scope && conversationScopePattern.test(scope) ? scope : null;
+    };
+    let response: Response;
+    try {
+      response = await fetch(COMMANDS_PATH, {
+        method: "POST",
+        headers,
+        credentials: "include",
+        body,
+      });
+    } catch {
+      rememberHistoryScope();
+      throw new HostAdapterError("FAILED", `Could not reach PAIGE Cloud for "${cmd}".`, cmd);
+    }
+    if (!response.ok) {
+      rememberHistoryScope();
+      const unauthorized = response.status === 401 || response.status === 403;
+      if (unauthorized && sendScope && verifiedSendScope === sendScope) {
+        verifiedSendScope = null;
+        historyReadVersion++;
+      }
+      let detail = `PAIGE Cloud returned HTTP ${response.status} for "${cmd}".`;
+      try {
+        detail = hostedErrorDetail(await response.json(), detail);
+      } catch {
+        /* non-JSON error body: keep the status detail */
+      }
+      throw new HostAdapterError(
+        unauthorized ? "UNAUTHORIZED" : "FAILED",
+        detail,
+        cmd,
+        response.status,
+      );
+    }
+    let payload: unknown;
+    try {
+      const text = await response.text();
+      payload = text ? JSON.parse(text) : undefined;
+    } catch {
+      rememberHistoryScope();
+      throw new HostAdapterError("FAILED", `PAIGE Cloud returned an incomplete or non-JSON response for "${cmd}".`, cmd);
+    }
+    if (historyRead !== null) rememberHistoryScope(response.status === 200 && Array.isArray(payload)
+      ? response.headers.get(conversationScopeHeader) : null);
+    if (cmd === "ask_send" || cmd === "ask_resume") {
+      const receipt = payload as Partial<AcceptedTurn & { turnId: unknown; error: unknown }> | null | undefined;
+      if (response.status !== 202 || receipt?.error != null
+        || typeof receipt?.turn_id !== "string" || !originalId.test(receipt.turn_id)
+        || typeof receipt.chat_id !== "string" || !originalId.test(receipt.chat_id)
+        || (receipt.turnId !== undefined && receipt.turnId !== receipt.turn_id)
+        || (typeof hostedArgs.chatId === "string" && receipt.chat_id !== hostedArgs.chatId)) {
+        throw new HostAdapterError("FAILED", hostedErrorDetail(payload, "PAIGE Cloud did not confirm that this turn started."), cmd);
+      }
+      if (sendScope) writePendingSends(sendScope, readPendingSends(sendScope).filter((send) => send.key !== key));
+      followAcceptedTurn({ turn_id: receipt.turn_id, chat_id: receipt.chat_id });
+    }
+    return payload as T;
   },
 
-  /**
-   * Event subscriptions are UNAVAILABLE on web until actual streaming,
-   * progress, cancellation and durable execution-event contracts are
-   * coordinated with the original Cloud and shared-system custodians.
-   * Do not represent an inactive event channel as successfully connected.
-   */
-  async listen(_event: string, _handler: (e: { payload: unknown }) => void): Promise<() => void> {
-    throw new HostAdapterError(
-      "UNAVAILABLE",
-      "Cloud event subscriptions are not yet qualified. Coordinate streaming/progress/cancellation contracts through ANT-169/176.",
-    );
+  async listen(event: string, handler: (e: { payload: unknown }) => void): Promise<() => void> {
+    // Ask only needs the original event feed after a turn is accepted. Avoid
+    // paging an empty or idle conversation on every Preview tab.
+    const source = turnEvents.has(event) ? eventSource : ensureEventSource();
+    let subscribers = eventSubscribers.get(event);
+    if (!subscribers) {
+      subscribers = new Set();
+      eventSubscribers.set(event, subscribers);
+    }
+    subscribers.add(handler);
+    if (source) attachEvent(source, event);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      subscribers.delete(handler);
+      if (!subscribers.size) eventSubscribers.delete(event);
+      if (!eventSubscribers.size || (event === HOSTED_CONVERSATION_EVENT && !subscribers.size && pendingTurn)) {
+        pendingTurn = null;
+        closeEventSource();
+      }
+    };
   },
 
   getCurrentWebview() {

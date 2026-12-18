@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { hostAdapter } from "../adapter";
 import { invoke } from "../adapter/core";
 import { Button } from "../components/Button";
 import { Card } from "../components/Card";
@@ -10,6 +11,15 @@ import { folderName, LAB_ROOT, rememberFolder, savedFolders } from "../projectFo
 import "./Projects.css";
 
 export function Projects() {
+  return hostAdapter.isNative ? <NativeProjects /> : (
+    <div className="projects">
+      <p role="status">Cloud project connections are unavailable in this Preview.</p>
+      <p>You can open a conversation without choosing a project.</p>
+    </div>
+  );
+}
+
+function NativeProjects() {
   const broker = useBroker();
   const [folders, setFolders] = useState(savedFolders);
   const [adding, setAdding] = useState(false);

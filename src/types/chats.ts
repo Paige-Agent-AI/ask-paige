@@ -50,9 +50,10 @@ export interface WorkflowRun extends WorkflowRequest {
 export interface Chat {
   id: string;
   title: string;
-  created_at: number;
+  created_at?: number; // The original hosted index exposes only an update timestamp.
   updated_at: number;
   archived: boolean;
+  message_count?: number; // Hosted summaries keep their count before the conversation is opened.
   team?: ChatTeam;
   specialists?: TeamMember[];
   project_roots: string[];
@@ -89,4 +90,5 @@ export interface ChatTeam {
 export interface ChatListResult {
   chats: Chat[];
   active_id: string | null;
+  reply_unconfirmed?: boolean;
 }

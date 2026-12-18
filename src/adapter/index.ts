@@ -1,3 +1,4 @@
+import { isTauri } from "@tauri-apps/api/core";
 import { tauriHostAdapter } from "./tauri";
 import { webHostAdapter, HostAdapterError } from "./web";
 
@@ -27,10 +28,12 @@ function pick(): HostAdapter {
   if (typeof window !== "undefined" && (window as unknown as { __PAIGE_WEB__?: boolean }).__PAIGE_WEB__) {
     return webHostAdapter;
   }
-  if ((window as unknown as { __TAURI__?: unknown }).__TAURI__) {
-    return tauriHostAdapter;
-  }
-  if ((window as unknown as { __PAIGE_NATIVE__?: boolean }).__PAIGE_NATIVE__) {
+  // Tauri v2 injects `__TAURI_INTERNALS__`, not a legacy `__TAURI__` global;
+  // isTauri() from @tauri-apps/api/core is the canonical native check. The
+  // previous `__TAURI__` / `__PAIGE_NATIVE__` checks were never satisfied by
+  // this build, so the desktop fell through to the web adapter and threw
+  // HostAdapterError("UNAVAILABLE") on every command.
+  if (isTauri()) {
     return tauriHostAdapter;
   }
   return webHostAdapter;
