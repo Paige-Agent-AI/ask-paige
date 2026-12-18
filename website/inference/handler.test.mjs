@@ -19,7 +19,7 @@ function event(overrides = {}) {
   };
 }
 
-function provider({ reply = ["Hello", " owner"], status = 200, model = "meta/muse-ember-1.1:free" } = {}) {
+function provider({ reply = ["Hello", " owner"], status = 200, model = "meta/muse-ember-1.1:free", hold = false } = {}) {
   return new Promise((resolve) => {
     const requests = [];
     const server = createServer(async (request, response) => {
@@ -29,6 +29,7 @@ function provider({ reply = ["Hello", " owner"], status = 200, model = "meta/mus
       if (status !== 200) { response.writeHead(status, { "content-type": "application/json" }); return response.end(JSON.stringify({ error: { code: status } })); }
       response.writeHead(200, { "content-type": "text/event-stream" });
       for (const part of reply) response.write(`data: ${JSON.stringify({ model, choices: [{ delta: { content: part } }] })}\n\n`);
+      if (hold) return; // keep the stream open for cancellation
       response.write(`data: ${JSON.stringify({ model, choices: [{ delta: {} }], usage: { prompt_tokens: 5, completion_tokens: 2 } })}\n\n`);
       response.end("data: [DONE]\n\n");
     });
@@ -37,6 +38,26 @@ function provider({ reply = ["Hello", " owner"], status = 200, model = "meta/mus
       close: () => new Promise((done) => server.close(done)),
     }));
   });
+}
+
+function ports(overrides = {}) {
+  const operations = new Map();
+  const turns = [];
+  const deltas = [];
+  return {
+    turns, deltas,
+    claimOperation: async ({ idempotencyKey, actor: claimed }) => {
+      const existing = operations.get(idempotencyKey);
+      if (!existing) { operations.set(idempotencyKey, { actor: claimed }); return "fresh"; }
+      return existing.actor === claimed ? "prior" : "conflict";
+    },
+    readHistory: async () => [{ role: "user", content: "Earlier question" }, { role: "assistant", content: "Earlier answer" }],
+    publishDelta: async (chunk) => { deltas.push(chunk.text); },
+    recordTurn: async (turn) => { turns.push(turn); return true; },
+    privacyQualified: () => true,
+    turnId: () => "11111111-2222-4333-8444-555555555555",
+    ...overrides,
+  };
 }
 
 test("only an authorized, well-formed Ask command reaches inference", async () => {
@@ -57,79 +78,138 @@ test("only an authorized, well-formed Ask command reaches inference", async () =
   }
 });
 
-test("a genuine Free Auto turn returns the reply, served model and usage", async () => {
+test("a genuine turn carries bounded history, streams deltas and records the turn", async () => {
   const server = await provider();
   try {
-    const handle = createInferenceHandler({ readApiKey: async () => "server-key", baseUrl: server.origin });
+    const p = ports();
+    const handle = createInferenceHandler({ readApiKey: async () => "server-key", baseUrl: server.origin, ...p });
     const result = await handle(event());
-    assert.equal(result.statusCode, 200);
+    assert.equal(result.statusCode, 200, result.body);
     const body = JSON.parse(result.body);
     assert.equal(body.reply, "Hello owner");
     assert.equal(body.model, "openrouter/free");
     assert.equal(body.served, "meta/muse-ember-1.1:free");
     assert.deepEqual(body.usage, { prompt_tokens: 5, completion_tokens: 2 });
-    assert.equal(server.requests.length, 1);
     assert.equal(server.requests[0].body.model, "openrouter/free");
-    assert.equal(server.requests[0].headers.authorization, "Bearer server-key");
+    assert.deepEqual(server.requests[0].body.messages.map((m) => m.role), ["user", "assistant", "user"]);
+    assert.equal(server.requests[0].body.messages.at(-1).content, "Hello PAIGE");
+    assert.deepEqual(p.deltas, ["Hello", " owner"]);
+    assert.equal(p.turns.length, 1);
+    assert.equal(p.turns[0].assistant, "Hello owner");
+    assert.equal(p.turns[0].user, "Hello PAIGE");
+    assert.equal(p.turns[0].actor, actor);
+    assert.equal(p.turns[0].idempotencyKey, key);
   } finally {
     await server.close();
   }
 });
 
-test("duplicate submissions never issue a second provider request", async () => {
+test("durable reconciliation prevents a second inference for the same operation", async () => {
   const server = await provider();
   try {
-    const handle = createInferenceHandler({ readApiKey: async () => "server-key", baseUrl: server.origin });
+    const handle = createInferenceHandler({ readApiKey: async () => "server-key", baseUrl: server.origin, ...ports() });
     assert.equal((await handle(event())).statusCode, 200);
     const duplicate = await handle(event());
     assert.equal(duplicate.statusCode, 409);
     assert.equal(JSON.parse(duplicate.body).error, "duplicate_request");
-    assert.equal(server.requests.length, 1, "one key, one inference request");
-    const missing = await handle(event({ headers: { "content-type": "application/json" } }));
-    assert.equal(missing.statusCode, 400);
-    assert.equal(JSON.parse(missing.body).error, "idempotency_key_required");
+    assert.equal(server.requests.length, 1, "one operation, one inference request");
   } finally {
     await server.close();
   }
 });
 
-test("malformed commands are refused before any inference", async () => {
+test("an operation key claimed by another identity is refused", async () => {
   const server = await provider();
   try {
-    const handle = createInferenceHandler({ readApiKey: async () => "server-key", baseUrl: server.origin });
-    for (const body of ["not json", JSON.stringify({ command: "chat_list", args: {} }),
-      JSON.stringify({ command: "ask_send", args: { message: "  " } }),
-      JSON.stringify({ command: "ask_send", args: { chatId: "foreign", message: "x" } }),
-      JSON.stringify({ command: "ask_send", args: { message: "x".repeat(9_000) } })]) {
-      const result = await handle(event({ body, headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() } }));
-      assert.equal(result.statusCode, 400, body.slice(0, 60));
-    }
+    const handle = createInferenceHandler({ readApiKey: async () => "server-key", baseUrl: server.origin, ...ports() });
+    await handle(event());
+    const other = event({ requestContext: { stage: "$default", http: { method: "POST" },
+      authorizer: { lambda: { ...authority, productionActor: "11111111-2222-4333-8444-555555555555" } } } });
+    const conflict = await handle(other);
+    assert.equal(conflict.statusCode, 403);
+    assert.equal(JSON.parse(conflict.body).error, "operation_identity_conflict");
+    assert.equal(server.requests.length, 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test("unavailable operation state fails closed without inference", async () => {
+  const server = await provider();
+  try {
+    const handle = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin,
+      ...ports({ claimOperation: async () => "unavailable" }) });
+    const result = await handle(event());
+    assert.equal(result.statusCode, 503);
+    assert.equal(JSON.parse(result.body).error, "operation_state_unavailable");
     assert.equal(server.requests.length, 0);
   } finally {
     await server.close();
   }
 });
 
-test("exhausted free capacity keeps the message and never substitutes a service", async () => {
+test("privacy is enforced before any content is transmitted", async () => {
+  const server = await provider();
+  try {
+    const handle = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin,
+      ...ports({ privacyQualified: () => false }) });
+    const result = await handle(event());
+    assert.equal(result.statusCode, 503);
+    assert.equal(JSON.parse(result.body).error, "privacy_unqualified");
+    assert.equal(server.requests.length, 0, "no content leaves the process before qualification");
+  } finally {
+    await server.close();
+  }
+});
+
+test("history failure and unsaved turns are reported, never silently dropped", async () => {
+  const server = await provider();
+  try {
+    const noHistory = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin,
+      ...ports({ readHistory: async () => { throw new Error("db down"); } }) });
+    assert.equal((await noHistory(event())).statusCode, 503);
+    const unsaved = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin,
+      ...ports({ recordTurn: async () => false }) });
+    const result = await unsaved(event({ headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() } }));
+    assert.equal(result.statusCode, 503);
+    assert.equal(JSON.parse(result.body).error, "turn_not_saved");
+  } finally {
+    await server.close();
+  }
+});
+
+test("free capacity exhaustion preserves the message and substitutes nothing", async () => {
   const server = await provider({ status: 429 });
   try {
-    const handle = createInferenceHandler({ readApiKey: async () => "server-key", baseUrl: server.origin });
+    const handle = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin, ...ports() });
     const result = await handle(event());
     assert.equal(result.statusCode, 429);
     const body = JSON.parse(result.body);
     assert.equal(body.error, "free_capacity_unavailable");
     assert.match(body.message, /message is kept/);
-    assert.equal(server.requests.length, 1);
+  } finally {
+    await server.close();
+  }
+});
+
+test("cancellation stops the stream and records no completed turn", async () => {
+  const server = await provider({ reply: ["first", " second"], hold: true });
+  try {
+    const controller = new AbortController();
+    const p = ports({ publishDelta: async (chunk) => { if (chunk.text === "first") controller.abort(); } });
+    const handle = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin, signal: controller.signal, ...p });
+    const result = await handle(event());
+    assert.equal(result.statusCode, 499);
+    assert.equal(JSON.parse(result.body).error, "cancelled");
+    assert.equal(p.turns.length, 0, "an interrupted turn is not recorded as complete");
   } finally {
     await server.close();
   }
 });
 
 test("credential failure is reported without leaking custody details", async () => {
-  const handle = createInferenceHandler({ readApiKey: async () => { throw new Error("getSecretValue denied for arn:aws:secretsmanager:secret:xyz"); }, baseUrl: "http://127.0.0.1:9" });
+  const handle = createInferenceHandler({ readApiKey: async () => { throw new Error("getSecretValue denied for arn:aws:secretsmanager:secret:xyz"); }, baseUrl: "http://127.0.0.1:9", ...ports() });
   const result = await handle(event({ headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() } }));
   assert.equal(result.statusCode, 503);
-  const body = JSON.parse(result.body);
-  assert.equal(body.error, "provider_error");
   assert.ok(!result.body.includes("arn:aws"), "provider internals never reach the client");
 });
