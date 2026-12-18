@@ -17,7 +17,8 @@
     "test:terminal:runtime": "node scripts/test-terminal-runtime.mjs",
     "test:ask:runtime": "node scripts/test-ask-runtime.mjs",
     "test:continuation:runtime": "node scripts/test-coding-continuation.mjs",
-    "test:mcp:runtime": "node scripts/test-mcp-runtime.mjs"
+    "test:mcp:runtime": "node scripts/test-mcp-runtime.mjs",
+    "prebuild:windows": "node scripts/preflight-disk.mjs 3"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
