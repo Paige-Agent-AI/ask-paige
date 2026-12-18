@@ -26,20 +26,19 @@ test('the account release makes signup and sign-in available without a chat rout
     assert.doesNotMatch(pages[name], /start-chat-form|href="https:\/\/ask\.paigeagent\.ai\/app/);
     assert.match(pages[name], /href="\.\/access\.html"/);
   }
-  assert.match(pages['index.html'], /href="\.\/account\.html">Account/);
   assert.match(pages['index.html'], /class="button primary" href="https:\/\/ask\.paigeagent\.ai\/signup">Get access/);
-  assert.match(pages['account.html'], /href="\.\/account\.html" aria-current="page">Account/);
   assert.match(pages['account.html'], /data-account-status role="status"/);
   assert.match(pages['account.html'], /data-account-signed-in hidden/);
   assert.match(pages['account.html'], /type="module" src="\.\/account-session\.mjs"/);
   assert.doesNotMatch(renderSite(templates)['account.html'], /data-account-session|account-session\.mjs/);
 });
 
-test('Get access starts signup while Availability remains a separate destination', () => {
+test('the shared header offers distinct sign-in and signup actions for qualified account routes', () => {
   for (const release of [authOnlyRoutes, accountRoutes]) {
     const pages = renderSite(templates, release);
     for (const name of ['index.html', 'access.html', 'account.html', 'developers.html']) {
-      assert.match(pages[name], /class="button header-access" href="https:\/\/ask\.paigeagent\.ai\/signup">Get access/);
+      assert.match(pages[name], /class="button header-sign-in" href="https:\/\/ask\.paigeagent\.ai\/sign-in">Sign in/);
+      assert.match(pages[name], /class="account-nav"[^>]*>[\s\S]*?<a class="button primary" href="https:\/\/ask\.paigeagent\.ai\/signup">Sign up<\/a>/);
       assert.match(pages[name], /href="\.\/access\.html"(?: aria-current="page")?>Availability<\/a>/);
       assert.doesNotMatch(pages[name], /href="\.\/access\.html"(?: aria-current="page")?>Get access<\/a>/);
     }
@@ -47,15 +46,18 @@ test('Get access starts signup while Availability remains a separate destination
   }
 });
 
-test('the static website shows Availability while downloads and signup are closed', () => {
+test('the static header leads to account and beta availability without linking to closed endpoints', () => {
   for (const release of [{}, { signInUrl: authOnlyRoutes.signInUrl }, { signUpUrl: authOnlyRoutes.signUpUrl }]) {
     const pages = renderSite(templates, release);
     for (const { file } of sitePages) {
       const html = pages[file];
-      assert.equal([...html.matchAll(/class="button header-access" href="\.\/access\.html"(?: aria-current="page")?>Availability<\/a>/g)].length, 2, file);
-      assert.doesNotMatch(html, />Get access<\/a>|https:\/\/ask\.paigeagent\.ai\/signup/, file);
+      assert.equal([...html.matchAll(/class="button header-sign-in" href="\.\/account\.html"(?: aria-current="page")?>Sign in<\/a>/g)].length, 1, file);
+      assert.match(html, /class="button primary" href="\.\/account\.html#beta-access">Beta access<\/a>/, file);
+      assert.doesNotMatch(html, />Get access<\/a>|https:\/\/ask\.paigeagent\.ai\/(?:signup|sign-in)/, file);
     }
     assert.match(pages['access.html'], /<h1 id="page-title">Availability<\/h1>/);
+    assert.match(pages['account.html'], /Private testing|private testing/);
+    assert.match(pages['account.html'], /id="beta-access"[\s\S]*?The beta waitlist is currently closed/);
   }
 });
 
@@ -216,7 +218,7 @@ test('public entry shows access without a simulated app or an unqualified form',
   assert.match(site['index.html'], /href="\.\/access\.html">Check availability/);
   assert.match(site['index.html'], /Web chat is coming/);
   assert.match(site['access.html'], /Web chat is coming/);
-  assert.match(site['account.html'], /Web chat and account access are coming/);
+  assert.match(site['account.html'], /Sign-in from this website is coming/);
   assert.doesNotMatch(site['workspace.html'], /Start with a request/);
   for (const html of Object.values(site)) {
     assert.doesNotMatch(html, /Field Notes Studio|Illustrative workspace|start-chat-form|Download for Windows|private preview|\{\{\w+\}\}/);
@@ -346,6 +348,25 @@ test('the published access list names separate web, desktop and mobile options',
   assert.doesNotMatch(access, /Windows desktop|View on Google Play|View on the App Store|Download for Mac/);
 });
 
+test('the beta waitlist is advertised only for the exact configured endpoint without opening account signup', () => {
+  const route = origin + '/api/beta-waitlist';
+  const site = renderSite(templates, { waitlistUrl: route });
+  assert.match(site['index.html'], /href="#beta-waitlist">Join the Beta Waitlist/);
+  for (const { file } of sitePages) {
+    assert.match(site[file], /class="account-nav"[^>]*>[\s\S]*?href="\.\/index\.html#beta-waitlist">Join beta<\/a>/, file);
+  }
+  assert.match(site['index.html'], /form action="https:\/\/ask\.paigeagent\.ai\/api\/beta-waitlist" method="post"/);
+  assert.match(site['index.html'], /name="email" type="email"[^>]*required/);
+  assert.match(site['index.html'], /name="name" type="text"[^>]*autocomplete="name"/);
+  assert.match(site['index.html'], /name="company" type="text"[^>]*autocomplete="organization"/);
+  assert.match(site['index.html'], /src="\.\/beta-waitlist\.mjs"/);
+  assert.doesNotMatch(site['index.html'], /start-chat-form|https:\/\/ask\.paigeagent\.ai\/signup/);
+  assert.doesNotMatch(renderSite(templates)['index.html'], /data-beta-waitlist|Join the Beta Waitlist/);
+  for (const unsafe of [origin + '/signup', route + '?debug=1', 'https://other.example/api/beta-waitlist']) {
+    assert.throws(() => renderSite(templates, { waitlistUrl: unsafe }), /direct release URL/);
+  }
+});
+
 test('individual platform releases and access requests never enable other products', () => {
   const web = renderSite(templates, { appUrl: origin + '/app' });
   assert.match(web['access.html'], /Open Ask PAIGE/);
@@ -367,7 +388,7 @@ test('individual platform releases and access requests never enable other produc
     const title = hasDownload ? 'Downloads and availability' : 'Availability';
     const navLabel = hasDownload ? 'Downloads' : 'Availability';
     assert.ok(access.includes(`<h1 id="page-title">${title}</h1>`));
-    assert.ok(access.includes(`class="button header-access" href="./access.html" aria-current="page">${navLabel}</a>`));
+    assert.ok(access.includes(`href="./access.html" aria-current="page">${navLabel}</a>`));
     assert.equal(access.includes('See an example result'), hasDownload);
     for (const [otherField, , otherLabel] of releases) {
       if (otherField !== field) assert.ok(!access.includes(otherLabel), field + ' showed ' + otherLabel);

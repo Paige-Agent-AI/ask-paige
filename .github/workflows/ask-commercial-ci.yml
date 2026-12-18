@@ -57,7 +57,7 @@ jobs:
           package-manager-cache: false
 
       - name: Test the public website
-        run: node --test website/test-landing.mjs
+        run: node --test website/test-landing.mjs website/waitlist/test-service.mjs
 
       - name: Build and verify the public website package
         run: |
