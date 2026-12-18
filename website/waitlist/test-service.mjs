@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -126,6 +127,83 @@ test('claim and dispatch database acknowledgement loss each recover without dupl
   assert.equal(await deliver(other), true);
   assert.deepEqual(f.sent.map((m) => m.to), ['pilot@example.test', 'team@example.test']);
   assert.notEqual(f.sent[0].attempt, f.sent[1].attempt);
+});
+
+test('the AWS adapter reconciles a false conditional retry only while the same attempt holds its lease', async (t) => {
+  for (const control of ['same', 'expired', 'foreign']) await t.test(control, async (t) => {
+    const fixtureName = `waitlist-sdk-${control}`;
+    const sdk = Symbol.for(fixtureName);
+    const mail = { id: { S: id }, kind: { S: 'welcome' }, signupId: { S: base }, phase: { S: 'pending' } };
+    let sends = 0;
+    let falseReplies = 0;
+    class Command { constructor(input) { this.input = input; } }
+    class GetItemCommand extends Command {}
+    class UpdateItemCommand extends Command {}
+    class DynamoDBClient {
+      async send(command) {
+        const { Key, ExpressionAttributeValues: values } = command.input;
+        if (command instanceof GetItemCommand) {
+          return { Item: Key.id.S === id ? structuredClone(mail) : { email: { S: 'pilot@example.test' } } };
+        }
+        assert.ok(command instanceof UpdateItemCommand);
+        const phase = values[':dispatching'] ?? values[':claimed'] ?? values[':state'];
+        mail.phase = phase;
+        mail.attempt = phase.S === 'dispatching' && control === 'foreign' ? { S: 'foreign' } : values[':attempt'];
+        mail.leaseUntil = phase.S === 'dispatching' && control === 'expired' ? { N: '1' } : values[':until'];
+        if (phase.S === 'submitted') {
+          mail.messageId = values[':message'];
+          delete mail.leaseUntil;
+          return {};
+        }
+        falseReplies++;
+        // The first SDK attempt committed. The retry fails the original precondition.
+        throw Object.assign(new Error('Retry condition failed'), { name: 'ConditionalCheckFailedException', $metadata: { attempts: 2 } });
+      }
+    }
+    class SESv2Client {
+      async send(command) {
+        assert.equal(command.input.Destination.ToAddresses[0], 'pilot@example.test');
+        sends++;
+        return { MessageId: 'provider-fixture' };
+      }
+    }
+    const modules = {
+      '@aws-sdk/client-dynamodb': { DynamoDBClient, GetItemCommand, UpdateItemCommand, TransactWriteItemsCommand: Command },
+      '@aws-sdk/client-sesv2': { SESv2Client, SendEmailCommand: Command },
+    };
+    globalThis[sdk] = modules;
+    const env = {
+      WAITLIST_TABLE: 'fixture', WAITLIST_SIGNUP_LIMIT: '2', WAITLIST_HOURLY_LIMIT: '1', WAITLIST_DELIVERY_ENABLED: 'true',
+      WAITLIST_FROM: 'Ask PAIGE <beta@ask.paigeagent.ai>', WAITLIST_TEAM_INBOX: 'team@example.test', WAITLIST_CONFIGURATION: 'fixture',
+    };
+    const before = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+    Object.assign(process.env, env);
+    const hook = registerHooks({ resolve(specifier, context, nextResolve) {
+      if (!Object.hasOwn(modules, specifier)) return nextResolve(specifier, context);
+      const names = Object.keys(modules[specifier]).join(', ');
+      const source = `export const { ${names} } = globalThis[Symbol.for(${JSON.stringify(fixtureName)})][${JSON.stringify(specifier)}];`;
+      return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
+    } });
+    t.after(() => {
+      hook.deregister();
+      delete globalThis[sdk];
+      for (const [name, value] of Object.entries(before)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    });
+
+    const { notify } = await import(`./aws.mjs?adapter-fixture=${control}`);
+    const event = { Records: [{ eventName: 'INSERT', dynamodb: { Keys: { id: { S: id } }, SequenceNumber: '1' } }] };
+    const expected = { batchItemFailures: control === 'same' ? [] : [{ itemIdentifier: '1' }] };
+    assert.deepEqual(await notify(event), expected);
+    assert.equal(falseReplies, 2);
+    assert.equal(sends, Number(control === 'same'));
+    if (control === 'same') {
+      assert.deepEqual(await notify(event), expected);
+      assert.equal(sends, 1);
+    }
+  });
 });
 
 test('an expired claim recovers but an expired dispatch never triggers a repeat SES call', async () => {

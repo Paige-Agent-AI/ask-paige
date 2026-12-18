@@ -100,24 +100,27 @@ export function makeSignupDelivery({ store, send, from, team, now = Date.now, ne
 
     const attempt = nextId();
     const leaseUntil = now() + 45_000;
-    try {
-      if (!await store.claim(id, attempt, now(), leaseUntil)) return finished(id);
-    } catch (error) {
-      const readback = await store.read(id);
-      if (readback?.phase !== 'claimed' || readback.attempt !== attempt) throw error;
+    async function hold(write, phase) {
+      let writeError;
+      try {
+        if (await write(id, attempt, now(), leaseUntil)) return leaseUntil > now();
+      } catch (error) {
+        writeError = error;
+      }
+      // A retry can report a condition failure after the first write committed.
+      const current = await store.read(id);
+      if (current?.phase === phase && current.attempt === attempt && current.leaseUntil > now()) return true;
+      if (writeError) throw writeError;
+      return false;
     }
+
+    if (!await hold(store.claim, 'claimed')) return finished(id);
     const entry = await store.read(existing.signupId);
     if (!entry) {
       await store.record(id, attempt, 'cancelled');
       return finished(id);
     }
-    try {
-      if (!await store.begin(id, attempt, now(), leaseUntil)) return finished(id);
-    } catch (error) {
-      const readback = await store.read(id);
-      if (readback?.phase !== 'dispatching' || readback.attempt !== attempt) throw error;
-      // This invocation has not called SES. A matching token reconciles the lost database reply.
-    }
+    if (!await hold(store.begin, 'dispatching')) return finished(id);
 
     const welcome = existing.kind === 'welcome';
     let messageId;
