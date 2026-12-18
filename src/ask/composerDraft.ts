@@ -41,3 +41,20 @@ export function clearComposerDraft(storage: DraftStorage, key: string): void {
     // Nothing to recover: the draft was already sent.
   }
 }
+
+/**
+ * Remove every persisted draft from this tab. Called when the owner session
+ * ends so text can never survive into another account's sign-in on the same tab.
+ */
+export function clearComposerDrafts(storage: Pick<Storage, "length" | "key" | "removeItem">): void {
+  try {
+    const keys: string[] = [];
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index);
+      if (typeof key === "string" && key.startsWith(`${prefix}.`)) keys.push(key);
+    }
+    for (const key of keys) storage.removeItem(key);
+  } catch {
+    // Storage unavailable: no persisted draft can be read either.
+  }
+}

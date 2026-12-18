@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { hostAdapter } from "../adapter";
+import { clearComposerDrafts } from "../ask/composerDraft";
 import { readOwnerAccount, signOutOwner, verifyOwnerSession } from "../ownerSession";
 import { Rail } from "./Rail";
 import { Header } from "./Header";
@@ -51,7 +52,10 @@ export function Layout({
     let activeCheck = true;
     const checkSession = async () => {
       const state = await verifyOwnerSession(fetch, ownerRequestSignal());
-      if (activeCheck && state === "signed-out") window.location.replace("/account.html");
+      if (activeCheck && state === "signed-out") {
+        clearComposerDrafts(window.sessionStorage);
+        window.location.replace("/account.html");
+      }
     };
     void checkSession();
     const onPageShow = (event: PageTransitionEvent) => {
@@ -70,9 +74,11 @@ export function Layout({
     setOwnerStatus("Signing out…");
     const outcome = await signOutOwner(fetch, ownerRequestSignal());
     if (outcome === "confirmed") {
+      clearComposerDrafts(window.sessionStorage);
       window.location.replace("/account.html");
       return;
     }
+    if (outcome === "unconfirmed") clearComposerDrafts(window.sessionStorage);
     setOwnerSigningOut(false);
     setOwnerStatus("");
     if (outcome === "unconfirmed") {

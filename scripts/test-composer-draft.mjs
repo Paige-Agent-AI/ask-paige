@@ -9,12 +9,14 @@ const { outputText } = ts.transpileModule(source, {
 });
 const exports = {};
 new Function("exports", outputText)(exports);
-const { composerDraftKey, readComposerDraft, writeComposerDraft, clearComposerDraft } = exports;
+const { composerDraftKey, readComposerDraft, writeComposerDraft, clearComposerDraft, clearComposerDrafts } = exports;
 
 function storage(initial = {}) {
   const values = new Map(Object.entries(initial));
   return {
     values,
+    get length() { return values.size; },
+    key: (index) => [...values.keys()][index] ?? null,
     getItem: (key) => values.get(key) ?? null,
     setItem: (key, value) => values.set(key, String(value)),
     removeItem: (key) => values.delete(key),
@@ -62,4 +64,19 @@ test("unavailable storage falls back to the in-memory draft", () => {
   assert.doesNotThrow(() => clearComposerDraft(failing, "key"));
   const foreign = storage({ key: 42 });
   assert.equal(readComposerDraft(foreign, "key"), "");
+});
+
+test("ending the session removes every draft but leaves unrelated tab state", () => {
+  const scope = "a".repeat(64);
+  const store = storage({
+    [composerDraftKey(scope, "chat-1")]: "First draft",
+    [composerDraftKey(scope, null)]: "New conversation draft",
+    [composerDraftKey(null, "chat-2")]: "Local draft",
+    ["paige.hosted.pending-sends.v2." + scope]: "{}",
+    "paige.appearance": "dark",
+  });
+  clearComposerDrafts(store);
+  assert.deepEqual([...store.values.keys()].sort(), [
+    "paige.appearance", "paige.hosted.pending-sends.v2." + scope,
+  ].sort());
 });
