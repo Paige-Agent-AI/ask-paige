@@ -98,3 +98,44 @@ test('unconfirmed provider revocation still clears this browser’s cookies', as
   assert.equal((await accepted(request('sign-out', undefined, cookies))).statusCode, 204);
   assert.equal((await accepted(request('session', undefined, cookies))).statusCode, 401);
 });
+
+test('the workspace validates the current owner session before serving an account number', async () => {
+  let revoked = false;
+  const { handle } = fixture({ user() {
+    if (revoked) throw Object.assign(new Error('token revoked'), { name: 'NotAuthorizedException' });
+    return expected;
+  } });
+  const workspace = (cookie, method = 'GET', rawPath = '/app/') => handle({
+    rawPath, cookies: cookie ? [`__Host-ask-owner-session=${cookie}`] : [], requestContext: { http: { method } },
+  });
+  for (const cookie of [undefined, access({ sub: 'another-owner' }), access({ client_id: 'another-app' }),
+    access({ iss: 'https://different.test' }), access({ token_use: 'id' })]) {
+    const denied = await workspace(cookie);
+    assert.equal(denied.statusCode, 303);
+    assert.equal(denied.headers.Location, '/account.html');
+    assert.equal(denied.body, undefined);
+  }
+  assert.equal((await workspace(token, 'GET', '/app')).headers.Location, '/app/');
+  assert.equal((await workspace(token, 'GET', '/app/new')).statusCode, 404);
+  assert.equal((await workspace(token, 'POST')).statusCode, 404);
+  const granted = await workspace(token);
+  assert.equal(granted.statusCode, 200);
+  assert.equal(granted.headers['Cache-Control'], 'private, no-store');
+  assert.equal(granted.headers['X-Robots-Tag'], 'noindex, nofollow');
+  assert.match(granted.headers['Content-Security-Policy'], /frame-ancestors 'none'/);
+  const number = granted.body.match(/data-owner-account-number>(AP-(?:[0-9A-HJKMNP-TV-Z]{4}-){3}[0-9A-HJKMNP-TV-Z]{4})</)?.[1];
+  assert.ok(number);
+  assert.ok(!granted.body.includes(subject) && !granted.body.includes(owner) && !granted.body.includes(token));
+  assert.equal((await workspace(token, 'HEAD')).body, undefined);
+  assert.ok((await workspace(access({ jti: 'another-issued-token' }))).body.includes(number));
+  revoked = true;
+  assert.equal((await workspace(token)).statusCode, 303);
+});
+
+test('workspace verification outages show a retry without account details', async () => {
+  const { handle } = fixture({ user() { throw new Error('provider offline'); } });
+  const result = await handle({ rawPath: '/app/', cookies: [`__Host-ask-owner-session=${token}`], requestContext: { http: { method: 'GET' } } });
+  assert.equal(result.statusCode, 503);
+  assert.match(result.body, /<a href="\/app\/">Try again<\/a>/);
+  assert.doesNotMatch(result.body, /data-owner-account-number/);
+});

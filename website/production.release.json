@@ -1,4 +1,5 @@
 {
   "ownerAuthUrl": "https://ask.paigeagent.ai/api/ask-owner/auth",
+  "ownerWorkspaceUrl": "https://ask.paigeagent.ai/app/",
   "waitlistUrl": "https://ask.paigeagent.ai/api/beta-waitlist"
 }

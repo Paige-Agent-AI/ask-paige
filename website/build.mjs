@@ -52,7 +52,7 @@ export const sitePages = [
 const fields = new Set([
   'appUrl', 'startChatUrl', 'signInUrl', 'signUpUrl', 'requestAccessUrl', 'windowsDownloadUrl', 'macDownloadUrl',
   'iosAppStoreUrl', 'androidPlayStoreUrl', 'pricingUrl', 'supportUrl',
-  'privacyUrl', 'termsUrl', 'securityUrl', 'statusUrl', 'releaseNotesUrl', 'waitlistUrl', 'ownerAuthUrl',
+  'privacyUrl', 'termsUrl', 'securityUrl', 'statusUrl', 'releaseNotesUrl', 'waitlistUrl', 'ownerAuthUrl', 'ownerWorkspaceUrl',
 ]);
 const directHost = { origin: publicOrigin, path: /^\/.+/ };
 const releaseDestinations = {
@@ -62,6 +62,7 @@ const releaseDestinations = {
   signUpUrl: { ...directHost, path: /^\/signup$/ },
   waitlistUrl: { ...directHost, path: /^\/api\/beta-waitlist$/ },
   ownerAuthUrl: { ...directHost, path: /^\/api\/ask-owner\/auth$/ },
+  ownerWorkspaceUrl: { ...directHost, path: /^\/app\/$/ },
   windowsDownloadUrl: { ...directHost, path: /\.(?:exe|msi|msix|msixbundle)$/i },
   macDownloadUrl: { ...directHost, path: /\.(?:dmg|pkg)$/i },
   iosAppStoreUrl: {
@@ -106,8 +107,10 @@ function releaseContent(release, { requireChat, requireAccounts }) {
   const urls = Object.fromEntries([...fields].map((field) => [field, releaseUrl(release[field], field)]));
   const {
     appUrl, startChatUrl, signInUrl, signUpUrl, requestAccessUrl, windowsDownloadUrl, macDownloadUrl, iosAppStoreUrl,
-    androidPlayStoreUrl, pricingUrl, supportUrl, privacyUrl, termsUrl, securityUrl, statusUrl, releaseNotesUrl, waitlistUrl, ownerAuthUrl,
+    androidPlayStoreUrl, pricingUrl, supportUrl, privacyUrl, termsUrl, securityUrl, statusUrl, releaseNotesUrl, waitlistUrl,
+    ownerAuthUrl, ownerWorkspaceUrl,
   } = urls;
+  if (ownerWorkspaceUrl && !ownerAuthUrl) throw new Error('The owner workspace requires owner sign-in.');
   if ((requireChat || startChatUrl) && (!startChatUrl || !signInUrl || !signUpUrl)) {
     throw new Error('The public chat entry needs startChatUrl and distinct signInUrl and signUpUrl destinations.');
   }
@@ -179,6 +182,7 @@ function releaseContent(release, { requireChat, requireAccounts }) {
     </form>
   </div>
   <div class="page-actions" data-account-signed-in hidden>
+    ${ownerWorkspaceUrl ? `<a class="button primary" data-owner-workspace-link href="/app/">Open workspace</a>` : ''}
     <button class="button secondary" type="button" data-account-sign-out>Sign out</button>
   </div>
   <button class="button secondary" type="button" data-account-retry hidden>Check sign-in again</button>

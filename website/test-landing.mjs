@@ -91,6 +91,19 @@ test('the existing account page hosts enabled owner sign-in without opening publ
   }
 });
 
+test('the owner account can open only the exact protected workspace URL', () => {
+  const ownerAuthUrl = origin + '/api/ask-owner/auth';
+  const ownerWorkspaceUrl = origin + '/app/';
+  const active = renderSite(templates, { ownerAuthUrl, ownerWorkspaceUrl });
+  assert.match(active['account.html'], /data-owner-workspace-link href="\/app\/">Open workspace/);
+  assert.doesNotMatch(active['index.html'], /data-owner-workspace-link|data-owner-account-number/);
+  assert.doesNotMatch(renderSite(templates, { ownerAuthUrl })['account.html'], /data-owner-workspace-link/);
+  assert.throws(() => renderSite(templates, { ownerWorkspaceUrl }), /requires owner sign-in/);
+  for (const value of [origin + '/app/new', origin + '/workspace.html', ownerWorkspaceUrl + '?next=elsewhere', 'https://elsewhere.test/app/']) {
+    assert.throws(() => renderSite(templates, { ownerAuthUrl, ownerWorkspaceUrl: value }), /direct release URL/);
+  }
+});
+
 test('configured account releases include dedicated signup and verification screens', () => {
   for (const release of [authOnlyRoutes, accountRoutes]) {
     const pages = renderSite(templates, release);
