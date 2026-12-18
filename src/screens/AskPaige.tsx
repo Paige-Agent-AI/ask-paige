@@ -5,6 +5,7 @@ import { getHostedConversationScope, hasPendingHostedSend, hasVerifiedHostedSend
 import { downloadBlob } from "../browserDownload";
 import Markdown from "react-markdown";
 import { Composer } from "../ask/Composer";
+import { clearComposerDraft, composerDraftKey, readComposerDraft, writeComposerDraft } from "../ask/composerDraft";
 import { AttachmentTray, useAttachments } from "../ask/Attachments";
 import { decodeHostedMessages, pendingHostedReply, readHostedChatList, readHostedChatSelection, rememberHostedChatSelection } from "../ask/hostedHistory";
 import { finishWebsiteDraft, isWebsiteDraftEntry, readWebsiteDraft, retainWebsiteDraft, type WebsiteDraft } from "../ask/websiteDraft";
@@ -649,6 +650,18 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     return () => { document.title = "Ask PAIGE"; };
   }, [visible, activeChat?.title]);
 
+  // Reopen the draft left in this tab after a reload, once per conversation.
+  const restoredDraftFor = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (!visible || !(historyLoaded || chatError)) return;
+    const current = String(activeChatId);
+    if (restoredDraftFor.current === current) return;
+    restoredDraftFor.current = current;
+    if (input) return;
+    const saved = readComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), activeChatId));
+    if (saved) setInput(saved);
+  }, [visible, historyLoaded, chatError, activeChatId]);
+
   useEffect(() => {
     const id = startupRecovery.current;
     if (!visible || !historyLoaded || !id || id !== activeChatId || ask.busy) return;
@@ -972,6 +985,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     setApprovalError(null);
     const started = await ask.send(text, composer, activeChat?.id ?? null, expectedHostedScope);
     if (started?.chat_id) {
+      clearComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), activeChat?.id ?? null));
       finishActiveWebsiteDraft();
       const startedId = started.chat_id;
       // A project chosen before this first message is pinned when the turn
@@ -1184,6 +1198,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
       else finishActiveWebsiteDraft();
     }
     setInput(value);
+    writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), activeChatId), value);
     setSlashOpen(value.startsWith("/") && !value.includes(" "));
     const atMatch = value.match(/@([\w./-]*)$/);
     if (atMatch) { setAtOpen(true); setAtQuery(atMatch[1]); } else { setAtOpen(false); }
@@ -1232,7 +1247,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
 
   const restoreDraft = (id: string | null) => {
     const draft = id ? drafts.current.get(id) : undefined;
-    setInput(draft?.input ?? "");
+    setInput(draft?.input ?? readComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), id)));
     setMode(draft?.mode ?? "plan");
     setSkillId(draft?.skillId ?? null);
     if (!draft) return;
