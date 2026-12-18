@@ -125,7 +125,7 @@ Resources:
                   StringEquals: {'s3:ResourceAccount': !Ref 'AWS::AccountId'}
               - Effect: Allow
                 Action: 's3:PutObject'
-                Resource: !Sub '${RecoveryArchive.Arn}/aws/lambda/*'
+                Resource: !Sub '${RecoveryArchive.Arn}/*'
                 Condition:
                   StringEquals: {'s3:ResourceAccount': !Ref 'AWS::AccountId'}
   ReceiptRole:
