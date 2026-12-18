@@ -127,7 +127,7 @@ function releaseContent(release, { requireChat, requireAccounts }) {
   const accessAction = button('./access.html', 'Check availability', webAction ? 'secondary' : 'primary');
   const accountActions = hasAccountRoutes
     ? button(signUpUrl, 'Create an account') + button(signInUrl, 'Sign in', 'secondary')
-    : accessAction;
+    : '';
   const workspaceActions = startChatUrl ? button('./index.html#start-chat', 'Start with a request') : accessAction;
   const homeEntry = startChatUrl ? button('#start-chat', 'Start a conversation')
     : hasAccountRoutes ? button(signUpUrl, 'Get access') : webAction;
@@ -152,7 +152,7 @@ function releaseContent(release, { requireChat, requireAccounts }) {
     </section>`;
   const accountMessage = accountsOnly ? 'Web chat is coming.'
     : hasAccountRoutes ? 'Sign in or create an account to continue. Return in this tab to open any draft you brought from the homepage.'
-      : 'Web chat and account access are coming. Check availability for each device.';
+      : 'Ask PAIGE is in private testing. Sign-in from this website is coming.';
   const accountSession = accountsOnly ? `
   <div class="page-actions" data-account-signed-in hidden>
     <button class="button secondary" type="button" data-account-sign-out>Sign out</button>
@@ -161,6 +161,11 @@ function releaseContent(release, { requireChat, requireAccounts }) {
   <script type="module" src="./account-session.mjs"></script>` : '';
   const waitlistLabel = 'Join the Beta Waitlist';
   const waitlistEntry = waitlistUrl ? button('#beta-waitlist', waitlistLabel) : '';
+  const betaAccess = !hasAccountRoutes || waitlistUrl ? `<section class="account-beta" id="beta-access" aria-labelledby="account-beta-title">
+    <h2 id="account-beta-title">Beta access</h2>
+    <p>${waitlistUrl ? 'Join the waitlist for an invitation to the Ask PAIGE beta.' : 'The beta waitlist is currently closed.'}</p>
+    ${waitlistUrl ? button('./index.html#beta-waitlist', waitlistLabel) : ''}
+  </section>` : '';
   const betaWaitlist = waitlistUrl ? `<section class="beta-waitlist" id="beta-waitlist" aria-labelledby="beta-waitlist-title">
     <div class="home-section-intro">
       <h2 id="beta-waitlist-title">${waitlistLabel}</h2>
@@ -185,18 +190,22 @@ function releaseContent(release, { requireChat, requireAccounts }) {
     [releaseNotesUrl, 'Release notes'],
   ].filter(([url]) => url).map(([url, label]) => `<a href="${url}">${label}</a>`).join('\n          ');
   return {
-    homePrimary: homeEntry || waitlistEntry || button('#capabilities', 'Explore capabilities'),
+    homePrimary: homeEntry || button('#capabilities', 'Explore capabilities'),
     closingPrimary: homeEntry || waitlistEntry || button('./use-cases.html#case-compare', 'See an example result'),
     betaWaitlist,
+    betaAccess,
     startChat,
     workspaceActions,
     accountActions,
     accountMessage,
-    accountHeading: accountsOnly ? 'Your Ask PAIGE account' : 'Continue to Ask PAIGE',
+    accountHeading: accountsOnly ? 'Your Ask PAIGE account' : 'Sign in to Ask PAIGE',
     accountEntry: accountsOnly ? ' data-account-session' : '',
     accountStatus: accountsOnly ? ' data-account-status role="status" tabindex="-1"' : '',
     accountGuestActions: accountsOnly ? ' data-account-guest' : '',
     signupUrl: hasAccountRoutes ? signUpUrl : '',
+    headerSignIn: hasAccountRoutes ? signInUrl : './account.html',
+    headerJoin: waitlistUrl ? ['./index.html#beta-waitlist', 'Join beta']
+      : hasAccountRoutes ? [signUpUrl, 'Sign up'] : ['./account.html#beta-access', 'Beta access'],
     accountSession,
     webStatus: webUrl ? 'Sign in to use Ask PAIGE on the web.'
       : requestAccessUrl ? 'Access requests are open.' : 'Web chat is coming.',
@@ -250,23 +259,13 @@ export async function readSiteTemplates() {
 export function renderSite({ layout, enrollmentLayout, bodies }, release = {}, { requireChat = false, requireAccounts = false } = {}) {
   const content = releaseContent(release, { requireChat, requireAccounts });
   const pages = Object.fromEntries(sitePages.map((page) => {
-    const navigation = [];
-    let headerAccess = '';
-    for (const item of sitePages.filter((item) => item.nav)) {
+    const navigation = sitePages.filter((item) => item.nav).map((item) => {
       const active = item.file === page.file ? ' aria-current="page"' : '';
-      const href = `href="./${item.file}"${active}`;
       const label = item.file === 'access.html' ? content.availabilityLabel : item.label;
-      if (item.file === 'access.html' && !content.signupUrl) {
-        headerAccess = `<a class="button header-access" ${href}>${label}</a>`;
-      } else {
-        navigation.push(`<a ${href}>${label}</a>`);
-      }
-    }
-    if (content.signupUrl) {
-      const active = page.file === 'account.html' ? ' aria-current="page"' : '';
-      navigation.push(`<a href="./account.html"${active}>Account</a>`);
-      headerAccess = `<a class="button header-access" href="${content.signupUrl}">Get access</a>`;
-    }
+      return `<a href="./${item.file}"${active}>${label}</a>`;
+    });
+    const [joinUrl, joinLabel] = content.headerJoin;
+    const accountCurrent = page.file === 'account.html' && content.headerSignIn === './account.html' ? ' aria-current="page"' : '';
     return [page.file, fill(layout, {
       title: escapeHtml(page.title ?? `${page.label} | Ask PAIGE`),
       description: escapeHtml(page.description),
@@ -275,7 +274,8 @@ export function renderSite({ layout, enrollmentLayout, bodies }, release = {}, {
       socialImage: `${publicOrigin}/favicon.png`,
       siteIdentity: page.file === 'index.html' ? `<script type="application/ld+json">${websiteIdentity}</script>` : '',
       navigation: navigation.join('\n        '),
-      headerAccess,
+      headerAccount: `<a class="button header-sign-in" href="${content.headerSignIn}"${accountCurrent}>Sign in</a>
+        <a class="button primary" href="${joinUrl}">${joinLabel}</a>`,
       availabilityHeading: content.availabilityHeading,
       resourceLinks: content.resourceLinks,
       body: fill(bodies[page.file], content),
