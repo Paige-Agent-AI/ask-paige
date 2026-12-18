@@ -18,7 +18,6 @@ Resources:
       ClientName: !Ref AWS::StackName
       UserPoolId: !Ref UserPoolId
       GenerateSecret: true
-      ManageSecret: false
       ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH]
       PreventUserExistenceErrors: ENABLED
       EnableTokenRevocation: true

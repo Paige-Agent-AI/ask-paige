@@ -44,12 +44,14 @@ export function mountAccountSession(view, request = fetch, { base = '/api/cloud/
     }
   }
 
-  async function readSession(afterSignOut = false) {
+  async function readSession(afterSignOut = false, confirmedRevocation = true) {
     const code = await statusFor(`${base}/session`, 'GET');
     if (code === 204) {
       show('signed-in', afterSignOut ? 'We couldn’t sign you out.' : signedInMessage);
     } else if (code === 401) {
-      show('signed-out', signedOutMessage);
+      const message = afterSignOut && !confirmedRevocation
+        ? 'Signed out on this device. We couldn’t confirm that your PAIGE session ended.' : signedOutMessage;
+      show('signed-out', message);
     } else {
       show('unavailable');
     }
@@ -65,8 +67,8 @@ export function mountAccountSession(view, request = fetch, { base = '/api/cloud/
   async function signOut() {
     if (state !== 'signed-in') return;
     show('checking', 'Signing out…');
-    await statusFor(`${base}/sign-out`, 'POST');
-    await readSession(true);
+    const result = await statusFor(`${base}/sign-out`, 'POST');
+    await readSession(true, base !== '/api/ask-owner/auth' || result === 204);
   }
 
   retry.addEventListener('click', () => {

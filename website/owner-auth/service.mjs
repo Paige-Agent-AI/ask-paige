@@ -75,12 +75,21 @@ export function createOwnerAuth({ owner, subject, client, issuer, provider }) {
     if (method !== 'POST' || !['sign-in', 'verify-code', 'sign-out'].includes(endpoint)) return response(404, 'unavailable');
     if (event.headers?.origin !== origin) return response(403, 'denied');
 
-    try {
-      if (endpoint === 'sign-out') {
-        const renewal = getCookie(event, refresh);
-        if (credential.test(renewal)) await provider.revoke(renewal);
-        return response(204, null, clear(session, refresh, challenge));
+    if (endpoint === 'sign-out') {
+      const renewal = getCookie(event, refresh);
+      const cookies = clear(session, refresh, challenge);
+      if (!credential.test(renewal)) {
+        return getCookie(event, session) ? response(503, 'revocation_unconfirmed', cookies) : response(204, null, cookies);
       }
+      try {
+        await provider.revoke(renewal);
+        return response(204, null, cookies);
+      } catch {
+        return response(503, 'revocation_unconfirmed', cookies);
+      }
+    }
+
+    try {
       const data = body(event);
       if (!data) return response(400, 'invalid');
       if (endpoint === 'verify-code') {
@@ -104,9 +113,9 @@ export function createOwnerAuth({ owner, subject, client, issuer, provider }) {
       if (error?.name === 'TooManyRequestsException') return response(429, 'try_later');
       if (['NotAuthorizedException', 'UserNotFoundException', 'CodeMismatchException', 'ExpiredCodeException'].includes(error?.name)) {
         const status = endpoint === 'verify-code' ? 'invalid_code' : 'invalid';
-        return endpoint === 'sign-out' ? response(204, null, clear(session, refresh, challenge)) : response(401, status);
+        return response(401, status);
       }
-      return response(503, 'unavailable', endpoint === 'sign-out' ? clear(session, refresh, challenge) : undefined);
+      return response(503, 'unavailable');
     }
   };
 }

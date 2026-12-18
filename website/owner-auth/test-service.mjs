@@ -78,3 +78,23 @@ test('Cognito challenge stays in a short secure cookie and requires a verified p
   assert.equal((await handle(request('verify-code', { code: '123456' }, cookies))).statusCode, 204);
   assert.deepEqual(calls, [['verify', owner, 'SOFTWARE_TOKEN_MFA', '123456', 'upstream.fixture']]);
 });
+
+test('unconfirmed provider revocation still clears this browser’s cookies', async () => {
+  const cookies = [`__Host-ask-owner-session=${token}`, '__Host-ask-owner-renewal=renewal.fixture'];
+  for (const error of [new Error('provider offline'), Object.assign(new Error('unknown access'), { name: 'NotAuthorizedException' })]) {
+    const { handle } = fixture({ revoke() { throw error; } });
+    const result = await handle(request('sign-out', undefined, cookies));
+    assert.equal(result.statusCode, 503);
+    assert.deepEqual(JSON.parse(result.body), { status: 'revocation_unconfirmed' });
+    assert.ok(result.cookies.every((cookie) => cookie.includes('Max-Age=0')));
+    assert.equal((await handle(request('session'))).statusCode, 401);
+  }
+  let revoked = false;
+  const accepted = fixture({ revoke() { revoked = true; }, user() {
+    if (revoked) throw Object.assign(new Error('token revoked'), { name: 'NotAuthorizedException' });
+    return expected;
+  } }).handle;
+  assert.equal((await accepted(request('session', undefined, cookies))).statusCode, 204);
+  assert.equal((await accepted(request('sign-out', undefined, cookies))).statusCode, 204);
+  assert.equal((await accepted(request('session', undefined, cookies))).statusCode, 401);
+});
