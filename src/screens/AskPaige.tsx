@@ -124,7 +124,7 @@ const SLASH_COMMANDS: { cmd: string; label: string; prompt: string }[] = [
   { cmd: "/supabase-logs", label: "Check Supabase logs", prompt: "/supabase-logs postgres 15" },
 ];
 
-const nativeWorkbenchTabs = ["Plan", "Changes", "Files", "Terminal", "Activity"] as const;
+const nativeWorkbenchTabs = ["Plan", "Changes", "Versions", "Files", "Terminal", "Activity"] as const;
 const hostedWorkbenchTabs = ["Plan", "Changes", "Versions", "Files", "Terminal", "Activity"] as const;
 const websiteDraftRecoveryCopy = {
   401: { message: "Sign in again to open your draft. Your draft is still in this tab.", action: "Continue to sign in" },
@@ -2293,10 +2293,10 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
             <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Plan" aria-labelledby="workbench-tab-Plan" hidden={workbenchTab !== "Plan"}>
               <WorkbenchPlan events={evidence} preparing={runVisible && ask.busy} />
             </div>
-            {hosted && <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Versions"
+            <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Versions"
               aria-labelledby="workbench-tab-Versions" hidden={workbenchTab !== "Versions"}>
               <WorkbenchVersions key={activeChatId ?? `draft-${draftGeneration}`} />
-            </div>}
+            </div>
             <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Files" aria-labelledby="workbench-tab-Files" hidden={workbenchTab !== "Files"}>
               {grantedWorkspace && rightOpen && workbenchTab === "Files"
                 ? <Files key={grantedWorkspace} workspaceRoot={grantedWorkspace} />

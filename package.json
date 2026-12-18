@@ -19,7 +19,8 @@
     "test:continuation:runtime": "node scripts/test-coding-continuation.mjs",
     "test:mcp:runtime": "node scripts/test-mcp-runtime.mjs",
     "prebuild:windows": "node scripts/preflight-disk.mjs 3",
-    "test:attachments:runtime": "node scripts/test-native-attachments-runtime.mjs"
+    "test:attachments:runtime": "node scripts/test-native-attachments-runtime.mjs",
+    "test:workspace:runtime": "node scripts/test-native-workspace-runtime.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
