@@ -125,6 +125,7 @@ test('the workspace validates the current owner session before serving an accoun
   assert.match(granted.headers['Content-Security-Policy'], /frame-ancestors 'none'/);
   const number = granted.body.match(/data-owner-account-number>(AP-(?:[0-9A-HJKMNP-TV-Z]{4}-){3}[0-9A-HJKMNP-TV-Z]{4})</)?.[1];
   assert.ok(number);
+  assert.doesNotMatch(granted.body, /data-owner-copy|Copy number/);
   assert.ok(!granted.body.includes(subject) && !granted.body.includes(owner) && !granted.body.includes(token));
   assert.equal((await workspace(token, 'HEAD')).body, undefined);
   assert.ok((await workspace(access({ jti: 'another-issued-token' }))).body.includes(number));
