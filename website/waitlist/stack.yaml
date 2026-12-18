@@ -25,7 +25,7 @@ Rules:
 Resources:
   Entries:
     Type: AWS::DynamoDB::Table
-    DeletionPolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
       AttributeDefinitions: [{AttributeName: id, AttributeType: S}]
@@ -37,7 +37,7 @@ Resources:
       TimeToLiveSpecification: {AttributeName: expires, Enabled: true}
   RecoveryArchive:
     Type: AWS::S3::Bucket
-    DeletionPolicy: Retain
+    DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
       BucketEncryption:
@@ -290,7 +290,8 @@ Resources:
         QueryStringsConfig: {QueryStringBehavior: none}
         HeadersConfig:
           HeaderBehavior: whitelist
-          Headers: [Origin, Content-Type, x-amz-content-sha256, CloudFront-Viewer-Address]
+          # CloudFront consumes the viewer's payload hash for OAC signing.
+          Headers: [Origin, Content-Type, CloudFront-Viewer-Address]
 Outputs:
   WaitlistOriginDomain:
     Value: !Select [2, !Split ['/', !GetAtt WaitlistUrl.FunctionUrl]]
