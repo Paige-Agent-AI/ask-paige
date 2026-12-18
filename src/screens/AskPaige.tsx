@@ -1868,7 +1868,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
             {chatError && websiteDraftRecovery === null && (
               <div className="ask-error-banner" role="alert">
                 {hosted && !chats.length ? "Saved conversations couldn’t be loaded." : chatError}
-                <Button variant="ghost" size="sm" onClick={reloadConversations} disabled={!historyLoaded}>
+                <Button variant="ghost" size="sm" onClick={reloadConversations} disabled={chatPending}>
                   Reload conversations
                 </Button>
               </div>
@@ -1886,7 +1886,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
             {websiteDraftRecovery !== null ? <div className="ask-hosted-status" id="ask-hosted-status" role="alert">
               <span>{websiteDraftRecoveryCopy[websiteDraftRecovery.reason].message}</span>
               {websiteDraftRecovery.reason === "retry"
-                ? <Button variant="secondary" size="sm" onClick={retryWebsiteDraft} disabled={!historyLoaded}>
+                ? <Button variant="secondary" size="sm" onClick={retryWebsiteDraft} disabled={chatPending}>
                     {websiteDraftRecoveryCopy.retry.action}
                   </Button>
                 : <a className="pd-button pd-button-secondary pd-button-sm"
@@ -2194,7 +2194,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
                   : hosted ? "Message Ask PAIGE…" : "Message Ask PAIGE, or @mention a specialist..."}
                 inputAriaDescribedBy={hosted && !canSubmit ? "ask-hosted-status"
                   : selectedSkill && !savedTask ? "ask-active-skill" : undefined}
-                inputDisabled={!historyLoaded || websiteDraftRecovery !== null || projectPicker || ask.busy || chatPending || !!activeChat?.archived}
+                inputDisabled={websiteDraftRecovery !== null || projectPicker || ask.busy || chatPending || !!activeChat?.archived}
                 onInputChange={handleInputChange}
                 onSend={send}
                 busy={ask.busy}
