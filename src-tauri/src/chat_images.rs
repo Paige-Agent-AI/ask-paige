@@ -120,6 +120,11 @@ fn decode_generated(reply: &Value) -> Result<Screenshot, String> {
 }
 
 fn generate(prompt: &str, key: &str) -> Result<(Screenshot, Option<f64>), String> {
+    // Free-only policy: paid image generation is disabled while free models are
+    // the only authorized inference.
+    let _ = (prompt, key);
+    return Err("Image generation is unavailable under the free-only inference policy.".into());
+    #[allow(unreachable_code)]
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(180)).build();
     let url = format!("{}/images", crate::gateway::GatewayId::OpenrouterDirect.base_url());
     let answer = match agent.post(&url).set("Authorization", &format!("Bearer {key}"))
