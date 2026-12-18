@@ -641,6 +641,14 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     if (hosted && activeChatId) rememberHostedChatSelection(activeChatId);
   }, [hosted, activeChatId]);
 
+  // The tab title follows the open conversation so history stays distinguishable.
+  useEffect(() => {
+    if (!visible) return;
+    const title = activeChat?.title?.trim();
+    document.title = title ? `${title} · Ask PAIGE` : "New conversation · Ask PAIGE";
+    return () => { document.title = "Ask PAIGE"; };
+  }, [visible, activeChat?.title]);
+
   useEffect(() => {
     const id = startupRecovery.current;
     if (!visible || !historyLoaded || !id || id !== activeChatId || ask.busy) return;

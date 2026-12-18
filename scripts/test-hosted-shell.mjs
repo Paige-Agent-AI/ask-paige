@@ -54,8 +54,7 @@ test("the hosted shell is CSP-compatible and references the built app entry", ()
   }
 });
 
-test("the owner-auth CSP keeps scripts, styles, and connections same-origin only", () => {
-  const service = read("website", "owner-auth", "service.mjs");
+test("the owner-auth CSP keeps scripts, styles, and connections same-origin only", () => {  const service = read("website", "owner-auth", "service.mjs");
   for (const directive of ["default-src 'none'", "script-src 'self'", "connect-src 'self'", "img-src 'self'",
     "style-src 'self'", "font-src 'self'", "frame-ancestors 'none'", "base-uri 'none'"]) {
     assert.ok(service.includes(directive), `Owner-auth CSP is missing ${directive}`);
@@ -74,4 +73,31 @@ test("hosted React sources avoid inline HTML and style injection blocked by the 
     assert.doesNotMatch(text, /insertAdjacentHTML|outerHTML\s*=/, `${name} injects HTML into the live document`);
     assert.doesNotMatch(text, /\bstyle\s*=\s*(?:"|'|\{)/, `${name} uses an inline style attribute`);
   }
+});
+
+test("the workspace carries the public website's Pearl + Mulberry palette", () => {
+  const tokens = read("src", "styles", "tokens.css");
+  const landing = read("website", "landing.css");
+  const workspace = (name) => tokens.match(new RegExp(`--pd-${name}:\\s*(#[0-9a-f]{6})`, "i"))?.[1]?.toLowerCase();
+  const website = (name) => landing.match(new RegExp(`--${name}:\\s*(#[0-9a-f]{6})`, "i"))?.[1]?.toLowerCase();
+  for (const [workspaceName, websiteName] of [
+    ["bg", "ground"], ["bg-elevated", "wash"], ["bg-panel", "raised"], ["border", "line"],
+    ["border-strong", "input-line"], ["text", "ink"], ["text-muted", "muted"], ["accent", "accent"],
+    ["action", "accent"], ["action-hover", "accent-hover"], ["danger", "error"], ["focus", "focus"],
+    ["mark-slash", "rose"],
+  ]) {
+    assert.equal(workspace(workspaceName), website(websiteName),
+      `--pd-${workspaceName} does not match the website's --${websiteName}`);
+  }
+  assert.match(tokens, /:root\[data-theme="dark"\]/, "The qualified dark theme must be retained");
+});
+
+test("a failed history load cannot disable its own recovery controls", () => {
+  const screen = read("src", "screens", "AskPaige.tsx");
+  assert.doesNotMatch(screen, /onClick=\{reloadConversations\}\s+disabled=\{!historyLoaded\}/,
+    "The reload action must not be disabled by the failure it recovers from");
+  assert.doesNotMatch(screen, /inputDisabled=\{!historyLoaded/,
+    "The composer must stay usable for drafting while history is unavailable");
+  assert.match(screen, /sendDisabled=\{!canSubmit \|\| !input\.trim\(\) \|\| !historyLoaded/,
+    "Sending must stay gated on verified history");
 });
