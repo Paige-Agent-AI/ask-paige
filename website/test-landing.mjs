@@ -35,27 +35,27 @@ test('the account release makes signup and sign-in available without a chat rout
   assert.doesNotMatch(renderSite(templates)['account.html'], /data-account-session|account-session\.mjs/);
 });
 
-test('Get access starts signup and downloads has its own destination', () => {
+test('Get access starts signup while Availability remains a separate destination', () => {
   for (const release of [authOnlyRoutes, accountRoutes]) {
     const pages = renderSite(templates, release);
     for (const name of ['index.html', 'access.html', 'account.html', 'developers.html']) {
       assert.match(pages[name], /class="button header-access" href="https:\/\/ask\.paigeagent\.ai\/signup">Get access/);
-      assert.match(pages[name], /href="\.\/access\.html"(?: aria-current="page")?>Downloads<\/a>/);
+      assert.match(pages[name], /href="\.\/access\.html"(?: aria-current="page")?>Availability<\/a>/);
       assert.doesNotMatch(pages[name], /href="\.\/access\.html"(?: aria-current="page")?>Get access<\/a>/);
     }
-    assert.match(pages['access.html'], /<h1 id="page-title">Downloads and availability<\/h1>/);
+    assert.match(pages['access.html'], /<h1 id="page-title">Availability<\/h1>/);
   }
 });
 
-test('the downloads page is labeled Downloads while signup is closed', () => {
+test('the static website shows Availability while downloads and signup are closed', () => {
   for (const release of [{}, { signInUrl: authOnlyRoutes.signInUrl }, { signUpUrl: authOnlyRoutes.signUpUrl }]) {
     const pages = renderSite(templates, release);
     for (const { file } of sitePages) {
       const html = pages[file];
-      assert.equal([...html.matchAll(/class="button header-access" href="\.\/access\.html"(?: aria-current="page")?>Downloads<\/a>/g)].length, 2, file);
+      assert.equal([...html.matchAll(/class="button header-access" href="\.\/access\.html"(?: aria-current="page")?>Availability<\/a>/g)].length, 2, file);
       assert.doesNotMatch(html, />Get access<\/a>|https:\/\/ask\.paigeagent\.ai\/signup/, file);
     }
-    assert.match(pages['access.html'], /<h1 id="page-title">Downloads and availability<\/h1>/);
+    assert.match(pages['access.html'], /<h1 id="page-title">Availability<\/h1>/);
   }
 });
 
@@ -232,7 +232,10 @@ test('the homepage capability choices each control one worked example', () => {
   assert.deepEqual(options.filter(([, , , checked]) => checked).map(([, name]) => name), ['think']);
   for (const [, name, example] of options) {
     assert.equal(example, 'example-' + name);
+    const panel = home.slice(home.indexOf(`id="${example}"`)).split('</article>')[0];
     assert.equal(home.split(`id="${example}"`).length, 2);
+    assert.match(panel, /Example request/);
+    assert.match(panel, /Example result/);
   }
 });
 
@@ -251,7 +254,7 @@ test('the homepage carries the full product tour through to a working closing ac
   const tour = home.match(/<nav class="home-tour" aria-label="On this page">([\s\S]*?)<\/nav>/)?.[1] ?? '';
   assert.deepEqual([...tour.matchAll(/href="#([\w-]+)"/g)].map(([, id]) => id),
     story.flatMap(([, id]) => id ? [id] : []));
-  assert.match(home, /href="#capabilities">Explore the possibilities/);
+  assert.match(home, /href="\.\/use-cases\.html#case-compare">See an example result/);
   assert.match(renderSite(templates, authOnlyRoutes)['index.html'],
     /aria-labelledby="home-closing-title">[\s\S]*?href="https:\/\/ask\.paigeagent\.ai\/signup">Get access/);
   assert.match(renderSite(templates, accountRoutes)['index.html'],
@@ -314,7 +317,9 @@ test('indexable pages have distinct search metadata, a canonical URL and the app
 
 test('developer and SDK pages link to qualified documentation and read-only tools', () => {
   const site = renderSite(templates);
-  assert.match(site['developers.html'], /paigecloud\.tech\/sign-in\?from=integrations/);
+  assert.match(site['developers.html'], /paigecloud\.tech\/sign-in\?from=integrations">Sign in to PAIGE Cloud/);
+  assert.match(site['sdks.html'], /paigecloud\.tech\/sign-in\?from=integrations">Check access in PAIGE Cloud/);
+  assert.match(site['sdks.html'], /developer-platform\/README\.md">Read the PAIGE Cloud source guide/);
   assert.match(site['developers.html'].replaceAll('<wbr>', ''), /GET \/api\/cloud\/v1\/organizations\/\{organization\}\/projects\/\{project\}\/applications\/\{application\}\/environments\/\{environment\}\/services/);
   assert.match(site['developers.html'], /<dt>404 · Operation unavailable<\/dt><dd>Check the operation catalog/);
   assert.match(site['developers.html'], /<dt>429 · Request limit reached<\/dt><dd>Wait, then retry the read\./);
@@ -337,14 +342,14 @@ test('the published access list names separate web, desktop and mobile options',
   assert.match(access, /Planned for the App Store/);
   assert.match(access, /Planned for Google Play/);
   assert.match(access, /Plans and pricing will be listed here when they’re published/);
-  assert.match(access, /href="\.\/use-cases\.html">Explore Ask PAIGE use cases/);
+  assert.match(access, /href="\.\/use-cases\.html#case-compare">See an example result/);
   assert.doesNotMatch(access, /Windows desktop|View on Google Play|View on the App Store|Download for Mac/);
 });
 
 test('individual platform releases and access requests never enable other products', () => {
   const web = renderSite(templates, { appUrl: origin + '/app' });
   assert.match(web['access.html'], /Open Ask PAIGE/);
-  assert.doesNotMatch(web['access.html'], /Explore Ask PAIGE use cases/);
+  assert.doesNotMatch(web['access.html'], /See an example result/);
   assert.doesNotMatch(web['index.html'], /start-chat-form/);
 
   const releases = [
@@ -358,7 +363,12 @@ test('individual platform releases and access requests never enable other produc
     const access = renderSite(templates, { [field]: url })['access.html'];
     assert.ok(access.includes('href="' + url + '">' + label));
     assert.doesNotMatch(access, /Open Ask PAIGE/);
-    assert.equal(access.includes('Explore Ask PAIGE use cases'), field !== 'requestAccessUrl');
+    const hasDownload = field !== 'requestAccessUrl';
+    const title = hasDownload ? 'Downloads and availability' : 'Availability';
+    const navLabel = hasDownload ? 'Downloads' : 'Availability';
+    assert.ok(access.includes(`<h1 id="page-title">${title}</h1>`));
+    assert.ok(access.includes(`class="button header-access" href="./access.html" aria-current="page">${navLabel}</a>`));
+    assert.equal(access.includes('See an example result'), hasDownload);
     for (const [otherField, , otherLabel] of releases) {
       if (otherField !== field) assert.ok(!access.includes(otherLabel), field + ' showed ' + otherLabel);
     }
