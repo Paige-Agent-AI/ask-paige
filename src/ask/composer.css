@@ -48,6 +48,10 @@
   width: 100%; min-height: 56px; resize: none; border: 0; outline: none;
   background: transparent; color: var(--pd-text); font-size: 15px; line-height: 1.55;
   padding: 12px 2px 4px;
+  /* Expand with the draft up to a readable bound; older engines keep two rows. */
+  field-sizing: content;
+  max-height: 12rem;
+  overflow-y: auto;
 }
 .ap-inputrow textarea::placeholder { color: var(--pd-text-dim); }
 

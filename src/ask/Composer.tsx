@@ -164,8 +164,8 @@ export function Composer({
         {busy ? (
           <button type="button" className="ap-btn" onClick={onCancel}>{cancelLabel}</button>
         ) : (
-          <button type="button" className="ap-send" aria-label="Send message" title="Send message (Enter)"
-            onClick={onSend} disabled={sendDisabled}>
+          <button type="button" className="ap-send" aria-label="Send message" aria-keyshortcuts="Enter"
+            title="Send message (Enter; Shift+Enter for a new line)" onClick={onSend} disabled={sendDisabled}>
             <ArrowUpIcon width={18} height={18} aria-hidden />
           </button>
         )}
