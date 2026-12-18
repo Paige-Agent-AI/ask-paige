@@ -107,19 +107,6 @@ function mountOwnerWorkspace(view) {
   view.querySelector('[data-account-sign-out]').disabled = false;
   window.addEventListener('pagehide', () => { view.querySelector('[data-account-signed-in]').hidden = true; });
   window.addEventListener('pageshow', (event) => { if (event.persisted) void account.refresh(); });
-
-  const copy = view.querySelector('[data-owner-copy]');
-  const number = view.querySelector('[data-owner-account-number]');
-  const feedback = view.querySelector('[data-owner-copy-status]');
-  if (copy && number && feedback && navigator.clipboard?.writeText) {
-    copy.hidden = false;
-    copy.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(number.textContent);
-        feedback.textContent = 'Account number copied.';
-      } catch { feedback.textContent = 'Select the account number to copy it.'; }
-    });
-  }
 }
 
 const workspace = typeof document !== 'undefined' && document.querySelector('[data-owner-workspace]');
