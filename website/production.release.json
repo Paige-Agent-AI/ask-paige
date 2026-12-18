@@ -1,1 +1,4 @@
-{}
+{
+  "ownerAuthUrl": "https://ask.paigeagent.ai/api/ask-owner/auth",
+  "waitlistUrl": "https://ask.paigeagent.ai/api/beta-waitlist"
+}
