@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "../adapter/core";
 import { getCurrentWebview } from "../adapter/web";
 import { FileTextIcon, FolderIcon } from "../components/Icons";
+import { formatBytes } from "./attachmentBytes";
 
 const MAX_ITEMS = 16;
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -133,7 +134,7 @@ export function AttachmentTray({ items, hint, pending, onRetry, onRemove }: {
             ? <FolderIcon width={20} height={20} aria-hidden /> : <FileTextIcon width={20} height={20} aria-hidden />}
           <div className="ap-attachment-info">
             <strong title={name}>{name}</strong>
-            <span aria-live="polite">{type} · {state}</span>
+            <span aria-live="polite">{type}{item.bytes ? ` · ${formatBytes(item.bytes)}` : ""} · {state}</span>
             {item.detail && <small>{item.detail}</small>}
           </div>
           {item.state === "failed" && <button type="button" className="ap-btn" disabled={pending} onClick={() => onRetry(item.path)} aria-label={`Retry ${name}`}>Retry</button>}
