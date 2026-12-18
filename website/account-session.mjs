@@ -7,7 +7,7 @@ const messages = {
 };
 
 export function mountAccountSession(view, request = fetch, {
-  base = '/api/cloud/auth', signedInMessage, signedOutMessage, initiallySignedIn = false, onSignedIn, onSignedOut,
+  base = '/api/cloud/auth', signedInMessage, signedOutMessage, initiallySignedIn = false, onSignedOut,
 } = {}) {
   const find = (name) => view.querySelector(`[data-account-${name}]`);
   const status = find('status');
@@ -50,7 +50,6 @@ export function mountAccountSession(view, request = fetch, {
     const code = await statusFor(`${base}/session`, 'GET');
     if (code === 204) {
       show('signed-in', afterSignOut ? 'We couldn’t sign you out.' : signedInMessage);
-      if (!afterSignOut) onSignedIn?.();
     } else if (code === 401) {
       const message = afterSignOut && !confirmedRevocation
         ? 'Signed out on this device. We couldn’t confirm that your PAIGE session ended.' : signedOutMessage;

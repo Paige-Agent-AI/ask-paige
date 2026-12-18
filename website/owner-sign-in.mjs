@@ -25,7 +25,6 @@ export function mountOwnerSignIn(view, request = fetch) {
     base,
     signedOutMessage: '',
     signedInMessage: 'You’re signed in to Ask PAIGE.',
-    onSignedIn: workspaceLink ? () => window.location.replace(workspaceLink.href) : undefined,
   });
   if (!account) return;
 
@@ -33,6 +32,12 @@ export function mountOwnerSignIn(view, request = fetch) {
   function showForm(form) {
     login.hidden = form !== login;
     verify.hidden = form !== verify;
+  }
+
+  async function confirmSignIn() {
+    const state = await account.refresh();
+    if (state === 'signed-in' && workspaceLink) window.location.replace(workspaceLink.href);
+    return state;
   }
 
   async function submit(form, leaf, pending) {
@@ -53,7 +58,7 @@ export function mountOwnerSignIn(view, request = fetch) {
         login.reset();
         verify.reset();
         showForm(login);
-        await account.refresh();
+        await confirmSignIn();
         status.focus();
         return;
       }
@@ -69,7 +74,7 @@ export function mountOwnerSignIn(view, request = fetch) {
       status.textContent = errorMessages[outcome] ?? errorMessages.unavailable;
       status.focus();
     } catch {
-      const state = await account.refresh();
+      const state = await confirmSignIn();
       if (state !== 'signed-in') status.textContent = errorMessages.unavailable;
       status.focus();
     } finally {
