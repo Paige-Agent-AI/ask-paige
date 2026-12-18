@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "./adapter/core";
+import { hostAdapter } from "./adapter";
+import { workSelector } from "./ask/hostedEngineeringWork";
 import { Layout, type Screen } from "./components/Layout";
 import { AskPaige } from "./screens/AskPaige";
+import { HostedWork } from "./screens/HostedWork";
 import { Projects } from "./screens/Projects";
 import { ModelsConnections } from "./screens/ModelsConnections";
 import { Settings } from "./screens/Settings";
@@ -19,12 +22,13 @@ function savedAppearance(): Appearance {
   const systemDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
   if (saved === "light" || saved === "dark") return { mode: saved, auto: false };
   if (saved === "system") return { mode: systemDark ? "dark" : "light", auto: true };
-  return { mode: systemDark ? "dark" : "light", auto: true };
+  return hostAdapter.isNative ? { mode: systemDark ? "dark" : "light", auto: true } : { mode: "light", auto: false };
 }
 
 function savedStartup(): StartupExperience {
   const saved = localStorage.getItem("paige.startup");
-  return saved === "express" || saved === "instant" ? saved : "cinematic";
+  if (saved === "cinematic" || saved === "express" || saved === "instant") return saved;
+  return hostAdapter.isNative ? "cinematic" : "instant";
 }
 
 const screenTitles: Record<Screen, { title: string; subtitle?: string }> = {
@@ -35,7 +39,10 @@ const screenTitles: Record<Screen, { title: string; subtitle?: string }> = {
 };
 
 function App() {
+  const work = hostAdapter.isNative ? null : workSelector(window.location.search);
   const [screen, setScreen] = useState<Screen>("ask");
+  const [newConversationRequest, setNewConversationRequest] = useState(0);
+  const [canOpenConversation, setCanOpenConversation] = useState(false);
   const [appearance, setAppearance] = useState<Appearance>(savedAppearance);
   const [enabledSkills, setEnabledSkills] = useState(readEnabledSkills);
   const [requestedSkillId, setRequestedSkillId] = useState<string | null>(null);
@@ -43,6 +50,7 @@ function App() {
   const [skillsError, setSkillsError] = useState("");
   const skills = [...availableSkills, ...installedSkills.map((skill) => ({ ...skill, design: false }))];
   useEffect(() => {
+    if (!hostAdapter.isNative) return;
     let mounted = true;
     void invoke<InstalledSkill[]>("skills_installed").then((found) => {
       if (mounted) setInstalledSkills(found);
@@ -115,8 +123,17 @@ function App() {
     };
   }, [startup, awakenMs, enterNow]);
 
+  const toggleTheme = () => setAppearance({
+    mode: document.documentElement.dataset.theme === "light" ? "dark" : "light",
+    auto: false,
+  });
+
   return (
-    <Layout active={screen} onNavigate={setScreen} title={meta.title} subtitle={meta.subtitle}>
+    <Layout active={screen} onNavigate={setScreen} title={meta.title} subtitle={meta.subtitle} onToggleTheme={toggleTheme}
+      canOpenConversation={canOpenConversation} onNewConversation={() => {
+        setScreen("ask");
+        setNewConversationRequest((request) => request + 1);
+      }}>
       {awakening && (
         <div className={`app-awakening mode-${startup}`} role="presentation">
           <div className="awakening-atmosphere" aria-hidden="true">
@@ -129,29 +146,29 @@ function App() {
               <circle className="awakening-orb" cx="34.5" cy="30.5" r="5.5" />
             </svg>
             <div className="awakening-name">Ask <b>PAIGE</b></div>
-            <div className="awakening-tag">Your intelligent Windows workstation</div>
           </div>
           <div className="awakening-actions">
             <button type="button" onClick={enterNow}>Skip — Enter now</button>
           </div>
         </div>
       )}
-      <div className="app-conversation" hidden={screen !== "ask"}>
-        <AskPaige visible={screen === "ask"} enabledSkills={enabledSkills} skills={skills}
-          onInstalled={registerInstalled} onUseInstalled={useInstalledInChat}
-          requestedSkillId={requestedSkillId} onSkillRequestHandled={finishSkillRequest}
-          onNavigate={setScreen}
-          onToggleTheme={() => setAppearance({
-            mode: document.documentElement.dataset.theme === "light" ? "dark" : "light",
-            auto: false,
-          })} />
-      </div>
-      {screen === "projects" && <Projects />}
-      {screen === "models" && <ModelsConnections />}
-      {screen === "settings" && <Settings appearance={appearance} onAppearanceChange={setAppearance}
-        startup={startup} onStartupChange={setStartup}
-        enabledSkills={enabledSkills} onSkillsChange={changeSkills} onUseSkill={useSkillInChat}
-        skills={skills} skillsError={skillsError} onInstalled={registerInstalled} onUseInstalled={useInstalledInChat} />}
+      {work !== null ? screen === "ask" && <HostedWork key={work} operationId={work} /> :
+        <div className="app-conversation" hidden={screen !== "ask"}>
+          <AskPaige visible={screen === "ask"} enabledSkills={enabledSkills} skills={skills}
+            onInstalled={registerInstalled} onUseInstalled={useInstalledInChat}
+            newConversationRequest={newConversationRequest} onDraftAvailability={setCanOpenConversation}
+            requestedSkillId={requestedSkillId} onSkillRequestHandled={finishSkillRequest}
+            onNavigate={setScreen}
+            onToggleTheme={toggleTheme} />
+        </div>}
+      {screen !== "ask" && <>
+        {screen === "projects" && <Projects />}
+        {screen === "models" && <ModelsConnections />}
+        {screen === "settings" && <Settings appearance={appearance} onAppearanceChange={setAppearance}
+          startup={startup} onStartupChange={setStartup}
+          enabledSkills={enabledSkills} onSkillsChange={changeSkills} onUseSkill={useSkillInChat}
+          skills={skills} skillsError={skillsError} onInstalled={registerInstalled} onUseInstalled={useInstalledInChat} />}
+      </>}
     </Layout>
   );
 }

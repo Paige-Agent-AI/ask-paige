@@ -13,8 +13,13 @@ export function readReceipt(event: Pick<ExecutionEvent, "details">): Record<stri
 
 export function ModelRoundFacts({ event }: { event: Pick<ExecutionEvent, "details"> }) {
   const value = readReceipt(event);
+  const reported = [value.provider, value.reported_model]
+    .filter((item) => typeof item === "string" && item.length > 0)
+    .join(" · ");
   const facts = [
-    ["Gateway reported", [value.provider, value.reported_model].filter((item) => typeof item === "string").join(" · ")],
+    // Unknown is stated, not hidden: a router alias never proves the serving model.
+    ["Gateway reported", reported || "unknown (not reported by the gateway)"],
+    ["Requested route", [value.requested_model, value.requested_gateway].filter((item) => typeof item === "string" && item.length > 0).join(" · ")],
     ["First output", typeof value.first_output_ms === "number" ? `${value.first_output_ms.toLocaleString()} ms` : ""],
     ["Input tokens", value.prompt_tokens],
     ["Output tokens", value.completion_tokens],

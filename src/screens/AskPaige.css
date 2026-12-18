@@ -1439,29 +1439,16 @@
   --ask-inspector-width: clamp(312px, 25vw, 370px);
   --ask-column-width: 748px;
   --ask-column-gutter: clamp(16px, 3vw, 36px);
-  --ask-chrome: #18191e;
-  --ask-paper: #14151a;
-  --ask-inspector: #1b1d24;
-  --ask-raised: #22242d;
-  --ask-selection: #2d2742;
-  --ask-line: #30323d;
-  --ask-edge: #424451;
-  --pd-border: var(--ask-line);
-  --pd-border-strong: var(--ask-edge);
-  --pd-bg-panel: var(--ask-inspector);
-  --pd-bg-input: var(--ask-raised);
+  --ask-chrome: var(--pd-bg-elevated);
+  --ask-paper: var(--pd-bg);
+  --ask-inspector: var(--pd-bg-panel);
+  --ask-raised: var(--pd-bg-input);
+  --ask-selection: var(--pd-accent-dim);
+  --ask-line: var(--pd-border);
+  --ask-edge: var(--pd-border-strong);
   --pd-font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   font-family: var(--pd-font-sans);
   background: var(--ask-paper);
-}
-[data-theme="light"] .ask {
-  --ask-chrome: #f0eef5;
-  --ask-paper: #fcfbfe;
-  --ask-inspector: #f6f4fa;
-  --ask-raised: #eeebf5;
-  --ask-selection: #e9e1f7;
-  --ask-line: #ddd8e8;
-  --ask-edge: #c4bbd3;
 }
 .ask-brandbar, .ask-brand, .ask-breadcrumb {
   display: flex;
@@ -1614,8 +1601,9 @@
   overflow: hidden;
 }
 .ask-workbench-header { flex: none; padding: 11px 14px 5px; }
-.ask-workbench-header strong { display: inline-flex; align-items: center; gap: 8px; }
-.ask-workbench-header strong svg { color: var(--pd-accent); }
+.ask-workbench-header :is(strong, h2) { display: inline-flex; align-items: center; gap: 8px; }
+.ask-workbench-header h2 { margin: 0; font-size: inherit; }
+.ask-workbench-header :is(strong, h2) svg { color: var(--pd-accent); }
 .ask-workbench-header button { border-color: transparent; }
 .ask-workbench-toggle[aria-expanded="true"] { background: var(--ask-raised); }
 .ask-workbench-tabs { flex: none; flex-wrap: nowrap; gap: 2px; overflow-x: auto; padding: 0 10px; }
@@ -1638,7 +1626,7 @@
     position: absolute;
     inset: 0;
     z-index: 11;
-    background: #10101977;
+    background: color-mix(in srgb, #211826 48%, transparent);
   }
 }
 @media (max-width: 720px) {
@@ -1739,3 +1727,55 @@
 
 /* Stage 1B review fix: human turns align right with one surface, not two. */
 .ask-msg-user { align-self: flex-end; background: none; border: 0; border-radius: 0; padding-inline: 0; }
+
+.ask.ask-hosted {
+  --pd-border: inherit;
+  --pd-border-strong: inherit;
+  --pd-bg-panel: inherit;
+  --pd-bg-input: inherit;
+  --pd-font-sans: inherit;
+  --ask-chrome: var(--pd-bg-elevated);
+  --ask-paper: var(--pd-bg);
+  --ask-inspector: var(--pd-bg-panel);
+  --ask-raised: var(--pd-bg-input);
+  --ask-selection: var(--pd-accent-dim);
+  --ask-line: var(--pd-border);
+  --ask-edge: var(--pd-border-strong);
+  --ask-history-width: 234px;
+  --ask-column-width: 900px;
+  --ask-column-gutter: clamp(10px, 2.6vw, 32px);
+}
+.ask-hosted .ask-topbar { min-height: 48px; }
+.ask-history-toggle {
+  display: grid;
+  place-items: center;
+  flex: none;
+  inline-size: 36px;
+  block-size: 36px;
+  border-radius: var(--pd-radius);
+  color: var(--pd-text-muted);
+}
+.ask-history-toggle:hover, .ask-history-toggle[aria-expanded="true"] { background: var(--ask-chrome); }
+.ask-history-heading { margin: 0 0 var(--pd-space-1); font-size: var(--pd-text-base); }
+.ask-hosted .ask-left .ask-new-chat { justify-content: flex-start; border-color: transparent; color: var(--pd-accent); }
+.ask-hosted .ask-chat-row { grid-template-columns: minmax(0, 1fr); }
+.ask-hosted-intro { color: var(--pd-text-muted); margin: 0; max-inline-size: 58ch; }
+.ask-hosted .ask-msg-user { display: flex; flex-direction: column; align-items: end; max-width: min(85%, 70ch); }
+.ask-hosted .ask-msg-user .ask-msg-text { max-width: 100%; background: var(--ask-raised); }
+.ask-hosted .ask-msg-role { letter-spacing: 0; }
+.ask-hosted-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pd-space-1) var(--pd-space-2);
+  padding-block-end: var(--pd-space-2);
+  border-bottom: 1px solid var(--ask-line);
+  color: var(--pd-text-muted);
+  font-size: var(--pd-text-sm);
+}
+.ask-hosted .ap-inputrow textarea:focus-visible {
+  outline: 2px solid var(--pd-focus);
+  outline-offset: 2px;
+  border-radius: var(--pd-radius-sm);
+}

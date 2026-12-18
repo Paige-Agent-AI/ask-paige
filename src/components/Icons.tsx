@@ -1,5 +1,28 @@
 import type { SVGProps } from "react";
 
+export function SidebarIcon(props: SVGProps<SVGSVGElement>) {
+  return <Icon {...props}><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></Icon>;
+}
+
+export function MicIcon(props: SVGProps<SVGSVGElement>) {
+  return <Icon {...props}>
+    <rect x="9" y="2" width="6" height="12" rx="3"/>
+    <path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-3 0h6"/>
+  </Icon>;
+}
+
+export function PaperclipIcon(props: SVGProps<SVGSVGElement>) {
+  return <Icon {...props}><path d="m21 11-8.5 8.5a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8.5-8.5"/></Icon>;
+}
+
+export function ConversationIcon(props: SVGProps<SVGSVGElement>) {
+  return <Icon {...props}><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-5 3v-4a2 2 0 0 1-1-2V7a2 2 0 0 1 2-2zm2 5h10M7 13h6"/></Icon>;
+}
+
+export function LinkIcon(props: SVGProps<SVGSVGElement>) {
+  return <Icon {...props}><path d="m9 15 6-6m-4-3 1-1a4 4 0 0 1 6 6l-3 3a4 4 0 0 1-6-6m3 10-1 1a4 4 0 0 1-6-6l3-3a4 4 0 0 1 6 0"/></Icon>;
+}
+
 function Icon({ children, ...props }: SVGProps<SVGSVGElement> & { children: React.ReactNode }) {
   return (
     <svg
@@ -135,5 +158,13 @@ export const AlertCircleIcon = (props: SVGProps<SVGSVGElement>) => (
     <circle cx="12" cy="12" r="10" />
     <line x1="12" x2="12" y1="8" y2="12" />
     <line x1="12" x2="12.01" y1="16" y2="16" />
+  </Icon>
+);
+
+export const SignOutIcon = (props: SVGProps<SVGSVGElement>) => (
+  <Icon {...props}>
+    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+    <polyline points="16 17 21 12 16 7" />
+    <line x1="21" x2="9" y1="12" y2="12" />
   </Icon>
 );

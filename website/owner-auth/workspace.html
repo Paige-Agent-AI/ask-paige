@@ -4,42 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
+  <meta name="ask-owner-account" content="{{accountNumber}}">
   <title>Workspace | Ask PAIGE</title>
-  <link rel="icon" href="/favicon.png" type="image/png">
-  <link rel="stylesheet" href="/landing.css">
-  <script type="module" src="/owner-sign-in.mjs"></script>
+  <link rel="icon" type="image/png" href="/app/favicon.png" sizes="256x256">
+  <link rel="icon" type="image/svg+xml" href="/app/paige-command-mark.svg" sizes="any">
+  <link rel="stylesheet" href="/app/assets/index.css">
+  <script type="module" src="/app/assets/index.mjs"></script>
 </head>
-<body class="owner-workspace" data-owner-workspace>
-  <a class="skip-link" href="#main">Skip to workspace</a>
-  <header class="site-header">
-    <div class="page header-row">
-      <a class="wordmark" href="/" aria-label="Ask PAIGE home">
-        <img src="/favicon.png" alt="" width="30" height="30">
-        <span>Ask <strong>PAIGE</strong></span>
-      </a>
-    </div>
-  </header>
-  <main id="main" class="page owner-workspace-main" tabindex="-1">
-    <h1>Your workspace</h1>
-    <p class="owner-workspace-status" data-account-status role="status" tabindex="-1"></p>
-    <p data-account-guest hidden><a href="/account.html">Sign in to return to your workspace</a></p>
-    <button class="button secondary" type="button" data-account-retry hidden>Check sign-in again</button>
-    <div class="owner-workspace-layout" data-account-signed-in>
-      <section class="owner-workspace-conversation" aria-labelledby="conversation-title">
-        <h2 id="conversation-title">Conversation</h2>
-        <p>Chat is temporarily unavailable.</p>
-      </section>
-      <aside class="owner-workspace-account" aria-labelledby="account-title">
-        <h2 id="account-title">Your account</h2>
-        <dl>
-          <dt>Account number</dt>
-          <dd><code data-owner-account-number>{{accountNumber}}</code></dd>
-        </dl>
-        <div class="page-actions">
-          <button class="button secondary" type="button" data-account-sign-out disabled>Sign out</button>
-        </div>
-      </aside>
-    </div>
-  </main>
+<body>
+  <div id="root"></div>
+  <noscript>Ask PAIGE needs JavaScript to open your workspace. <a href="/account.html">Return to sign in</a></noscript>
 </body>
 </html>

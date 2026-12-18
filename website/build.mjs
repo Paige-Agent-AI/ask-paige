@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -324,6 +324,49 @@ export function renderSite({ layout, enrollmentLayout, bodies }, release = {}, {
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
+async function listHostedFiles(directory, prefix = '') {
+  const entries = await readdir(directory, { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) files.push(...await listHostedFiles(new URL(`${entry.name}/`, directory), relative));
+    else if (entry.isFile()) files.push(relative);
+  }
+  return files;
+}
+
+async function hostedWorkspaceFiles() {
+  const built = new URL('../dist/', source);
+  const shell = await readFile(new URL('owner-auth/workspace.html', source), 'utf8');
+  const index = await readFile(new URL('index.html', built), 'utf8');
+  for (const reference of ['src="/app/assets/index.mjs"', 'href="/app/assets/index.css"']) {
+    if (!index.includes(reference)) {
+      throw new Error(`The hosted app build is missing ${reference}. Run npm run build:hosted before the website build.`);
+    }
+    if (!shell.includes(reference)) throw new Error(`The owner workspace shell is missing ${reference}.`);
+  }
+  const references = [...shell.matchAll(/(?:src|href)="\/app\/([^"?#]+)"/g)].map((match) => match[1]);
+  if (!references.length) throw new Error('The owner workspace must reference its hosted app assets.');
+  const assets = await listHostedFiles(new URL('assets/', built), 'assets');
+  for (const reference of references) {
+    if (reference.startsWith('assets/') && !assets.includes(reference)) {
+      throw new Error(`The owner workspace shell references a missing hosted asset: ${reference}.`);
+    }
+  }
+  const required = new Set([...references.filter((reference) => !reference.startsWith('assets/')), ...assets]);
+  const files = [];
+  for (const relative of [...required].sort()) {
+    if (!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(relative) || relative.split('/').includes('..')
+        || relative.split('/').some((segment) => segment.startsWith('.'))) {
+      throw new Error(`The hosted app file ${relative} is not a public release path.`);
+    }
+    const url = new URL(relative, built);
+    await readFile(url);
+    files.push({ rel: relative, url });
+  }
+  return files;
+}
+
 async function build(configPath, options) {
   const config = configPath === undefined ? {} : JSON.parse(await readFile(configPath, 'utf8'));
   const generated = {
@@ -331,12 +374,15 @@ async function build(configPath, options) {
     'sitemap.xml': `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${sitePages.filter((page) => page.index !== false).map((page) => `  <url><loc>${canonicalPage(page)}</loc></url>`).join('\n')}\n</urlset>\n`,
     'robots.txt': `User-agent: *\nSitemap: ${publicOrigin}/sitemap.xml\n`,
   };
+  const hosted = config.ownerAuthUrl ? await hostedWorkspaceFiles() : [];
+  const hostedByPath = new Map(hosted.map(({ rel, url }) => [`app/${rel}`, url]));
   const dist = new URL('./dist/', source);
   const archive = new URL('ask-paige-public-landing.zip', source);
   await mkdir(dist, { recursive: true });
+  await rm(new URL('app/', dist), { recursive: true, force: true });
   const includesAccounts = Object.hasOwn(generated, 'signup.html');
   const includesSession = includesAccounts || Boolean(config.ownerAuthUrl);
-  const files = [...Object.keys(generated), ...assets.filter((asset) => includesSession || asset !== 'account-session.mjs')];
+  const files = [...Object.keys(generated), ...assets.filter((asset) => includesSession || asset !== 'account-session.mjs'), ...hostedByPath.keys()];
   if (includesAccounts) {
     files.push(enrollmentScript);
   } else {
@@ -354,8 +400,10 @@ async function build(configPath, options) {
   }
   const members = [];
   for (const path of files) {
-    const bytes = Object.hasOwn(generated, path) ? Buffer.from(generated[path]) : await readFile(new URL(path, source));
+    const bytes = Object.hasOwn(generated, path) ? Buffer.from(generated[path])
+      : await readFile(hostedByPath.get(path) ?? new URL(path, source));
     const asset = new URL(path, dist);
+    await mkdir(new URL('.', asset), { recursive: true });
     await writeFile(asset, bytes);
     await utimes(asset, stableFileTime, stableFileTime);
     members.push({ path, bytes: bytes.length, sha256: sha256(bytes) });

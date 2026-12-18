@@ -123,9 +123,13 @@ test('the workspace validates the current owner session before serving an accoun
   assert.equal(granted.headers['Cache-Control'], 'private, no-store');
   assert.equal(granted.headers['X-Robots-Tag'], 'noindex, nofollow');
   assert.match(granted.headers['Content-Security-Policy'], /frame-ancestors 'none'/);
-  const number = granted.body.match(/data-owner-account-number>(AP-(?:[0-9A-HJKMNP-TV-Z]{4}-){3}[0-9A-HJKMNP-TV-Z]{4})</)?.[1];
+  assert.doesNotMatch(granted.body, /\{\{\w+\}\}/);
+  const number = granted.body.match(/<meta name="ask-owner-account" content="(AP-(?:[0-9A-HJKMNP-TV-Z]{4}-){3}[0-9A-HJKMNP-TV-Z]{4})">/)?.[1];
   assert.ok(number);
-  assert.doesNotMatch(granted.body, /data-owner-copy|Copy number/);
+  assert.match(granted.body, /<link rel="stylesheet" href="\/app\/assets\/index\.css">/);
+  assert.match(granted.body, /<script type="module" src="\/app\/assets\/index\.mjs"><\/script>/);
+  assert.doesNotMatch(granted.body, /<script(?![^>]*\bsrc=)[^>]*>|<style\b|\son\w+=/i);
+  assert.doesNotMatch(granted.body, /data-owner-copy|Copy number|Chat is temporarily unavailable|preview/);
   assert.ok(!granted.body.includes(subject) && !granted.body.includes(owner) && !granted.body.includes(token));
   assert.equal((await workspace(token, 'HEAD')).body, undefined);
   assert.ok((await workspace(access({ jti: 'another-issued-token' }))).body.includes(number));
