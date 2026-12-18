@@ -65,7 +65,7 @@ jobs:
           node website/build.mjs website/production.release.json
           git diff --exit-code HEAD
           grep -Fq 'Web chat is coming.' website/dist/index.html
-          grep -Fq 'href="./access.html">Downloads</a>' website/dist/index.html
+          grep -Fq 'href="./access.html">Availability</a>' website/dist/index.html
           for file in signup.html verify-email.html account-enrollment.mjs account-session.mjs; do
             test ! -e "website/dist/$file"
           done

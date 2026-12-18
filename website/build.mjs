@@ -40,7 +40,7 @@ export const sitePages = [
     description: 'See how Ask PAIGE uses workspace roles, connection permissions, approvals, and saved evidence to support oversight of AI work.',
   },
   {
-    file: 'access.html', label: 'Downloads', title: 'Ask PAIGE Downloads and Access | Web, Desktop and Mobile', nav: true,
+    file: 'access.html', label: 'Availability', title: 'Ask PAIGE Availability | Web, Desktop and Mobile', nav: true,
     description: 'Check Ask PAIGE access in a browser, including Chromebooks and Linux, and see availability for Windows, Mac, iOS, and Android.',
   },
   {
@@ -112,6 +112,7 @@ function releaseContent(release, { requireChat, requireAccounts }) {
   const button = (url, label, style = 'primary') => `<a class="button ${style}" href="${url}">${label}</a>`;
   const webUrl = appUrl ?? startChatUrl;
   const hasAccountRoutes = Boolean(signInUrl && signUpUrl);
+  const hasDownloads = Boolean(windowsDownloadUrl || macDownloadUrl || iosAppStoreUrl || androidPlayStoreUrl);
   const accountsOnly = hasAccountRoutes && !webUrl;
   if (requireAccounts && !accountsOnly) {
     throw new Error('The account release requires both Ask sign-in and signup routes and must omit appUrl and startChatUrl.');
@@ -164,7 +165,7 @@ function releaseContent(release, { requireChat, requireAccounts }) {
   ].filter(([url]) => url).map(([url, label]) => `<a href="${url}">${label}</a>`).join('\n          ');
   return {
     homePrimary: homeEntry || button('#capabilities', 'Explore capabilities'),
-    closingPrimary: homeEntry || button('#capabilities', 'Explore the possibilities'),
+    closingPrimary: homeEntry || button('./use-cases.html#case-compare', 'See an example result'),
     startChat,
     workspaceActions,
     accountActions,
@@ -177,7 +178,13 @@ function releaseContent(release, { requireChat, requireAccounts }) {
     accountSession,
     webStatus: webUrl ? 'Sign in to use Ask PAIGE on the web.'
       : requestAccessUrl ? 'Access requests are open.' : 'Web chat is coming.',
-    accessWebAction: accountsOnly ? accountActions : webAction || button('./use-cases.html', 'Explore Ask PAIGE use cases', 'secondary'),
+    availabilityLabel: hasDownloads ? 'Downloads' : 'Availability',
+    availabilityHeading: hasDownloads ? 'Downloads and availability' : 'Availability',
+    availabilityLead: webAction || hasAccountRoutes || hasDownloads
+      ? 'Find the web, desktop, or mobile option for your device.'
+      : 'Web chat and app downloads are in development. See what’s planned for your device.',
+    accessWebAction: accountsOnly ? accountActions
+      : webAction || button('./use-cases.html#case-compare', 'See an example result', 'secondary'),
     windowsStatus: windowsDownloadUrl ? 'Available for Windows x64.' : 'The Windows installer is in preparation.',
     windowsAction,
     macStatus: macDownloadUrl ? 'Available for macOS.' : 'The Mac app is planned.',
@@ -225,10 +232,11 @@ export function renderSite({ layout, enrollmentLayout, bodies }, release = {}, {
     for (const item of sitePages.filter((item) => item.nav)) {
       const active = item.file === page.file ? ' aria-current="page"' : '';
       const href = `href="./${item.file}"${active}`;
+      const label = item.file === 'access.html' ? content.availabilityLabel : item.label;
       if (item.file === 'access.html' && !content.signupUrl) {
-        headerAccess = `<a class="button header-access" ${href}>${item.label}</a>`;
+        headerAccess = `<a class="button header-access" ${href}>${label}</a>`;
       } else {
-        navigation.push(`<a ${href}>${item.label}</a>`);
+        navigation.push(`<a ${href}>${label}</a>`);
       }
     }
     if (content.signupUrl) {
@@ -245,6 +253,7 @@ export function renderSite({ layout, enrollmentLayout, bodies }, release = {}, {
       siteIdentity: page.file === 'index.html' ? `<script type="application/ld+json">${websiteIdentity}</script>` : '',
       navigation: navigation.join('\n        '),
       headerAccess,
+      availabilityHeading: content.availabilityHeading,
       resourceLinks: content.resourceLinks,
       body: fill(bodies[page.file], content),
     })];
