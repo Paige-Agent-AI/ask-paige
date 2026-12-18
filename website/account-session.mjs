@@ -1,5 +1,4 @@
-const sessionPath = '/api/cloud/auth/session';
-const signOutPath = '/api/cloud/auth/sign-out';
+const emptyHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 const messages = {
   checking: 'Checking your sign-in…',
   'signed-in': 'You’re signed in. Web chat is coming.',
@@ -7,7 +6,7 @@ const messages = {
   unavailable: 'We couldn’t check your sign-in.',
 };
 
-export function mountAccountSession(view, request = fetch) {
+export function mountAccountSession(view, request = fetch, { base = '/api/cloud/auth', signedInMessage, signedOutMessage } = {}) {
   const find = (name) => view.querySelector(`[data-account-${name}]`);
   const status = find('status');
   const guest = find('guest');
@@ -34,6 +33,7 @@ export function mountAccountSession(view, request = fetch) {
         credentials: 'same-origin',
         cache: 'no-store',
         redirect: 'error',
+        ...(base === '/api/ask-owner/auth' && method === 'POST' ? { headers: { 'x-amz-content-sha256': emptyHash } } : {}),
         signal: abort.signal,
       });
       if (!response.redirected) return response.status;
@@ -44,28 +44,31 @@ export function mountAccountSession(view, request = fetch) {
     }
   }
 
-  async function readSession(afterSignOut = false) {
-    const code = await statusFor(sessionPath, 'GET');
+  async function readSession(afterSignOut = false, confirmedRevocation = true) {
+    const code = await statusFor(`${base}/session`, 'GET');
     if (code === 204) {
-      show('signed-in', afterSignOut ? 'We couldn’t sign you out.' : undefined);
+      show('signed-in', afterSignOut ? 'We couldn’t sign you out.' : signedInMessage);
     } else if (code === 401) {
-      show('signed-out');
+      const message = afterSignOut && !confirmedRevocation
+        ? 'Signed out on this device. We couldn’t confirm that your PAIGE session ended.' : signedOutMessage;
+      show('signed-out', message);
     } else {
       show('unavailable');
     }
+    return state;
   }
 
   async function refresh() {
     if (state === 'checking') return;
     show('checking');
-    await readSession();
+    return readSession();
   }
 
   async function signOut() {
     if (state !== 'signed-in') return;
     show('checking', 'Signing out…');
-    await statusFor(signOutPath, 'POST');
-    await readSession(true);
+    const result = await statusFor(`${base}/sign-out`, 'POST');
+    await readSession(true, base !== '/api/ask-owner/auth' || result === 204);
   }
 
   retry.addEventListener('click', () => {

@@ -52,7 +52,7 @@ export const sitePages = [
 const fields = new Set([
   'appUrl', 'startChatUrl', 'signInUrl', 'signUpUrl', 'requestAccessUrl', 'windowsDownloadUrl', 'macDownloadUrl',
   'iosAppStoreUrl', 'androidPlayStoreUrl', 'pricingUrl', 'supportUrl',
-  'privacyUrl', 'termsUrl', 'securityUrl', 'statusUrl', 'releaseNotesUrl', 'waitlistUrl',
+  'privacyUrl', 'termsUrl', 'securityUrl', 'statusUrl', 'releaseNotesUrl', 'waitlistUrl', 'ownerAuthUrl',
 ]);
 const directHost = { origin: publicOrigin, path: /^\/.+/ };
 const releaseDestinations = {
@@ -61,6 +61,7 @@ const releaseDestinations = {
   signInUrl: { ...directHost, path: /^\/sign-in$/ },
   signUpUrl: { ...directHost, path: /^\/signup$/ },
   waitlistUrl: { ...directHost, path: /^\/api\/beta-waitlist$/ },
+  ownerAuthUrl: { ...directHost, path: /^\/api\/ask-owner\/auth$/ },
   windowsDownloadUrl: { ...directHost, path: /\.(?:exe|msi|msix|msixbundle)$/i },
   macDownloadUrl: { ...directHost, path: /\.(?:dmg|pkg)$/i },
   iosAppStoreUrl: {
@@ -105,7 +106,7 @@ function releaseContent(release, { requireChat, requireAccounts }) {
   const urls = Object.fromEntries([...fields].map((field) => [field, releaseUrl(release[field], field)]));
   const {
     appUrl, startChatUrl, signInUrl, signUpUrl, requestAccessUrl, windowsDownloadUrl, macDownloadUrl, iosAppStoreUrl,
-    androidPlayStoreUrl, pricingUrl, supportUrl, privacyUrl, termsUrl, securityUrl, statusUrl, releaseNotesUrl, waitlistUrl,
+    androidPlayStoreUrl, pricingUrl, supportUrl, privacyUrl, termsUrl, securityUrl, statusUrl, releaseNotesUrl, waitlistUrl, ownerAuthUrl,
   } = urls;
   if ((requireChat || startChatUrl) && (!startChatUrl || !signInUrl || !signUpUrl)) {
     throw new Error('The public chat entry needs startChatUrl and distinct signInUrl and signUpUrl destinations.');
@@ -159,6 +160,30 @@ function releaseContent(release, { requireChat, requireAccounts }) {
   </div>
   <button class="button secondary" type="button" data-account-retry hidden>Check sign-in again</button>
   <script type="module" src="./account-session.mjs"></script>` : '';
+  const ownerForm = ownerAuthUrl ? `<div data-account-guest hidden>
+    <form class="owner-form" data-owner-password action="${ownerAuthUrl}/sign-in" method="post">
+      <label for="owner-email">Email address</label>
+      <input id="owner-email" type="email" name="email" autocomplete="username" maxlength="254" required>
+      <label for="owner-password">Password</label>
+      <input id="owner-password" type="password" name="password" autocomplete="current-password" maxlength="256" required>
+      <button class="button primary" type="submit" disabled>Sign in</button>
+    </form>
+    <form class="owner-form" data-owner-code action="${ownerAuthUrl}/verify-code" method="post" hidden>
+      <p id="owner-code-instructions" data-owner-code-instructions></p>
+      <label for="owner-code">Verification code</label>
+      <input id="owner-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" aria-describedby="owner-code-instructions" required>
+      <div class="page-actions">
+        <button class="button primary" type="submit" disabled>Verify code</button>
+        <button class="button secondary" type="button" data-owner-back>Back to sign in</button>
+      </div>
+    </form>
+  </div>
+  <div class="page-actions" data-account-signed-in hidden>
+    <button class="button secondary" type="button" data-account-sign-out>Sign out</button>
+  </div>
+  <button class="button secondary" type="button" data-account-retry hidden>Check sign-in again</button>
+  <noscript><p>Enable JavaScript to sign in.</p></noscript>
+  <script type="module" src="./owner-sign-in.mjs"></script>` : '';
   const waitlistLabel = 'Join the Beta Waitlist';
   const waitlistEntry = waitlistUrl ? button('#beta-waitlist', waitlistLabel) : '';
   const betaAccess = !hasAccountRoutes || waitlistUrl ? `<section class="account-beta" id="beta-access" aria-labelledby="account-beta-title">
@@ -196,17 +221,17 @@ function releaseContent(release, { requireChat, requireAccounts }) {
     betaAccess,
     startChat,
     workspaceActions,
-    accountActions,
-    accountMessage,
-    accountHeading: accountsOnly ? 'Your Ask PAIGE account' : 'Sign in to Ask PAIGE',
-    accountEntry: accountsOnly ? ' data-account-session' : '',
-    accountStatus: accountsOnly ? ' data-account-status role="status" tabindex="-1"' : '',
-    accountGuestActions: accountsOnly ? ' data-account-guest' : '',
+    accountActions: ownerAuthUrl ? '' : accountActions,
+    accountMessage: ownerAuthUrl ? '' : accountMessage,
+    accountHeading: accountsOnly && !ownerAuthUrl ? 'Your Ask PAIGE account' : 'Sign in to Ask PAIGE',
+    accountEntry: ownerAuthUrl ? ' data-owner-account' : accountsOnly ? ' data-account-session' : '',
+    accountStatus: ownerAuthUrl || accountsOnly ? ' data-account-status role="status" tabindex="-1"' : '',
+    accountGuestActions: !ownerAuthUrl && accountsOnly ? ' data-account-guest' : '',
     signupUrl: hasAccountRoutes ? signUpUrl : '',
-    headerSignIn: hasAccountRoutes ? signInUrl : './account.html',
+    headerSignIn: hasAccountRoutes && !ownerAuthUrl ? signInUrl : './account.html',
     headerJoin: waitlistUrl ? ['./index.html#beta-waitlist', 'Join beta']
       : hasAccountRoutes ? [signUpUrl, 'Sign up'] : ['./account.html#beta-access', 'Beta access'],
-    accountSession,
+    accountSession: ownerForm || accountSession,
     webStatus: webUrl ? 'Sign in to use Ask PAIGE on the web.'
       : requestAccessUrl ? 'Access requests are open.' : 'Web chat is coming.',
     availabilityLabel: hasDownloads ? 'Downloads' : 'Availability',
@@ -306,13 +331,17 @@ async function build(configPath, options) {
   const archive = new URL('ask-paige-public-landing.zip', source);
   await mkdir(dist, { recursive: true });
   const includesAccounts = Object.hasOwn(generated, 'signup.html');
-  const files = [...Object.keys(generated), ...assets.filter((asset) => includesAccounts || asset !== 'account-session.mjs')];
+  const includesSession = includesAccounts || Boolean(config.ownerAuthUrl);
+  const files = [...Object.keys(generated), ...assets.filter((asset) => includesSession || asset !== 'account-session.mjs')];
   if (includesAccounts) {
     files.push(enrollmentScript);
   } else {
-    const previousAccountFiles = [...enrollmentPages.map(({ file }) => file), enrollmentScript, 'account-session.mjs'];
+    const previousAccountFiles = [...enrollmentPages.map(({ file }) => file), enrollmentScript];
     await Promise.all(previousAccountFiles.map((file) => rm(new URL(file, dist), { force: true })));
   }
+  if (!includesSession) await rm(new URL('account-session.mjs', dist), { force: true });
+  if (config.ownerAuthUrl) files.push('owner-sign-in.mjs');
+  else await rm(new URL('owner-sign-in.mjs', dist), { force: true });
   const waitlistScript = 'beta-waitlist.mjs';
   if (config.waitlistUrl) {
     files.push(waitlistScript);

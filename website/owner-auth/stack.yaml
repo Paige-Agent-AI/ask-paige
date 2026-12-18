@@ -1,0 +1,130 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Ask PAIGE sign-in for the existing, verified owner account.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+Parameters:
+  UserPoolId: {Type: String, AllowedPattern: '^us-east-2_[A-Za-z0-9]+$'}
+  OwnerEmail: {Type: String, NoEcho: true}
+  OwnerSubject: {Type: String, NoEcho: true, AllowedPattern: '^[a-f0-9-]{36}$'}
+  ArtifactBucket: {Type: String}
+  ArtifactKey: {Type: String}
+  ArtifactVersion: {Type: String}
+  DistributionArn: {Type: String}
+Resources:
+  OwnerClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Ref AWS::StackName
+      UserPoolId: !Ref UserPoolId
+      GenerateSecret: true
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      SupportedIdentityProviders: [COGNITO]
+      AllowedOAuthFlowsUserPoolClient: false
+      TokenValidityUnits: {AccessToken: minutes, IdToken: minutes, RefreshToken: hours}
+      AccessTokenValidity: 30
+      IdTokenValidity: 30
+      RefreshTokenValidity: 1
+  OwnerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}'
+      RetentionInDays: 7
+  OwnerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: OwnerClientSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'ssm:GetParameter'
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ask-paige/owner-auth/${OwnerClient}/secret'
+              - Effect: Allow
+                Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+                Resource: !GetAtt OwnerLogs.Arn
+  OwnerHandler:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref AWS::StackName
+      Role: !GetAtt OwnerRole.Arn
+      Runtime: nodejs24.x
+      Handler: aws.handler
+      Timeout: 17
+      MemorySize: 128
+      Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Ref ArtifactKey, S3ObjectVersion: !Ref ArtifactVersion}
+      Environment:
+        Variables:
+          ASK_OWNER_EMAIL: !Ref OwnerEmail
+          ASK_OWNER_SUB: !Ref OwnerSubject
+          COGNITO_CLIENT_ID: !Ref OwnerClient
+          COGNITO_USER_POOL: !Ref UserPoolId
+          COGNITO_SECRET_PARAMETER: !Sub '/ask-paige/owner-auth/${OwnerClient}/secret'
+  AuthUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt OwnerHandler.Arn
+      AuthType: AWS_IAM
+  UrlAccess:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt OwnerHandler.Arn
+      Action: 'lambda:InvokeFunctionUrl'
+      FunctionUrlAuthType: AWS_IAM
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Ref DistributionArn
+  HandlerAccess:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt OwnerHandler.Arn
+      Action: 'lambda:InvokeFunction'
+      InvokedViaFunctionUrl: true
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Ref DistributionArn
+  AuthOriginControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-origin'
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  AuthRequestPolicy:
+    Type: AWS::CloudFront::OriginRequestPolicy
+    Properties:
+      OriginRequestPolicyConfig:
+        Name: !Sub '${AWS::StackName}-headers'
+        CookiesConfig:
+          CookieBehavior: whitelist
+          Cookies: [__Host-ask-owner-session, __Host-ask-owner-renewal, __Host-ask-owner-challenge]
+        QueryStringsConfig: {QueryStringBehavior: none}
+        HeadersConfig: {HeaderBehavior: whitelist, Headers: [Origin, Content-Type]}
+  AuthPageHeaders:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub '${AWS::StackName}-page-security'
+        SecurityHeadersConfig:
+          ContentSecurityPolicy:
+            ContentSecurityPolicy: "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+            Override: true
+          ContentTypeOptions: {Override: true}
+          FrameOptions: {FrameOption: DENY, Override: true}
+          ReferrerPolicy: {ReferrerPolicy: no-referrer, Override: true}
+Outputs:
+  ClientId:
+    Value: !Ref OwnerClient
+  OriginDomain:
+    Value: !Select [2, !Split ['/', !GetAtt AuthUrl.FunctionUrl]]
+  OriginAccessControl:
+    Value: !GetAtt AuthOriginControl.Id
+  OriginRequestPolicy:
+    Value: !Ref AuthRequestPolicy
+  AccountPageHeaders:
+    Value: !Ref AuthPageHeaders

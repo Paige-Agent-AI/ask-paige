@@ -57,7 +57,7 @@ jobs:
           package-manager-cache: false
 
       - name: Test the public website
-        run: node --test website/test-landing.mjs website/waitlist/test-service.mjs
+        run: node --test website/test-landing.mjs website/waitlist/test-service.mjs website/owner-auth/test-service.mjs
 
       - name: Build and verify the public website package
         run: |
@@ -66,9 +66,17 @@ jobs:
           git diff --exit-code HEAD
           grep -Fq 'Web chat is coming.' website/dist/index.html
           grep -Fq 'href="./access.html">Availability</a>' website/dist/index.html
-          for file in signup.html verify-email.html account-enrollment.mjs account-session.mjs; do
+          for file in signup.html verify-email.html account-enrollment.mjs; do
             test ! -e "website/dist/$file"
           done
+          if node -e 'process.exit(require("./website/production.release.json").ownerAuthUrl ? 0 : 1)'; then
+            test -f website/dist/account-session.mjs
+            test -f website/dist/owner-sign-in.mjs
+            grep -Fq 'data-owner-password' website/dist/account.html
+          else
+            test ! -e website/dist/account-session.mjs
+            test ! -e website/dist/owner-sign-in.mjs
+          fi
           site_package="$RUNNER_TEMP/ask-commercial-site"
           mkdir "$site_package"
           cp -R website/dist "$site_package/dist"

@@ -75,6 +75,22 @@ test('account-release configuration requires both exact account routes and rejec
   }
 });
 
+test('the existing account page hosts enabled owner sign-in without opening public enrollment', () => {
+  const ownerAuthUrl = origin + '/api/ask-owner/auth';
+  const pages = renderSite(templates, { ownerAuthUrl });
+  assert.match(pages['index.html'], /href="\.\/account\.html">Sign in<\/a>/);
+  assert.match(pages['account.html'], /<h1 id="page-title">Sign in to Ask PAIGE<\/h1>/);
+  assert.match(pages['account.html'], /data-owner-password action="https:\/\/ask\.paigeagent\.ai\/api\/ask-owner\/auth\/sign-in" method="post"/);
+  assert.match(pages['account.html'], /type="password" name="password" autocomplete="current-password"/);
+  assert.match(pages['account.html'], /data-owner-code[^>]*hidden/);
+  assert.match(pages['account.html'], /src="\.\/owner-sign-in\.mjs"/);
+  assert.equal(pages['signup.html'], undefined);
+  assert.doesNotMatch(renderSite(templates)['account.html'], /type="password"|owner-sign-in\.mjs/);
+  for (const invalid of [ownerAuthUrl + 'path', ownerAuthUrl + '?other=1', 'https://elsewhere.test/api/ask-owner/auth']) {
+    assert.throws(() => renderSite(templates, { ownerAuthUrl: invalid }), /direct release URL/);
+  }
+});
+
 test('configured account releases include dedicated signup and verification screens', () => {
   for (const release of [authOnlyRoutes, accountRoutes]) {
     const pages = renderSite(templates, release);
@@ -151,7 +167,7 @@ test('link completion recognizes recoverable failures and never retries an unkno
   assert.equal(await requestEnrollment('complete', {}, async () => ({ redirected: true, status: 204 })), 'unavailable');
 });
 
-function accountFixture(...responses) {
+function accountFixture(responses, options) {
   const nodes = Object.fromEntries(['status', 'guest', 'signed-in', 'retry', 'sign-out'].map((name) => [name, new EventTarget()]));
   const requests = [];
   const view = { querySelector: (selector) => nodes[selector.slice(14, -1)] };
@@ -160,14 +176,14 @@ function accountFixture(...responses) {
     const response = responses.shift();
     if (response instanceof Error) throw response;
     return response;
-  });
+  }, options);
   return { nodes, requests, ...session };
 }
 
 test('account state is re-read after sign-out and a new visit', async () => {
-  const { nodes, requests, refresh, signOut } = accountFixture(
+  const { nodes, requests, refresh, signOut } = accountFixture([
     { status: 204 }, { status: 204 }, { status: 401 }, { status: 401 },
-  );
+  ]);
   await refresh();
   assert.equal(nodes['signed-in'].hidden, false);
   assert.equal(nodes.guest.hidden, true);
@@ -190,7 +206,7 @@ test('account state is re-read after sign-out and a new visit', async () => {
 
 test('unexpected session evidence shows recovery without asserting a session', async () => {
   for (const response of [{ status: 200 }, { status: 204, redirected: true }, { status: 403 }, { status: 503 }, new Error('offline')]) {
-    const { nodes, refresh } = accountFixture(response);
+    const { nodes, refresh } = accountFixture([response]);
     await refresh();
     assert.equal(nodes['signed-in'].hidden, true);
     assert.equal(nodes.guest.hidden, false);
@@ -200,14 +216,29 @@ test('unexpected session evidence shows recovery without asserting a session', a
 });
 
 test('a lost sign-out reply is reconciled once and never claims success if still signed in', async () => {
-  const { nodes, requests, refresh, signOut } = accountFixture(
+  const { nodes, requests, refresh, signOut } = accountFixture([
     { status: 204 }, new Error('connection interrupted'), { status: 204 },
-  );
+  ]);
   await refresh();
   await Promise.all([signOut(), signOut()]);
   assert.equal(requests.filter(([, request]) => request.method === 'POST').length, 1);
   assert.equal(nodes['signed-in'].hidden, false);
   assert.match(nodes.status.textContent, /couldn’t sign you out/);
+});
+
+test('owner sign-out distinguishes confirmed revocation from a local exit', async () => {
+  for (const result of [{ status: 204 }, { status: 503 }, new Error('acknowledgment lost')]) {
+    const { nodes, requests, refresh, signOut } = accountFixture([{ status: 204 }, result, { status: 401 }],
+      { base: '/api/ask-owner/auth', signedOutMessage: '' });
+    await refresh();
+    await signOut();
+    assert.equal(nodes.guest.hidden, false);
+    assert.equal(nodes['signed-in'].hidden, true);
+    assert.equal(requests[1][0], '/api/ask-owner/auth/sign-out');
+    assert.match(requests[1][1].headers['x-amz-content-sha256'], /^[a-f0-9]{64}$/);
+    if (result.status === 204) assert.equal(nodes.status.textContent, '');
+    else assert.match(nodes.status.textContent, /Signed out on this device.*couldn’t confirm/);
+  }
 });
 
 test('public entry shows access without a simulated app or an unqualified form', () => {

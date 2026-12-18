@@ -105,6 +105,18 @@ section[id] { scroll-margin-block-start: 24px; }
 .account-intro[data-account-session] h1 { font-size: clamp(1.5rem, 3.1vw, 2rem); }
 .account-intro [hidden] { display: none; }
 .account-intro .page-actions:empty { display: none; }
+.account-intro[data-owner-account] { max-inline-size: 27rem; margin: clamp(28px, 6vw, 76px) auto 48px; }
+.account-intro[data-owner-account] h1 { font-size: clamp(1.625rem, 3.1vw, 2.125rem); }
+.account-intro[data-owner-account] [role="status"]:empty { margin-block: 0; }
+.owner-form { display: grid; gap: 8px; margin-block-start: 20px; }
+.owner-form label { font-weight: 650; }
+.owner-form input {
+  inline-size: 100%; min-block-size: 46px; margin-block-end: 6px; padding: 8px 12px;
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--input-line); border-radius: 7px;
+}
+.owner-form .page-actions { margin-block: 0; }
+.owner-form [type="submit"] { margin-block-start: 6px; }
+.account-intro[data-owner-account] + .account-beta { max-inline-size: 27rem; margin-inline: auto; }
 .account-beta { max-inline-size: 42rem; margin-block: 0 52px; padding-block-start: 20px; border-block-start: 1px solid var(--line); }
 .account-beta h2 { font-size: 1.375rem; line-height: 1.2; }
 .account-beta p { margin-block: 8px 14px; color: var(--muted); }
