@@ -76,11 +76,15 @@ test("free-only policy refuses paid models before any request", async () => {
     const provider = createOpenRouterProvider({ apiKey: "k", baseUrl: server.origin });
     assert.throws(() => createInferenceService({ provider, model: "openai/gpt-5.4" }), { code: "free_only_policy" });
     assert.throws(() => createInferenceService({ provider, model: "openrouter/auto" }), { code: "free_only_policy" });
+    assert.throws(() => createInferenceService({ provider, model: "z-ai/glm-5.3:free" }), { code: "free_only_policy" },
+      "an alternative :free model is not the authorized PAIGE Auto route");
     const service = createInferenceService({ provider });
-    await assert.rejects(async () => {
-      for await (const _ of provider.stream({ model: "anthropic/claude-sonnet-4.6", messages })) { /* none */ }
-    }, { code: "free_only_policy" });
-    assert.equal(server.requests.length, 0, "no paid request may leave the process");
+    for (const model of ["anthropic/claude-sonnet-4.6", "z-ai/glm-5.3:free", "openrouter/auto"]) {
+      await assert.rejects(async () => {
+        for await (const _ of provider.stream({ model, messages })) { /* none */ }
+      }, { code: "free_only_policy" }, model);
+    }
+    assert.equal(server.requests.length, 0, "no non-authorized request may leave the process");
     for (const free of [PAIGE_AUTO, "z-ai/glm-5.3:free"]) assert.ok(isFreeModel(free));
     for (const paid of ["openai/gpt-5.4", "openrouter/auto", "openrouter/free-pro"]) assert.ok(!isFreeModel(paid));
   } finally {

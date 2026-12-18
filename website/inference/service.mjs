@@ -28,6 +28,16 @@ export class InferenceError extends Error {
   }
 }
 
+/**
+ * The only authorized production inference route. Stored preferences and
+ * client-supplied identifiers cannot override it: the request path never
+ * accepts a model from a caller.
+ */
+export function authorizedModel() {
+  return PAIGE_AUTO;
+}
+
+/** A served model is acceptable only when it is a zero-cost route. */
 export function isFreeModel(id) {
   return typeof id === "string" && (id === PAIGE_AUTO || id.endsWith(":free"));
 }
@@ -61,8 +71,10 @@ export function createInferenceService({ provider, model = PAIGE_AUTO, clock = D
   if (!provider || typeof provider.stream !== "function") {
     throw new TypeError("A streaming model provider is required.");
   }
-  if (!isFreeModel(model)) {
-    throw new InferenceError("free_only_policy", "Only qualified zero-cost models are authorized.");
+  // Free Auto is the exclusive authorized route: alternative :free models and
+  // paid models are both refused, regardless of where the selection came from.
+  if (model !== PAIGE_AUTO) {
+    throw new InferenceError("free_only_policy", "Only the authorized PAIGE Auto route may be used.");
   }
 
   return Object.freeze({
@@ -137,8 +149,8 @@ export function createOpenRouterProvider({
   return Object.freeze({
     origin: origin.origin,
     async *stream({ model, messages, signal }) {
-      if (!isFreeModel(model)) {
-        throw new InferenceError("free_only_policy", "Only qualified zero-cost models are authorized.");
+      if (model !== PAIGE_AUTO) {
+        throw new InferenceError("free_only_policy", "Only the authorized PAIGE Auto route may be used.");
       }
       const deadline = AbortSignal.timeout(timeoutMs);
       const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
