@@ -127,6 +127,8 @@ function releaseContent(release, { requireChat, requireAccounts }) {
     ? button(signUpUrl, 'Create an account') + button(signInUrl, 'Sign in', 'secondary')
     : accessAction;
   const workspaceActions = startChatUrl ? button('./index.html#start-chat', 'Start with a request') : accessAction;
+  const homeEntry = startChatUrl ? button('#start-chat', 'Start a conversation')
+    : hasAccountRoutes ? button(signUpUrl, 'Get access') : webAction;
   const startChat = startChatUrl
     ? `<section class="start-panel" id="start-chat" aria-label="Start a conversation">
       <form id="start-chat-form" action="${startChatUrl}" method="get">
@@ -161,6 +163,8 @@ function releaseContent(release, { requireChat, requireAccounts }) {
     [releaseNotesUrl, 'Release notes'],
   ].filter(([url]) => url).map(([url, label]) => `<a href="${url}">${label}</a>`).join('\n          ');
   return {
+    homePrimary: homeEntry || button('#capabilities', 'Explore capabilities'),
+    closingPrimary: homeEntry || button('#capabilities', 'Explore the possibilities'),
     startChat,
     workspaceActions,
     accountActions,

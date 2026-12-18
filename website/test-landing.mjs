@@ -27,6 +27,7 @@ test('the account release makes signup and sign-in available without a chat rout
     assert.match(pages[name], /href="\.\/access\.html"/);
   }
   assert.match(pages['index.html'], /href="\.\/account\.html">Account/);
+  assert.match(pages['index.html'], /class="button primary" href="https:\/\/ask\.paigeagent\.ai\/signup">Get access/);
   assert.match(pages['account.html'], /href="\.\/account\.html" aria-current="page">Account/);
   assert.match(pages['account.html'], /data-account-status role="status"/);
   assert.match(pages['account.html'], /data-account-signed-in hidden/);
@@ -209,7 +210,9 @@ test('a lost sign-out reply is reconciled once and never claims success if still
 
 test('public entry shows access without a simulated app or an unqualified form', () => {
   const site = renderSite(templates);
-  assert.match(site['index.html'], /<h1 id="hero-title">Let PAIGE take work off your hands\.<\/h1>/);
+  assert.match(site['index.html'], /<h1 id="hero-title"><span>Go beyond answers\.<\/span> <span>Accomplish more\.<\/span><\/h1>/);
+  assert.match(site['index.html'], /<p class="hero-subtitle"><span>Meet Ask PAIGE\. A new vision for intelligent work\.<\/span> <span>Think, research, create, and move things forward—all through conversation\.<\/span><\/p>/);
+  assert.match(site['index.html'], /href="#capabilities">Explore capabilities/);
   assert.match(site['index.html'], /href="\.\/access\.html">Check availability/);
   assert.match(site['index.html'], /Web chat is coming/);
   assert.match(site['access.html'], /Web chat is coming/);
@@ -218,6 +221,41 @@ test('public entry shows access without a simulated app or an unqualified form',
   for (const html of Object.values(site)) {
     assert.doesNotMatch(html, /Field Notes Studio|Illustrative workspace|start-chat-form|Download for Windows|private preview|\{\{\w+\}\}/);
   }
+});
+
+test('the homepage capability choices each control one worked example', () => {
+  const home = renderSite(templates)['index.html'];
+  const options = [...home.matchAll(/name="capability" id="capability-([\w-]+)" aria-controls="(example-[\w-]+)"( checked)?>/g)];
+  assert.deepEqual(options.map(([, name]) => name), [
+    'think', 'research', 'computer', 'learn', 'work', 'build', 'create', 'customize',
+  ]);
+  assert.deepEqual(options.filter(([, , , checked]) => checked).map(([, name]) => name), ['think']);
+  for (const [, name, example] of options) {
+    assert.equal(example, 'example-' + name);
+    assert.equal(home.split(`id="${example}"`).length, 2);
+  }
+});
+
+test('the homepage carries the full product tour through to a working closing action', () => {
+  const home = renderSite(templates)['index.html'];
+  const story = [...home.matchAll(/<section class="home-story[^"]*"(?: id="([\w-]+)")? aria-labelledby="(home-[\w-]+-title)">/g)];
+  assert.deepEqual(story.map(([, id, headingId]) => [id, headingId]), [
+    ['conversation', 'home-conversation-title'],
+    ['teach', 'home-teach-title'],
+    ['work', 'home-work-title'],
+    ['skills', 'home-skills-title'],
+    ['solutions', 'home-solutions-title'],
+    ['trust', 'home-trust-title'],
+    [undefined, 'home-closing-title'],
+  ]);
+  const tour = home.match(/<nav class="home-tour" aria-label="On this page">([\s\S]*?)<\/nav>/)?.[1] ?? '';
+  assert.deepEqual([...tour.matchAll(/href="#([\w-]+)"/g)].map(([, id]) => id),
+    story.flatMap(([, id]) => id ? [id] : []));
+  assert.match(home, /href="#capabilities">Explore the possibilities/);
+  assert.match(renderSite(templates, authOnlyRoutes)['index.html'],
+    /aria-labelledby="home-closing-title">[\s\S]*?href="https:\/\/ask\.paigeagent\.ai\/signup">Get access/);
+  assert.match(renderSite(templates, accountRoutes)['index.html'],
+    /aria-labelledby="home-closing-title">[\s\S]*?href="#start-chat">Start a conversation/);
 });
 
 test('all navigation, footers and calls to action lead to real pages or anchors', () => {
@@ -329,6 +367,7 @@ test('individual platform releases and access requests never enable other produc
 
 test('a qualified protected entry and both account choices enable the real form', () => {
   const site = renderSite(templates, accountRoutes);
+  assert.match(site['index.html'], /class="button primary" href="#start-chat">Start a conversation/);
   assert.match(site['index.html'], /<form id="start-chat-form" action="https:\/\/ask\.paigeagent\.ai\/app\/new"/);
   assert.match(site['index.html'], /src="\.\/start-chat\.mjs"/);
   assert.match(site['index.html'], /id="start-chat-account" href="\.\/account\.html">Sign in or create an account/);
