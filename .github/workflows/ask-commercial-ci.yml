@@ -34,7 +34,7 @@ jobs:
           git init --quiet
           git remote add origin https://github.com/Paige-Agent-AI/ask-paige.git
           git fetch --no-tags --no-recurse-submodules --depth=1 origin "$SOURCE_SHA"
-          git sparse-checkout set --cone website src public
+          git sparse-checkout set --cone website src public scripts
           git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
 
       - name: Verify the public website source
@@ -69,6 +69,9 @@ jobs:
 
       - name: Test the public website
         run: node --test website/test-landing.mjs website/waitlist/test-service.mjs website/owner-auth/test-service.mjs
+
+      - name: Test workspace draft recovery and sign-out
+        run: node --test scripts/test-composer-draft.mjs scripts/test-owner-session.mjs
 
       - name: Build and verify the public website package
         run: |

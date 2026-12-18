@@ -58,6 +58,7 @@ jobs:
           checks=(
             scripts/test-ask-status.mjs
             scripts/test-cloud-envelope.mjs
+            scripts/test-composer-draft.mjs
             scripts/test-hosted-event-reconnect.mjs
             scripts/test-hosted-reply.mjs
             scripts/test-hosted-shell.mjs

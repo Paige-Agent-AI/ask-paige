@@ -138,7 +138,7 @@ export function AttachmentTray({ items, hint, pending, onRetry, onRemove }: {
             {item.detail && <small>{item.detail}</small>}
           </div>
           {item.state === "failed" && <button type="button" className="ap-btn" disabled={pending} onClick={() => onRetry(item.path)} aria-label={`Retry ${name}`}>Retry</button>}
-          <button type="button" className="ap-btn icon" onClick={() => onRemove(item.path)} aria-label={`Remove from draft`} title="Remove from draft">×</button>
+          <button type="button" className="ap-btn icon" onClick={() => onRemove(item.path)} aria-label={`Remove ${name} from draft`} title="Remove from draft">×</button>
         </li>;
       })}
     </ul>
