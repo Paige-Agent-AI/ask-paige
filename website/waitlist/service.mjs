@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { domainToASCII } from 'node:url';
 
@@ -50,24 +50,26 @@ function viewerAddress(header) {
   return isIP(address) ? address : '';
 }
 
-export function makeSignupHandler({ register, enabled, now = Date.now }) {
+export function makeSignupHandler({ register, enabled, qualificationId = '', now = Date.now }) {
   return async (event) => {
     const headers = event.headers ?? {};
     if (event.rawPath !== path || event.requestContext?.http?.method !== 'POST') return reply(404, 'unavailable');
     const viewer = viewerAddress(headers['cloudfront-viewer-address']);
     if (headers.origin !== origin || !viewer) return reply(403, 'denied');
-    if (!enabled) return reply(503, 'unavailable');
+    if (!enabled && !qualificationId) return reply(503, 'unavailable');
     if (!/^application\/json(?:\s*;|$)/i.test(headers['content-type'] ?? '')) return reply(415, 'invalid');
     const body = event.isBase64Encoded && typeof event.body === 'string' && event.body.length <= 2732
       ? Buffer.from(event.body, 'base64').toString('utf8') : event.isBase64Encoded ? null : event.body;
     const data = decodeSignup(body);
     if (!data) return reply(400, 'invalid');
+    const id = `signup#${sha256(data.email)}`;
+    if (!enabled && id !== qualificationId) return reply(503, 'unavailable');
     const timestamp = now();
     const hour = Math.floor(timestamp / 3_600_000);
     const rate = { id: `rate#${hour}#${sha256(`${hour}/${viewer}`)}`, expires: (hour + 2) * 3600 };
     try {
       const result = await register({
-        id: `signup#${sha256(data.email)}`,
+        id,
         ...data,
         consent: 'ask-paige-beta-v1',
         joinedAt: new Date(timestamp).toISOString(),
@@ -80,37 +82,98 @@ export function makeSignupHandler({ register, enabled, now = Date.now }) {
   };
 }
 
-export function makeSignupDelivery({ claim, settle, send, from, team }) {
+const terminal = new Set(['submitted', 'delivered', 'undeliverable', 'cancelled']);
+const mailId = /^mail#[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
+const attemptId = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
+
+export function makeSignupDelivery({ store, send, from, team, now = Date.now, nextId = randomUUID }) {
   if (!from || !normalizeAddress(team)) throw new Error('A verified waitlist sender and recipient are required.');
+  const finished = async (id) => terminal.has((await store.read(id))?.phase);
   return async (id) => {
-    let retry = false;
-    for (const kind of ['welcome', 'team']) {
-      const entry = await claim(id, kind);
-      if (!entry) continue;
-      const welcome = kind === 'welcome';
-      let messageId;
-      try {
-        messageId = await send({
-          from,
-          to: welcome ? entry.email : team,
-          subject: welcome ? 'You’re on the Ask PAIGE beta waitlist' : 'New Ask PAIGE beta waitlist signup',
-          text: welcome
-            ? 'Thanks for joining the Ask PAIGE beta waitlist. We’ll email you when beta access is available for you.'
-            : ['A visitor joined the Ask PAIGE beta waitlist.', `Email: ${entry.email}`,
-                entry.name && `Name: ${entry.name}`, entry.company && `Company: ${entry.company}`].filter(Boolean).join('\n'),
-        });
-      } catch (error) {
-        if (error?.name === 'TooManyRequestsException') {
-          await settle(id, kind, 'pending');
-          retry = true;
-        } else {
-          // An unconfirmed provider response needs delivery evidence before it can be retried.
-          await settle(id, kind, 'needs_reconciliation');
-        }
-        continue;
-      }
-      await settle(id, kind, messageId ? 'sent' : 'needs_reconciliation', messageId);
+    const existing = await store.read(id);
+    if (!existing || terminal.has(existing.phase)) return Boolean(existing);
+    if (existing.phase === 'needs_reconciliation') return false;
+    if (existing.phase === 'dispatching') {
+      if (existing.leaseUntil <= now()) await store.record(id, existing.attempt, 'needs_reconciliation');
+      return false;
     }
-    return !retry;
+
+    const attempt = nextId();
+    const leaseUntil = now() + 45_000;
+    try {
+      if (!await store.claim(id, attempt, now(), leaseUntil)) return finished(id);
+    } catch (error) {
+      const readback = await store.read(id);
+      if (readback?.phase !== 'claimed' || readback.attempt !== attempt) throw error;
+    }
+    const entry = await store.read(existing.signupId);
+    if (!entry) {
+      await store.record(id, attempt, 'cancelled');
+      return finished(id);
+    }
+    try {
+      if (!await store.begin(id, attempt, now(), leaseUntil)) return finished(id);
+    } catch (error) {
+      const readback = await store.read(id);
+      if (readback?.phase !== 'dispatching' || readback.attempt !== attempt) throw error;
+      // This invocation has not called SES. A matching token reconciles the lost database reply.
+    }
+
+    const welcome = existing.kind === 'welcome';
+    let messageId;
+    try {
+      messageId = await send({
+        id, attempt, from,
+        to: welcome ? entry.email : team,
+        subject: welcome ? 'You’re on the Ask PAIGE beta waitlist' : 'New Ask PAIGE beta waitlist signup',
+        text: welcome
+          ? 'Thanks for joining the Ask PAIGE beta waitlist. We’ll email you when beta access is available for you.'
+          : ['A visitor joined the Ask PAIGE beta waitlist.', `Email: ${entry.email}`,
+              entry.name && `Name: ${entry.name}`, entry.company && `Company: ${entry.company}`].filter(Boolean).join('\n'),
+      });
+    } catch (error) {
+      // Throttling means SES did not accept the call. An unknown reply needs provider evidence.
+      await store.record(id, attempt, error?.name === 'TooManyRequestsException' ? 'pending' : 'needs_reconciliation');
+      return false;
+    }
+    await store.record(id, attempt, messageId ? 'submitted' : 'needs_reconciliation', messageId);
+    return finished(id);
+  };
+}
+
+export function makeDeliveryBatch({ enabled, deliver }) {
+  return async ({ Records = [] }) => {
+    const failures = [];
+    for (const record of Records) {
+      const id = record.dynamodb?.Keys?.id?.S;
+      const sequence = record.dynamodb?.SequenceNumber;
+      if (record.eventName !== 'INSERT' || !mailId.test(id ?? '') || !sequence) continue;
+      try {
+        if (enabled && await deliver(id)) continue;
+      } catch {
+        // The event source retains the original key on failure.
+      }
+      failures.push({ itemIdentifier: sequence });
+    }
+    return { batchItemFailures: failures };
+  };
+}
+
+export function makeDeliveryReceipt({ account, region, configuration, record }) {
+  const outcomes = new Map([
+    ['Email Sent', 'submitted'], ['Email Delivered', 'delivered'],
+    ['Email Bounced', 'undeliverable'], ['Email Rejected', 'undeliverable'],
+  ]);
+  return async (event) => {
+    if (event.source !== 'aws.ses' || event.account !== account || event.region !== region) return false;
+    const mail = event.detail?.mail;
+    const tags = mail?.tags;
+    const tag = (name) => Array.isArray(tags?.[name]) && tags[name].length === 1 ? tags[name][0] : '';
+    const id = `mail#${tag('waitlist_mail')}`;
+    const attempt = tag('waitlist_attempt');
+    const outcome = outcomes.get(event['detail-type']);
+    if (!configuration || tag('ses:configuration-set') !== configuration || !mailId.test(id) || !attemptId.test(attempt)
+      || typeof mail?.messageId !== 'string' || !mail.messageId || !outcome) return false;
+    return record(id, attempt, outcome, mail.messageId);
   };
 }

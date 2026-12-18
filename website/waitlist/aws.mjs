@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import {
   DynamoDBClient, GetItemCommand, TransactWriteItemsCommand, UpdateItemCommand,
 } from '@aws-sdk/client-dynamodb';
 import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
-import { makeSignupDelivery, makeSignupHandler } from './service.mjs';
+import { makeDeliveryBatch, makeDeliveryReceipt, makeSignupDelivery, makeSignupHandler } from './service.mjs';
 
 const table = process.env.WAITLIST_TABLE;
 const limit = Number(process.env.WAITLIST_SIGNUP_LIMIT);
@@ -17,6 +18,8 @@ const mail = new SESv2Client({ maxAttempts });
 const S = (value) => ({ S: value });
 const N = (value) => ({ N: String(value) });
 const idKey = (id) => ({ id: S(id) });
+const deliveryEnabled = process.env.WAITLIST_DELIVERY_ENABLED === 'true';
+const configuration = process.env.WAITLIST_CONFIGURATION;
 
 async function get(id) {
   return (await db.send(new GetItemCommand({ TableName: table, Key: idKey(id), ConsistentRead: true }))).Item;
@@ -47,10 +50,15 @@ async function register(entry, rate) {
     await db.send(new TransactWriteItemsCommand({ TransactItems: [
       { Put: {
         TableName: table,
-        Item: Object.fromEntries(Object.entries({ ...entry, type: 'signup', welcome: 'pending', team: 'pending' })
+        Item: Object.fromEntries(Object.entries({ ...entry, type: 'signup' })
           .filter(([, value]) => value !== '').map(([key, value]) => [key, S(value)])),
         ConditionExpression: 'attribute_not_exists(id)',
       } },
+      ...['welcome', 'team'].map((kind) => ({ Put: {
+        TableName: table,
+        Item: { id: S(`mail#${randomUUID()}`), type: S('mail'), kind: S(kind), signupId: S(entry.id), phase: S('pending') },
+        ConditionExpression: 'attribute_not_exists(id)',
+      } })),
       reserve(total, limit),
       reserve(rate.id, ipLimit, rate.expires),
     ] }));
@@ -64,68 +72,90 @@ async function register(entry, rate) {
   }
 }
 
-async function claim(id, kind) {
+async function update(id, query) {
   try {
-    const item = (await db.send(new UpdateItemCommand({
-      TableName: table, Key: idKey(id), ReturnValues: 'ALL_NEW',
-      UpdateExpression: 'SET #delivery = :sending',
-      ConditionExpression: '#delivery = :pending',
-      ExpressionAttributeNames: { '#delivery': kind },
-      ExpressionAttributeValues: { ':pending': S('pending'), ':sending': S('sending') },
-    }))).Attributes;
-    return { email: item.email.S, name: item.name?.S, company: item.company?.S };
+    await db.send(new UpdateItemCommand({ TableName: table, Key: idKey(id), ...query }));
+    return true;
   } catch (error) {
-    if (error.name === 'ConditionalCheckFailedException') return null;
+    if (error.name === 'ConditionalCheckFailedException') return false;
     throw error;
   }
 }
 
-async function settle(id, kind, state, messageId) {
-  const attributes = { '#delivery': kind };
-  const values = { ':sending': S('sending'), ':state': S(state) };
-  let update = 'SET #delivery = :state';
-  if (messageId) {
-    attributes['#receipt'] = `${kind}Receipt`;
-    values[':receipt'] = S(messageId);
-    update += ', #receipt = :receipt';
-  }
-  await db.send(new UpdateItemCommand({
-    TableName: table, Key: idKey(id), UpdateExpression: update,
-    ConditionExpression: '#delivery = :sending',
-    ExpressionAttributeNames: attributes, ExpressionAttributeValues: values,
-  }));
+async function read(id) {
+  const row = await get(id);
+  return row && Object.fromEntries(Object.entries(row).map(([key, value]) => [key, value.S ?? Number(value.N)]));
 }
 
-async function send({ from, to, subject, text }) {
+function claim(id, attempt, now, leaseUntil) {
+  return update(id, {
+    UpdateExpression: 'SET #phase = :claimed, attempt = :attempt, leaseUntil = :until',
+    ConditionExpression: '#phase = :pending OR (#phase = :claimed AND leaseUntil <= :now)',
+    ExpressionAttributeNames: { '#phase': 'phase' },
+    ExpressionAttributeValues: { ':pending': S('pending'), ':claimed': S('claimed'), ':attempt': S(attempt), ':until': N(leaseUntil), ':now': N(now) },
+  });
+}
+
+function begin(id, attempt, now, leaseUntil) {
+  return update(id, {
+    UpdateExpression: 'SET #phase = :dispatching, leaseUntil = :until',
+    ConditionExpression: '#phase = :claimed AND attempt = :attempt AND leaseUntil > :now',
+    ExpressionAttributeNames: { '#phase': 'phase' },
+    ExpressionAttributeValues: { ':dispatching': S('dispatching'), ':claimed': S('claimed'), ':attempt': S(attempt), ':until': N(leaseUntil), ':now': N(now) },
+  });
+}
+
+const sourcePhases = {
+  pending: ['dispatching'],
+  needs_reconciliation: ['dispatching', 'needs_reconciliation'],
+  submitted: ['dispatching', 'needs_reconciliation', 'submitted'],
+  delivered: ['dispatching', 'needs_reconciliation', 'submitted', 'delivered'],
+  undeliverable: ['dispatching', 'needs_reconciliation', 'submitted', 'undeliverable'],
+  cancelled: ['claimed'],
+};
+
+function record(id, attempt, state, messageId) {
+  const values = { ':attempt': S(attempt), ':state': S(state) };
+  const phases = sourcePhases[state].map((allowed, index) => {
+    const value = `:from${index}`;
+    values[value] = S(allowed);
+    return value;
+  });
+  let set = 'SET #phase = :state';
+  let condition = `attempt = :attempt AND #phase IN (${phases.join(', ')})`;
+  if (messageId) {
+    values[':message'] = S(messageId);
+    set += ', messageId = :message';
+    condition += ' AND (attribute_not_exists(messageId) OR messageId = :message)';
+  }
+  return update(id, { UpdateExpression: set, ConditionExpression: condition,
+    ExpressionAttributeNames: { '#phase': 'phase' }, ExpressionAttributeValues: values });
+}
+
+async function send({ id, attempt, from, to, subject, text }) {
   const output = await mail.send(new SendEmailCommand({
     FromEmailAddress: from,
     ReplyToAddresses: [process.env.WAITLIST_TEAM_INBOX],
     Destination: { ToAddresses: [to] },
     Content: { Simple: { Subject: { Data: subject, Charset: 'UTF-8' }, Body: { Text: { Data: text, Charset: 'UTF-8' } } } },
-    EmailTags: [{ Name: 'campaign', Value: 'ask_paige_beta' }],
+    ConfigurationSetName: configuration,
+    EmailTags: [{ Name: 'waitlist_mail', Value: id.slice('mail#'.length) }, { Name: 'waitlist_attempt', Value: attempt }],
   }));
   return output.MessageId;
 }
 
-export const signup = makeSignupHandler({ register, enabled: process.env.WAITLIST_OPEN === 'true' });
+export const signup = makeSignupHandler({ register,
+  enabled: deliveryEnabled && process.env.WAITLIST_OPEN === 'true',
+  qualificationId: deliveryEnabled ? process.env.WAITLIST_QUALIFICATION_ID : '',
+});
 
-export async function notify(event) {
-  const deliver = makeSignupDelivery({
-    claim, settle, send,
+const deliver = deliveryEnabled && process.env.WAITLIST_FROM && process.env.WAITLIST_TEAM_INBOX && configuration
+  ? makeSignupDelivery({
+    store: { read, claim, begin, record }, send,
     from: process.env.WAITLIST_FROM,
     team: process.env.WAITLIST_TEAM_INBOX,
-  });
-  const failures = [];
-  for (const record of event.Records) {
-    const id = record.dynamodb?.Keys?.id?.S;
-    const sequence = record.dynamodb?.SequenceNumber;
-    if (record.eventName !== 'INSERT' || !id?.startsWith('signup#') || !sequence) continue;
-    try {
-      if (await deliver(id)) continue;
-    } catch {
-      // The stream is retried from the original row and each email is claimed separately.
-    }
-    failures.push({ itemIdentifier: sequence });
-  }
-  return { batchItemFailures: failures };
-}
+  }) : null;
+export const notify = makeDeliveryBatch({ enabled: Boolean(deliver), deliver });
+export const receipt = makeDeliveryReceipt({
+  account: process.env.WAITLIST_ACCOUNT, region: process.env.AWS_REGION, configuration, record,
+});
