@@ -95,6 +95,8 @@ test("a genuine turn carries bounded history, streams deltas and records the tur
     assert.equal(server.requests[0].body.messages.at(-1).content, "Hello PAIGE");
     assert.deepEqual(p.deltas, ["Hello", " owner"]);
     assert.equal(p.turns.length, 1);
+    assert.match(body.chatId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/, "a new chat receives a permanent ID");
+    assert.equal(p.turns[0].chatId, body.chatId, "the saved turn uses the returned conversation ID");
     assert.equal(p.turns[0].assistant, "Hello owner");
     assert.equal(p.turns[0].user, "Hello PAIGE");
     assert.equal(p.turns[0].actor, actor);
@@ -151,12 +153,69 @@ test("unavailable operation state fails closed without inference", async () => {
 test("privacy is enforced before any content is transmitted", async () => {
   const server = await provider();
   try {
-    const handle = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin,
-      ...ports({ privacyQualified: () => false }) });
-    const result = await handle(event());
-    assert.equal(result.statusCode, 503);
-    assert.equal(JSON.parse(result.body).error, "privacy_unqualified");
-    assert.equal(server.requests.length, 0, "no content leaves the process before qualification");
+    for (const privacyQualified of [() => false, async () => false, () => "pending", async () => undefined,
+      () => { throw new Error("privacy service down"); }]) {
+      const handle = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin,
+        ...ports({ privacyQualified }) });
+      const result = await handle(event({ headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() } }));
+      assert.equal(result.statusCode, 503);
+      assert.equal(JSON.parse(result.body).error, "privacy_unqualified");
+    }
+    assert.equal(server.requests.length, 0, "no content leaves the process before an explicit true");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a held reply is reconciled across fresh instances with one inference", async () => {
+  const server = await provider();
+  try {
+    const operations = new Map();
+    const turns = [];
+    const store = {
+      claimOperation: async ({ idempotencyKey, actor: claimed }) => {
+        const existing = operations.get(idempotencyKey);
+        if (!existing) { operations.set(idempotencyKey, { actor: claimed, state: "pending" }); return "fresh"; }
+        if (existing.actor !== claimed) return "conflict";
+        if (existing.state === "saved") return { state: "prior", saved: true, response: existing.response };
+        return { state: "prior", saved: false, turn: existing.turn, response: existing.response };
+      },
+      holdReply: async (turn) => {
+        const entry = operations.get(turn.idempotencyKey);
+        entry.turn = turn;
+        entry.response = { turnId: turn.turnId, chatId: turn.chatId, model: "openrouter/free",
+          served: turn.served, usage: turn.usage, reply: turn.assistant };
+        return true;
+      },
+      recordTurn: async (turn) => {
+        if (compact.recordTurn === false) return false;
+        turns.push(turn);
+        const entry = operations.get(turn.idempotencyKey);
+        entry.state = "saved";
+        entry.response = { turnId: turn.turnId, chatId: turn.chatId, model: "openrouter/free",
+          served: turn.served, usage: turn.usage, reply: turn.assistant };
+        return true;
+      },
+    };
+    const compact = { recordTurn: false };
+    const first = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin,
+      ...ports({ ...store, turnId: () => "11111111-2222-4333-8444-555555555555" }) });
+    const failed = await first(event());
+    assert.equal(failed.statusCode, 503);
+    assert.equal(JSON.parse(failed.body).error, "turn_not_saved");
+
+    compact.recordTurn = true;
+    const second = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin, ...ports({ ...store }) });
+    const recovered = await second(event());
+    assert.equal(recovered.statusCode, 200, recovered.body);
+    assert.equal(JSON.parse(recovered.body).reply, "Hello owner");
+    assert.equal(server.requests.length, 1, "recovery never repeats inference");
+    assert.equal(turns.length, 1, "exactly one saved turn");
+
+    const replay = await second(event());
+    assert.equal(replay.statusCode, 200);
+    assert.equal(JSON.parse(replay.body).reply, "Hello owner");
+    assert.equal(server.requests.length, 1);
   } finally {
     await server.close();
   }

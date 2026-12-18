@@ -45,11 +45,13 @@ function boundedHistory(value) {
 export function createInferenceHandler({
   readApiKey, baseUrl, fetchImpl, clock = Date.now,
   claimOperation = async () => "unavailable",
+  holdReply = async () => false,
   readHistory = async () => [],
   publishDelta = async () => {},
   recordTurn = async () => false,
   privacyQualified = () => false,
   turnId = () => crypto.randomUUID(),
+  conversationId = () => crypto.randomUUID(),
   signal,
 }) {
   if (typeof readApiKey !== "function") throw new TypeError("A server-side credential reader is required.");
@@ -78,7 +80,7 @@ export function createInferenceHandler({
     }
 
     const identity = Object.freeze({ actor: authority.productionActor, scope: authority.productionScope,
-      session: authority.productionSession, chatId: args.chatId ?? null });
+      session: authority.productionSession, chatId: args.chatId ?? conversationId() });
 
     // Durable, identity-scoped reconciliation replaces an in-memory guess.
     let claim;
@@ -87,12 +89,30 @@ export function createInferenceHandler({
     } catch {
       return json(503, { error: "operation_state_unavailable" });
     }
-    if (claim === "prior") return json(409, { error: "duplicate_request" });
     if (claim === "conflict") return json(403, { error: "operation_identity_conflict" });
-    if (claim !== "fresh") return json(503, { error: "operation_state_unavailable" });
+    if (claim === "prior") return json(409, { error: "duplicate_request" });
+    if (claim !== "fresh") {
+      // A held reply from an interrupted save is reconciled by operation id:
+      // finish the save and replay it, never call the model again.
+      if (claim?.state === "prior") {
+        if (claim.saved === true && claim.response) return json(200, claim.response);
+        if (claim.turn) {
+          const saved = await recordTurn(claim.turn).catch(() => false);
+          if (saved === true && claim.response) return json(200, claim.response);
+        }
+      }
+      return json(503, { error: "operation_state_unavailable" });
+    }
 
-    // Privacy is qualified before any content leaves the process.
-    if (!privacyQualified(PAIGE_AUTO)) {
+    // Privacy is qualified before any content leaves the process. Only an
+    // explicit resolved `true` admits the request.
+    let privacy;
+    try {
+      privacy = await privacyQualified(PAIGE_AUTO);
+    } catch {
+      privacy = "rejected";
+    }
+    if (privacy !== true) {
       return json(503, { error: "privacy_unqualified",
         message: "The free model's data terms are not qualified yet. Your message was not sent." });
     }
@@ -128,7 +148,13 @@ export function createInferenceHandler({
       }
       const saved = await recordTurn({ turnId: current, idempotencyKey, user: args.message, assistant: reply,
         served, usage, ...identity });
-      if (saved !== true) return json(503, { error: "turn_not_saved", message: "The reply could not be saved. Retry with the same message." });
+      if (saved !== true) {
+        // Hold the generated reply by operation id so a retry can finish the
+        // save without a second inference.
+        await holdReply({ turnId: current, idempotencyKey, user: args.message, assistant: reply,
+          served, usage, ...identity }).catch(() => false);
+        return json(503, { error: "turn_not_saved", message: "The reply could not be saved. Retry with the same message." });
+      }
       return json(200, { turnId: current, chatId: identity.chatId, model: PAIGE_AUTO, served, usage, reply });
     } catch (error) {
       const code = error instanceof InferenceError ? error.code : "provider_error";

@@ -187,6 +187,25 @@ test("usage and served model are reported without content leakage", async () => 
   }
 });
 
+test("EOF without a completion signal is an interrupted answer, never a finished turn", async () => {
+  const server = await sseServer((request, response) => {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write(`data: ${JSON.stringify({ model: "double/alpha:free", choices: [{ delta: { content: "partial" } }] })}\n\n`);
+    response.end(); // no finish_reason, no [DONE]
+  });
+  try {
+    const provider = createOpenRouterProvider({ apiKey: "k", baseUrl: server.origin });
+    const service = createInferenceService({ provider });
+    const seen = [];
+    await assert.rejects(async () => {
+      for await (const event of service.respond({ messages })) seen.push(event.text);
+    }, { code: "interrupted" });
+    assert.deepEqual(seen, ["partial"]);
+  } finally {
+    await server.close();
+  }
+});
+
 test("malformed and error SSE lines are handled honestly", async () => {
   const server = await sseServer((request, response) => {
     response.writeHead(200, { "content-type": "text/event-stream" });

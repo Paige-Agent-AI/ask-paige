@@ -125,11 +125,13 @@ export function parseStreamLine(line) {
   }
   const choice = value?.choices?.[0];
   const delta = typeof choice?.delta?.content === "string" ? choice.delta.content : "";
+  const finish = choice?.finish_reason;
   return {
     delta: delta || undefined,
     model: typeof value?.model === "string" ? value.model : undefined,
     usage: value?.usage && typeof value.usage === "object" ? value.usage : undefined,
-    finished: choice?.finish_reason === "error" ? "provider_error" : undefined,
+    finished: finish === "error" ? "provider_error" : undefined,
+    complete: typeof finish === "string" && finish !== "error" ? true : undefined,
   };
 }
 
@@ -185,6 +187,7 @@ export function createOpenRouterProvider({
       }
       const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
       let buffer = "";
+      let completed = false;
       try {
         while (true) {
           const { value, done } = await reader.read();
@@ -195,18 +198,22 @@ export function createOpenRouterProvider({
           for (const line of lines) {
             const parsed = parseStreamLine(line.trim());
             if (!parsed) continue;
-            if (parsed.done) return;
+            if (parsed.done) { completed = true; return; }
             if (parsed.error) {
               throw new InferenceError(parsed.error, parsed.error === "free_capacity_unavailable"
                 ? "Free capacity is used up for now. Your message is kept; try again later."
                 : "The inference provider could not complete the response.", parsed.status);
             }
             if (parsed.finished) throw new InferenceError("provider_error", "The inference provider ended the response with an error.");
+            if (parsed.complete) completed = true;
             if (parsed.delta || parsed.model || parsed.usage) {
               yield { delta: parsed.delta, model: parsed.model, usage: parsed.usage };
             }
           }
         }
+        // EOF without [DONE] or a finish reason is an interrupted answer, not a
+        // complete one: it must never be recorded as a finished turn.
+        if (!completed) throw new InferenceError("interrupted", "The response was interrupted before it completed.");
       } catch (error) {
         if (error instanceof InferenceError) throw error;
         if (signal?.aborted) throw new InferenceError("cancelled", "The response was cancelled.");
