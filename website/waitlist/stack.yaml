@@ -112,7 +112,9 @@ Resources:
                 Resource: !GetAtt Entries.StreamArn
               - Effect: Allow
                 Action: 'ses:SendEmail'
-                Resource: !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/ask.paigeagent.ai'
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/ask.paigeagent.ai'
+                  - !Sub 'arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/${MailConfiguration}'
                 Condition:
                   StringEquals: {'ses:FromAddress': 'beta@ask.paigeagent.ai'}
               - Effect: Allow
