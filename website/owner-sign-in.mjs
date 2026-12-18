@@ -20,13 +20,24 @@ export function mountOwnerSignIn(view, request = fetch) {
   const instructions = view.querySelector('[data-owner-code-instructions]');
   const back = view.querySelector('[data-owner-back]');
   if (!status || !login || !verify || !instructions || !back) return;
-  const account = mountAccountSession(view, request, { base, signedOutMessage: '', signedInMessage: 'You’re signed in to Ask PAIGE.' });
+  const workspaceLink = view.querySelector('[data-owner-workspace-link]');
+  const account = mountAccountSession(view, request, {
+    base,
+    signedOutMessage: '',
+    signedInMessage: 'You’re signed in to Ask PAIGE.',
+  });
   if (!account) return;
 
   let busy = false;
   function showForm(form) {
     login.hidden = form !== login;
     verify.hidden = form !== verify;
+  }
+
+  async function confirmSignIn() {
+    const state = await account.refresh();
+    if (state === 'signed-in' && workspaceLink) window.location.replace(workspaceLink.href);
+    return state;
   }
 
   async function submit(form, leaf, pending) {
@@ -47,7 +58,7 @@ export function mountOwnerSignIn(view, request = fetch) {
         login.reset();
         verify.reset();
         showForm(login);
-        await account.refresh();
+        await confirmSignIn();
         status.focus();
         return;
       }
@@ -63,7 +74,7 @@ export function mountOwnerSignIn(view, request = fetch) {
       status.textContent = errorMessages[outcome] ?? errorMessages.unavailable;
       status.focus();
     } catch {
-      const state = await account.refresh();
+      const state = await confirmSignIn();
       if (state !== 'signed-in') status.textContent = errorMessages.unavailable;
       status.focus();
     } finally {
@@ -84,6 +95,35 @@ export function mountOwnerSignIn(view, request = fetch) {
   return account;
 }
 
+function mountOwnerWorkspace(view) {
+  const account = mountAccountSession(view, fetch, {
+    base,
+    initiallySignedIn: true,
+    signedInMessage: '',
+    signedOutMessage: 'Your session ended.',
+    onSignedOut: () => window.location.replace('/account.html'),
+  });
+  if (!account) return;
+  view.querySelector('[data-account-sign-out]').disabled = false;
+  window.addEventListener('pagehide', () => { view.querySelector('[data-account-signed-in]').hidden = true; });
+  window.addEventListener('pageshow', (event) => { if (event.persisted) void account.refresh(); });
+
+  const copy = view.querySelector('[data-owner-copy]');
+  const number = view.querySelector('[data-owner-account-number]');
+  const feedback = view.querySelector('[data-owner-copy-status]');
+  if (copy && number && feedback && navigator.clipboard?.writeText) {
+    copy.hidden = false;
+    copy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(number.textContent);
+        feedback.textContent = 'Account number copied.';
+      } catch { feedback.textContent = 'Select the account number to copy it.'; }
+    });
+  }
+}
+
+const workspace = typeof document !== 'undefined' && document.querySelector('[data-owner-workspace]');
+if (workspace) mountOwnerWorkspace(workspace);
 const view = typeof document !== 'undefined' && document.querySelector('[data-owner-account]');
 if (view) {
   const account = mountOwnerSignIn(view);

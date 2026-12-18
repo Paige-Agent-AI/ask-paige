@@ -1,11 +1,39 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
 const origin = 'https://ask.paigeagent.ai';
 const root = '/api/ask-owner/auth/';
+const workspacePath = '/app/';
 const session = '__Host-ask-owner-session';
 const refresh = '__Host-ask-owner-renewal';
 const challenge = '__Host-ask-owner-challenge';
 const challengeNames = { SOFTWARE_TOKEN_MFA: 'app', SMS_MFA: 'text', EMAIL_OTP: 'email' };
 const credential = /^[A-Za-z0-9._+\/=-]{1,3500}$/;
 const windowSeconds = 1800;
+const workspace = readFileSync(new URL('./workspace.html', import.meta.url), 'utf8');
+const accountAlphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const privateHeaders = {
+  'Cache-Control': 'private, no-store',
+  'Content-Type': 'text/html; charset=utf-8',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'X-Robots-Tag': 'noindex, nofollow',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+};
+const workspaceUnavailable = `<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Workspace unavailable | Ask PAIGE</title><link rel="stylesheet" href="/landing.css">
+<main class="page owner-workspace-main"><h1>Workspace temporarily unavailable</h1>
+<a href="${workspacePath}">Try again</a></main></html>`;
+
+function accountNumber(issuer, subject) {
+  const digest = createHash('sha256').update('ask-paige:account-number:v1\0').update(issuer).update('\0').update(subject).digest('hex');
+  const bits = BigInt(`0x${digest.slice(0, 20)}`);
+  let number = '';
+  for (let shift = 75n; shift >= 0n; shift -= 5n) number += accountAlphabet[Number((bits >> shift) & 31n)];
+  return `AP-${number.match(/.{4}/g).join('-')}`;
+}
 
 function response(statusCode, status, cookies) {
   return {
@@ -45,11 +73,11 @@ export function createOwnerAuth({ owner, subject, client, issuer, provider }) {
   async function current(token) {
     if (!credential.test(token)) return false;
     try {
-      // Cognito verifies the bearer token before we use its client and issuer claims.
-      const identity = await provider.user(token);
-      if (identity.sub !== subject || identity.email?.toLowerCase() !== owner || identity.email_verified !== 'true') return false;
+      // Unverified claims can reject a request early. Only Cognito can accept the token.
       const claims = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'));
-      return claims.iss === issuer && claims.client_id === client && claims.token_use === 'access' && claims.sub === subject;
+      if (claims?.iss !== issuer || claims.client_id !== client || claims.token_use !== 'access' || claims.sub !== subject) return false;
+      const identity = await provider.user(token);
+      return identity.sub === subject && identity.email?.toLowerCase() === owner && identity.email_verified === 'true';
     } catch (error) {
       if (error?.name === 'NotAuthorizedException' || error?.name === 'UserNotFoundException' || error instanceof SyntaxError) return false;
       throw error;
@@ -66,6 +94,25 @@ export function createOwnerAuth({ owner, subject, client, issuer, provider }) {
   return async (event) => {
     const method = event.requestContext?.http?.method;
     const path = event.rawPath;
+    if ((path === workspacePath || path === '/app') && (method === 'GET' || method === 'HEAD')) {
+      if (path === '/app') return { statusCode: 308, headers: { ...privateHeaders, Location: workspacePath } };
+      try {
+        if (!await current(getCookie(event, session))) {
+          return { statusCode: 303, headers: { ...privateHeaders, Location: '/account.html' } };
+        }
+        return {
+          statusCode: 200,
+          headers: privateHeaders,
+          ...(method === 'GET' ? { body: workspace.replace('{{accountNumber}}', accountNumber(issuer, subject)) } : {}),
+        };
+      } catch {
+        return {
+          statusCode: 503,
+          headers: privateHeaders,
+          ...(method === 'GET' ? { body: workspaceUnavailable } : {}),
+        };
+      }
+    }
     const endpoint = path?.startsWith(root) ? path.slice(root.length) : '';
     if (endpoint === 'session' && method === 'GET') {
       try {
