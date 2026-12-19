@@ -44,6 +44,8 @@ function probeStore(mode) {
       if (saved.has(idempotencyKey)) return { state: "prior", saved: true, response: saved.get(idempotencyKey) };
       if (held.has(idempotencyKey)) return { state: "prior", saved: false, turn: held.get(idempotencyKey).turn, response: held.get(idempotencyKey).response };
       if (mode.conflict) return "conflict";
+      if (mode.claimed?.has(idempotencyKey)) return "unavailable";
+      mode.claimed?.add(idempotencyKey);
       return "fresh";
     },
     readHistory: async () => [],
@@ -115,7 +117,8 @@ test("an uncertain recordTurn throw is held and recovers with one inference", as
 test("a failed save with a failed hold is reported honestly, never as retryable-if-hungry", async () => {
   const server = await provider();
   try {
-    const store = probeStore({ record: "fail-once", hold: false });
+    const mode = { record: "fail-once", hold: false, claimed: new Set() };
+    const store = probeStore(mode);
     const key = crypto.randomUUID();
     const handle = make(server, store);
     const first = await handle(event(key));
@@ -125,13 +128,18 @@ test("a failed save with a failed hold is reported honestly, never as retryable-
     assert.equal(store.calls.hold, 1, "the hold was attempted");
     assert.ok(!store.held.has(key), "nothing was held");
     assert.ok(!store.saved.has(key), "nothing was saved");
-    // The second recordTurn call now succeeds (fail-once consumed), so the
-    // retry legitimately completes the save: one inference, one saved turn.
+    // The same operation key cannot silently regenerate: the claim is
+    // already taken, so an automatic retry reconciles instead of inferring.
     const second = await handle(event(key));
-    assert.equal(second.statusCode, 200, second.body);
-    assert.equal(JSON.parse(second.body).reply, "Hello owner");
-    assert.equal(server.requests.length, 2, "the retry is a new operation; each made exactly one inference");
-    assert.equal(store.calls.record, 2, "the save completed on retry");
+    assert.equal(second.statusCode, 503, second.body);
+    assert.equal(JSON.parse(second.body).error, "operation_state_unavailable");
+    assert.equal(server.requests.length, 1, "no second inference for the same operation");
+    // A deliberate resubmission uses a NEW key and is a genuinely new operation.
+    const third = await handle(event(crypto.randomUUID()));
+    assert.equal(third.statusCode, 200, third.body);
+    assert.equal(JSON.parse(third.body).reply, "Hello owner");
+    assert.equal(server.requests.length, 2, "the new key made exactly one new inference");
+    assert.equal(store.calls.record, 2, "the deliberate resubmission completed the save");
   } finally {
     await server.close();
   }
@@ -140,17 +148,23 @@ test("a failed save with a failed hold is reported honestly, never as retryable-
 test("a hold that throws is still reported honestly with no duplicate inference", async () => {
   const server = await provider();
   try {
-    const store = probeStore({ recordThrows: false, record: "fail-once", holdThrows: true });
+    const mode = { recordThrows: false, record: "fail-once", holdThrows: true, claimed: new Set() };
+    const store = probeStore(mode);
     const key = crypto.randomUUID();
     const handle = make(server, store);
     const first = await handle(event(key));
     assert.equal(first.statusCode, 503);
     assert.equal(JSON.parse(first.body).error, "turn_not_saved");
     assert.equal(store.calls.hold, 1);
-    // fail-once is consumed; the retry completes the save directly.
+    // The same key reconciles rather than inferring again.
     const second = await handle(event(key));
-    assert.equal(second.statusCode, 200, second.body);
-    assert.equal(server.requests.length, 2, "the retry is a new operation; each made exactly one inference");
+    assert.equal(second.statusCode, 503, second.body);
+    assert.equal(JSON.parse(second.body).error, "operation_state_unavailable");
+    assert.equal(server.requests.length, 1, "no duplicate inference for the same operation");
+    // Deliberate resubmission with a new key is a new operation.
+    const third = await handle(event(crypto.randomUUID()));
+    assert.equal(third.statusCode, 200, third.body);
+    assert.equal(server.requests.length, 2, "the new key made exactly one new inference");
   } finally {
     await server.close();
   }
