@@ -20,6 +20,7 @@
  *   /__state              terminals + generation state for assertions
  */
 import { createServer } from "node:http";
+import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -36,11 +37,22 @@ const fresh = process.argv.includes("--fresh");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const OWNER_ACTOR = "34950f76-4ec8-4ee1-8f60-b74ca9157619";
+const OWNER_ACTOR_B = "8f60b74c-a915-4619-8349-50f764ec84ee";
 const SCOPE = "e5e8967a-215f-4716-8daa-3b6346e08c0d/ask-paige/ask-paige/production";
 const SESSION = "a".repeat(64);
 const CONVERSATION_SCOPE = "c".repeat(64);
-const ACCOUNT = "AP-FH01-2W2J-J2HW-GYHP";
-const authority = { productionScope: SCOPE, productionActor: OWNER_ACTOR, productionSession: SESSION };
+const ACCOUNT_ISSUER = "https://cognito-idp.us-east-2.amazonaws.com/us-east-2_7GELbwTCI";
+const accountAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const deriveAccount = (issuer, subject) => {
+  const digest = createHash("sha256").update("ask-paige:account-number:v1\0").update(issuer).update("\0").update(subject).digest("hex");
+  const bits = BigInt(`0x${digest.slice(0, 20)}`);
+  let number = "";
+  for (let shift = 75n; shift >= 0n; shift -= 5n) number += accountAlphabet[Number((bits >> shift) & 31n)];
+  return `AP-${number.match(/.{4}/g).join("-")}`;
+};
+const ACCOUNT = deriveAccount(ACCOUNT_ISSUER, OWNER_ACTOR);
+const ACCOUNT_B = deriveAccount(ACCOUNT_ISSUER, OWNER_ACTOR_B);
+const authorityBase = { productionScope: SCOPE, productionSession: SESSION };
 
 // Durable journal: survives a genuine process restart (rehydrated below).
 const stateFile = process.env.ASK_LOCAL_STATE ?? path.join(process.env.TEMP ?? "/tmp", "opencode", "ask-local-integration-state.json");
@@ -94,13 +106,18 @@ const handler = createInferenceHandler({
 });
 
 const mime = { ".html": "text/html; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml" };
-const sessions = new Set();
+const sessions = new Map(); // token -> actor (two authorized fixture identities for isolation)
 const cookieOf = (req) => (req.headers.cookie ?? "").split(";").map((c) => c.trim()).find((c) => c.startsWith("ask_owner_local="))?.slice("ask_owner_local=".length) ?? "";
 const signedIn = (req) => sessions.has(cookieOf(req));
+const actorOf = (req) => sessions.get(cookieOf(req)) ?? OWNER_ACTOR;
+const authorityFor = (req) => ({ ...authorityBase, productionActor: actorOf(req) });
 
 // REAL production streaming role over HTTP (same code path as the function URL).
 const { eventsHandler } = composeAwsInference(store, {
-  verifySession: async (cookie) => (sessions.has((cookie ?? "").split(";").map((c) => c.trim()).find((c) => c.startsWith("ask_owner_local="))?.slice("ask_owner_local=".length) ?? "") ? { actor: OWNER_ACTOR } : null),
+  verifySession: async (cookie) => {
+    const token = (cookie ?? "").split(";").map((c) => c.trim()).find((c) => c.startsWith("ask_owner_local="))?.slice("ask_owner_local=".length) ?? "";
+    return sessions.has(token) ? { actor: sessions.get(token) } : null;
+  },
   eventsMaxMs: 4000,
 });
 const httpStream = (res) => ({
@@ -120,7 +137,10 @@ const server = createServer(async (req, res) => {
 
   // --- fixture owner auth ---
   if (p === "/api/ask-owner/auth/sign-in" && req.method === "POST") {
-    const token = crypto.randomUUID(); sessions.add(token);
+    const chunks = []; for await (const c of req) chunks.push(c);
+    let email = ""; try { email = JSON.parse(Buffer.concat(chunks).toString("utf8"))?.email ?? ""; } catch {}
+    const token = crypto.randomUUID();
+    sessions.set(token, /owner-b/i.test(email) ? OWNER_ACTOR_B : OWNER_ACTOR);
     return send(204, "", { "Set-Cookie": `ask_owner_local=${token}; Path=/; HttpOnly; SameSite=Lax`, "Cache-Control": "no-store" });
   }
   if (p === "/api/ask-owner/auth/session") return send(signedIn(req) ? 204 : 401, "", { "Cache-Control": "no-store" });
@@ -132,14 +152,14 @@ const server = createServer(async (req, res) => {
     return send(200, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sign in | Ask PAIGE</title></head>
 <body><main><h1>Sign in to Ask PAIGE</h1><form id="f"><label>Email <input name="email" value="owner@example.test"></label>
 <label>Password <input name="password" type="password" value="local-fixture"></label><button type="submit">Sign in</button></form>
-<script>document.getElementById('f').addEventListener('submit',async(e)=>{e.preventDefault();await fetch('/api/ask-owner/auth/sign-in',{method:'POST'});location.href='/app/';});</script>
+<script>document.getElementById('f').addEventListener('submit',async(e)=>{e.preventDefault();const f=e.target;await fetch('/api/ask-owner/auth/sign-in',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:f.email.value,password:f.password.value})});location.href='/app/';});</script>
 </main></body></html>`, { "Content-Type": "text/html; charset=utf-8" });
   }
 
   // --- hosted workspace shell + assets ---
   if (p === "/app" || p === "/app/") {
     if (!signedIn(req)) return send(303, "", { Location: "/account.html" });
-    return send(200, shellTemplate.replace("{{accountNumber}}", ACCOUNT), { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+    return send(200, shellTemplate.replace("{{accountNumber}}", actorOf(req) === OWNER_ACTOR_B ? ACCOUNT_B : ACCOUNT), { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
   }
   if (p.startsWith("/app/")) {
     const rel = p.slice("/app/".length);
@@ -162,13 +182,13 @@ const server = createServer(async (req, res) => {
         { "Content-Type": "application/json", "X-Paige-Conversation-Scope": CONVERSATION_SCOPE });
     }
     if (cmd?.command === "chat_list") {
-      const rows = await store.listConversations(OWNER_ACTOR);
+      const rows = await store.listConversations(actorOf(req));
       return send(200, JSON.stringify(rows.map((r) => ({ id: r.chatId, title: r.title, updated_at: new Date(r.updated).toISOString(), is_archived: false, message_count: r.messageCount }))),
         { "Content-Type": "application/json", "X-Paige-Conversation-Scope": CONVERSATION_SCOPE });
     }
     if (cmd?.command === "ask_receipts") return send(200, "[]", { "Content-Type": "application/json" });
     if (cmd?.command === "chat_select") {
-      const chat = await store.readConversation(OWNER_ACTOR, cmd.args?.id);
+      const chat = await store.readConversation(actorOf(req), cmd.args?.id);
       const rows = [];
       for (const [i, m] of (chat?.messages ?? []).entries()) {
         // Reopen projection: conversation history is authoritative for confirmed
@@ -185,7 +205,7 @@ const server = createServer(async (req, res) => {
     if (cmd?.command === "ask_send" || cmd?.command === "ask_cancel") {
       const event = { version: "2.0", routeKey: "POST /api/ask/v1/commands", rawPath: "/api/ask/v1/commands",
         headers: { "content-type": "application/json", "idempotency-key": req.headers["idempotency-key"] ?? crypto.randomUUID() },
-        body, requestContext: { stage: "$default", http: { method: "POST" }, authorizer: { lambda: authority } } };
+        body, requestContext: { stage: "$default", http: { method: "POST" }, authorizer: { lambda: authorityFor(req) } } };
       const result = await handler(event);
       if (result.statusCode === 202) {
         try {
@@ -231,7 +251,7 @@ const server = createServer(async (req, res) => {
     const body = JSON.stringify({ command: "ask_send", args: { message: lastAsk.message, chat_id: lastAsk.chatId } });
     const event = { version: "2.0", routeKey: "POST /api/ask/v1/commands", rawPath: "/api/ask/v1/commands",
       headers: { "content-type": "application/json", "idempotency-key": lastAsk.key },
-      body, requestContext: { stage: "$default", http: { method: "POST" }, authorizer: { lambda: authority } } };
+      body, requestContext: { stage: "$default", http: { method: "POST" }, authorizer: { lambda: authorityFor(req) } } };
     const result = await handler(event);
     return send(200, JSON.stringify({ redelivered: true, status: result.statusCode, body: result.body }), { "Content-Type": "application/json" });
   }
