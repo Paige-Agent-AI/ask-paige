@@ -5,7 +5,7 @@ Updated: 2026-12-19 (UTC). Authoritative execution record: `ANT-168.md` (same fo
 ## Current revisions
 
 - Development branch: `ask-owner-workspace-conversation` in `Paige-Agent-AI/ask-paige`.
-- Latest commits: `25ee31d` (worker-loss/terminal recovery, dispatch+cookie normalization, ten-function verifier, REAL-BROWSER streaming acceptance), `05bb594` (durable dispatch + exactly-once generation + full storage verifier + authenticated streaming events), `c2dfa67` (AWS accept/worker/events composition), `e43c850` (genuine progressive streaming),
+- Latest commits: `2611eec` (attempt-start fence, live-lease suppression, atomic terminals, automatic read-path recovery, durable restart + real-HTTP streaming regressions), `25ee31d` (worker-loss/terminal recovery, dispatch+cookie normalization, ten-function verifier, REAL-BROWSER streaming acceptance), `05bb594` (durable dispatch + exactly-once generation + full storage verifier + authenticated streaming events), `c2dfa67` (AWS accept/worker/events composition), `e43c850` (genuine progressive streaming),
   `3d708e0` (202 receipt bridge + scoped recovery), `aafaae6` (reconciler identity/expiry), `afc6bac` (replay vs resubmit),
   `18817ce` (uncertain-write recovery), `5605fb4` (durable adapter contract), `88ce2df` (PAIGE persona), `33c42d0` (review fixes). Pushed to GitHub.
 - Cloud shared-service integration revision: `47fd0a6655b20e34b6861588823f133c770302ed` (branch `engineering/opencode-plan-a-2026-12-18`, `Paige-Agent-AI/paige-cloud`): six conversation functions + `readAskConversation` wire projection (migration 061); still needs acceptTurn/claimGeneration/appendEvent/readEvents (routed ANT-169 `56195a2c`).
