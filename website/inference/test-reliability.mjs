@@ -251,7 +251,7 @@ test("REAL HTTP: anonymous streaming request gets 401; authenticated resumes by 
   await store.appendEvent({ name: "ask-delta", data: { turn_id: t.turnId, chat_id: t.chatId, seq: 2, text: " owner" }, chatId: t.chatId, turnId: t.turnId });
   await store.appendEvent({ name: "FINAL", data: { role: "assistant", turn_id: t.turnId, thread_id: t.chatId, interactive_intent_id: t.turnId }, chatId: t.chatId, turnId: t.turnId });
   const { eventsHandler } = composeAwsInference(store, {
-    verifySession: async (cookie) => (cookie.includes("owner-session") ? { actor } : null), eventsMaxMs: 1000 });
+    verifySession: async (cookie) => (cookie.includes("=other-session") ? { actor: "99999999-8888-4777-a666-555555555555" } : cookie.includes("owner-session") ? { actor } : null), eventsMaxMs: 1000 });
   const http = createServer((req, res) => {
     const url = new URL(req.url, "http://localhost");
     const stream = {
@@ -283,6 +283,12 @@ test("REAL HTTP: anonymous streaming request gets 401; authenticated resumes by 
     const resumedBody = await resumed.text();
     assert.ok(!resumedBody.includes('"text":"Hello"'), "cursor reconnect does not replay consumed deltas");
     assert.match(resumedBody, /event: FINAL/);
+
+    // Cross-identity: an authenticated foreign identity is denied honestly (403),
+    // never served a 200-empty stream or any of the owner's frames.
+    const foreign = await fetch(`${origin}/api/ask/v1/events?${query}`, { headers: { cookie: "__Host-ask-owner-session=other-session" } });
+    assert.equal(foreign.status, 403, "cross-identity event stream denied with 403");
+    assert.match(await foreign.text(), /conversation_access_denied/);
   } finally { await new Promise((d) => { http.closeAllConnections?.(); http.close(d); }); }
 });
 

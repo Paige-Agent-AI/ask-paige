@@ -102,6 +102,13 @@ export function composeAwsInference(store, {
     responseStream.on?.("error", () => { disconnected = true; });
     while (!done && !disconnected && Date.now() < deadline) {
       const entries = await store.readEvents({ actor: identity.actor, chatId, turnId, after: cursor });
+      // null = ownership refusal (distinct from an owned-but-empty log): deny honestly.
+      if (entries === null) {
+        responseStream.setStatus?.(403);
+        responseStream.setContentType("application/json");
+        responseStream.write(JSON.stringify({ error: "conversation_access_denied" }));
+        return responseStream.end();
+      }
       for (const entry of entries ?? []) {
         responseStream.write(sseFrame(entry));
         cursor = entry.seq;

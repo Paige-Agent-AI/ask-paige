@@ -10,22 +10,24 @@ new reservation or spend is authorized by this document.
 |---|---|---|
 | Ask implementation | `7ed6c9c` (branch `ask-owner-workspace-conversation`, `Paige-Agent-AI/ask-paige`) | Accepted baseline `badc382` + owner-interruption increment; records `ee33fe7` + this candidate |
 | Ask accepted baseline | `badc382` | Coordinator PASS `c05b78a1` (79/79 focused, 100/100 concurrent reconnect stress) |
-| Cloud shared services | `c60a17d` (branch `engineering/opencode-plan-a-2026-12-18`, `Paige-Agent-AI/paige-cloud`; successor to authoritative 066 `6b5a4d9`) | identity parameterization (`askIdentityConfig`: ASK_OWNER_POOL_ID / ASK_OWNER_CLIENT_ID / ASK_CONVERSATION_ORIGIN; production defaults byte-identical; scope projection intentionally shared); 066 unchanged; Ask `8eb093b` historical input only. PENDING: staging conversation routes/gateway/accept/worker, distribution+events OAC behavior, fingerprint secret, Accounts-workflow staging identities |
+| Cloud shared services | `c1fda5e` (branch `engineering/opencode-plan-a-2026-12-18`, `Paige-Agent-AI/paige-cloud`; successor to `c60a17d`/authoritative 066 `6b5a4d9`) | identity parameterization + per-field staging scope override (`ASK_OWNER_SCOPE_*`, production fallbacks); 066 unchanged; Ask `8eb093b` historical input only. PENDING: staging conversation routes/gateway/accept/worker, distribution+events OAC behavior, fingerprint secret, Accounts-workflow staging identities |
 | Live production site (unchanged) | `261bf667eb23e1583685a89978097cbcdaff8d0d916f5c4a1a0b24a393b4b9fc` | CloudFront `ELFDMUN6AZQT6`, bucket `paige-cloud-ask-production-https-website-gcmbghykvn9p` |
 | Live owner-auth artifact (unchanged) | `5537e8da78d846604c3945cfc1070963bc1f67a43520bfc0bf646b9cc2c84c19.zip` | VersionId `NVPfpI5JYIYKcRi2KFn31xa.WN23R5hn` |
 
 ## 2. Verified artifacts
 
-Staging deployment packages (rebuilt at Ask `9652ec4` / Cloud `c60a17d6b581a0d097d894990cc6a26da5d246e0`,
+Staging deployment packages (rebuilt at Ask `b445290` / Cloud `c1fda5ec3a2ef27cb783e0fad8dc0436e351f5e3`,
 sha256; **mutually compatible: identical conversation-adapter SHA `4c3d9f0f946611838aaa830bb0e21ee2da2ffcb17e0086ffe3fae362f00c0d15` in both**;
 SDK clients 3.1178.0 in both; contents verified entry-by-entry):
-`ask-inference.zip` 2,962,182 B `8690d767f0886bffb5a1d93fc55a9298f70706c41897f9b8d2b2e52d6f18254f`
-(base64 `hpDXZ/CIa/+1odk/xVqSmPcHBsQYl/m40rLlLW8YJU8=`);
-`cloud-conversation.zip` 5,551,363 B `5e3620dd91255b9098690ca619fd6ec74e52b68cceb7a7f6f15a6cb57c92283c`
-(base64 `XjYg3ZElW5CYaQymGf1ux05StozOt6f28VpstXySKDw=`);
+`ask-inference.zip` 2,962,281 B `b515a420b2a31293227f4afa23a0835755ef88117a42e94f28e0028fac485c31`
+(base64 `tRWkILKjEpMif0r6I6CDV1XviBF6QulPKOACj6xIXDE=`);
+`cloud-conversation.zip` 5,551,476 B `33d55146fd73770660f4c5711e7952c1f5e8a9499a80933a25cd8649f9c05651`
+(base64 `M9VRRv1zdwZg9MVxHnlSwfXoqUmagJM6Jc2GSfnAVlE=`);
 artifact keys `staging-conversation/<sha>.zip`; upload/deploy authority-gated (Cloud).
-Prior artifacts preserved under `ask-staging-build/history/` (6b5a4d9: `b45bfb72…`, `e3b81226…`;
-8eb093b: `ac7b4d25…`, `36f76900…`) for rollback reference.
+Prior artifacts preserved under `ask-staging-build/history/` (c60a17d: `8690d767…`, `5e3620dd…`;
+6b5a4d9: `b45bfb72…`, `e3b81226…`; 8eb093b: `ac7b4d25…`, `36f76900…`) for rollback reference.
+Instrument self-qualification (local controlled origin): **25/25 checks verified** incl. honest
+cross-identity 403; classified LOCAL CONTROLLED, not hosted-inference evidence.
 
 Frontend (`npm run build:hosted` at accepted src `c86ef8b`, rebuilt 2026-12-19; sha256 prefixes):
 `assets/index.mjs 4FCDBFCC4FA10474` (supersedes earlier `F9AB0BA1701CAAD8` intermediate build;
@@ -98,7 +100,9 @@ owner session; deliberately delayed simulated provider. NOT staging, NOT live pr
    restart with durable journal rehydration).
 10. Identity isolation / denial — pass (cross-identity read/list/history/claim refused in adapter
     regressions; anonymous streaming HTTP 401 via real node:http and via browser fetch;
-    anonymous workspace redirect).
+    anonymous workspace redirect; **authenticated cross-identity event stream denied 403**
+    `conversation_access_denied` — reference eventsHandler corrected from 200-empty to honest
+    denial; Cloud's deployed events runtime already denied null reads; regression added).
 
 Failure-scenario evidence: slow provider + redelivery (one call/one FINAL), terminal-write failure
 auto-recovery on reconnect, live-lease redelivery suppression, late-delta fencing with late reply
@@ -138,8 +142,9 @@ output without trailing slash; CloudFront behaviors split `/api/ask/v1/events` (
 `nckqtkqnsqs6p8dq4p344990p`, owner sub `81eb55c0-5091-70c1-1444-fe9554718075`.
 Cloud `c60a17d` adds staging identity parameters (production defaults byte-identical):
 `ASK_OWNER_POOL_ID`, `ASK_OWNER_CLIENT_ID`, `ASK_CONVERSATION_ORIGIN` (stream template params
-`AskOwnerPoolId`/`AskOwnerClientId`/`AskConversationOrigin`); the scope projection
-(org/project/application/production) is intentionally shared against the staging cluster.
+`AskOwnerPoolId`/`AskOwnerClientId`/`AskConversationOrigin`); `c1fda5e` adds per-field staging scope
+overrides `ASK_OWNER_SCOPE_ORGANIZATION/PROJECT/APPLICATION/ENVIRONMENT` (each falls back to the
+production constant; production untouched).
 Staging identities are created by Cloud through the genuine Accounts registration workflow
 (Owner-authorized 2026-12-19); two dedicated qualification identities required for isolation.
 
