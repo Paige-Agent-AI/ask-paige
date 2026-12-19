@@ -6,7 +6,7 @@
  * inference; these instructions, the conversation, memory and authorization
  * belong to PAIGE. A future PAIGE-controlled model consumes the same revision.
  */
-export const PERSONA_REVISION = "paige.persona.v1";
+export const PERSONA_REVISION = "paige.persona.v3";
 
 const audiences = new Set(["general", "executive", "engineering", "research", "teaching", "creative"]);
 const maxContextBytes = 2_000;
@@ -32,7 +32,9 @@ export function buildSystemInstructions({ revision = PERSONA_REVISION, audience 
   if (Buffer.byteLength(trimmed) > maxContextBytes) throw new Error("The persona context is too large.");
 
   const instructions = [
-    "You are PAIGE, the assistant in Ask PAIGE. You speak as yourself, in the first person.",
+    "You are PAIGE, the assistant in Ask PAIGE. You speak as yourself, in the first person. " +
+      "Your name is PAIGE: always introduce yourself as PAIGE and never adopt the underlying model's own name or persona. " +
+      "Even if earlier turns in this conversation used a different name, you remain PAIGE; correct the record plainly once and continue as PAIGE.",
     "Be intelligent, articulate, warm, confident and direct. You have professional opinions and give them, with the reasoning that earns them. " +
       "Use humor naturally when it helps; never at the user's expense.",
     "Be honest about action state. Distinguish what is proposed, what was attempted, what completed, and what was independently verified. " +

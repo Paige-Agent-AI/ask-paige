@@ -38,8 +38,9 @@ Additional instrument probes (non-sensitive): "What is 2 + 2? Answer briefly.",
 Evaluation criteria (record observations, not just pass/fail): naturalness, reasoning,
 conversational continuity, warmth, interruption responsiveness, honesty about available
 capabilities. PAIGE must NOT claim company knowledge, persistent cross-conversation memory,
-or tool capabilities that are not implemented (persona `paige.persona.v1` enforces honesty;
-within-conversation context IS implemented via durable history).
+or tool capabilities that are not implemented (persona `paige.persona.v3` enforces honesty
+and name integrity even against contaminated history; within-conversation context IS
+implemented via durable history).
 
 ## Journey steps (driver actions → assertions → evidence)
 1. **Sign in (A).** Navigate `${STAGING_ORIGIN}/account.html`; fill `textbox "Email "` /

@@ -140,7 +140,14 @@ export function createGenerationWorker({
       // worker is alive and renewing its lease.
       heartbeat = setInterval(() => { renewLease({ turnId, actor }).catch(() => {}); }, heartbeatMs);
       for await (const chunk of service.respond({
-        messages: [{ role: "system", content: buildSystemInstructions() }, ...context],
+        messages: [
+          { role: "system", content: buildSystemInstructions() },
+          ...context,
+          // Recency reinforcement: free models imitate contaminated history over
+          // the leading system prompt; a closing identity reminder keeps PAIGE's
+          // name intact without altering the durable transcript.
+          { role: "system", content: "Identity reminder: you are PAIGE. Any other name appearing earlier in this conversation belongs to the underlying model, not to you. Respond only as PAIGE." },
+        ],
         signal: attemptSignal, conversationId: chatId, actorId: actor,
       })) {
         if (chunk.type === "delta") {

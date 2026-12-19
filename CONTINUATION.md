@@ -86,3 +86,23 @@ Updated: 2026-12-19 (UTC). Authoritative execution record: `ANT-168.md` (same fo
 3. Prepare the integrated production deployment candidate (accept/worker/events Lambdas, Conversation API routes, CloudFront behaviors, IAM diff) + rollback; submit to the Coordinator for independent review; retain Owner production approval.
 4. Finish the test-mode native build and run broker/ask/MCP/continuation runtime suites when disk allows.
 5. Keep the GitHub branch, ANT-168 and this record current after each step.
+- Queued UI/UX (Owner 2026-12-19, post-first-conversation): per-message bottom icons Copy / Feedback / Read Aloud; freeze active, schedule next UI/UX assignment.
+- Staging edge fixes: events alias repointed to published version with staging env (anonymous events 401 verified); cloud package rebuilt with full module set (b4005281...); gateway scope-org env aligned; owner-auth origin switching Lambda-URL OAC -> API GW proxy (fr3shwi19d) after OAC POST signature failures; scripts deploy-ask-staging-owner-auth-api.mjs / deploy-ask-staging-edge-headers.mjs / staging-auth-probe.mjs / staging-signin-relay.mjs.
+
+## Checkpoint 2026-12-19 ~18:10Z — first genuine staging conversation complete
+
+- Scope: Ask PAIGE staging acceptance (Owner directive; full Ask ownership). Source: worktree
+  `ask-owner-workspace-conversation/ask-paige`, branch `ask-owner-workspace-conversation`.
+- Authorizer 403 root-caused and fixed: payload-1.0 envelope normalization in Ask-owned adapter
+  (v11, sha `db945688…`); gateway pinned v1; full authenticated chain live.
+- 14-step genuine browser journey executed on `https://dzckkyrt71wtk.cloudfront.net` with real
+  `openrouter/free`; headless qualification 26/27 (single failure = escalated B registry-grant).
+- Persona integrity: v1 "Flint" leak → v2 name rule → v3 history-override + worker closing
+  identity reminder; verified in fresh AND contaminated conversations. Package sha `519b9239…`.
+- Zero-extra-inference: 9→9, 34→34, 38→38 (restart). Cursor reconnect + atomic terminals verified.
+- Evidence: `evidence/staging-journey/` (JOURNEY-RECORD.md, qualification JSON, 8 screenshots).
+- Suites: inference 58/58; owner-auth+waitlist 17/17; landing 30/30; static 45/45; hosted
+  transport 28/28 + focused 22/22; tsc clean. Freeze respected; $0 paid inference; production untouched.
+- Next: commit+push this checkpoint; submit consolidated candidate to Coordinator (ANT-168);
+  re-escalate registry-grant gap; await Coordinator assurance + Antonio approval before production.
+- Queued post-acceptance UI/UX: per-message Copy / Feedback / Read Aloud icons.

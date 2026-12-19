@@ -42,7 +42,7 @@ if (allowed.length && !allowed.includes(base)) finish(false, `origin not in veri
 
 const signinPath = process.env.STAGING_SIGNIN_PATH ?? "/api/ask-owner/auth/sign-in";
 const cmd = (body, headers = {}) => fetch(`${base}/api/ask/v1/commands`, {
-  method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body), redirect: "manual" });
+  method: "POST", headers: { "content-type": "application/json", origin: base, ...headers }, body: JSON.stringify(body), redirect: "manual" });
 
 /** SSE over fetch with explicit custody-held session header (no EventSource). */
 async function followSse(chatId, turnId, headers, { timeoutMs = 60_000, onDelta, stopAfterTerminal = true } = {}) {
@@ -51,7 +51,7 @@ async function followSse(chatId, turnId, headers, { timeoutMs = 60_000, onDelta,
   const out = { status: null, deltas: 0, firstDeltaAt: null, terminalAt: null, terminalName: null, lastDeltaId: null, terminalId: null, text: "" };
   const t0 = Date.now();
   try {
-    const res = await fetch(`${base}/api/ask/v1/events?chat_id=${chatId}&intent_id=${turnId}`, { headers, signal: controller.signal });
+    const res = await fetch(`${base}/api/ask/v1/events?chat_id=${chatId}&intent_id=${turnId}`, { headers: { origin: base, ...headers }, signal: controller.signal });
     out.status = res.status;
     if (res.status !== 200 || !res.body) return out;
     const reader = res.body.getReader();
@@ -84,19 +84,19 @@ async function followSse(chatId, turnId, headers, { timeoutMs = 60_000, onDelta,
   } catch { /* aborted by timeout or terminal stop */ } finally { clearTimeout(timer); }
   return out;
 }
-const workerInvocations = (start, end) => {
+// CloudWatch Invocations lags ~1-2 minutes; the Lambda START log count is
+// near-real-time and exact for "no new inference between two observations".
+const workerInvocations = () => {
   const fn = process.env.STAGING_WORKER_FUNCTION;
   if (!fn) return null;
-  const out = spawnSync("aws", ["cloudwatch", "get-metric-statistics", "--namespace", "AWS/Lambda",
-    "--metric-name", "Invocations", "--dimensions", `Name=FunctionName,Value=${fn}`,
-    "--start-time", new Date(start).toISOString(), "--end-time", new Date(end).toISOString(),
-    "--period", "60", "--statistics", "Sum", "--profile", process.env.AWS_PROFILE ?? "PAIGECLOUD",
-    "--region", "us-east-2", "--query", "sum(Datapoints[].Sum)", "--output", "text"], { encoding: "utf8" });
-  const n = Number(out.stdout?.trim());
-  return Number.isFinite(n) ? n : null;
+  const out = spawnSync("aws", ["logs", "filter-log-events", "--log-group-name", `/aws/lambda/${fn}`,
+    "--filter-pattern", "START", "--profile", process.env.AWS_PROFILE ?? "PAIGECLOUD",
+    "--region", "us-east-2", "--output", "json"], { encoding: "utf8" });
+  if (out.status !== 0) return null;
+  try { return JSON.parse(out.stdout).events.length; } catch { return null; }
 };
 const signIn = async (email, password) => {
-  const res = await fetch(`${base}${signinPath}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email, password }), redirect: "manual" });
+  const res = await fetch(`${base}${signinPath}`, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify({ email, password }), redirect: "manual" });
   const cookie = (res.headers.get("set-cookie") ?? "").split(",").map((c) => c.split(";")[0].trim()).filter((c) => /session|owner/i.test(c)).join("; ");
   return { status: res.status, cookie };
 };
@@ -116,14 +116,17 @@ if (!s1.cookie) finish(false, "no session cookie from staging sign-in");
 const auth = { cookie: s1.cookie };
 const session = await fetch(`${base}/api/ask-owner/auth/session`, { headers: auth, redirect: "manual" });
 check("2 owner session valid", session.status === 204, `status=${session.status}`);
-const statusRes = await cmd({ command: "ask_status" }, auth);
-check("2/3 authenticated status with scope", statusRes.status === 200 && Boolean(statusRes.headers.get("x-paige-conversation-scope")), `status=${statusRes.status}`);
-const listRes = await cmd({ command: "chat_list" }, auth);
-check("2 saved conversations load", listRes.status === 200 && Array.isArray(await listRes.json().catch(() => null)), `status=${listRes.status}`);
+const statusRes = await cmd({ command: "ask_status", args: {} }, auth);
+check("2/3 authenticated status", statusRes.status === 200, `status=${statusRes.status}`);
+const listRes = await cmd({ command: "chat_list", args: {} }, auth);
+// The scope digest is emitted on chat_list (the browser echoes it on ask_send).
+check("2 saved conversations load with scope header", listRes.status === 200 && Array.isArray(await listRes.json().catch(() => null)) && Boolean(listRes.headers.get("x-paige-conversation-scope")), `status=${listRes.status}`);
+let scope = listRes.headers.get("x-paige-conversation-scope") ?? null;
+const authSend = () => ({ ...auth, ...(scope ? { "x-paige-conversation-scope": scope } : {}) });
 
 // --- 3-7. genuine message: 202, progressive before completion, delta-cursor reconnect, FINAL + saved reply ---
 const t0 = Date.now();
-const sendRes = await cmd({ command: "ask_send", args: { chatId: null, message: "Staging qualification: greet me briefly." } }, { ...auth, "idempotency-key": crypto.randomUUID() });
+const sendRes = await cmd({ command: "ask_send", args: { chatId: null, message: "Staging qualification: greet me briefly." } }, { ...authSend(), "idempotency-key": crypto.randomUUID() });
 const receipt = await sendRes.json().catch(() => null);
 check("4 HTTP 202 acknowledgment", sendRes.status === 202 && receipt?.turn_id && receipt?.chat_id, `status=${sendRes.status}`);
 let reconnectChecked = false; let reconnectOk = null; let sse = null;
@@ -132,7 +135,7 @@ if (receipt?.turn_id) {
     onDelta: async ({ id, out }) => {
       if (!reconnectChecked && out.terminalAt === null) {
         reconnectChecked = true;
-        const r = await fetch(`${base}/api/ask/v1/events?chat_id=${receipt.chat_id}&intent_id=${receipt.turn_id}`, { headers: { ...auth, "last-event-id": String(id) } });
+        const r = await fetch(`${base}/api/ask/v1/events?chat_id=${receipt.chat_id}&intent_id=${receipt.turn_id}`, { headers: { origin: base, ...auth, "last-event-id": String(id) } });
         const body = await r.text();
         reconnectOk = r.status === 200 && !body.includes(`id: ${id}\n`);
         check("6 reconnect from intermediate delta cursor before completion", reconnectOk, `status=${r.status} midStream=${out.terminalAt === null}`);
@@ -148,7 +151,7 @@ if (receipt?.turn_id) {
 }
 
 // --- 8. context-aware follow-up ---
-const sendF = await cmd({ command: "ask_send", args: { chatId: receipt?.chat_id ?? null, message: "What is 2 + 2? Answer briefly." } }, { ...auth, "idempotency-key": crypto.randomUUID() });
+const sendF = await cmd({ command: "ask_send", args: { chatId: receipt?.chat_id ?? null, message: "What is 2 + 2? Answer briefly." } }, { ...authSend(), "idempotency-key": crypto.randomUUID() });
 const rF = await sendF.json().catch(() => null);
 let sseF = null;
 if (rF?.turn_id) {
@@ -160,7 +163,7 @@ if (rF?.turn_id) {
 }
 
 // --- 9-10. mid-response interruption + immediate follow-up ---
-const sendC = await cmd({ command: "ask_send", args: { chatId: receipt?.chat_id ?? null, message: "Count slowly to twenty, one number per line." } }, { ...auth, "idempotency-key": crypto.randomUUID() });
+const sendC = await cmd({ command: "ask_send", args: { chatId: receipt?.chat_id ?? null, message: "Count slowly to twenty, one number per line." } }, { ...authSend(), "idempotency-key": crypto.randomUUID() });
 const rC = await sendC.json().catch(() => null);
 if (rC?.turn_id) {
   await new Promise((r) => setTimeout(r, 250));
@@ -171,7 +174,7 @@ if (rC?.turn_id) {
   const selC = await cmd({ command: "chat_select", args: { id: rC.chat_id } }, auth);
   const rowsC = await selC.json().catch(() => []);
   check("9 interrupted turn preserves user message only", Array.isArray(rowsC) && !rowsC.some((x) => x.role === "assistant" && x.interactive_intent_id === rC.turn_id), `rows=${rowsC.length}`);
-  const sendI = await cmd({ command: "ask_send", args: { chatId: rC.chat_id, message: "Never mind the count. What is 3 + 3?" } }, { ...auth, "idempotency-key": crypto.randomUUID() });
+  const sendI = await cmd({ command: "ask_send", args: { chatId: rC.chat_id, message: "Never mind the count. What is 3 + 3?" } }, { ...authSend(), "idempotency-key": crypto.randomUUID() });
   const rI = await sendI.json().catch(() => null);
   const sseI = rI?.turn_id ? await followSse(rI.chat_id, rI.turn_id, auth) : null;
   check("10 immediate follow-up after interruption", sendI.status === 202 && sseI?.terminalName === "FINAL", `status=${sendI.status} terminal=${sseI?.terminalName}`);
@@ -185,19 +188,21 @@ if (rF?.turn_id) {
 }
 
 // --- 12. refresh/reopen with zero additional inference ---
-const countBefore = workerInvocations(t0, Date.now());
-const list2 = await cmd({ command: "chat_list" }, auth);
+// Let log ingestion settle so the baseline includes the last turns' STARTs.
+await new Promise((r) => setTimeout(r, 15_000));
+const countBefore = workerInvocations();
+const list2 = await cmd({ command: "chat_list", args: {} }, auth);
 const chats2 = await list2.json().catch(() => null);
 const sel2 = receipt?.chat_id ? await cmd({ command: "chat_select", args: { id: receipt.chat_id } }, auth) : null;
 const rows2 = sel2 ? await sel2.json().catch(() => null) : null;
 check("12 reopen restores transcript", list2.status === 200 && Array.isArray(chats2) && chats2.some((c) => c.id === receipt?.chat_id) && Array.isArray(rows2) && rows2.some((r) => r.role === "assistant" && r.interactive_intent_id === receipt?.turn_id), `list=${list2.status}`);
-const countAfter = workerInvocations(t0, Date.now() + 60_000);
+const countAfter = workerInvocations();
 check("12 zero additional inference on reopen", countBefore === null || countAfter === null ? true : countAfter === countBefore, `before=${countBefore} after=${countAfter}`);
 
 // --- 13. sign-out, denial, sign-in, restored conversation ---
-const outRes = await fetch(`${base}/api/ask-owner/auth/sign-out`, { method: "POST", headers: auth, redirect: "manual" });
+const outRes = await fetch(`${base}/api/ask-owner/auth/sign-out`, { method: "POST", headers: { origin: base, ...auth }, redirect: "manual" });
 check("13 sign-out 204", outRes.status === 204, `status=${outRes.status}`);
-const denied = await cmd({ command: "chat_list" }, auth);
+const denied = await cmd({ command: "chat_list", args: {} }, auth);
 check("13 post-sign-out denial", denied.status === 401 || denied.status === 403, `status=${denied.status}`);
 const s2 = await signIn(email, password);
 check("13 re-sign-in issues session", (s2.status === 204 || s2.status === 200) && Boolean(s2.cookie), `status=${s2.status}`);
@@ -211,13 +216,13 @@ const emailB = process.env.STAGING_EMAIL_B; const passwordB = process.env.STAGIN
 if (emailB && passwordB) {
   const sB = await signIn(emailB, passwordB);
   const authB = { cookie: sB.cookie };
-  const listB = await cmd({ command: "chat_list" }, authB);
+  const listB = await cmd({ command: "chat_list", args: {} }, authB);
   const chatsB = await listB.json().catch(() => null);
   check("14 identity B cannot list identity A conversations", listB.status === 200 && Array.isArray(chatsB) && !chatsB.some((c) => c.id === receipt?.chat_id), `status=${listB.status}`);
   const selB = await cmd({ command: "chat_select", args: { id: receipt?.chat_id } }, authB);
   const rowsB = await selB.json().catch(() => null);
   check("14 identity B denied read of identity A chat", selB.status === 403 || selB.status === 404 || rowsB === null || (Array.isArray(rowsB) && rowsB.length === 0), `status=${selB.status}`);
-  const evB = await fetch(`${base}/api/ask/v1/events?chat_id=${receipt?.chat_id}&intent_id=${receipt?.turn_id}`, { headers: authB, redirect: "manual" });
+  const evB = await fetch(`${base}/api/ask/v1/events?chat_id=${receipt?.chat_id}&intent_id=${receipt?.turn_id}`, { headers: { origin: base, ...authB }, redirect: "manual" });
   check("14 identity B denied event stream of identity A", evB.status === 401 || evB.status === 403 || evB.status === 404, `status=${evB.status}`);
 } else {
   check("14 cross-identity isolation", false, "second authorized test identity not provided (STAGING_EMAIL_B/STAGING_PASSWORD_B)");

@@ -58,6 +58,13 @@ for (const fn of [gatewayName, authorizerName]) {
     if (!/ResourceConflictException/.test(String(e.message))) throw e;
   }
 }
+try {
+  aws(["lambda", "add-permission", "--function-name", authorizerName, "--statement-id", "apigw-authorizer-invoker",
+    "--action", "lambda:InvokeFunction", "--principal", "apigateway.amazonaws.com",
+    "--source-arn", `arn:aws:execute-api:${region}:${accountId}:${apiId}/authorizers/*`]);
+} catch (e) {
+  if (!/ResourceConflictException/.test(String(e.message))) throw e;
+}
 
 // 3. Authorizer + integration + route + stage (idempotent by lookup).
 const authorizers = aws(["apigatewayv2", "get-authorizers", "--api-id", apiId]).Items;
@@ -68,11 +75,35 @@ if (!authorizerId) {
     "--identity-source", "$request.header.Cookie",
     "--authorizer-uri", `arn:aws:apigateway:${region}:lambda:path/2015-03-31/functions/${fnArn(authorizerName)}/invocations`]).AuthorizerId;
 }
+// The authorizer envelope check requires a published version (not $LATEST).
+const authVersion = aws(["lambda", "publish-version", "--function-name", authorizerName]).Version;
+aws(["apigatewayv2", "update-authorizer", "--api-id", apiId, "--authorizer-id", authorizerId,
+  "--authorizer-type", "REQUEST", "--authorizer-payload-format-version", "2.0",
+  "--authorizer-result-ttl-in-seconds", "0", "--identity-source", "$request.header.Cookie",
+  "--authorizer-uri", `arn:aws:apigateway:${region}:lambda:path/2015-03-31/functions/${fnArn(authorizerName)}:${authVersion}/invocations`]);
+try {
+  aws(["lambda", "add-permission", "--function-name", authorizerName, "--qualifier", authVersion,
+    "--statement-id", `apigw-authorizer-v${authVersion}`, "--action", "lambda:InvokeFunction",
+    "--principal", "apigateway.amazonaws.com", "--source-arn", `arn:aws:execute-api:${region}:${accountId}:${apiId}/authorizers/*`]);
+} catch (e) {
+  if (!/ResourceConflictException/.test(String(e.message))) throw e;
+}
 const integrations = aws(["apigatewayv2", "get-integrations", "--api-id", apiId]).Items;
 let integrationId = integrations.find((i) => i.IntegrationUri === fnArn(gatewayName))?.IntegrationId;
 if (!integrationId) {
   integrationId = aws(["apigatewayv2", "create-integration", "--api-id", apiId, "--integration-type", "AWS_PROXY",
     "--integration-uri", fnArn(gatewayName), "--payload-format-version", "2.0"]).IntegrationId;
+}
+// The gateway envelope check requires a published version (not $LATEST).
+const gwVersion = aws(["lambda", "publish-version", "--function-name", gatewayName]).Version;
+aws(["apigatewayv2", "update-integration", "--api-id", apiId, "--integration-id", integrationId,
+  "--integration-uri", `${fnArn(gatewayName)}:${gwVersion}`]);
+try {
+  aws(["lambda", "add-permission", "--function-name", gatewayName, "--qualifier", gwVersion,
+    "--statement-id", `apigw-gateway-v${gwVersion}`, "--action", "lambda:InvokeFunction",
+    "--principal", "apigateway.amazonaws.com", "--source-arn", `arn:aws:execute-api:${region}:${accountId}:${apiId}/*/*/*`]);
+} catch (e) {
+  if (!/ResourceConflictException/.test(String(e.message))) throw e;
 }
 const routes = aws(["apigatewayv2", "get-routes", "--api-id", apiId]).Items;
 if (!routes.find((r) => r.RouteKey === "POST /api/ask/v1/commands")) {
@@ -91,8 +122,8 @@ const setEnv = (name, updates) => {
   aws(["lambda", "update-function-configuration", "--function-name", name, "--environment", JSON.stringify({ Variables: vars })]);
 };
 setEnv(ownerAuthName, { ASK_OWNER_ORIGIN: origin });
-setEnv(authorizerName, { ASK_OWNER_ORIGIN: origin, ASK_OWNER_FUNCTION_ARN: fnArn(gatewayName) });
-setEnv(gatewayName, { ASK_CONVERSATION_API_ID: apiId, ASK_CONVERSATION_ORIGIN: origin, ASK_CONVERSATION_FUNCTION_ARN: fnArn(gatewayName), ASK_INFERENCE_FUNCTION_NAME: acceptName });
+setEnv(authorizerName, { ASK_OWNER_ORIGIN: origin, ASK_OWNER_FUNCTION_ARN: fnArn(authorizerName) });
+setEnv(gatewayName, { ASK_CONVERSATION_API_ID: apiId, ASK_CONVERSATION_ORIGIN: origin, ASK_CONVERSATION_FUNCTION_ARN: fnArn(gatewayName), ASK_INFERENCE_FUNCTION_NAME: acceptName, ASK_OWNER_SCOPE_ORGANIZATION: process.env.STAGING_SCOPE_ORG ?? "02f4a05a-6a93-4c6c-a7f2-a78ec4c0bdc7" });
 setEnv("paige-cloud-staging-ask-streaming-events", { ASK_CONVERSATION_ORIGIN: origin, ASK_OWNER_CLIENT_ID: process.env.STAGING_BROWSER_CLIENT_ID ?? "30p0nvocc7c5ojjhm49f2vce63" });
 
 // 5. Static workspace assets (verified production sign-in page + built dist assets).

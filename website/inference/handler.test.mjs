@@ -84,8 +84,9 @@ test("a genuine turn is acknowledged early, carries history+persona, streams del
     assert.match(body.chat_id, /^[0-9a-f-]{36}$/, "a new chat receives a permanent ID");
     await result.generation; // generation completes asynchronously after the ack
     assert.equal(server.requests[0].body.model, "openrouter/free");
-    assert.deepEqual(server.requests[0].body.messages.map((m) => m.role), ["system", "user"]);
+    assert.deepEqual(server.requests[0].body.messages.map((m) => m.role), ["system", "user", "system"]);
     assert.match(server.requests[0].body.messages[0].content, /You are PAIGE/);
+    assert.match(server.requests[0].body.messages.at(-1).content, /Identity reminder: you are PAIGE/);
     assert.deepEqual(deltas, ["Hello", " owner"]);
     assert.equal(turns.length, 1);
     assert.equal(turns[0].chatId, body.chat_id);

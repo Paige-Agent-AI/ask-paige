@@ -203,3 +203,28 @@ authenticated 14-item browser qualification + corrected instrument the moment th
 Cloud staging streaming/status + identity evidence; Coordinator integrated independent assurance;
 Antonio final release approval. Until then the application is NOT declared complete and production
 remains untouched.
+
+## 10. Staging execution record (2026-12-19, Ask-owned edge LIVE)
+
+- **Edge live and qualified:** `https://dzckkyrt71wtk.cloudfront.net` (distribution
+  `E3VB2VWV3SB7KD`). Authorizer `2ccoxu` (payload 1.0) → Ask-owned adapter
+  `ask-paige-staging-auth-adapter:11` (sha256 `db9456889ba8289ea7e04d867db6ce7cf8e29f4da30fefd329acec7875b68bc5`),
+  normalizing 1.0 events to the shared 2.0 envelope; gateway integration pinned
+  `ask-paige-staging-edge-gateway:1`. Inference package sha256
+  `519b923985f39fd6a0a4093dfeac409b76590dbe5246ee399ea5c56962f5f5ab` (persona `paige.persona.v3`
+  + worker closing identity reminder).
+- **14-step genuine browser journey executed** (identity A `AP-PNPY-VNT8-WRMX-4VM5`): all steps
+  pass except step 14's "B owns an empty workspace" expectation, which is an honest 403 pending
+  the escalated `registry_grants` membership for B/walkthrough identities; isolation itself is
+  proven (B list/select/events all denied). Headless instrument 26/27 (same single gap).
+- **Persona integrity defect found and fixed:** free model self-named "Flint" under v1; v2 fixed
+  fresh chats; v3 + recency reminder fixed contaminated history ("My name is PAIGE.").
+- **Zero-extra-inference proofs:** worker START 9→9 (browser reopen), 34→34 (headless), 38→38
+  (across worker redeploy restart); cursor reconnect mid-stream without replay; one atomic
+  terminal per turn.
+- **Evidence:** `evidence/staging-journey/JOURNEY-RECORD.md`, `qualification-2026-12-19.json`,
+  eight sanitized screenshots. Suites: inference 58/58, owner-auth+waitlist 17/17, landing 30/30,
+  static 45/45, hosted transport 28/28 + 22/22 focused, `tsc --noEmit` clean.
+- **Financial:** $0 paid inference; no new reservations; within $5/month ceiling.
+- **Remaining gates (unchanged):** registry-grant membership (Coordinator/Antonio), Coordinator
+  independent assurance of this candidate, Antonio final approval. Production untouched.

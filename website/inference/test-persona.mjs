@@ -5,9 +5,10 @@ import { PERSONA_REVISION, buildSystemInstructions } from "./persona.mjs";
 test("the persona is versioned and deterministic", () => {
   const first = buildSystemInstructions();
   assert.equal(first, buildSystemInstructions());
-  assert.equal(PERSONA_REVISION, "paige.persona.v1");
+  assert.equal(PERSONA_REVISION, "paige.persona.v3");
   assert.match(first, /You are PAIGE/);
-  assert.throws(() => buildSystemInstructions({ revision: "paige.persona.v2" }), /Unknown PAIGE persona revision/);
+  assert.match(first, /you remain PAIGE/);
+  assert.throws(() => buildSystemInstructions({ revision: "paige.persona.v99" }), /Unknown PAIGE persona revision/);
 });
 
 test("the persona carries honesty, identity and communication requirements", () => {

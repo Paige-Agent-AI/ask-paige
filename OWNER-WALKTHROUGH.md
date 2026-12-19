@@ -12,6 +12,12 @@ are needed at any step.
 - **Today, for a look-and-feel preview:** the local controlled demonstration at
   `http://127.0.0.1:4174/app/` on the engineering machine (simulated replies — NOT genuine
   model responses; clearly labelled as such).
+- **Status (Dec 19, evening):** the first genuine conversation on staging is complete and
+  verified — word-by-word streaming, mid-response interruption with immediate continuation,
+  contextual follow-ups, saved reopen, sign-out/sign-in restore, and second-account privacy
+  all exercised with the free PAIGE Auto model at $0 inference cost. One naming glitch was
+  found and fixed during qualification (a free model briefly introduced itself by its own
+  name); PAIGE now correctly answers "My name is PAIGE" even in older conversations.
 
 ## 2. Sign in
 1. The sign-in page asks for your email and password. For staging use the approved
@@ -65,6 +71,7 @@ are needed at any step.
 - Nothing requires technical intervention; if a notice persists, sign out and back in.
 
 ## 9. Evidence
-Sanitized screenshots of the current experience (sign-in, workspace, streaming, interruption,
-markdown, saved conversations, second-account isolation) are captured in the engineering
-record (ANT-168) and the browser-evidence exports; they contain no credentials or tokens.
+Sanitized screenshots of the genuine staging experience (first reply, working panel,
+interruption notice, reopen restore, second-account denial, PAIGE name verification,
+restart restore) plus the full journey record and headless qualification JSON are in
+`evidence/staging-journey/` and summarized in ANT-168; they contain no credentials or tokens.

@@ -58,8 +58,8 @@ test("a durable turn returns a permanent chatId reused by the follow-up with con
     await second.generation;
     assert.equal(JSON.parse(second.body).chat_id, firstBody.chat_id);
 
-    // The follow-up request carries the stored history (system + prior user + prior assistant + new user).
-    assert.deepEqual(server.requests[1].messages.map((m) => m.role), ["system", "user", "assistant", "user"]);
+    // The follow-up request carries the stored history plus the closing identity reminder.
+    assert.deepEqual(server.requests[1].messages.map((m) => m.role), ["system", "user", "assistant", "user", "system"]);
     assert.equal(server.requests[1].messages[2].content, "Hello owner", "the stored reply is the follow-up's context");
 
     const history = await store.readHistory({ actor, chatId: firstBody.chat_id });
