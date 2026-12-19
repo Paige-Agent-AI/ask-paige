@@ -357,7 +357,7 @@ test("owner cancel interrupts the attempt without saving a partial reply", async
     const store = createConversationStore();
     const { events, ports } = tracked(store);
     const t = await acceptedTurn(store);
-    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports, cancelPollMs: 50 });
+    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
     const run = worker(ctx(t));
     await sleep(300); // first delta committed; generation in flight
     assert.equal(await store.requestCancel({ turnId: t.turnId, actor }), true);
@@ -369,7 +369,7 @@ test("owner cancel interrupts the attempt without saving a partial reply", async
     assert.equal(history.messages[0].role, "user");
     // Recovery: a follow-up turn generates normally after the interruption.
     const t2 = await acceptedTurn(store, { message: "After cancel", chatId: t.chatId });
-    const worker2 = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports, cancelPollMs: 50 });
+    const worker2 = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
     assert.equal(await worker2(ctx(t2)), "FINAL");
     assert.equal(server.requests.length, 2);
   } finally { await server.close(); }
@@ -382,10 +382,56 @@ test("a cancel requested before the worker claims prevents the provider call", a
     const { events, ports } = tracked(store);
     const t = await acceptedTurn(store);
     assert.equal(await store.requestCancel({ turnId: t.turnId, actor }), true, "cancel accepted in the accept→claim window");
-    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports, cancelPollMs: 50 });
+    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
     assert.equal(await worker(ctx(t)), "INTERRUPTED");
     assert.equal(server.requests.length, 0, "the cancelled attempt never reached the provider");
     assert.deepEqual(terminals(events).map((e) => e.name), ["INTERRUPTED"]);
+  } finally { await server.close(); }
+});
+
+test("cancellation wins against a fast provider at the default poll (atomic rule)", async () => {
+  const server = await provider(); // default delays: completes well inside one 200ms poll
+  try {
+    const store = createConversationStore();
+    const { events, ports } = tracked(store);
+    const t = await acceptedTurn(store);
+    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
+    const run = worker(ctx(t));
+    // Immediately after the first ask-delta is stored, request cancellation.
+    const start = Date.now();
+    while (!store._log._events.some((e) => e.turnId === t.turnId && e.name === "ask-delta") && Date.now() - start < 3000) await sleep(5);
+    assert.equal(await store.requestCancel({ turnId: t.turnId, actor }), true);
+    assert.equal(await run, "INTERRUPTED", "cancellation wins even though the provider finished before the next poll");
+    assert.equal(server.requests.length, 1);
+    assert.deepEqual(terminals(events).map((e) => e.name), ["INTERRUPTED"], "one INTERRUPTED, no FINAL");
+    const cancelSeq = store._log._events.find((e) => e.turnId === t.turnId && e.name === "INTERRUPTED").seq;
+    assert.ok(!store._log._events.some((e) => e.turnId === t.turnId && e.name === "ask-delta" && e.seq > cancelSeq), "no deltas after the won cancellation");
+    const history = await store.readConversation(actor, t.chatId);
+    assert.equal(history.messages.length, 1, "user message preserved; no assistant reply saved");
+    assert.equal(history.messages[0].role, "user");
+    // Reopen: the closed stream stays closed and truthful.
+    const reopened = await store.readEvents({ actor, chatId: t.chatId, turnId: t.turnId, after: 0 });
+    assert.equal(reopened.at(-1).name, "INTERRUPTED");
+    assert.equal(reopened.filter((e) => e.name === "FINAL").length, 0);
+    assert.equal(await store.requestCancel({ turnId: t.turnId, actor }), false, "cancel after terminal is too late");
+  } finally { await server.close(); }
+});
+
+test("completion winning the race reports cancellation as too late (default poll)", async () => {
+  const server = await provider();
+  try {
+    const store = createConversationStore();
+    const { events, ports } = tracked(store);
+    const t = await acceptedTurn(store);
+    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
+    assert.equal(await worker(ctx(t)), "FINAL");
+    assert.equal(await store.requestCancel({ turnId: t.turnId, actor }), false, "completion already won: too late");
+    assert.deepEqual(terminals(events).map((e) => e.name), ["FINAL"]);
+    const history = await store.readConversation(actor, t.chatId);
+    assert.equal(history.messages.length, 2, "the completed reply stands");
+    const reopened = await store.readEvents({ actor, chatId: t.chatId, turnId: t.turnId, after: 0 });
+    assert.equal(reopened.at(-1).name, "FINAL");
+    assert.equal(reopened.filter((e) => e.name === "INTERRUPTED").length, 0);
   } finally { await server.close(); }
 });
 

@@ -153,6 +153,7 @@ export function createGenerationWorker({
             if (!published) {
               const state = await generationState(turnId).catch(() => null);
               if (state?.terminal) streamClosed = true;
+              else if (state?.cancelRequested) { streamClosed = true; controller.abort(); }
             }
           }
         } else if (chunk.type === "done") {
@@ -169,6 +170,11 @@ export function createGenerationWorker({
         saved = "uncertain";
       }
       if (saved !== true) {
+        // Cancellation won the atomic race: one INTERRUPTED, no partial save/hold.
+        const cancelState = await generationState(turnId).catch(() => null);
+        if (cancelState?.cancelRequested) {
+          return settled(await publishTerminal("INTERRUPTED", terminalData(turnId)), "INTERRUPTED");
+        }
         await holdReply({ turnId, idempotencyKey, user: message, assistant: reply, served, usage,
           rowId: assistantRow, actor, scope, session, chatId }).catch(() => false);
         return settled(await publishTerminal("WITHHELD", terminalData(assistantRow)), "WITHHELD");
@@ -176,7 +182,9 @@ export function createGenerationWorker({
       return settled(await publishTerminal("FINAL", terminalData(assistantRow)), "FINAL");
     } catch (error) {
       const code = error instanceof InferenceError ? error.code : "provider_error";
-      const name = code === "cancelled" ? "INTERRUPTED" : code === "free_capacity_unavailable" ? "LIMIT_REACHED" : "REFUSED";
+      const cancelState = await generationState(turnId).catch(() => null);
+      const name = cancelState?.cancelRequested ? "INTERRUPTED"
+        : code === "cancelled" ? "INTERRUPTED" : code === "free_capacity_unavailable" ? "LIMIT_REACHED" : "REFUSED";
       return settled(await publishTerminal(name, terminalData(turnId)), name);
     } finally {
       if (heartbeat) clearInterval(heartbeat);

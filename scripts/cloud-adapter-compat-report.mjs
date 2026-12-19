@@ -73,10 +73,12 @@ function ensureCluster() {
   console.error("[compat] role");
   psql("DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='paige_cloud_account_runtime') THEN CREATE ROLE paige_cloud_account_runtime NOLOGIN; END IF; END $$;");
   for (const migration of ["022-ask-conversation-store.sql", "061-ask-conversation-wire.sql", "062-ask-conversation-streaming.sql",
-    "063-ask-conversation-pending-recovery.sql", "064-ask-conversation-generation.sql"]) {
+    "063-ask-conversation-pending-recovery.sql", "064-ask-conversation-generation.sql", "065-ask-conversation-recovery.sql",
+    "066-ask-conversation-cancellation.sql"]) {
+    const file = path.join(cloudRepo, "owner-view", "sql", "cloud-accounts", migration);
+    if (!existsSync(file)) { console.error(`[compat] migration ${migration} not present at this Cloud revision (forward-only)`); continue; }
     console.error(`[compat] migration ${migration}`);
-    run(bin("psql"), ["-h", "127.0.0.1", "-p", String(port), "-U", "postgres", "-d", "ask_compat", "-v", "ON_ERROR_STOP=1",
-      "-f", path.join(cloudRepo, "owner-view", "sql", "cloud-accounts", migration)]);
+    run(bin("psql"), ["-h", "127.0.0.1", "-p", String(port), "-U", "postgres", "-d", "ask_compat", "-v", "ON_ERROR_STOP=1", "-f", file]);
   }
   console.error("[compat] cluster ready");
 }
@@ -147,5 +149,31 @@ const probes = {};
   probes.readPathRecovery = { finalOnRead: finals === 1, idempotent: (again ?? []).filter((e) => e.name === "FINAL").length === 1 };
 }
 probes.recoveryFunctions = ["generationState", "beginAttempt", "renewLease"].map((fn) => ({ fn, present: typeof store[fn] === "function" }));
+if (typeof store.requestCancel !== "function") {
+  probes.cancellation = { present: false };
+} else {
+  const chat = "c2345678-1234-4234-8234-123456789abc";
+  const key = crypto.randomUUID();
+  const turnId = crypto.randomUUID();
+  await store.claimOperation({ idempotencyKey: key, actor, chatId: chat });
+  await store.acceptTurn({ turnId, idempotencyKey: key, chatId: chat, actor, user: "cancel probe", state: "generating" });
+  await store.claimGeneration({ turnId, actor });
+  const accepted = await store.requestCancel({ turnId, actor });
+  const delta = await store.appendEvent({ name: "ask-delta", data: { turn_id: turnId, chat_id: chat, seq: 1, text: "late" }, chatId: chat, turnId });
+  const saved = await store.recordTurn({ turnId, idempotencyKey: key, chatId: chat, actor, user: "cancel probe", assistant: "must not save", served: "openrouter/free", usage: null, rowId: crypto.randomUUID() });
+  const final = await store.appendEvent({ name: "FINAL", data: { role: "assistant", turn_id: turnId, thread_id: chat, interactive_intent_id: turnId }, chatId: chat, turnId });
+  const interrupted = await store.appendEvent({ name: "INTERRUPTED", data: { role: "assistant", turn_id: turnId, thread_id: chat, interactive_intent_id: turnId }, chatId: chat, turnId });
+  const chat2 = "d2345678-1234-4234-8234-123456789abc";
+  const key2 = crypto.randomUUID();
+  const turn2 = crypto.randomUUID();
+  await store.claimOperation({ idempotencyKey: key2, actor, chatId: chat2 });
+  await store.acceptTurn({ turnId: turn2, idempotencyKey: key2, chatId: chat2, actor, user: "finish first", state: "generating" });
+  await store.claimGeneration({ turnId: turn2, actor });
+  await store.recordTurn({ turnId: turn2, idempotencyKey: key2, chatId: chat2, actor, user: "finish first", assistant: "completed", served: "openrouter/free", usage: null, rowId: crypto.randomUUID() });
+  const tooLate = await store.requestCancel({ turnId: turn2, actor });
+  probes.cancellation = { present: true, acceptedWhileGenerating: accepted === true, deltaRefusedAfterCancel: delta === false,
+    saveRefusedAfterCancel: saved === false, finalRefusedAfterCancel: final === false, interruptedAccepted: Boolean(interrupted),
+    tooLateAfterCompletion: tooLate === false };
+}
 
 console.log(JSON.stringify({ mode: staging ? "staging" : "local-postgresql", cloudRevision: revision, verifier, probes }, null, 2));

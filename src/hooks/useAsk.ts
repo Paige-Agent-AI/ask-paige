@@ -44,6 +44,7 @@ export interface UseAskResult {
   busy: boolean;
   error: string | null;
   clearError: () => void;
+  cancelNotice: string | null;
   selection: ModelSelection | null;
   toolEvents: ChatToolEvent[];
   receipts: AskReceipt[];
@@ -70,6 +71,7 @@ export function useAsk(): UseAskResult {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const clearError = useCallback(() => setError(null), []);
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null);
   const [selection, setSelection] = useState<ModelSelection | null>(null);
   const [toolEvents, setToolEvents] = useState<ChatToolEvent[]>([]);
   const [receipts, setReceipts] = useState<AskReceipt[]>([]);
@@ -175,6 +177,7 @@ export function useAsk(): UseAskResult {
       earlyEvents.current = [];
       setBusy(true);
       setError(null);
+      setCancelNotice(null);
       setSettledTurn(null);
       setHostedReply(null);
       setToolEvents([]);
@@ -223,7 +226,10 @@ export function useAsk(): UseAskResult {
   const cancel = useCallback(async () => {
     if (!turnRef.current) return;
     try {
-      await invoke("ask_cancel", { turnId: turnRef.current });
+      const out = await invoke<{ cancelled?: boolean }>("ask_cancel", { turnId: turnRef.current });
+      // Completion already won the atomic race: report cancellation as too late.
+      setCancelNotice(out && out.cancelled === false
+        ? "The reply had already completed — cancellation was too late." : null);
     } catch {
       /* non-fatal */
     }
@@ -310,6 +316,7 @@ export function useAsk(): UseAskResult {
     busy,
     error,
     clearError,
+    cancelNotice,
     selection,
     toolEvents,
     receipts,

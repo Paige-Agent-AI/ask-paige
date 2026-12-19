@@ -1894,6 +1894,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
                 && readReceipt(approvalPreview).review_id === requestId}
               onReview={() => reviewApproval()} />}
             {ask.error && ask.error !== pauseExplanation && <div className="ask-error-banner">{ask.error}</div>}
+            {ask.cancelNotice && <div className="ask-hosted-status" role="status">{ask.cancelNotice}</div>}
             {chatError && websiteDraftRecovery === null && (
               <div className="ask-error-banner" role="alert">
                 {hosted && !chats.length ? "Saved conversations couldn’t be loaded." : chatError}

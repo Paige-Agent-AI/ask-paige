@@ -10,7 +10,7 @@ new reservation or spend is authorized by this document.
 |---|---|---|
 | Ask implementation | `7ed6c9c` (branch `ask-owner-workspace-conversation`, `Paige-Agent-AI/ask-paige`) | Accepted baseline `badc382` + owner-interruption increment; records `ee33fe7` + this candidate |
 | Ask accepted baseline | `badc382` | Coordinator PASS `c05b78a1` (79/79 focused, 100/100 concurrent reconnect stress) |
-| Cloud shared services | `cd34da17297de062b25889c0a65436e14f893483` (branch `engineering/opencode-plan-a-2026-12-18`, `Paige-Agent-AI/paige-cloud`) | PENDING: forward migration 065 (generationState/beginAttempt/renewLease/requestCancel + ordering invariants), function-URL alias/OAC template corrections (Cloud review `6c798e87`) |
+| Cloud shared services | `7b222f474f84e7ae9562a9875b8ca4802a8d4b0e` (branch `engineering/opencode-plan-a-2026-12-18`, `Paige-Agent-AI/paige-cloud`) | 065 COMPLETE (13-function recovery contract + ordering invariants verified against real SQL); PENDING forward 066 `request_cancel_v1` (atomic cancel-vs-completion rule); template alias/OAC corrections per Cloud review `6c798e87` |
 | Live production site (unchanged) | `261bf667eb23e1583685a89978097cbcdaff8d0d916f5c4a1a0b24a393b4b9fc` | CloudFront `ELFDMUN6AZQT6`, bucket `paige-cloud-ask-production-https-website-gcmbghykvn9p` |
 | Live owner-auth artifact (unchanged) | `5537e8da78d846604c3945cfc1070963bc1f67a43520bfc0bf646b9cc2c84c19.zip` | VersionId `NVPfpI5JYIYKcRi2KFn31xa.WN23R5hn` |
 
@@ -28,20 +28,32 @@ credential read only from Secrets Manager `paige-cloud/ask-hosted-inference-open
 
 ## 3. Shared-service compatibility evidence
 
-- Ask reference adapter: `verifyConversationAdapter` returns `null`; inference suite **56/56**
+- Ask reference adapter: `verifyConversationAdapter` returns `null`; inference suite **58/58**
   (incl. concurrent-reconnect atomic terminal, closed-stream late-delta fence, read-path recovery,
-  held-reply recovery, interrupt, restart journaling, real-HTTP 401/SSE/cursor).
-- Cloud adapter at `cd34da1` joined to the REAL SQL via `scripts/cloud-adapter-compat-report.mjs`
-  (`92add05`): local PostgreSQL 16 scratch cluster, migrations 022/061/062/063/064 forward,
+  held-reply recovery, interrupt, **fast-response cancel race both orderings at the default 200 ms
+  poll incl. reopen**, restart journaling, real-HTTP 401/SSE/cursor).
+- Cloud adapter at `7b222f4` joined to the REAL SQL via `scripts/cloud-adapter-compat-report.mjs`:
+  local PostgreSQL 16 scratch cluster, migrations 022/061–065 forward (066 applied when present),
   named-parameter executor identical in shape to the Data API executor; staging mode uses Cloud's
-  `createDataApiExecutor` under Cloud authority. Report at `cd34da1`: verifier
-  `contract: missing generationState`; probes `atomicTerminal.secondRefused=false`,
-  `closedStream=false`, `terminalLast=false`, `readPathRecovery.finalOnRead=false`;
-  `generationState/beginAttempt/renewLease` absent. Deterministic repro for Cloud migration 065.
+  `createDataApiExecutor` under Cloud authority. Report at `7b222f4`: **065 invariants pass**
+  (`atomicTerminal.secondRefused=true`, `closedStream=true`, `terminalLast=true`,
+  `readPathRecovery.finalOnRead=true`, generationState/beginAttempt/renewLease present); verifier
+  `contract: missing requestCancel`; cancellation probe `present=false` — the deterministic repro
+  for Cloud's forward 066.
+- **Atomic cancel-vs-completion rule (Ask reference, for Cloud 066):** one synchronous decision
+  point at save — `recordTurn` refuses if `cancelRequested`; `requestCancel` refuses once
+  saved/terminal (too late). A won cancellation fences later deltas and non-INTERRUPTED terminals;
+  exactly one INTERRUPTED; user message preserved. Completion winning reports cancellation too late
+  (browser notice). Both orderings regression-tested at the default poll, including reopen.
 - Hosted browser-adapter suites **44/44**; `tsc --noEmit` clean; static security **45/45**.
 - Contract coordination: ANT-169 `4ee9c83c` (13 functions), `8095a805` (ordering invariants +
-  reopen projection), `22586dc8` (seven-surface agreement + ACK request), interrupt addendum
-  (`requestCancel`, 14th function) posted with this candidate.
+  reopen projection), `22586dc8` (seven-surface agreement), `0de2d800` (requestCancel addendum),
+  atomic-rule addendum posted with this candidate.
+- Staging qualification instrument: `scripts/staging-qualification.mjs` (anonymous denial → session
+  → status/scope → saved load → 202 → progressive SSE timing → terminal → cursor reconnect → saved
+  projection → sign-out/return). Ask's AWS session is EXPIRED (`aws login` reauthentication
+  required); the authenticated staging run therefore executes under Cloud authority with this
+  script; anonymous-denial and local/staging-mode compatibility evidence remain Ask-side.
 
 ## 4. Customer-journey evidence (controlled local integration; simulated free provider)
 
@@ -54,9 +66,11 @@ owner session; deliberately delayed simulated provider. NOT staging, NOT live pr
 4. Genuine progressive responses — pass (mid-generation "Hello" + caret while provider paused;
    accept 19–34 ms < first delta ~200 ms < provider finish ~660 ms).
 5. Context-aware continuation — pass ("Following up: 2 + 2 = 4." with prior context).
-6. Interrupt and recover safely — pass (`7ed6c9c`: Cancel → durable cancel → worker abort →
-   INTERRUPTED notice, no partial saved, no false banner; follow-up generates; pre-claim cancel
-   prevents the provider call entirely).
+6. Interrupt and recover safely — pass (`7ed6c9c` + atomic cancel rule: Cancel → durable cancel →
+   worker abort → INTERRUPTED notice, no partial saved, no false banner; **fast-provider race at the
+   default 200 ms poll: cancellation wins before completion commit, no later deltas/FINAL**;
+   completion winning reports too late; follow-up generates; pre-claim cancel prevents the provider
+   call entirely; both orderings regression-tested incl. reopen).
 7. Refresh/reopen — pass (full transcript restored).
 8. Sign-out and return — pass (same history after re-auth).
 9. Zero additional inference on reopen — pass (provider counter unchanged; also across hard-kill
@@ -82,8 +96,8 @@ output without trailing slash; CloudFront behaviors split `/api/ask/v1/events` (
 
 ## 6. Deployment sequence
 
-1. Cloud forward migration 065 on staging (checksums of 022/061/062/063/064 preserved); Ask
-   verifier `null` in local AND staging modes (report both SHAs).
+1. Cloud forward migration 066 on staging (065 already applied at `7b222f4`; checksums of
+   022/061–065 preserved); Ask verifier `null` in local AND staging modes (report both SHAs).
 2. Cloud template corrections + staging deployment of accept/worker/events roles.
 3. Staging streaming path exercise under existing authority: authenticated incremental before
    completion, anonymous 401, cursor reconnect, saved history after restart, rollback drill.
@@ -114,6 +128,8 @@ exercise stays within the existing ceiling under Cloud authority.
 
 ## 9. Remaining production approval requirements
 
-Cloud 065 + verifier null (both modes); Cloud staging streaming/status + identity evidence;
-Coordinator integrated independent assurance; Antonio final release approval. Until then the
-application is NOT declared complete and production remains untouched.
+Cloud 066 (`request_cancel_v1`, atomic cancel-vs-completion rule) + verifier null (both modes);
+authenticated staging qualification via `scripts/staging-qualification.mjs` under Cloud authority
+(Ask AWS session expired — exact credential gap recorded); Cloud staging streaming/status + identity
+evidence; Coordinator integrated independent assurance; Antonio final release approval. Until then
+the application is NOT declared complete and production remains untouched.

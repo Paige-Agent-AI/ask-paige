@@ -57,6 +57,8 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
     if (!uuid.test(entry.chatId ?? "") || !uuid.test(entry.turnId ?? "")) return null;
     const state = generation.get(entry.turnId);
     if (state?.terminal) return null;
+    // Cancellation won: the only definitive outcome left is INTERRUPTED.
+    if (state?.cancelRequested && entry.name !== "INTERRUPTED") return null;
     if (log._events.some((e) => e.turnId === entry.turnId && TERMINAL_STATES.includes(e.name))) return null;
     const pending = log.appendEvent(entry); // async fn body runs synchronously: ordered append
     if (state) state.terminal = entry.name; // set in the same synchronous section
@@ -198,12 +200,16 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
       return conversation.messages.map(({ role, content }) => ({ role, content }));
     },
 
-    /** Persist the confirmed assistant reply; idempotent per operation. */
+    /** Persist the confirmed assistant reply; idempotent per operation.
+     * ATOMIC cancel-vs-completion decision point: a cancel requested before this
+     * synchronous save section wins (save refused); once saved, cancellation is
+     * too late (requestCancel refuses). No await between check and save. */
     recordTurn: async (turn) => {
       if (!uuid.test(turn.turnId ?? "") || !uuid.test(turn.actor ?? "")) return false;
       const operation = operations.get(turn.idempotencyKey);
       if (!operation || operation.actor !== turn.actor) return false;
       if (operation.state === "saved") return true;
+      if (generation.get(turn.turnId)?.cancelRequested) return false; // cancellation won
       const conversation = conversations.get(turn.chatId) ?? { actor: turn.actor, created: now(), messages: [] };
       if (conversation.actor !== turn.actor) return false;
       // The user message is normally persisted by acceptTurn; support direct
@@ -239,9 +245,11 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
         return pending ? await pending : false;
       }
       // A definitive terminal CLOSES the stream: later deltas for that turn are
-      // refused atomically. Confirmed late replies survive via recordTurn/history,
-      // never by reopening a completed event stream.
-      if (entry.name === "ask-delta" && generation.get(entry.turnId)?.terminal) return false;
+      // refused atomically. An accepted cancellation closes it the same way.
+      // Confirmed late replies survive via recordTurn/history, never by reopening
+      // a completed event stream.
+      const gen = generation.get(entry.turnId);
+      if (entry.name === "ask-delta" && (gen?.terminal || gen?.cancelRequested)) return false;
       const seq = await log.appendEvent(entry);
       // A published delta proves the provider started: mark progress and refresh
       // the generation lease so a lost worker is distinguishable from an active one.
@@ -496,8 +504,23 @@ export async function verifyConversationAdapter(store, { actor = "11111111-2222-
   if (await store.requestCancel({ turnId: turn9, actor }) !== true) return "cancel: not accepted while generating";
   if (await store.requestCancel({ turnId: turn9, actor: other }) !== false) return "cancel: identity not enforced";
   if ((await store.generationState(turn9))?.cancelRequested !== true) return "cancel: flag not visible to worker";
+  // Cancellation won: deltas, completion and non-INTERRUPTED terminals are refused.
+  if (await store.appendEvent({ name: "ask-delta", data: { turn_id: turn9, chat_id: chat9, seq: 1, text: "late" }, chatId: chat9, turnId: turn9 }) !== false) return "cancel: delta accepted after won cancellation";
+  if (await store.recordTurn({ ...base9, user: "Cancel me", assistant: "must not save", served: "meta/muse-ember-1.1:free", usage: { prompt_tokens: 1 } }) !== false) return "cancel: completion saved after won cancellation";
+  if (await store.appendEvent({ name: "FINAL", data: { role: "assistant", turn_id: turn9, thread_id: chat9, interactive_intent_id: turn9 }, chatId: chat9, turnId: turn9 }) !== false) return "cancel: FINAL accepted after won cancellation";
   await store.appendEvent({ name: "INTERRUPTED", data: { role: "assistant", turn_id: turn9, thread_id: chat9, interactive_intent_id: turn9 }, chatId: chat9, turnId: turn9 });
   if (await store.requestCancel({ turnId: turn9, actor }) !== false) return "cancel: accepted after definitive terminal";
+  // Completion won: cancellation reports too late and the completed reply stands.
+  const key10 = crypto.randomUUID();
+  const chat10 = "b3345678-1234-4234-8234-123456789abc";
+  const turn10 = crypto.randomUUID();
+  const base10 = { turnId: turn10, idempotencyKey: key10, chatId: chat10, actor };
+  await store.claimOperation({ idempotencyKey: key10, actor, chatId: chat10 });
+  await store.acceptTurn({ ...base10, user: "Finish first", state: "generating" });
+  await store.claimGeneration({ turnId: turn10, actor });
+  if (await store.recordTurn({ ...base10, user: "Finish first", assistant: "Completed reply", served: "meta/muse-ember-1.1:free", usage: { prompt_tokens: 1 } }) !== true) return "cancel race: completion failed";
+  if (await store.requestCancel({ turnId: turn10, actor }) !== false) return "cancel race: cancellation not reported too late";
+  if (!await store.appendEvent({ name: "FINAL", data: { role: "assistant", turn_id: turn10, thread_id: chat10, interactive_intent_id: turn10 }, chatId: chat10, turnId: turn10 })) return "cancel race: FINAL refused after completion won";
 
   return null; // all checks passed
 }
