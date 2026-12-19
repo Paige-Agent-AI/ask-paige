@@ -259,7 +259,7 @@ type PayloadHandler = (e: { payload: unknown }) => void;
 
 const eventSubscribers = new Map<string, Set<PayloadHandler>>();
 const attachedEvents = new Set<string>(); // Names attached to the current EventSource.
-const turnEvents = new Set([HOSTED_CONVERSATION_EVENT, "ask-tool-start", "ask-tool-result", "ask-activity"]);
+const turnEvents = new Set([HOSTED_CONVERSATION_EVENT, "ask-delta", "ask-tool-start", "ask-tool-result", "ask-activity"]);
 let eventSource: EventSource | null = null;
 let pendingTurn: AcceptedTurn | null = null;
 

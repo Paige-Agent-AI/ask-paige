@@ -48,6 +48,7 @@ export interface UseAskResult {
   toolEvents: ChatToolEvent[];
   receipts: AskReceipt[];
   liveActivity: AskReceipt[];
+  liveText: string;
   settledTurn: string | null;
   hostedReply: HostedReply | null;
   activeTurnId: string | null;
@@ -73,6 +74,7 @@ export function useAsk(): UseAskResult {
   const [toolEvents, setToolEvents] = useState<ChatToolEvent[]>([]);
   const [receipts, setReceipts] = useState<AskReceipt[]>([]);
   const [liveActivity, setLiveActivity] = useState<AskReceipt[]>([]);
+  const [liveText, setLiveText] = useState("");
   const [settledTurn, setSettledTurn] = useState<string | null>(null);
   const [hostedReply, setHostedReply] = useState<HostedReply | null>(null);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
@@ -123,6 +125,9 @@ export function useAsk(): UseAskResult {
       setActiveTurnId(null);
     };
     const subscriptions = [
+      subscribe<{ turn_id: string; text: string }>("ask-delta", (payload) => {
+        if (typeof payload.text === "string") setLiveText((previous) => previous + payload.text);
+      }),
       subscribe<{ turn_id: string; tool: string }>("ask-tool-start", (payload) => {
         setToolEvents((prev) => [...prev, { tool: payload.tool, ok: true, summary: "Started", timestamp: Date.now() }]);
       }),
@@ -174,6 +179,7 @@ export function useAsk(): UseAskResult {
       setHostedReply(null);
       setToolEvents([]);
       setLiveActivity([]);
+      setLiveText("");
       try {
         await listenersReady.current;
         const started = await invokeTurn();
@@ -308,6 +314,7 @@ export function useAsk(): UseAskResult {
     toolEvents,
     receipts,
     liveActivity,
+    liveText,
     settledTurn,
     hostedReply,
     activeTurnId,

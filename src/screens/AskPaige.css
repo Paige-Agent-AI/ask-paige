@@ -285,6 +285,28 @@
   .ask-starting > span { animation: none; }
 }
 
+/* Progressive streaming reply: text arrives incrementally while PAIGE works. */
+.ask-streaming-text {
+  color: var(--pd-text);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.ask-streaming-text > :first-child { margin-top: 0; }
+.ask-streaming-text > :last-child { margin-bottom: 0; }
+.ask-streaming-caret {
+  display: inline-block;
+  width: 7px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: var(--pd-accent);
+  animation: ask-caret-blink 1s steps(2, start) infinite;
+}
+@keyframes ask-caret-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .ask-streaming-caret { animation: none; }
+}
+
 .ask-thinking {
   color: var(--pd-text-muted);
   font-style: italic;

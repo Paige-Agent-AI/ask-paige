@@ -1,24 +1,26 @@
 /**
- * Durable operation and conversation storage adapter.
+ * Durable operation and conversation storage adapter (reference implementation).
  *
  * This is the exact contract the production conversation service must
  * implement for hosted inference. The AWS entry point injects a concrete
  * adapter; absent one, the handler fails closed. The in-file store below is
  * the reference implementation for tests and for verifying a candidate
  * adapter behaves identically.
+ *
+ * Streaming additions: acceptTurn durably records the accepted user message
+ * before acknowledgment; appendEvent/readEvents form the ordered event log
+ * the worker publishes to and the SSE endpoint replays from.
  */
-import { createHash } from "node:crypto";
+import { createEventLog } from "./events.mjs";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-
-function recordKey({ actor, chatId }) {
-  return `${actor}:${chatId ?? "new"}`;
-}
 
 export function createConversationStore({ now = Date.now } = {}) {
   const operations = new Map(); // idempotencyKey -> { actor, state, turn, response }
   const conversations = new Map(); // chatId -> { actor, created, messages }
   const held = new Map(); // operationId -> held reply
+  const accepted = new Map(); // turnId -> { user, chatId, actor }
+  const log = createEventLog({ now });
 
   const serializeTurn = (turn) => ({
     turnId: turn.turnId,
@@ -28,6 +30,11 @@ export function createConversationStore({ now = Date.now } = {}) {
     usage: turn.usage ?? null,
     reply: turn.assistant,
   });
+
+  const owns = (actor, chatId) => {
+    const conversation = conversations.get(chatId);
+    return Boolean(conversation) && conversation.actor === actor;
+  };
 
   return Object.freeze({
     /** Identity-scoped operation claim: fresh | prior(saved/held) | conflict. */
@@ -44,6 +51,20 @@ export function createConversationStore({ now = Date.now } = {}) {
         response: held.get(idempotencyKey)?.response ?? null };
     },
 
+    /** Durably accept the user's message before the 202 acknowledgment. */
+    acceptTurn: async (turn) => {
+      if (!uuid.test(turn.turnId ?? "") || !uuid.test(turn.actor ?? "") || !uuid.test(turn.chatId ?? "")) return false;
+      const operation = operations.get(turn.idempotencyKey);
+      if (!operation || operation.actor !== turn.actor) return false;
+      const conversation = conversations.get(turn.chatId) ?? { actor: turn.actor, created: now(), messages: [] };
+      if (conversation.actor !== turn.actor) return false;
+      conversation.messages.push({ role: "user", content: turn.user, at: now(), turnId: turn.turnId });
+      conversations.set(turn.chatId, conversation);
+      accepted.set(turn.turnId, { user: turn.user, chatId: turn.chatId, actor: turn.actor });
+      operation.state = "accepted";
+      return true;
+    },
+
     /** Durable history for the actor's chat; never crosses identities. */
     readHistory: async ({ actor, chatId }) => {
       const conversation = conversations.get(chatId);
@@ -52,17 +73,21 @@ export function createConversationStore({ now = Date.now } = {}) {
       return conversation.messages.map(({ role, content }) => ({ role, content }));
     },
 
-    /** Incremental publication is transport-specific; storage only finalizes. */
+    /** Persist the confirmed assistant reply; idempotent per operation. */
     recordTurn: async (turn) => {
       if (!uuid.test(turn.turnId ?? "") || !uuid.test(turn.actor ?? "")) return false;
       const operation = operations.get(turn.idempotencyKey);
       if (!operation || operation.actor !== turn.actor) return false;
       if (operation.state === "saved") return true;
-      const conversation = conversations.get(turn.chatId) ??
-        { actor: turn.actor, created: now(), messages: [] };
+      const conversation = conversations.get(turn.chatId) ?? { actor: turn.actor, created: now(), messages: [] };
       if (conversation.actor !== turn.actor) return false;
-      conversation.messages.push({ role: "user", content: turn.user, at: now() });
-      conversation.messages.push({ role: "assistant", content: turn.assistant, at: now() });
+      // The user message is normally persisted by acceptTurn; support direct
+      // recordTurn (verifier/recovery) by ensuring it exists exactly once.
+      if (!accepted.has(turn.turnId)) {
+        conversation.messages.push({ role: "user", content: turn.user, at: now(), turnId: turn.turnId });
+      }
+      conversation.messages.push({ role: "assistant", content: turn.assistant, at: now(),
+        turnId: turn.turnId, rowId: turn.rowId ?? null });
       conversations.set(turn.chatId, conversation);
       operation.state = "saved";
       operation.response = serializeTurn({ ...turn, chatId: turn.chatId });
@@ -76,6 +101,10 @@ export function createConversationStore({ now = Date.now } = {}) {
       held.set(turn.idempotencyKey, { turn, response: serializeTurn(turn) });
       return true;
     },
+
+    /** Ordered event log for progressive delivery and reconnection. */
+    appendEvent: log.appendEvent,
+    readEvents: (query) => log.readEvents({ ...query, owns }),
 
     /** Owned-chat listing for the sidebar. */
     listConversations: async (actor) => {
@@ -97,7 +126,7 @@ export function createConversationStore({ now = Date.now } = {}) {
       return { chatId, created: conversation.created, messages: conversation.messages };
     },
 
-    _operations: operations, _conversations: conversations, _held: held,
+    _operations: operations, _conversations: conversations, _held: held, _log: log,
   });
 }
 

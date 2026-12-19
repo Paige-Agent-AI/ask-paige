@@ -1861,9 +1861,15 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
             {showLiveReply && (
               <div className="ask-msg ask-msg-assistant">
                 <div className="ask-msg-role">PAIGE</div>
-                {startingReply ? (
+                {startingReply && !ask.liveText ? (
                   <div className="ask-starting" role="status" aria-label="PAIGE is starting a reply">
                     <span aria-hidden="true" /><span aria-hidden="true" /><span aria-hidden="true" />
+                  </div>
+                ) : null}
+                {ask.liveText ? (
+                  <div className="ask-streaming-text" role="status" aria-live="polite" aria-label="PAIGE is replying">
+                    <Markdown skipHtml disallowedElements={["a", "img"]} unwrapDisallowed>{ask.liveText}</Markdown>
+                    <span className="ask-streaming-caret" aria-hidden="true" />
                   </div>
                 ) : null}
                 {livePlan && <button type="button" className="ask-whatpdid-toggle"
