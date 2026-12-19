@@ -39,6 +39,11 @@ export function createInferenceHandler({
   acceptTurn = async () => false,
   claimGeneration = async () => "unavailable",
   generationState = async () => null,
+  beginAttempt = async () => false,
+  renewLease = async () => false,
+  heartbeatMs = 10_000,
+  watchMs = 2_000,
+  terminalRetries = 3,
   holdReply = async () => false,
   readHistory = async () => [],
   appendEvent = async () => false,
@@ -58,7 +63,8 @@ export function createInferenceHandler({
   // overrides this with an async Lambda invocation whose ack is the durable
   // Invoke-Event acknowledgment. The accept handler awaits ack, never done.
   const worker = createGenerationWorker({ readApiKey, baseUrl, fetchImpl, clock, readHistory,
-    appendEvent, recordTurn, holdReply, rowId, signal, claimGeneration, generationState });
+    appendEvent, recordTurn, holdReply, rowId, signal, claimGeneration, generationState,
+    beginAttempt, renewLease, heartbeatMs, watchMs, terminalRetries });
   const dispatch = startGeneration ?? ((context) => ({ ack: Promise.resolve(), done: worker(context) }));
 
   return async function handle(event) {

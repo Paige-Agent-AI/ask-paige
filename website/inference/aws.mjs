@@ -43,7 +43,9 @@ export async function readApiKey() {
 /**
  * Compose the three runtime roles from the durable storage adapter.
  * `store` implements claimOperation/acceptTurn/claimGeneration/readHistory/
- * recordTurn/holdReply/appendEvent/readEvents/listConversations/readConversation.
+ * recordTurn/holdReply/appendEvent/readEvents/listConversations/readConversation
+ * plus the recovery contract generationState/beginAttempt/renewLease (durable
+ * attempt start, lease fencing, atomic terminals, read-path reconciliation).
  * `verifySession(cookieHeader)` resolves the authenticated owner identity for the
  * streaming events route (function URL has no API Gateway authorizer context).
  */

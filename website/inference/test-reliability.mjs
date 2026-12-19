@@ -1,15 +1,22 @@
 /**
- * Reliability regression evidence (Coordinator review of 05bb594):
+ * Reliability regression evidence (Coordinator reviews of 05bb594 and 25ee31d):
  *  - worker loss after claim but before inference recovers (lease takeover);
- *  - an uncertain turn (provider started) is never silently regenerated;
- *  - a lost terminal event is re-emitted from the saved turn;
+ *  - a slow provider + lease expiry never duplicates inference (durable attempt
+ *    start + heartbeat + stale-worker fence);
+ *  - concurrent redelivery during a live lease is suppressed (one terminal);
+ *  - an uncertain turn (attempt started) is never silently regenerated;
+ *  - a lost terminal event recovers WITHOUT manual worker invocation (read path);
  *  - a temporary claim failure produces a visible outcome, not a silent stall;
  *  - the streaming events role accepts both cookie representations and denies
- *    anonymous requests with an explicit status;
- *  - the adapter verifier requires held-reply recovery (all ten functions).
+ *    anonymous requests with a REAL HTTP 401;
+ *  - the adapter verifier requires the full recovery contract;
+ *  - conversations survive a genuine service restart via durable journaling.
  */
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { createGenerationWorker } from "./worker.mjs";
 import { createConversationStore, verifyConversationAdapter } from "./store.mjs";
@@ -19,15 +26,27 @@ import { TERMINAL_STATES } from "./events.mjs";
 const actor = "34950f76-4ec8-4ee1-8f60-b74ca9157619";
 const scope = "org/ask-paige/ask-paige/production";
 const session = "a".repeat(64);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function provider() {
+/** Simulated free provider. `stallMs` delays AFTER response headers, before the
+ * first text (the review's slow-provider case); `pauseMs` delays after the first
+ * committed delta. `gate` holds the first delta until released. */
+function provider({ stallMs = 0, pauseMs = 0, gate = null } = {}) {
   return new Promise((resolve) => {
     const requests = [];
     const server = createServer(async (request, response) => {
       const chunks = []; for await (const c of request) chunks.push(c);
       requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
       response.writeHead(200, { "content-type": "text/event-stream" });
-      response.write(`data: ${JSON.stringify({ model: "meta/muse-ember-1.1:free", choices: [{ delta: { content: "Hello owner" }, finish_reason: "stop" }], usage: { prompt_tokens: 5 } })}\n\n`);
+      if (stallMs) await sleep(stallMs);
+      if (gate) await gate;
+      const words = ["Hello", " there.", " I am", " PAIGE."];
+      for (let i = 0; i < words.length; i++) {
+        response.write(`data: ${JSON.stringify({ model: "meta/muse-ember-1.1:free", choices: [{ delta: { content: words[i] } }] })}\n\n`);
+        if (i === 0 && pauseMs) await sleep(pauseMs);
+        else await sleep(20);
+      }
+      response.write(`data: ${JSON.stringify({ model: "meta/muse-ember-1.1:free", choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 5 } })}\n\n`);
       response.end("data: [DONE]\n\n");
     });
     server.listen(0, "127.0.0.1", () => resolve({ origin: `http://127.0.0.1:${server.address().port}`, requests, close: () => new Promise((d) => { server.closeAllConnections?.(); server.close(d); }) }));
@@ -43,20 +62,23 @@ async function acceptedTurn(store, { message = "Hello", chatId = "52345678-1234-
 }
 const ctx = (t) => ({ actor, scope, session, chatId: t.chatId, turnId: t.turnId, idempotencyKey: t.key, message: t.message });
 const terminals = (events) => events.filter((e) => TERMINAL_STATES.includes(e.name));
+const tracked = (store) => {
+  const events = [];
+  return { events, ports: { ...store, appendEvent: async (e) => { const seq = await store.appendEvent(e); if (seq) events.push(e); return seq; } } };
+};
 
 test("worker loss after claim but before inference recovers via lease takeover", async () => {
   const server = await provider();
   try {
     let clock = 1000;
     const store = createConversationStore({ now: () => clock, leaseMs: 5000 });
-    const events = [];
-    const ports = { ...store, appendEvent: async (e) => { events.push(e); return store.appendEvent(e); } };
+    const { events, ports } = tracked(store);
     const t = await acceptedTurn(store);
-    // First worker claims then is lost BEFORE any inference (no progress).
+    // First worker claims then is lost BEFORE any attempt (no beginAttempt).
     assert.equal(await store.claimGeneration({ turnId: t.turnId, actor, now: clock, leaseMs: 5000 }), "fresh");
     // A redelivery while the lease is live is suppressed (active worker).
     assert.equal(await store.claimGeneration({ turnId: t.turnId, actor, now: clock + 1000, leaseMs: 5000 }), "already");
-    // After the lease expires (worker lost, no progress), takeover is allowed.
+    // After the lease expires (worker lost, no attempt), takeover is allowed.
     clock += 6000;
     const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
     const outcome = await worker(ctx(t));
@@ -66,43 +88,116 @@ test("worker loss after claim but before inference recovers via lease takeover",
   } finally { await server.close(); }
 });
 
-test("an uncertain turn (provider started) is never silently regenerated", async () => {
-  const server = await provider();
+test("a slow provider with a live heartbeat never duplicates inference on redelivery", async () => {
+  let release; const gate = new Promise((r) => { release = r; });
+  const server = await provider({ gate });
+  try {
+    const store = createConversationStore({ leaseMs: 150 });
+    const { events, ports } = tracked(store);
+    const t = await acceptedTurn(store);
+    const worker1 = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports, heartbeatMs: 30 });
+    const run1 = worker1(ctx(t));
+    await sleep(60); // worker1 holds the response headers; heartbeat keeps lease live
+    const worker2 = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports, heartbeatMs: 30 });
+    const outcome2 = await worker2(ctx(t));
+    assert.equal(outcome2, "already", "live-lease redelivery is suppressed");
+    assert.equal(server.requests.length, 1, "no second provider call while the owner is alive");
+    release();
+    assert.equal(await run1, "FINAL");
+    assert.equal(server.requests.length, 1);
+    assert.equal(terminals(events).length, 1, "one definitive outcome");
+    assert.equal(terminals(events)[0].name, "FINAL");
+  } finally { release?.(); await server.close(); }
+});
+
+test("a dead worker mid-attempt is never regenerated; the stale terminal is refused", async () => {
+  let release; const gate = new Promise((r) => { release = r; });
+  const server = await provider({ gate });
+  try {
+    const store = createConversationStore({ leaseMs: 100 });
+    const { events, ports } = tracked(store);
+    // worker1 cannot heartbeat (simulates a lost/stuck worker after attempt start).
+    const deadPorts = { ...ports, renewLease: async () => false };
+    const t = await acceptedTurn(store);
+    const worker1 = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...deadPorts, heartbeatMs: 20 });
+    const run1 = worker1(ctx(t));
+    await sleep(160); // lease expired AFTER the durable attempt start
+    const worker2 = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports, watchMs: 150 });
+    const outcome2 = await worker2(ctx(t));
+    assert.equal(outcome2, "uncertain", "post-attempt expiry never authorizes takeover");
+    assert.equal(server.requests.length, 1, "exactly one provider call despite lease expiry");
+    assert.equal(terminals(events).length, 1);
+    assert.equal(terminals(events)[0].name, "WITHHELD", "truthful bounded outcome while the attempt is unconfirmed");
+    release(); // the original attempt finally completes and saves
+    assert.equal(await run1, "already", "the stale worker's conflicting FINAL is refused atomically");
+    assert.equal(server.requests.length, 1);
+    assert.equal(terminals(events).length, 1, "still exactly one definitive terminal");
+    const saved = await store.readConversation(actor, t.chatId);
+    assert.ok(saved.messages.some((m) => m.role === "assistant"), "the completed reply remains recoverable in history");
+  } finally { release?.(); await server.close(); }
+});
+
+test("redelivery during a live lease after the first delta emits no conflicting terminal", async () => {
+  const server = await provider({ pauseMs: 300 });
   try {
     const store = createConversationStore();
-    const events = [];
-    const ports = { ...store, appendEvent: async (e) => { events.push(e); return store.appendEvent(e); } };
+    const { events, ports } = tracked(store);
     const t = await acceptedTurn(store);
-    await store.claimGeneration({ turnId: t.turnId, actor });
-    // The provider started: a delta was published, then the worker was lost.
+    const worker1 = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
+    const run1 = worker1(ctx(t));
+    await sleep(120); // first delta committed; worker1 paused mid-stream, lease live
+    const worker2 = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
+    assert.equal(await worker2(ctx(t)), "already", "duplicate work suppressed during the live lease");
+    assert.equal(terminals(events).length, 0, "no premature terminal from the redelivery");
+    assert.equal(await run1, "FINAL");
+    assert.equal(server.requests.length, 1);
+    assert.deepEqual(terminals(events).map((e) => e.name), ["FINAL"], "ask-delta … FINAL only, one outcome");
+  } finally { await server.close(); }
+});
+
+test("an uncertain turn (attempt started, lease expired) is never silently regenerated", async () => {
+  const server = await provider();
+  try {
+    let clock = 1000;
+    const store = createConversationStore({ now: () => clock, leaseMs: 5000 });
+    const { events, ports } = tracked(store);
+    const t = await acceptedTurn(store);
+    await store.claimGeneration({ turnId: t.turnId, actor, now: clock, leaseMs: 5000 });
+    assert.ok(await store.beginAttempt({ turnId: t.turnId, actor, now: clock, leaseMs: 5000 }), "attempt start recorded");
     await store.appendEvent({ name: "ask-delta", data: { turn_id: t.turnId, chat_id: t.chatId, seq: 1, text: "partial" }, chatId: t.chatId, turnId: t.turnId });
-    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
+    clock += 6000; // lease expired after the attempt started
+    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports, watchMs: 120 });
     const outcome = await worker(ctx(t));
     assert.equal(outcome, "uncertain");
     assert.equal(server.requests.length, 0, "no regeneration of an uncertain turn");
     assert.equal(terminals(events).at(-1).name, "WITHHELD", "a truthful recoverable outcome is visible");
+    assert.equal(terminals(events).length, 1);
   } finally { await server.close(); }
 });
 
-test("a lost terminal event is re-emitted from the saved turn on redelivery", async () => {
+test("a lost terminal recovers on reconnect WITHOUT manual worker invocation", async () => {
   const server = await provider();
   try {
     const store = createConversationStore();
-    const events = [];
-    let dropTerminal = true;
-    const ports = { ...store,
-      appendEvent: async (e) => { if (dropTerminal && TERMINAL_STATES.includes(e.name)) return false; events.push(e); return store.appendEvent(e); } };
+    const { events, ports } = tracked(store);
+    let failTerminal = true;
+    const failingPorts = { ...ports, appendEvent: async (e) => {
+      if (failTerminal && TERMINAL_STATES.includes(e.name)) return false; // durable write fails
+      return ports.appendEvent(e);
+    } };
     const t = await acceptedTurn(store);
-    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
-    await worker(ctx(t)); // saves the turn but the FINAL write fails
+    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...failingPorts, terminalRetries: 2, retryDelayMs: 10 });
+    const outcome = await worker(ctx(t));
+    assert.equal(outcome, "terminal_pending", "the worker never reports FINAL on a failed write");
     assert.equal((await store.generationState(t.turnId)).state, "saved");
-    assert.equal(terminals(events).length, 0, "terminal was lost");
-    dropTerminal = false;
-    const redelivery = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
-    const outcome = await redelivery(ctx(t));
-    assert.equal(outcome, "already");
-    assert.equal(server.requests.length, 1, "no re-inference");
-    assert.equal(terminals(events).filter((e) => e.name === "FINAL").length, 1, "terminal recovered from the saved turn");
+    assert.equal(terminals(events).length, 0, "terminal write failed");
+    // The browser reconnects (read path): recovery is automatic, no worker run.
+    const reconnected = await store.readEvents({ actor, chatId: t.chatId, turnId: t.turnId, after: 0 });
+    assert.ok(reconnected.some((e) => e.name === "FINAL"), "FINAL reconciled from the saved turn on read");
+    assert.equal(server.requests.length, 1, "one provider call; recovery never re-infers");
+    const again = await store.readEvents({ actor, chatId: t.chatId, turnId: t.turnId, after: 0 });
+    assert.equal(again.filter((e) => e.name === "FINAL").length, 1, "recovery is idempotent");
+    failTerminal = false;
   } finally { await server.close(); }
 });
 
@@ -110,11 +205,10 @@ test("a temporary claim failure produces a visible outcome, not a silent stall",
   const server = await provider();
   try {
     const store = createConversationStore();
-    const events = [];
-    const ports = { ...store, appendEvent: async (e) => { events.push(e); return store.appendEvent(e); },
-      claimGeneration: async () => { throw new Error("temporary claim error"); } };
+    const { events, ports } = tracked(store);
+    const failing = { ...ports, claimGeneration: async () => { throw new Error("temporary claim error"); } };
     const t = await acceptedTurn(store);
-    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
+    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...failing });
     const outcome = await worker(ctx(t));
     assert.equal(outcome, "refused");
     assert.equal(server.requests.length, 0);
@@ -149,10 +243,88 @@ test("the events role accepts both cookie representations and denies anonymous e
   assert.match(denial, /unauthorized/);
 });
 
-test("the adapter verifier requires held-reply recovery (all ten functions)", async () => {
+test("REAL HTTP: anonymous streaming request gets 401; authenticated resumes by Last-Event-ID", async () => {
+  const store = createConversationStore();
+  const t = await acceptedTurn(store);
+  const seq1 = await store.appendEvent({ name: "ask-delta", data: { turn_id: t.turnId, chat_id: t.chatId, seq: 1, text: "Hello" }, chatId: t.chatId, turnId: t.turnId });
+  await store.appendEvent({ name: "ask-delta", data: { turn_id: t.turnId, chat_id: t.chatId, seq: 2, text: " owner" }, chatId: t.chatId, turnId: t.turnId });
+  await store.appendEvent({ name: "FINAL", data: { role: "assistant", turn_id: t.turnId, thread_id: t.chatId, interactive_intent_id: t.turnId }, chatId: t.chatId, turnId: t.turnId });
+  const { eventsHandler } = composeAwsInference(store, {
+    verifySession: async (cookie) => (cookie.includes("owner-session") ? { actor } : null), eventsMaxMs: 1000 });
+  const http = createServer((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    const stream = {
+      setStatus: (s) => { res.statusCode = s; },
+      setContentType: (type) => { res.setHeader("content-type", type); },
+      write: (chunk) => res.write(chunk),
+      end: () => res.end(),
+      on: (ev, cb) => res.on(ev, cb),
+    };
+    eventsHandler({ headers: req.headers, queryStringParameters: Object.fromEntries(url.searchParams) }, stream);
+  });
+  await new Promise((r) => http.listen(0, "127.0.0.1", r));
+  const origin = `http://127.0.0.1:${http.address().port}`;
+  const query = `chat_id=${t.chatId}&intent_id=${t.turnId}`;
+  try {
+    const anonymous = await fetch(`${origin}/api/ask/v1/events?${query}`);
+    assert.equal(anonymous.status, 401, "real HTTP 401 for anonymous streaming");
+    assert.match(await anonymous.text(), /unauthorized/);
+
+    const authenticated = await fetch(`${origin}/api/ask/v1/events?${query}`, { headers: { cookie: "__Host-ask-owner-session=owner-session" } });
+    assert.equal(authenticated.status, 200);
+    assert.match(authenticated.headers.get("content-type"), /text\/event-stream/);
+    const body = await authenticated.text();
+    assert.match(body, /event: ask-delta/);
+    assert.match(body, /event: FINAL/);
+    assert.ok(body.indexOf("ask-delta") < body.indexOf("FINAL"));
+
+    const resumed = await fetch(`${origin}/api/ask/v1/events?${query}`, { headers: { cookie: "__Host-ask-owner-session=owner-session", "last-event-id": String(seq1) } });
+    const resumedBody = await resumed.text();
+    assert.ok(!resumedBody.includes('"text":"Hello"'), "cursor reconnect does not replay consumed deltas");
+    assert.match(resumedBody, /event: FINAL/);
+  } finally { await new Promise((d) => { http.closeAllConnections?.(); http.close(d); }); }
+});
+
+test("the adapter verifier requires the full recovery contract", async () => {
   assert.equal(await verifyConversationAdapter(createConversationStore()), null);
-  const withoutHold = createConversationStore();
-  const broken = { ...withoutHold, holdReply: undefined };
-  const failure = await verifyConversationAdapter(broken);
-  assert.match(failure, /holdReply/, "removing holdReply must fail verification");
+  for (const fn of ["holdReply", "generationState", "beginAttempt", "renewLease"]) {
+    const broken = { ...createConversationStore(), [fn]: undefined };
+    const failure = await verifyConversationAdapter(broken);
+    assert.match(failure, new RegExp(fn), `removing ${fn} must fail verification`);
+  }
+});
+
+test("conversations survive a genuine service restart via durable journaling", async () => {
+  const server = await provider();
+  const dir = mkdtempSync(path.join(tmpdir(), "ask-restart-"));
+  const file = path.join(dir, "state.json");
+  const journal = {
+    read: () => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null),
+    write: (state) => writeFileSync(file, JSON.stringify(state)),
+  };
+  try {
+    const storeA = createConversationStore({ journal });
+    const { ports } = tracked(storeA);
+    const t = await acceptedTurn(storeA, { message: "Remember me across restart" });
+    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
+    assert.equal(await worker(ctx(t)), "FINAL");
+    journal.write(storeA._snapshot()); // durable flush, then the process dies
+    const callsBefore = server.requests.length;
+
+    // A NEW process rehydrates from durable storage (no shared memory).
+    const storeB = createConversationStore({ journal });
+    const conversation = await storeB.readConversation(actor, t.chatId);
+    assert.equal(conversation.messages.length, 2, "user + assistant survive the restart");
+    assert.equal(conversation.messages[1].content, "Hello there. I am PAIGE.");
+    const replay = await storeB.claimOperation({ idempotencyKey: t.key, actor, chatId: t.chatId });
+    assert.equal(replay?.saved, true, "saved receipt replays after restart");
+    const events = await storeB.readEvents({ actor, chatId: t.chatId, turnId: t.turnId, after: 0 });
+    assert.ok(events.some((e) => e.name === "FINAL"), "terminal event survives the restart");
+    const state = await storeB.generationState(t.turnId);
+    assert.equal(state.state, "saved");
+    assert.equal(state.terminal, "FINAL");
+    const list = await storeB.listConversations(actor);
+    assert.ok(list.some((row) => row.chatId === t.chatId), "sidebar listing survives the restart");
+    assert.equal(server.requests.length, callsBefore, "reopen after restart triggers zero inference");
+  } finally { await server.close(); }
 });

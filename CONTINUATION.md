@@ -1,0 +1,73 @@
+# Ask PAIGE continuation record
+
+Updated: 2026-12-19 (UTC). Authoritative execution record: `ANT-168.md` (same folder). Engineering model: Qwen4 Max (continuing GLM 5.3's implementation).
+
+## Current revisions
+
+- Development branch: `ask-owner-workspace-conversation` in `Paige-Agent-AI/ask-paige`.
+- Latest commits: `25ee31d` (worker-loss/terminal recovery, dispatch+cookie normalization, ten-function verifier, REAL-BROWSER streaming acceptance), `05bb594` (durable dispatch + exactly-once generation + full storage verifier + authenticated streaming events), `c2dfa67` (AWS accept/worker/events composition), `e43c850` (genuine progressive streaming),
+  `3d708e0` (202 receipt bridge + scoped recovery), `aafaae6` (reconciler identity/expiry), `afc6bac` (replay vs resubmit),
+  `18817ce` (uncertain-write recovery), `5605fb4` (durable adapter contract), `88ce2df` (PAIGE persona), `33c42d0` (review fixes). Pushed to GitHub.
+- Cloud shared-service integration revision: `47fd0a6655b20e34b6861588823f133c770302ed` (branch `engineering/opencode-plan-a-2026-12-18`, `Paige-Agent-AI/paige-cloud`): six conversation functions + `readAskConversation` wire projection (migration 061); still needs acceptTurn/claimGeneration/appendEvent/readEvents (routed ANT-169 `56195a2c`).
+- REAL-BROWSER acceptance (local integration, actual React app + real handler/worker/store + delayed context-aware simulated provider): progressive "Hello" rendered while provider paused; completed reply persisted; context-aware follow-up "2 + 2 = 4"; refresh/reopen + sign-out/sign-in preserve transcript with provider count steady at 2 (zero extra inference). Screenshots captured.
+- Test baseline: static security 45/45; hosted streaming/integration/shell/reconciler 16/16 (`tsc --noEmit` clean); inference suite 52/52 (11 reliability regressions).
+- Concurrency/recovery corrections (Coordinator review `ea001095` of `25ee31d`): durable attempt start (`beginAttempt`) before the external call + stale-worker fence; worker heartbeat (`renewLease`) so slow providers never look lost; live-lease redelivery suppressed; atomic idempotent terminals (first wins); terminal-write failure → `terminal_pending` + automatic read-path reconciliation on reconnect (no manual worker, no re-inference); post-attempt lease expiry = `uncertain` (never takeover). Verifier requires 13 functions incl. generationState/beginAttempt/renewLease. Real-HTTP regression: anonymous streaming 401, authenticated 200 SSE, Last-Event-ID resume. Durable journaling + genuine hard-kill restart regression and browser proof (transcript/terminals restored, provider count 0). Browser scenarios A–D pass with screenshots; baseline walkthrough preserved. Local integration server now serves the REAL production eventsHandler over HTTP. Cloud contract delta routed to ANT-169 before freeze.
+- Prepared immutable release (NOT deployed): revision `66c147970dda422d53dc9e01af9873e735a83f282e74839777cb64c297dd4a5f`,
+  28 members (22 website + 6 workspace assets), archive sha256 `ee26f142f261fe55ba95d5695e1e56519247a636d6d6464e984ca45d84b57143`.
+- Live production site release: `261bf667eb23e1583685a89978097cbcdaff8d0d916f5c4a1a0b24a393b4b9fc`
+  (CloudFront `ELFDMUN6AZQT6`, bucket `paige-cloud-ask-production-https-website-gcmbghykvn9p`).
+- Live owner-auth artifact: `owner-auth-artifacts/5537e8da78d846604c3945cfc1070963bc1f67a43520bfc0bf646b9cc2c84c19.zip`
+  (VersionId `NVPfpI5JYIYKcRi2KFn31xa.WN23R5hn`; rollback `dc033757…` / `87KfD4gi_.kzHY8nw6cnn6w4qhlaoE0`).
+- Live workspace assets (direct uploads under the live revision, not in its signed inventory):
+  `app/assets/index.mjs`, `app/assets/index.css`, `app/assets/linear.svg`, `app/assets/omniroute.png`,
+  `app/favicon.png`, `app/paige-command-mark.svg`.
+- Rollback inputs preserved: production revision `261bf667…`, prior site revision `9242ae2c…`, prior owner-auth artifact `dc033757…`.
+- The live bundle is older than the branch (release held); the HTML handler and assets remain compatible (all six return HTTP 200 with correct content types).
+
+## Environment
+
+- Windows 10, PowerShell shell; Node 24.18.0; cargo/rustc 1.100.0 (stable-x86_64-pc-windows-msvc).
+- Worktree: `C:\Users\tonig\.local\share\opencode\worktrees\ask-owner-workspace-conversation\ask-paige`.
+- Disk: C: was effectively full (os error 112 on cargo link). Native release build needs several GB.
+
+## Build commands
+
+- Hosted app: `npm run build:hosted` (tsc + vite --mode hosted, base /app/, stable names).
+- Website package: `node website/build.mjs website/production.release.json`.
+- Native app: `npm run tauri -- build --no-bundle --features tauri/custom-protocol`
+  (release exe expected at `src-tauri/target/release/paige-desktop.exe`).
+- Native test-mode exe for runtime suites: cargo build with `--features insecure-test-bypass`
+  and `CARGO_TARGET_DIR=target-test` (test-only; never for release).
+- Hosted suites: `node --experimental-eventsource --test scripts/test-*.mjs` (48 checks + shell/draft tests).
+- Static security: `npm test` (42/43; only the missing-exe check fails until a release build exists).
+
+## Completed functionality
+
+- Native desktop application built (`src-tauri/target/release/paige-desktop.exe`, reduced-LTO verification profile) and launched on the owner's desktop. `npm test` 45/45, CSP/IPC runtime 10/10, native attachment journey 8/8, native workspace UI journey 8/8 (Projects, Connections, account menu, Workbench incl. Versions, multiline composer).
+- The native Workbench now offers the same Versions review as the Cloud workspace (desktop adopts Cloud).
+- Production `/app/` serves the real hosted application behind the owner session; account number is derived
+  from the authenticated Cognito identity; sign-out verified (204 / 503 states); Copy action removed.
+- Composer: expandable draft, cross-reload persistence keyed by verified scope + conversation, session-end clearing,
+  recovery controls never disabled by their own failure, draft kept while the service is unavailable.
+- Palette aligned to the public website's Pearl + Mulberry tokens (dark theme retained).
+- Workbench Versions journey verified hosted: Markdown and HTML drafts, sandboxed preview, exact-bytes download.
+- Real viewport verification at 390/768/1024/1440 with zero overflow.
+
+## Outstanding defects / dependencies
+
+- **Streaming defect RESOLVED** (e43c850/c2dfa67): accept-early 202 + async worker + ordered event log + browser delta rendering; acceptance timing accept=23ms < firstDelta=210ms < providerFinish=689ms.
+- Native release executable BUILT and verified (`src-tauri/target/release/paige-desktop.exe`); `npm test` 45/45. Test-mode (`target-test`) build for broker/ask/MCP/continuation runtime suites still pending disk.
+- **Session authorizer source delivered by Cloud (2fe272c):** `ask-owner-session.mjs` binds `__Host-ask-owner-session` (Ask pool/client) reusing `production-conversation-subject.mjs`; Cloud cookie + anonymous refused. Production deployment + `find_verified_identity` subject confirmation remain Cloud-side gated effects.
+- **Events routing dependency (routed to Cloud, ANT-169 `94c4a0f1`):** events route needs a Lambda function URL with RESPONSE_STREAM behind CloudFront (HTTP API proxy buffers SSE); durable adapter needs additive `appendEvent`/`readEvents` event-log functions.
+- Live `app/assets/index.mjs` is the older bundle; HTML handler + assets must switch together in a new immutable signed release (publisher `app/` path policy + protected Work attestation held).
+- Production Conversation backend parked: Conversation API/CloudFront deployment, dedicated read credential, ownership-verified promotion of the Dec 11 conversation.
+- Model serving deferred by the owner (Qwen 3.5 4B baseline preserved); customer inference is OpenRouter Free Auto exclusively, $0.
+- Coordinator is the temporary independent reviewer (RIA deferred); evidence preserved.
+
+## Exact next steps
+
+1. Keep the Cloud (hosted) application as the reference experience; the desktop adopts it. Shared components stay single-source; native-only capabilities are additive.
+2. Coordinate the events response-stream function URL + event-log storage functions with Cloud OpenCode via ANT-169; consume Cloud `2fe272c` storage adapter in `composeAwsInference`.
+3. Prepare the integrated production deployment candidate (accept/worker/events Lambdas, Conversation API routes, CloudFront behaviors, IAM diff) + rollback; submit to the Coordinator for independent review; retain Owner production approval.
+4. Finish the test-mode native build and run broker/ask/MCP/continuation runtime suites when disk allows.
+5. Keep the GitHub branch, ANT-168 and this record current after each step.

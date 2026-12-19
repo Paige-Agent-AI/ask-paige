@@ -15,13 +15,23 @@ import { createEventLog, TERMINAL_STATES } from "./events.mjs";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
-export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs = 30_000 } = {}) {
+export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs = 30_000, journal = null } = {}) {
   const operations = new Map(); // idempotencyKey -> { actor, state, turn, response }
   const conversations = new Map(); // chatId -> { actor, created, messages }
   const held = new Map(); // operationId -> held reply
   const accepted = new Map(); // turnId -> { user, chatId, actor }
-  const generation = new Map(); // turnId -> { actor, state: generating|saved }
-  const log = createEventLog({ now });
+  // turnId -> { actor, state: generating|saved, leaseExpires, hasProgress,
+  //             attemptStarted, attempt, terminal }
+  const generation = new Map();
+  const persisted = typeof journal?.read === "function" ? journal.read() : null;
+  if (persisted) {
+    for (const [k, v] of persisted.operations ?? []) operations.set(k, v);
+    for (const [k, v] of persisted.conversations ?? []) conversations.set(k, v);
+    for (const [k, v] of persisted.held ?? []) held.set(k, v);
+    for (const [k, v] of persisted.accepted ?? []) accepted.set(k, v);
+    for (const [k, v] of persisted.generation ?? []) generation.set(k, v);
+  }
+  const log = createEventLog({ now, initialEvents: persisted?.events ?? [] });
 
   const serializeTurn = (turn) => ({
     turnId: turn.turnId,
@@ -78,13 +88,14 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
       return true;
     },
 
-    /** Exactly-once generation claim with a lease and progress tracking.
-     *  - saved                  -> already (completed; never re-infer)
-     *  - generating + progress  -> uncertain (provider started; never silently regenerate)
-     *  - generating + live lease-> already (an active worker owns it)
-     *  - generating + expired   -> fresh (pre-execution worker loss; safe takeover)
-     *  - accepted / unclaimed   -> fresh
-     *  Redelivery never duplicates inference for a turn that already progressed. */
+    /** Exactly-once generation claim with lease fencing and durable attempt start.
+     *  - saved / terminal committed -> already (one definitive outcome; never re-infer)
+     *  - live lease                 -> already (an active worker owns it; suppress duplicates)
+     *  - attempt started + expired  -> uncertain (an external attempt may have gone out;
+     *                                  NEVER automatic takeover, never silent regeneration)
+     *  - no attempt + expired lease -> fresh (pre-execution worker loss; safe takeover)
+     *  - accepted / unclaimed       -> fresh
+     *  A takeover increments the attempt epoch; beginAttempt fences stale workers. */
     claimGeneration: async ({ turnId, actor, now = Date.now(), leaseMs = storeLeaseMs }) => {
       if (!uuid.test(turnId ?? "") || !uuid.test(actor ?? "")) return "unavailable";
       const acceptedTurn = accepted.get(turnId);
@@ -92,30 +103,54 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
       if (acceptedTurn.actor !== actor) return "conflict";
       const existing = generation.get(turnId);
       if (existing) {
-        if (existing.state === "saved") return "already";
+        if (existing.state === "saved" || existing.terminal) return "already";
         if (existing.actor !== actor) return "conflict";
-        if (existing.hasProgress) return "uncertain";
-        if (existing.leaseExpires > now) return "already";
+        if (existing.leaseExpires > now) return "already"; // live lease: suppress duplicate work
+        if (existing.attemptStarted) return "uncertain"; // attempt may have started: no takeover
+        existing.attempt += 1;
         existing.leaseExpires = now + leaseMs; // pre-execution loss: take over
         return "fresh";
       }
-      generation.set(turnId, { actor, state: "generating", leaseExpires: now + leaseMs, hasProgress: false });
+      generation.set(turnId, { actor, state: "generating", leaseExpires: now + leaseMs,
+        hasProgress: false, attemptStarted: false, attempt: 1, terminal: null });
       const operation = [...operations.values()].find((op) => op.turnId === turnId);
       if (operation) operation.state = "generating";
       return "fresh";
+    },
+
+    /** Durably record the START of the external provider attempt BEFORE making it.
+     * Returns the attempt epoch, or false when this worker no longer owns the turn
+     * (stale-worker fence: exactly one beginAttempt can succeed per attempt epoch).
+     * Once an attempt started, lease expiry can never authorize a second inference. */
+    beginAttempt: async ({ turnId, actor, now = Date.now(), leaseMs = storeLeaseMs }) => {
+      const state = generation.get(turnId);
+      if (!state || state.state !== "generating" || state.actor !== actor) return false;
+      if (state.attemptStarted || state.terminal) return false;
+      state.attemptStarted = true;
+      state.leaseExpires = now + leaseMs;
+      return state.attempt;
+    },
+
+    /** Heartbeat: a live worker renewing its lease proves it is still executing, so
+     * a slow provider never looks like a lost worker. False once saved/terminal. */
+    renewLease: async ({ turnId, actor, now = Date.now(), leaseMs = storeLeaseMs }) => {
+      const state = generation.get(turnId);
+      if (!state || state.state !== "generating" || state.actor !== actor || state.terminal) return false;
+      state.leaseExpires = now + leaseMs;
+      return true;
     },
 
     /** Generation state for recovery decisions (terminal re-emit, uncertainty). */
     generationState: async (turnId) => {
       const state = generation.get(turnId);
       if (!state) return null;
-      const terminal = log._events.some((e) => e.turnId === turnId && TERMINAL_STATES.includes(e.name));
       let rowId = null;
       for (const conversation of conversations.values()) {
         const assistant = conversation.messages.find((m) => m.role === "assistant" && m.turnId === turnId);
         if (assistant) { rowId = assistant.rowId ?? null; break; }
       }
-      return { state: state.state, hasProgress: state.hasProgress, terminal, rowId };
+      return { state: state.state, hasProgress: state.hasProgress, attemptStarted: state.attemptStarted,
+        terminal: state.terminal ?? null, rowId, leaseExpires: state.leaseExpires };
     },
 
     /** Durable history for the actor's chat; never crosses identities. */
@@ -144,7 +179,7 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
       conversations.set(turn.chatId, conversation);
       operation.state = "saved";
       operation.response = serializeTurn({ ...turn, chatId: turn.chatId });
-      generation.set(turn.turnId, { actor: turn.actor, state: "saved" });
+      generation.set(turn.turnId, { ...(generation.get(turn.turnId) ?? {}), actor: turn.actor, state: "saved" });
       held.delete(turn.idempotencyKey);
       return true;
     },
@@ -156,8 +191,20 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
       return true;
     },
 
-    /** Ordered event log for progressive delivery and reconnection. */
+    /** Ordered event log for progressive delivery and reconnection.
+     * Terminal recording is ATOMIC and IDEMPOTENT: the first terminal committed
+     * for a turn is its one definitive outcome; any later terminal append for
+     * the same turn is refused (false), so concurrent redelivery can never
+     * produce conflicting terminals. */
     appendEvent: async (entry) => {
+      if (TERMINAL_STATES.includes(entry.name)) {
+        const state = generation.get(entry.turnId);
+        if (state?.terminal) return false;
+        if (log._events.some((e) => e.turnId === entry.turnId && TERMINAL_STATES.includes(e.name))) return false;
+        const seq = await log.appendEvent(entry);
+        if (seq && state) state.terminal = entry.name;
+        return seq;
+      }
       const seq = await log.appendEvent(entry);
       // A published delta proves the provider started: mark progress and refresh
       // the generation lease so a lost worker is distinguishable from an active one.
@@ -170,7 +217,26 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
       }
       return seq;
     },
-    readEvents: (query) => log.readEvents({ ...query, owns }),
+
+    /** Read-path reconciliation: a saved turn whose terminal event was lost is
+     * completed automatically here (on reconnect/read), WITHOUT any manual worker
+     * invocation and without re-inference. Bounded to the requested turn; the
+     * atomic terminal rule guarantees exactly one FINAL even under concurrency. */
+    readEvents: async (query) => {
+      if (typeof owns === "function" && !owns(query?.actor, query?.chatId)) return null; // refuse before any mutation
+      const state = query?.turnId ? generation.get(query.turnId) : null;
+      if (state?.state === "saved" && !state.terminal) {
+        let rowId = null;
+        for (const conversation of conversations.values()) {
+          const assistant = conversation.messages.find((m) => m.role === "assistant" && m.turnId === query.turnId);
+          if (assistant) { rowId = assistant.rowId ?? null; break; }
+        }
+        const seq = await log.appendEvent({ name: "FINAL", chatId: query.chatId, turnId: query.turnId,
+          data: { role: "assistant", turn_id: rowId ?? query.turnId, thread_id: query.chatId, interactive_intent_id: query.turnId } });
+        if (seq) state.terminal = "FINAL";
+      }
+      return log.readEvents({ ...query, owns });
+    },
 
     /** Owned-chat listing for the sidebar. */
     listConversations: async (actor) => {
@@ -193,6 +259,12 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
     },
 
     _operations: operations, _conversations: conversations, _held: held, _log: log,
+
+    /** Serializable durable state for journaling / service-restart rehydration. */
+    _snapshot: () => ({
+      operations: [...operations], conversations: [...conversations], held: [...held],
+      accepted: [...accepted], generation: [...generation], events: log._events.map((e) => ({ ...e })),
+    }),
   });
 }
 
@@ -263,7 +335,8 @@ export async function verifyConversationAdapter(store, { actor = "11111111-2222-
 
   // --- Held-reply recovery: a failed save must be recoverable via holdReply ---
   for (const fn of ["claimOperation", "acceptTurn", "claimGeneration", "readHistory", "recordTurn",
-    "holdReply", "appendEvent", "readEvents", "listConversations", "readConversation"]) {
+    "holdReply", "appendEvent", "readEvents", "listConversations", "readConversation",
+    "generationState", "beginAttempt", "renewLease"]) {
     if (typeof store[fn] !== "function") return `contract: missing ${fn}`;
   }
   const key3 = crypto.randomUUID();
@@ -281,6 +354,56 @@ export async function verifyConversationAdapter(store, { actor = "11111111-2222-
   if (await store.recordTurn(heldClaim.turn) !== true) return "held reconcile: record failed";
   const heldReplay = await store.claimOperation({ idempotencyKey: key3, actor, chatId: chat3 });
   if (heldReplay?.saved !== true || heldReplay.response?.reply !== "Held reply") return "held replay: missing saved receipt";
+
+  // --- Concurrency + recovery contract (Coordinator review ea001095) ---
+  const key4 = crypto.randomUUID();
+  const chat4 = "42345678-1234-4234-8234-123456789abc";
+  const turn4 = crypto.randomUUID();
+  const base4 = { turnId: turn4, idempotencyKey: key4, chatId: chat4, actor };
+  if (await store.claimOperation({ idempotencyKey: key4, actor, chatId: chat4 }) !== "fresh") return "conc claim: not fresh";
+  if (await store.acceptTurn({ ...base4, user: "Concurrent", state: "generating" }) !== true) return "conc accept: failed";
+  if (await store.claimGeneration({ turnId: turn4, actor }) !== "fresh") return "conc generation: not fresh";
+  // Live lease suppresses duplicate work (no second worker, no conflicting terminal).
+  if (await store.claimGeneration({ turnId: turn4, actor }) !== "already") return "conc: live lease not suppressed";
+  // Durable attempt start fences stale workers: exactly one beginAttempt succeeds.
+  const epoch = await store.beginAttempt({ turnId: turn4, actor });
+  if (!Number.isInteger(epoch) || epoch < 1) return "beginAttempt: no epoch returned";
+  if (await store.beginAttempt({ turnId: turn4, actor }) !== false) return "beginAttempt: stale worker not fenced";
+  if (await store.renewLease({ turnId: turn4, actor }) !== true) return "renewLease: live worker not renewed";
+  // Once an attempt started, lease expiry must NOT authorize takeover/regeneration.
+  const future = Date.now() + 10 * 60_000;
+  if (await store.claimGeneration({ turnId: turn4, actor, now: future }) !== "uncertain") return "conc: post-attempt expiry allowed takeover";
+  // Pre-attempt loss (no beginAttempt) is the ONLY safe automatic takeover.
+  const key5 = crypto.randomUUID();
+  const chat5 = "52345678-1234-4234-8234-123456789abc";
+  const turn5 = crypto.randomUUID();
+  const base5 = { turnId: turn5, idempotencyKey: key5, chatId: chat5, actor };
+  await store.claimOperation({ idempotencyKey: key5, actor, chatId: chat5 });
+  await store.acceptTurn({ ...base5, user: "Lost pre-attempt", state: "generating" });
+  if (await store.claimGeneration({ turnId: turn5, actor }) !== "fresh") return "takeover: first claim not fresh";
+  if (await store.claimGeneration({ turnId: turn5, actor, now: future }) !== "fresh") return "takeover: pre-attempt expiry not recoverable";
+  // Atomic idempotent terminal: one turn, one definitive outcome.
+  await store.recordTurn({ ...base4, user: "Concurrent", assistant: "Concurrent reply", served: "meta/muse-ember-1.1:free", usage: { prompt_tokens: 1 } });
+  const termData = { role: "assistant", turn_id: turn4, thread_id: chat4, interactive_intent_id: turn4 };
+  const firstTerminal = await store.appendEvent({ name: "FINAL", data: termData, chatId: chat4, turnId: turn4 });
+  if (!firstTerminal) return "terminal: first append failed";
+  if (await store.appendEvent({ name: "WITHHELD", data: termData, chatId: chat4, turnId: turn4 }) !== false) return "terminal: conflicting second terminal accepted";
+  const genState = await store.generationState(turn4);
+  if (genState?.terminal !== "FINAL") return "generationState: terminal not recorded";
+  // Read-path recovery: a saved turn with a lost terminal completes on reconnect,
+  // without any manual worker invocation and without re-inference.
+  const key6 = crypto.randomUUID();
+  const chat6 = "62345678-1234-4234-8234-123456789abc";
+  const turn6 = crypto.randomUUID();
+  const base6 = { turnId: turn6, idempotencyKey: key6, chatId: chat6, actor };
+  await store.claimOperation({ idempotencyKey: key6, actor, chatId: chat6 });
+  await store.acceptTurn({ ...base6, user: "Recover", state: "generating" });
+  await store.claimGeneration({ turnId: turn6, actor });
+  await store.recordTurn({ ...base6, user: "Recover", assistant: "Recovered reply", served: "meta/muse-ember-1.1:free", usage: { prompt_tokens: 1 } });
+  const recovered = await store.readEvents({ actor, chatId: chat6, turnId: turn6, after: 0 });
+  if (!Array.isArray(recovered) || !recovered.some((e) => e.name === "FINAL")) return "recovery: saved turn terminal not reconciled on read";
+  const recoveredAgain = await store.readEvents({ actor, chatId: chat6, turnId: turn6, after: 0 });
+  if (recoveredAgain.filter((e) => e.name === "FINAL").length !== 1) return "recovery: terminal duplicated on second read";
 
   return null; // all checks passed
 }

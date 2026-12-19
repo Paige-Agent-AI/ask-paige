@@ -16,10 +16,17 @@
 export const TERMINAL_STATES = ["FINAL", "REFUSED", "WITHHELD", "INTERRUPTED", "LIMIT_REACHED"];
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
-/** Reference in-memory event log; the production adapter persists the same shape. */
-export function createEventLog({ now = Date.now } = {}) {
+/** Reference in-memory event log; the production adapter persists the same shape.
+ * `initialEvents` rehydrates a durable log after a service restart; ordering and
+ * cursors continue from the persisted sequence (never renumbered). */
+export function createEventLog({ now = Date.now, initialEvents = [] } = {}) {
   const events = []; // { seq, name, data, chatId, turnId, at }
   let seq = 0;
+  for (const entry of initialEvents) {
+    if (!entry || !Number.isSafeInteger(entry.seq) || entry.seq <= seq) continue;
+    events.push({ ...entry });
+    seq = entry.seq;
+  }
   return Object.freeze({
     appendEvent: async ({ name, data, chatId, turnId }) => {
       if (typeof name !== "string" || !uuid.test(chatId ?? "") || !uuid.test(turnId ?? "")) return false;

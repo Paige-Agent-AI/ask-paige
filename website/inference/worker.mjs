@@ -38,44 +38,81 @@ export function createGenerationWorker({
   holdReply = async () => false,
   claimGeneration = async () => "fresh",
   generationState = async () => null,
+  beginAttempt = async () => false,
+  renewLease = async () => false,
+  heartbeatMs = 10_000,
+  watchMs = 2_000,
+  terminalRetries = 3,
+  retryDelayMs = 40,
   rowId = () => crypto.randomUUID(),
   signal,
 }) {
   if (typeof readApiKey !== "function") throw new TypeError("A server-side credential reader is required.");
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   /** Generate one accepted turn. Resolves with the terminal state emitted. */
   return async function generate({ actor, scope, session, chatId, turnId, idempotencyKey, message }) {
     const publish = (name, data) => appendEvent({ name, data, chatId, turnId });
     const terminalData = (row) => ({ role: "assistant", turn_id: row, thread_id: chatId, interactive_intent_id: turnId });
 
+    // Terminal publishing is retried bounded times and never reports success on a
+    // failed write: "published" | "superseded" (another worker committed the one
+    // definitive outcome) | "pending" (saved turn; read-path reconciliation
+    // completes it on reconnect without any manual worker invocation).
+    const publishTerminal = async (name, data) => {
+      for (let attempt = 0; attempt < terminalRetries; attempt++) {
+        const seq = await publish(name, data).catch(() => false);
+        if (seq) return "published";
+        const state = await generationState(turnId).catch(() => null);
+        if (state?.terminal) return "superseded";
+        if (attempt < terminalRetries - 1) await sleep(retryDelayMs);
+      }
+      return "pending";
+    };
+    const settled = (outcome, name) => (outcome === "superseded" ? "already" : outcome === "pending" ? "terminal_pending" : name);
+
     // Exactly-once: durably claim execution before any inference. Every path
     // reaches a visible, truthful terminal outcome - no silent stall or loss.
     const claim = await claimGeneration({ turnId, actor }).catch(() => "unavailable");
     if (claim === "already") {
-      // Completed work: if the terminal event was lost, re-emit it from the
-      // saved turn so the browser stops waiting (terminal-write recovery).
+      // Completed work (or an active owner): if the terminal event was lost,
+      // re-emit it from the saved turn so the browser stops waiting.
       const state = await generationState(turnId).catch(() => null);
       if (state?.state === "saved" && !state.terminal) {
-        await publish("FINAL", terminalData(state.rowId ?? rowId()));
+        await publishTerminal("FINAL", terminalData(state.rowId ?? rowId()));
       }
       return "already";
     }
     if (claim === "uncertain") {
-      // The provider may already have run; never silently regenerate. Surface a
-      // truthful recoverable outcome and keep the draft recoverable.
-      await publish("WITHHELD", terminalData(rowId()));
-      return "uncertain";
+      // An external attempt may already have gone out: NEVER regenerate. Watch
+      // bounded time for the owning worker's committed outcome; only then surface
+      // a truthful recoverable WITHHELD (atomic: the first terminal wins).
+      const deadline = Date.now() + watchMs;
+      while (Date.now() < deadline) {
+        const state = await generationState(turnId).catch(() => null);
+        if (state?.terminal) return "already";
+        if (state?.state === "saved") {
+          await publishTerminal("FINAL", terminalData(state.rowId ?? rowId()));
+          return "already";
+        }
+        await sleep(25);
+      }
+      return settled(await publishTerminal("WITHHELD", terminalData(rowId())), "uncertain");
     }
     if (claim !== "fresh") {
       // Retryable pre-execution failure (temporary claim error / conflict): make
       // the outcome visible rather than stalling or silently dropping.
-      await publish("REFUSED", terminalData(rowId()));
-      return "refused";
+      return settled(await publishTerminal("REFUSED", terminalData(rowId())), "refused");
     }
+    // Stale-worker fence: durably record the attempt START before the external
+    // call. A superseded pre-attempt worker gets false and never infers.
+    const attempt = await beginAttempt({ turnId, actor }).catch(() => false);
+    if (!attempt) return "already";
     let reply = "";
     let served = null;
     let usage = null;
     let seq = 0;
+    let heartbeat = null;
     try {
       const history = boundedHistory(await readHistory({ actor, scope, session, chatId }));
       const apiKey = await readApiKey();
@@ -87,6 +124,9 @@ export function createGenerationWorker({
       if (context.at(-1)?.role !== "user" || context.at(-1)?.content !== message) {
         context.push({ role: "user", content: message });
       }
+      // Heartbeat: a slow provider never looks like a lost worker while this
+      // worker is alive and renewing its lease.
+      heartbeat = setInterval(() => { renewLease({ turnId, actor }).catch(() => {}); }, heartbeatMs);
       for await (const chunk of service.respond({
         messages: [{ role: "system", content: buildSystemInstructions() }, ...context],
         signal, conversationId: chatId, actorId: actor,
@@ -110,23 +150,15 @@ export function createGenerationWorker({
       if (saved !== true) {
         await holdReply({ turnId, idempotencyKey, user: message, assistant: reply, served, usage,
           rowId: assistantRow, actor, scope, session, chatId }).catch(() => false);
-        await publish("WITHHELD", { role: "assistant", turn_id: assistantRow, thread_id: chatId, interactive_intent_id: turnId });
-        return "WITHHELD";
+        return settled(await publishTerminal("WITHHELD", terminalData(assistantRow)), "WITHHELD");
       }
-      await publish("FINAL", { role: "assistant", turn_id: assistantRow, thread_id: chatId, interactive_intent_id: turnId });
-      return "FINAL";
+      return settled(await publishTerminal("FINAL", terminalData(assistantRow)), "FINAL");
     } catch (error) {
       const code = error instanceof InferenceError ? error.code : "provider_error";
-      if (code === "cancelled") {
-        await publish("INTERRUPTED", { role: "assistant", turn_id: turnId, thread_id: chatId, interactive_intent_id: turnId });
-        return "INTERRUPTED";
-      }
-      if (code === "free_capacity_unavailable") {
-        await publish("LIMIT_REACHED", { role: "assistant", turn_id: turnId, thread_id: chatId, interactive_intent_id: turnId });
-        return "LIMIT_REACHED";
-      }
-      await publish("REFUSED", { role: "assistant", turn_id: turnId, thread_id: chatId, interactive_intent_id: turnId });
-      return "REFUSED";
+      const name = code === "cancelled" ? "INTERRUPTED" : code === "free_capacity_unavailable" ? "LIMIT_REACHED" : "REFUSED";
+      return settled(await publishTerminal(name, terminalData(turnId)), name);
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
     }
   };
 }
