@@ -103,6 +103,7 @@ Updated: 2026-12-19 (UTC). Authoritative execution record: `ANT-168.md` (same fo
 - Evidence: `evidence/staging-journey/` (JOURNEY-RECORD.md, qualification JSON, 8 screenshots).
 - Suites: inference 58/58; owner-auth+waitlist 17/17; landing 30/30; static 45/45; hosted
   transport 28/28 + focused 22/22; tsc clean. Freeze respected; $0 paid inference; production untouched.
-- Next: commit+push this checkpoint; submit consolidated candidate to Coordinator (ANT-168);
-  re-escalate registry-grant gap; await Coordinator assurance + Antonio approval before production.
+- Done: commit `af3fbd417fba16fa877f717c2e2400548113e274` pushed; consolidated candidate +
+  registry-grant re-escalation posted to Coordinator (ANT-168 comment `be9eed4a`).
+- Next: await Coordinator assurance + Antonio approval before any production change.
 - Queued post-acceptance UI/UX: per-message Copy / Feedback / Read Aloud icons.
