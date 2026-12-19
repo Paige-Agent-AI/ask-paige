@@ -4,18 +4,20 @@ Prepared 2026-12-19 for Antonio Cook. No developer tools, terminal commands or c
 are needed at any step.
 
 ## 1. Open the application
-- **Staging (qualification, once Cloud confirms live):** the verified staging URL will be posted
-  in ANT-169/ANT-168 by Cloud and repeated here: `https://staging.ask.paigeagent.ai/app/`
-  (pending Cloud's distribution/hostname completion at time of writing).
+- **Staging (live, qualification):** `https://dzckkyrt71wtk.cloudfront.net/app/`
+  (default CloudFront HTTPS domain, Owner-authorized temporary staging; production
+  `https://ask.paigeagent.ai/app/` remains unchanged until independent assurance and
+  your final approval).
+- Sign-in page: `https://dzckkyrt71wtk.cloudfront.net/account.html`.
 - **Today, for a look-and-feel preview:** the local controlled demonstration at
   `http://127.0.0.1:4174/app/` on the engineering machine (simulated replies — NOT genuine
   model responses; clearly labelled as such).
-- Production `https://ask.paigeagent.ai/app/` remains unchanged until independent assurance
-  and your final approval.
 
 ## 2. Sign in
-1. The sign-in page asks for your email and password (the approved qualification account for
-   staging; your existing owner account for production).
+1. The sign-in page asks for your email and password. For staging use the approved
+   qualification account `staging-ask-owner@paigeagentai.test`; its password is held in
+   approved custody (Secrets Manager `paige-cloud/staging-ask-qualification-staging-ask-owner`)
+   and is delivered to you through that channel — it is never written into reports or code.
 2. Enter them and press **Sign in**. You arrive directly in the workspace — no extra steps.
 3. If a session expires, the app returns you to sign-in; signing in again restores everything.
 
