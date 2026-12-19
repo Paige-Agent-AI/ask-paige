@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
-const origin = 'https://ask.paigeagent.ai';
+const origin = process.env.ASK_OWNER_ORIGIN || 'https://ask.paigeagent.ai';
 const root = '/api/ask-owner/auth/';
 const workspacePath = '/app/';
 const session = '__Host-ask-owner-session';
