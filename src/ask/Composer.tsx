@@ -81,6 +81,37 @@ export function Composer({
 }) {
   const [styleOpen, setStyleOpen] = useState(false);
   const styleRef = useRef<HTMLDivElement>(null);
+  const [listening, setListening] = useState(false);
+  const recRef = useRef<{ stop: () => void } | null>(null);
+
+  type RecognitionCtor = new () => {
+    lang: string; interimResults: boolean; continuous: boolean;
+    onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+    onend: (() => void) | null; onerror: (() => void) | null;
+    start: () => void; stop: () => void;
+  };
+  const w = window as unknown as { SpeechRecognition?: RecognitionCtor; webkitSpeechRecognition?: RecognitionCtor };
+  const Recognition = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+  const dictationSupported = !!Recognition;
+
+  const toggleDictation = () => {
+    if (!Recognition) return;
+    if (listening) { recRef.current?.stop(); setListening(false); return; }
+    const rec = new Recognition();
+    rec.lang = navigator.language || "en-US";
+    rec.interimResults = false;
+    rec.continuous = false;
+    rec.onresult = (e) => {
+      const text = Array.from(e.results).map((r) => r[0]?.transcript ?? "").join(" ").trim();
+      if (text) onInputChange(input ? `${input.trimEnd()} ${text}` : text);
+    };
+    rec.onend = () => setListening(false);
+    rec.onerror = () => setListening(false);
+    recRef.current = rec;
+    setListening(true);
+    rec.start();
+  };
+  useEffect(() => () => { recRef.current?.stop(); }, []);
 
   useEffect(() => {
     if (!styleOpen) return;
@@ -133,10 +164,13 @@ export function Composer({
       <div className="ap-controls">
         {menuTriggerNode}
         {hosted && <>
-          <button type="button" className="ap-btn ap-attachment-button" aria-disabled="true" aria-label="File uploads unavailable" title="File uploads unavailable">
+          <button type="button" className="ap-btn ap-attachment-button" aria-disabled="true" aria-label="File uploads unavailable" title="File uploads arrive with the attachments service">
             <PaperclipIcon width={16} height={16} aria-hidden />
           </button>
-          <button type="button" className="ap-btn ap-mic" aria-disabled="true" aria-label="Dictation unavailable" title="Dictation unavailable">
+          <button type="button" className={`ap-btn ap-mic${listening ? " on" : ""}`} onClick={toggleDictation}
+            aria-disabled={!dictationSupported} aria-pressed={listening}
+            aria-label={dictationSupported ? (listening ? "Stop dictation" : "Dictate message") : "Dictation unavailable in this browser"}
+            title={dictationSupported ? (listening ? "Stop dictation" : "Dictate message") : "Dictation unavailable in this browser"}>
             <MicIcon width={16} height={16} aria-hidden />
           </button>
         </>}

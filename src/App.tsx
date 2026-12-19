@@ -7,6 +7,7 @@ import { AskPaige } from "./screens/AskPaige";
 import { HostedWork } from "./screens/HostedWork";
 import { Projects } from "./screens/Projects";
 import { ModelsConnections } from "./screens/ModelsConnections";
+import { Library } from "./screens/Library";
 import { Settings } from "./screens/Settings";
 import "./styles/global.css";
 import { availableSkills, readEnabledSkills, saveEnabledSkills, type InstalledSkill } from "./skills";
@@ -34,7 +35,8 @@ function savedStartup(): StartupExperience {
 const screenTitles: Record<Screen, { title: string; subtitle?: string }> = {
   ask: { title: "Ask PAIGE" },
   projects: { title: "Projects & Workspace" },
-  models: { title: "Models & Connections" },
+  library: { title: "Library" },
+  models: { title: "Connections" },
   settings: { title: "Settings" },
 };
 
@@ -163,6 +165,7 @@ function App() {
         </div>}
       {screen !== "ask" && <>
         {screen === "projects" && <Projects />}
+        {screen === "library" && <Library onOpenWorkbench={() => setScreen("ask")} />}
         {screen === "models" && <ModelsConnections />}
         {screen === "settings" && <Settings appearance={appearance} onAppearanceChange={setAppearance}
           startup={startup} onStartupChange={setStartup}

@@ -26,6 +26,11 @@ are needed at any step.
    and is delivered to you through that channel — it is never written into reports or code.
 2. Enter them and press **Sign in**. You arrive directly in the workspace — no extra steps.
 3. If a session expires, the app returns you to sign-in; signing in again restores everything.
+4. **Obtaining the staging password securely (Owner):** open the AWS console → Secrets Manager →
+   region **US East (Ohio) us-east-2** → secret
+   `paige-cloud/staging-ask-qualification-staging-ask-owner` → “Retrieve secret value”. The email and
+   password shown there are the staging sign-in credentials. They stay in your AWS custody; they are
+   never written into reports, code or screenshots.
 
 ## 3. What PAIGE can actually do today
 - Hold a natural, warm, intelligent conversation in your browser, with replies that stream

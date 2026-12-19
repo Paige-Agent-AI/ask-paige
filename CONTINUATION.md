@@ -106,4 +106,19 @@ Updated: 2026-12-19 (UTC). Authoritative execution record: `ANT-168.md` (same fo
 - Done: commit `af3fbd417fba16fa877f717c2e2400548113e274` pushed; consolidated candidate +
   registry-grant re-escalation posted to Coordinator (ANT-168 comment `be9eed4a`).
 - Next: await Coordinator assurance + Antonio approval before any production change.
+
+## Checkpoint 2026-12-19 (later) — Experience-First UI/UX Milestone 1 deployed to staging
+
+- Owner activated EFES priority + specialized-skills addendum. Visual freeze lifted for this assignment;
+  genuine conversational pathway preserved.
+- Skills adopted project-scoped (Impeccable primary; frontend-design; web-design-guidelines @434b7f9;
+  react-best-practices MIT). Playwright CLI + complementary libs evaluated, not installed (no need).
+  Record docs/SKILLS-ADOPTED.md; audit docs/EXPERIENCE-AUDIT.md.
+- Delivered + deployed to staging: consolidated sidebar/topbar, personalized welcome, premium composer,
+  reading-width transcript + code/tables + per-message Copy/feedback/Read Aloud, refined light/dark/system,
+  responsive mobile/tablet, Library screen. Lighthouse a11y 96 / BP 100; contrast fixed.
+- Regression green: inference 58/58, static 45/45, hosted 28+22, tsc clean. Genuine reply re-verified.
+- Evidence before/after (desktop light+dark, tablet, mobile) in evidence/experience-first/.
+- Next: commit+push; submit Milestone 1 to Coordinator/Antonio with staging URL + screenshots; continue
+  Milestone 2 (Workbench/settings/account polish) and resolve B registry-grant via authorized interface.
 - Queued post-acceptance UI/UX: per-message Copy / Feedback / Read Aloud icons.

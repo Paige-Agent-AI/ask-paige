@@ -1,6 +1,7 @@
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { HostAdapterError, invoke } from "../adapter/core";
 import { hostAdapter } from "../adapter";
+import { OwnerContext } from "../components/ownerContext";
 import { getHostedConversationScope, hasPendingHostedSend, hasVerifiedHostedSendScope, startNewHostedDraft, type HostedReply } from "../adapter/web";
 import { downloadBlob } from "../browserDownload";
 import Markdown from "react-markdown";
@@ -12,7 +13,7 @@ import { finishWebsiteDraft, isWebsiteDraftEntry, readWebsiteDraft, retainWebsit
 import { Welcome } from "../ask/Welcome";
 import { Button } from "../components/Button";
 import { Card } from "../components/Card";
-import { ActivityIcon, ArrowUpIcon, ChevronLeftIcon, ChevronRightIcon, CpuIcon, FileTextIcon, FolderIcon, NewChatIcon, SidebarIcon } from "../components/Icons";
+import { ActivityIcon, ArrowUpIcon, BookIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, CpuIcon, FileTextIcon, FolderIcon, MoonIcon, NewChatIcon, SettingsIcon, SidebarIcon, SignOutIcon, SpeakerIcon, SpeakerOffIcon, SunIcon, ThumbsDownIcon, ThumbsUpIcon } from "../components/Icons";
 import type { Screen } from "../components/Layout";
 import { PaigeCommandMark } from "../components/brand/PaigeCommandMark";
 import { requestsVisualProposal, resolveChatIntent } from "../conversationIntent";
@@ -248,52 +249,88 @@ function turnRanNoTools(events: ExecutionEvent[]): boolean {
   }
 }
 
+const speechSupported = () => typeof window !== "undefined" && "speechSynthesis" in window;
+
+function CodePre({ children }: { children?: ReactNode }) {
+  const ref = useRef<HTMLPreElement>(null);
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    const text = ref.current?.textContent ?? "";
+    try { await navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1500); }
+    catch { /* clipboard unavailable */ }
+  };
+  return (
+    <div className="ask-code">
+      <button type="button" className="ask-code-copy" onClick={copy} aria-label="Copy code">
+        <CopyIcon width={13} height={13} aria-hidden /> {copied ? "Copied" : "Copy"}
+      </button>
+      <pre ref={ref}>{children}</pre>
+    </div>
+  );
+}
+
 function ReplyActions({ text, onActivity }: { text: string; onActivity?: (trigger: HTMLButtonElement | null) => void }) {
-  const id = useId();
-  const button = useRef<HTMLButtonElement>(null);
-  const firstAction = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  const [feedback, setFeedback] = useState("");
+  const [note, setNote] = useState("");
+  const [vote, setVote] = useState<"up" | "down" | null>(null);
+  const [speaking, setSpeaking] = useState(false);
+  const activityRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => { if (open) firstAction.current?.focus(); }, [open]);
+  useEffect(() => () => { if (speechSupported()) window.speechSynthesis.cancel(); }, []);
 
-  const close = () => {
-    setOpen(false);
-    button.current?.focus({ preventScroll: true });
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(text); setNote("Copied to clipboard"); }
+    catch { setNote("Couldn’t copy — select the text manually."); }
+  };
+
+  // Honest local feedback: recorded on this device only, never represented as
+  // a submitted rating until a feedback service exists.
+  const rate = (value: "up" | "down") => {
+    const next = vote === value ? null : value;
+    setVote(next);
+    try {
+      const key = "paige.replyFeedback.v1";
+      const map = JSON.parse(localStorage.getItem(key) ?? "{}") as Record<string, string>;
+      const id = text.slice(0, 80);
+      if (next) map[id] = next; else delete map[id];
+      localStorage.setItem(key, JSON.stringify(map));
+    } catch { /* local-only; ignore storage failure */ }
+    setNote(next ? "Noted on this device. Thank you — sharing feedback with PAIGE arrives with the feedback service." : "Feedback removed on this device.");
+  };
+
+  const readAloud = () => {
+    if (!speechSupported()) return;
+    if (speaking) { window.speechSynthesis.cancel(); setSpeaking(false); return; }
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.onend = () => setSpeaking(false);
+    utterance.onerror = () => setSpeaking(false);
+    setSpeaking(true);
+    window.speechSynthesis.speak(utterance);
   };
 
   return (
-    <div className="ask-reply-actions"
-      onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}
-      onKeyDown={(event) => {
-        if (open && event.key === "Escape") {
-          event.stopPropagation();
-          close();
-        }
-      }}>
-      <button type="button" className="ask-reply-copy" onClick={async () => {
-        try { await navigator.clipboard.writeText(text); setFeedback("Copied reply"); }
-        catch { setFeedback("Couldn't copy reply"); }
-      }} aria-label="Copy reply">Copy</button>
-      <button type="button" className="ask-reply-more" ref={button}
-        aria-label="More reply actions" title="More reply actions" aria-expanded={open}
-        aria-controls={open ? id : undefined}
-        onClick={() => { setFeedback(""); setOpen((current) => !current); }}>
-        <ChevronRightIcon width={14} height={14} aria-hidden />
+    <div className="ask-reply-actions" role="group" aria-label="Reply actions">
+      <button type="button" className="ask-action" onClick={copy} title="Copy reply" aria-label="Copy reply">
+        <CopyIcon width={15} height={15} aria-hidden />
       </button>
-      {open && <div id={id} className="ask-reply-menu" role="group" aria-label="Reply actions">
-        <button type="button" ref={firstAction} onClick={async () => {
-          close();
-          try {
-            await navigator.clipboard.writeText(text);
-            setFeedback("Copied reply");
-          } catch {
-            setFeedback("Couldn’t copy reply");
-          }
-        }}>Copy reply</button>
-        {onActivity && <button type="button" onClick={() => { setOpen(false); onActivity(button.current); }}>View activity</button>}
-      </div>}
-      {feedback && <span className="ask-reply-feedback" role="status">{feedback}</span>}
+      <button type="button" className={`ask-action${vote === "up" ? " on" : ""}`} onClick={() => rate("up")}
+        title="Good reply" aria-label="Good reply" aria-pressed={vote === "up"}>
+        <ThumbsUpIcon width={15} height={15} aria-hidden />
+      </button>
+      <button type="button" className={`ask-action${vote === "down" ? " on" : ""}`} onClick={() => rate("down")}
+        title="Needs improvement" aria-label="Needs improvement" aria-pressed={vote === "down"}>
+        <ThumbsDownIcon width={15} height={15} aria-hidden />
+      </button>
+      <button type="button" className={`ask-action${speaking ? " on" : ""}`} onClick={readAloud}
+        disabled={!speechSupported()} title={speechSupported() ? (speaking ? "Stop reading" : "Read aloud") : "Read aloud unavailable in this browser"}
+        aria-label={speaking ? "Stop reading" : "Read aloud"} aria-pressed={speaking}>
+        {speaking ? <SpeakerOffIcon width={15} height={15} aria-hidden /> : <SpeakerIcon width={15} height={15} aria-hidden />}
+      </button>
+      {onActivity && <button type="button" className="ask-action ask-action-activity" ref={activityRef}
+        onClick={() => onActivity(activityRef.current)} title="View activity" aria-label="View activity">
+        <ActivityIcon width={15} height={15} aria-hidden />
+      </button>}
+      {note && <span className="ask-reply-feedback" role="status">{note}</span>}
     </div>
   );
 }
@@ -338,6 +375,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
   onDraftAvailability: (available: boolean) => void;
 }) {
   const hosted = !hostAdapter.isNative;
+  const owner = useContext(OwnerContext);
   const workbenchTabs: readonly WorkbenchTab[] = hosted ? hostedWorkbenchTabs : nativeWorkbenchTabs;
   const ask = useAsk();
   const canSendOnHost = !hosted || (!!ask.status && hasVerifiedHostedSendScope());
@@ -737,8 +775,11 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
 
   useLayoutEffect(() => {
     const transcript = transcriptRef.current;
-    if (transcript && followLatest.current) transcript.scrollTop = transcript.scrollHeight;
-  }, [activeChatId, teamPicker, visible, messages, showLiveReply, startingReply, ask.toolEvents, ask.liveActivity, rightOpen, leftOpen]);
+    if (!transcript) return;
+    // An empty welcome reads from the top; active conversations follow the tail.
+    if (!messages?.length && !showLiveReply && !runVisible) transcript.scrollTop = 0;
+    else if (followLatest.current) transcript.scrollTop = transcript.scrollHeight;
+  }, [activeChatId, teamPicker, visible, messages, showLiveReply, runVisible, startingReply, ask.toolEvents, ask.liveActivity, rightOpen, leftOpen]);
 
   const onTranscriptScroll = () => {
     const transcript = transcriptRef.current;
@@ -1622,6 +1663,10 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
           aria-expanded={rightOpen} aria-controls="ask-right-panel">
           <ActivityIcon width={14} height={14} aria-hidden /> Workbench
         </button>
+        {hosted && <button type="button" className="ask-theme-toggle" onClick={onToggleTheme}
+          title="Switch light / dark theme" aria-label="Switch light or dark theme">
+          {document.documentElement.dataset.theme === "dark" ? <SunIcon width={16} height={16} aria-hidden /> : <MoonIcon width={16} height={16} aria-hidden />}
+        </button>}
       </div>
 
       <div className="ask-layout">
@@ -1630,7 +1675,10 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
           aria-label="Close conversations" onClick={() => { setLeftOpen(false); historyToggle.current?.focus(); }} />}
         {leftOpen && (
           <aside className="ask-left" id="ask-left-panel" aria-label="Projects and conversations">
-            {hosted && <h2 className="ask-history-heading">Workspace</h2>}
+            {hosted && <div className="ask-left-brand">
+              <PaigeCommandMark className="ask-left-brand-mark" plated={false} label={null} />
+              <span className="ask-left-brand-name">Ask <b>PAIGE</b></span>
+            </div>}
             <div className="ask-left-head">
               <button type="button" className="ask-new-chat" onClick={() => newChat()} disabled={!canOpenDraft}>
                 <NewChatIcon width={16} height={16} aria-hidden />
@@ -1724,6 +1772,27 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
               <button type="button" onClick={() => { if (compactHistory) setLeftOpen(false); onNavigate("projects"); }}><FolderIcon aria-hidden /> Projects</button>
               <button type="button" onClick={() => { if (compactHistory) setLeftOpen(false); onNavigate("models"); }}><CpuIcon aria-hidden /> Models &amp; Connections</button>
             </nav>}
+            {hosted && <>
+              <nav className="ask-left-nav ask-left-nav-hosted" aria-label="Workspace destinations">
+                <button type="button" onClick={() => { if (compactHistory) setLeftOpen(false); onNavigate("projects"); }}><FolderIcon aria-hidden /> Projects</button>
+                <button type="button" onClick={() => { if (compactHistory) setLeftOpen(false); onNavigate("library"); }}><BookIcon aria-hidden /> Library</button>
+                <button type="button" onClick={() => { if (compactHistory) setLeftOpen(false); onNavigate("models"); }}><CpuIcon aria-hidden /> Connections</button>
+                <button type="button" onClick={() => { if (compactHistory) setLeftOpen(false); onNavigate("settings"); }}><SettingsIcon aria-hidden /> Settings</button>
+              </nav>
+              <div className="ask-left-footer">
+                {owner?.ownerAccount && <div className="ask-left-account">
+                  <span className="ask-left-avatar" aria-hidden="true">{owner.ownerAccount.slice(3, 5)}</span>
+                  <span className="ask-left-account-meta">
+                    <span className="ask-left-account-label">Account</span>
+                    <code className="ask-left-account-number">{owner.ownerAccount}</code>
+                  </span>
+                </div>}
+                {owner?.ownerAccount && <button type="button" className="ask-left-signout" disabled={owner.ownerSigningOut} onClick={() => owner.onOwnerSignOut()}>
+                  <SignOutIcon width={15} height={15} aria-hidden /> {owner.ownerSigningOut ? "Signing out…" : "Sign out"}
+                </button>}
+                {owner?.ownerStatus && <p className="ask-left-status" role="status">{owner.ownerStatus}</p>}
+              </div>
+            </>}
           </aside>
         )}
 
@@ -1760,7 +1829,9 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
               </div>
             </header>}
             {(!messages?.length && !showLiveReply && !runVisible) && (
-              hosted ? <p className="ask-hosted-intro">Describe what you’d like to work on. Review results and evidence in Workbench.</p>
+              hosted ? <Welcome hosted onSeed={(seed) => { handleInputChange(seed); inputRef.current?.focus(); }}
+                recent={chats.filter((c) => !c.archived).slice(0, 3).map((c) => ({ id: c.id, title: c.title, updated_at: c.updated_at }))}
+                onOpen={(id) => selectChat(id)} />
                 : <Welcome onSeed={(seed) => { handleInputChange(seed); inputRef.current?.focus(); }} />
             )}
             {messages?.map((m, i) => {
@@ -1797,7 +1868,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
                 ) : <div className="ask-msg-role">You</div>}
                 {m.role === "assistant" && !connectorReceiptLabels[m.gateway ?? ""] && m.gateway !== "file-broker" ? (
                   <div className="ask-msg-text ask-reply">
-                    <Markdown skipHtml disallowedElements={["a", "img"]} unwrapDisallowed>{m.text}</Markdown>
+                    <Markdown skipHtml disallowedElements={["a", "img"]} unwrapDisallowed components={{ pre: CodePre }}>{m.text}</Markdown>
                   </div>
                 ) : <div className="ask-msg-text">{m.text}</div>}
                 {imageReceipt && activeChat && m.turn_id && (

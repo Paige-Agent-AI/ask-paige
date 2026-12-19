@@ -3,12 +3,14 @@ import { hostAdapter } from "../adapter";
 import { clearComposerDrafts } from "../ask/composerDraft";
 import { readOwnerAccount, signOutOwner, verifyOwnerSession } from "../ownerSession";
 import { Rail } from "./Rail";
+import { WorkspaceSidebar } from "./WorkspaceSidebar";
+import { OwnerContext } from "./ownerContext";
 import { Header } from "./Header";
 import { Button } from "./Button";
 import { PaigeCommandMark } from "./brand/PaigeCommandMark";
 import "./Layout.css";
 
-export type Screen = "ask" | "projects" | "models" | "settings";
+export type Screen = "ask" | "projects" | "library" | "models" | "settings";
 
 const ownerRequestSignal = () =>
   typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(12_000) : undefined;
@@ -107,18 +109,22 @@ export function Layout({
   }
 
   return (
-    <div className={active === "ask" ? "app-shell" : "app-shell app-shell-tools"} data-surface={hosted ? "hosted" : "native"}>
-      <a className="skip-link" href="#app-main">Skip to workspace</a>
-      {hosted && <header className="app-masthead">
-        <div className="app-masthead-brand"><PaigeCommandMark label={null} /> <strong>Ask PAIGE</strong></div>
-        <Button size="sm" variant="ghost" onClick={onToggleTheme}>Switch theme</Button>
-      </header>}
-      <Rail active={active} onNavigate={onNavigate} canOpenConversation={canOpenConversation} onNewConversation={onNewConversation}
-        ownerAccount={ownerAccount} ownerSigningOut={ownerSigningOut} ownerStatus={ownerStatus} onOwnerSignOut={handleSignOut} />
-      <main id="app-main" className="app-main" tabIndex={-1}>
-        {active !== "ask" && <Header title={title} subtitle={subtitle} />}
-        <div className={active === "ask" ? "app-content app-content-work" : "app-content"}>{children}</div>
-      </main>
-    </div>
+    <OwnerContext.Provider value={{ ownerAccount, ownerSigningOut, ownerStatus, onOwnerSignOut: handleSignOut }}>
+      <div className={active === "ask" ? "app-shell" : "app-shell app-shell-tools"} data-surface={hosted ? "hosted" : "native"}>
+        <a className="skip-link" href="#app-main">Skip to workspace</a>
+        {hosted
+          ? (active !== "ask" && <WorkspaceSidebar active={active} onNavigate={onNavigate}
+              canOpenConversation={canOpenConversation} onNewConversation={onNewConversation} />)
+          : <Rail active={active} onNavigate={onNavigate} canOpenConversation={canOpenConversation} onNewConversation={onNewConversation}
+              ownerAccount={ownerAccount} ownerSigningOut={ownerSigningOut} ownerStatus={ownerStatus} onOwnerSignOut={handleSignOut} />}
+        <main id="app-main" className="app-main" tabIndex={-1}>
+          {active !== "ask" && <div className="app-tools-head">
+            <Header title={title} subtitle={subtitle} />
+            {hosted && <Button size="sm" variant="ghost" onClick={onToggleTheme}>Switch theme</Button>}
+          </div>}
+          <div className={active === "ask" ? "app-content app-content-work" : "app-content"}>{children}</div>
+        </main>
+      </div>
+    </OwnerContext.Provider>
   );
 }
