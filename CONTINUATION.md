@@ -135,4 +135,18 @@ Updated: 2026-12-19 (UTC). Authoritative execution record: `ANT-168.md` (same fo
 - Regression green (58/45/28+22/4, tsc clean). Screenshots: personal welcome, voice overlay, settings voice.
 - Next: commit+push; submit to Coordinator/Antonio (personal URL + voice config + costs + outstanding decisions);
   continue Milestone 2 polish; await Owner voice-budget + key decision; production gate unchanged.
+
+## Checkpoint 2026-12-19 (commercial directive) — customer lifecycle + registration, staging-verified
+
+- Cleanup of deleted personal staging login completed (DB rows, allowlists, secret; Cognito confirmed deleted).
+  Only engineering accounts preserved. Owner existing account paigeagentai@gmail.com untouched.
+- Commercial lifecycle (commercial.mjs/commercial-aws.mjs, 6/6) + auto-provision migrations 017/018 (member role) +
+  revocation; IAM granted. No allowlists/manual grants. Conversation+events eligibility → DB membership
+  (ASK_COMMERCIAL=true), adapter v13 / events v6.
+- Verified: new self-registered customer auto-provisioned private workspace + live Free Auto reply + isolation (404 on
+  owner chat); existing owner unchanged. Responsive account page desktop+mobile; mobile workspace via local harness.
+- Production candidate docs/PRODUCTION-CANDIDATE.md (sequence, rollback, financials, voice, evidence). Production
+  executes ONLY on Coordinator PASS + Owner approval. Regression green.
+- Next: commit+push; submit candidate to Coordinator for independent assurance; await assurance + Owner voice-budget/key
+  + production approval; then execute production deployment and re-verify with existing + new customer.
 - Queued post-acceptance UI/UX: per-message Copy / Feedback / Read Aloud icons.
