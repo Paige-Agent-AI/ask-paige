@@ -47,6 +47,20 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
     return Boolean(conversation) && conversation.actor === actor;
   };
 
+  /** THE atomic terminal operation, shared by EVERY writer (worker publish and
+   * read-path reconciliation/reconnection). Check-and-set runs synchronously with
+   * the ordered append (no await between them), so concurrent readers/writers can
+   * never commit two terminals for one turn. Returns the append promise or null. */
+  const commitTerminal = (entry) => {
+    if (!uuid.test(entry.chatId ?? "") || !uuid.test(entry.turnId ?? "")) return null;
+    const state = generation.get(entry.turnId);
+    if (state?.terminal) return null;
+    if (log._events.some((e) => e.turnId === entry.turnId && TERMINAL_STATES.includes(e.name))) return null;
+    const pending = log.appendEvent(entry); // async fn body runs synchronously: ordered append
+    if (state) state.terminal = entry.name; // set in the same synchronous section
+    return pending;
+  };
+
   return Object.freeze({
     /** Identity-scoped operation claim: fresh | prior(saved/generating/held) | conflict. */
     claimOperation: async ({ idempotencyKey, actor, chatId }) => {
@@ -198,13 +212,13 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
      * produce conflicting terminals. */
     appendEvent: async (entry) => {
       if (TERMINAL_STATES.includes(entry.name)) {
-        const state = generation.get(entry.turnId);
-        if (state?.terminal) return false;
-        if (log._events.some((e) => e.turnId === entry.turnId && TERMINAL_STATES.includes(e.name))) return false;
-        const seq = await log.appendEvent(entry);
-        if (seq && state) state.terminal = entry.name;
-        return seq;
+        const pending = commitTerminal(entry);
+        return pending ? await pending : false;
       }
+      // A definitive terminal CLOSES the stream: later deltas for that turn are
+      // refused atomically. Confirmed late replies survive via recordTurn/history,
+      // never by reopening a completed event stream.
+      if (entry.name === "ask-delta" && generation.get(entry.turnId)?.terminal) return false;
       const seq = await log.appendEvent(entry);
       // A published delta proves the provider started: mark progress and refresh
       // the generation lease so a lost worker is distinguishable from an active one.
@@ -231,9 +245,10 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
           const assistant = conversation.messages.find((m) => m.role === "assistant" && m.turnId === query.turnId);
           if (assistant) { rowId = assistant.rowId ?? null; break; }
         }
-        const seq = await log.appendEvent({ name: "FINAL", chatId: query.chatId, turnId: query.turnId,
+        // Same atomic terminal operation as the worker: concurrent reconnects
+        // commit exactly one FINAL (check-and-set is synchronous).
+        commitTerminal({ name: "FINAL", chatId: query.chatId, turnId: query.turnId,
           data: { role: "assistant", turn_id: rowId ?? query.turnId, thread_id: query.chatId, interactive_intent_id: query.turnId } });
-        if (seq) state.terminal = "FINAL";
       }
       return log.readEvents({ ...query, owns });
     },
@@ -258,7 +273,7 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
       return { chatId, created: conversation.created, messages: conversation.messages };
     },
 
-    _operations: operations, _conversations: conversations, _held: held, _log: log,
+    _operations: operations, _conversations: conversations, _held: held, _log: log, _generation: generation,
 
     /** Serializable durable state for journaling / service-restart rehydration. */
     _snapshot: () => ({
@@ -404,6 +419,48 @@ export async function verifyConversationAdapter(store, { actor = "11111111-2222-
   if (!Array.isArray(recovered) || !recovered.some((e) => e.name === "FINAL")) return "recovery: saved turn terminal not reconciled on read";
   const recoveredAgain = await store.readEvents({ actor, chatId: chat6, turnId: turn6, after: 0 });
   if (recoveredAgain.filter((e) => e.name === "FINAL").length !== 1) return "recovery: terminal duplicated on second read";
+
+  // --- Event ordering: ONE atomic terminal across ALL writers; closed stream ---
+  // Concurrent reconnection readers must commit exactly one durable FINAL.
+  const key7 = crypto.randomUUID();
+  const chat7 = "72345678-1234-4234-8234-123456789abc";
+  const turn7 = crypto.randomUUID();
+  const base7 = { turnId: turn7, idempotencyKey: key7, chatId: chat7, actor };
+  await store.claimOperation({ idempotencyKey: key7, actor, chatId: chat7 });
+  await store.acceptTurn({ ...base7, user: "Concurrent readers", state: "generating" });
+  await store.claimGeneration({ turnId: turn7, actor });
+  await store.beginAttempt({ turnId: turn7, actor });
+  await store.recordTurn({ ...base7, user: "Concurrent readers", assistant: "Late but confirmed", served: "meta/muse-ember-1.1:free", usage: { prompt_tokens: 1 } });
+  await Promise.all([
+    store.readEvents({ actor, chatId: chat7, turnId: turn7, after: 0 }),
+    store.readEvents({ actor, chatId: chat7, turnId: turn7, after: 0 }),
+  ]);
+  const afterConcurrentReads = await store.readEvents({ actor, chatId: chat7, turnId: turn7, after: 0 });
+  if (afterConcurrentReads.filter((e) => e.name === "FINAL").length !== 1) return "ordering: concurrent reconnects committed duplicate FINAL";
+  // Concurrent terminal writers (worker completion vs recovery): one definitive outcome.
+  const key8 = crypto.randomUUID();
+  const chat8 = "82345678-1234-4234-8234-123456789abc";
+  const turn8 = crypto.randomUUID();
+  const base8 = { turnId: turn8, idempotencyKey: key8, chatId: chat8, actor };
+  await store.claimOperation({ idempotencyKey: key8, actor, chatId: chat8 });
+  await store.acceptTurn({ ...base8, user: "Concurrent writers", state: "generating" });
+  await store.claimGeneration({ turnId: turn8, actor });
+  const term8 = { role: "assistant", turn_id: turn8, thread_id: chat8, interactive_intent_id: turn8 };
+  const writes = await Promise.all([
+    store.appendEvent({ name: "FINAL", data: term8, chatId: chat8, turnId: turn8 }),
+    store.appendEvent({ name: "WITHHELD", data: term8, chatId: chat8, turnId: turn8 }),
+  ]);
+  if (writes.filter((w) => w).length !== 1) return "ordering: concurrent terminal writers both committed";
+  // A definitive terminal closes the stream: later deltas are refused atomically.
+  if (await store.appendEvent({ name: "ask-delta", data: { turn_id: turn8, chat_id: chat8, seq: 1, text: "late" }, chatId: chat8, turnId: turn8 }) !== false) return "ordering: delta accepted after definitive terminal";
+  const log8 = await store.readEvents({ actor, chatId: chat8, turnId: turn8, after: 0 });
+  if (!TERMINAL_STATES.includes(log8.at(-1)?.name)) return "ordering: terminal is not the last event";
+  // A confirmed late reply is preserved through history, not by reopening the stream.
+  if (await store.recordTurn({ ...base8, user: "Concurrent writers", assistant: "Confirmed late reply", served: "meta/muse-ember-1.1:free", usage: { prompt_tokens: 1 } }) !== true) return "ordering: late reply not preserved";
+  const history8 = await store.readHistory({ actor, chatId: chat8 });
+  if (history8.at(-1)?.content !== "Confirmed late reply") return "ordering: late reply missing from history";
+  const log8b = await store.readEvents({ actor, chatId: chat8, turnId: turn8, after: 0 });
+  if (log8b.length !== log8.length) return "ordering: completed stream reopened by late save";
 
   return null; // all checks passed
 }

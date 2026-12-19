@@ -118,7 +118,19 @@ export function decodeHostedMessages(value: unknown, chatId: string, expected?: 
     if (row.role === "assistant") {
       const byIntent = expected && expected.turn_id === row.interactive_intent_id ? expected
         : row.interactive_intent_id ? guards.get(row.interactive_intent_id) : undefined;
-      const guard = terminalRows.get(row.id) ?? byIntent;
+      let guard = terminalRows.get(row.id) ?? byIntent;
+      // Late confirmation: a provisional WITHHELD guard (an unconfirmed attempt)
+      // is resolved by durable history when the saved FINAL row for the same
+      // intent is present. The completed event stream is never reopened; the
+      // conversation history is authoritative for confirmed content, and the
+      // resolved guard is persisted so every later read explains the same state.
+      if (guard && guard.state === "WITHHELD" && row.interactive_terminal_state === "FINAL"
+        && guard.chat_id === chatId && guard.turn_id === row.interactive_intent_id && row.content.trim()) {
+        guard = { ...guard, rowId: row.id, state: "FINAL" };
+        guardHostedReply({ chat_id: chatId, turn_id: guard.turn_id }, guard);
+        terminalRows.set(row.id, guard);
+        if (expected && expected.turn_id === guard.turn_id) expected = guard;
+      }
       if (guard !== undefined) {
         if (!guard || guard.chat_id !== chatId || guard.rowId !== row.id || guard.turn_id !== row.interactive_intent_id
           || guard.state !== row.interactive_terminal_state

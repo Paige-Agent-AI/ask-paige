@@ -378,3 +378,34 @@ test("a known terminal UUID never renders as a legacy row without its matching a
   assert.equal(recovered.reply_unconfirmed, undefined);
   assert.equal(recovered.chats[0].messages.at(-1)?.text, assistant.content);
 });
+
+test("a confirmed late reply resolves a provisional WITHHELD guard on reopen without reopening the stream", async () => {
+  const { history, storage } = browser();
+  const withheldRow = "66666666-6666-4666-8666-666666666666";
+  const withheld = { chat_id: chatId, turn_id: intentId, state: "WITHHELD", rowId: withheldRow };
+  history.guardHostedReply(accepted, withheld);
+  const lateRows = [
+    { id: userId, role: "user", content: "Hello, PAIGE.", seq: 1 },
+    { id: replyId, role: "assistant", content: "Confirmed late reply.", seq: 2,
+      interactive_intent_id: intentId, interactive_terminal_state: "FINAL" },
+  ];
+  // The saved FINAL row for the same intent confirms the late reply; the
+  // fabricated provisional row is never required and the stream stays closed.
+  const messages = history.decodeHostedMessages(lateRows, chatId, withheld);
+  assert.equal(messages.at(-1).text, "Confirmed late reply.");
+  assert.equal(messages.at(-1).turn_id, replyId);
+  const persisted = JSON.parse(storage.get(`paige.hosted.selected-conversation.${chatId}`));
+  const guard = persisted.find(([id]) => id === intentId)[1];
+  assert.equal(guard.state, "FINAL", "the resolved guard is persisted for later reads");
+  assert.equal(guard.rowId, replyId);
+  const again = history.decodeHostedMessages(lateRows, chatId, guard);
+  assert.equal(again.at(-1).text, "Confirmed late reply.", "reopen is stable and consistent");
+  const listed = await history.readHostedChatList([summary], async () => lateRows, chatId, guard);
+  assert.equal(listed.reply_unconfirmed, undefined, "no unconfirmed banner once history confirms");
+  assert.equal(listed.chats[0].messages.at(-1)?.text, "Confirmed late reply.");
+  // A genuine hold with no saved reply stays truthfully unconfirmed.
+  const otherIntent = "77777777-7777-4777-8777-777777777777";
+  const holdOnly = { chat_id: chatId, turn_id: otherIntent, state: "WITHHELD", rowId: withheldRow };
+  history.guardHostedReply({ chat_id: chatId, turn_id: otherIntent }, holdOnly);
+  assert.throws(() => history.decodeHostedMessages(lateRows, chatId, holdOnly), /couldn’t be confirmed/);
+});

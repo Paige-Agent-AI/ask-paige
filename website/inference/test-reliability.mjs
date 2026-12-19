@@ -31,7 +31,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** Simulated free provider. `stallMs` delays AFTER response headers, before the
  * first text (the review's slow-provider case); `pauseMs` delays after the first
  * committed delta. `gate` holds the first delta until released. */
-function provider({ stallMs = 0, pauseMs = 0, gate = null } = {}) {
+function provider({ stallMs = 0, pauseMs = 0, gate = null, midGate = null } = {}) {
   return new Promise((resolve) => {
     const requests = [];
     const server = createServer(async (request, response) => {
@@ -45,6 +45,7 @@ function provider({ stallMs = 0, pauseMs = 0, gate = null } = {}) {
         response.write(`data: ${JSON.stringify({ model: "meta/muse-ember-1.1:free", choices: [{ delta: { content: words[i] } }] })}\n\n`);
         if (i === 0 && pauseMs) await sleep(pauseMs);
         else await sleep(20);
+        if (i === 0 && midGate) await midGate;
       }
       response.write(`data: ${JSON.stringify({ model: "meta/muse-ember-1.1:free", choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 5 } })}\n\n`);
       response.end("data: [DONE]\n\n");
@@ -292,6 +293,62 @@ test("the adapter verifier requires the full recovery contract", async () => {
     const failure = await verifyConversationAdapter(broken);
     assert.match(failure, new RegExp(fn), `removing ${fn} must fail verification`);
   }
+});
+
+test("concurrent reconnects and worker completion commit exactly one durable FINAL", async () => {
+  const server = await provider();
+  try {
+    const store = createConversationStore();
+    const { ports } = tracked(store);
+    const t = await acceptedTurn(store);
+    await store.claimGeneration({ turnId: t.turnId, actor });
+    await store.beginAttempt({ turnId: t.turnId, actor });
+    // Saved turn whose terminal write was lost: readers AND a redelivered worker
+    // all try to complete it simultaneously.
+    await store.recordTurn({ ...ctx(t), user: t.message, assistant: "Hello there. I am PAIGE.", served: "meta/muse-ember-1.1:free", usage: { prompt_tokens: 5 }, rowId: crypto.randomUUID() });
+    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
+    const outcomes = await Promise.all([
+      store.readEvents({ actor, chatId: t.chatId, turnId: t.turnId, after: 0 }),
+      store.readEvents({ actor, chatId: t.chatId, turnId: t.turnId, after: 0 }),
+      worker(ctx(t)),
+    ]);
+    assert.equal(outcomes[2], "already", "the redelivered worker never re-infers");
+    assert.equal(server.requests.length, 0, "recovery made zero provider calls");
+    const log = await store.readEvents({ actor, chatId: t.chatId, turnId: t.turnId, after: 0 });
+    assert.equal(log.filter((e) => e.name === "FINAL").length, 1, "one durable terminal across concurrent readers and worker");
+    assert.equal(log.at(-1).name, "FINAL");
+  } finally { await server.close(); }
+});
+
+test("late deltas after a definitive terminal are refused; the late reply survives in history", async () => {
+  let release; const midGate = new Promise((r) => { release = r; });
+  const server = await provider({ midGate });
+  try {
+    const store = createConversationStore({ leaseMs: 100 });
+    const { events, ports } = tracked(store);
+    const deadPorts = { ...ports, renewLease: async () => false };
+    const t = await acceptedTurn(store);
+    const worker1 = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...deadPorts, heartbeatMs: 20 });
+    const run1 = worker1(ctx(t));
+    await sleep(160); // first delta committed; owner held mid-stream, lease expired
+    const worker2 = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports, watchMs: 150 });
+    assert.equal(await worker2(ctx(t)), "uncertain");
+    const terminalSeq = store._log._events.find((e) => e.turnId === t.turnId && TERMINAL_STATES.includes(e.name))?.seq;
+    assert.ok(terminalSeq, "definitive WITHHELD committed");
+    release(); // the original attempt resumes AFTER the definitive terminal
+    assert.equal(await run1, "already", "the late worker's conflicting terminal is refused");
+    assert.equal(server.requests.length, 1, "one provider call");
+    const log = store._log._events.filter((e) => e.turnId === t.turnId);
+    assert.equal(log.filter((e) => TERMINAL_STATES.includes(e.name)).length, 1, "one definitive terminal");
+    assert.equal(log.at(-1).name, "WITHHELD", "the terminal remains the last event");
+    assert.ok(!log.some((e) => e.name === "ask-delta" && e.seq > terminalSeq), "no deltas after the definitive terminal");
+    assert.ok(log.some((e) => e.name === "ask-delta" && e.seq < terminalSeq), "pre-terminal deltas preserved");
+    const history = await store.readConversation(actor, t.chatId);
+    assert.equal(history.messages.at(-1).content, "Hello there. I am PAIGE.", "confirmed late reply preserved through history");
+    const reopened = await store.readEvents({ actor, chatId: t.chatId, turnId: t.turnId, after: 0 });
+    assert.equal(reopened.length, log.length, "the completed stream was not reopened");
+    assert.equal(terminals(events).length, 1);
+  } finally { release?.(); await server.close(); }
 });
 
 test("conversations survive a genuine service restart via durable journaling", async () => {

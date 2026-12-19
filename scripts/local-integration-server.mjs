@@ -169,10 +169,17 @@ const server = createServer(async (req, res) => {
     if (cmd?.command === "ask_receipts") return send(200, "[]", { "Content-Type": "application/json" });
     if (cmd?.command === "chat_select") {
       const chat = await store.readConversation(OWNER_ACTOR, cmd.args?.id);
-      const rows = chat ? chat.messages.map((m, i) => ({
-        id: m.rowId ?? crypto.randomUUID(), role: m.role, content: m.content, seq: i + 1,
-        ...(m.role === "assistant" ? { interactive_intent_id: m.turnId, interactive_terminal_state: "FINAL" } : {}),
-      })) : [];
+      const rows = [];
+      for (const [i, m] of (chat?.messages ?? []).entries()) {
+        // Reopen projection: conversation history is authoritative for confirmed
+        // content. A reply confirmed AFTER a provisional terminal (stream closed)
+        // is presented as saved/final here; the event log keeps its historical
+        // terminal and is never reopened.
+        const gs = m.role === "assistant" ? await store.generationState(m.turnId) : null;
+        rows.push({ id: m.rowId ?? crypto.randomUUID(), role: m.role, content: m.content, seq: i + 1,
+          ...(m.role === "assistant" ? { interactive_intent_id: m.turnId,
+            interactive_terminal_state: gs?.state === "saved" ? "FINAL" : (gs?.terminal ?? "FINAL") } : {}) });
+      }
       return send(200, JSON.stringify(rows), { "Content-Type": "application/json", "X-Paige-Conversation-Scope": CONVERSATION_SCOPE });
     }
     if (cmd?.command === "ask_send") {
@@ -203,12 +210,20 @@ const server = createServer(async (req, res) => {
   if (p === "/__set_pause") { providerPauseMs = Number(url.searchParams.get("ms") ?? 700); return send(200, JSON.stringify({ providerPauseMs }), { "Content-Type": "application/json" }); }
   if (p === "/__set_stall") { providerStallMs = Number(url.searchParams.get("ms") ?? 0); return send(200, JSON.stringify({ providerStallMs }), { "Content-Type": "application/json" }); }
   if (p === "/__fail_terminal") { failTerminal = url.searchParams.get("on") === "1"; return send(200, JSON.stringify({ failTerminal }), { "Content-Type": "application/json" }); }
+  if (p === "/__expire_lease" && lastAsk) {
+    // Simulate worker loss: force the generation lease expired for the last turn.
+    const g = store._generation.get(lastAsk.turnId);
+    if (g) g.leaseExpires = Date.now() - 1;
+    return send(200, JSON.stringify({ expired: Boolean(g) }), { "Content-Type": "application/json" });
+  }
   if (p === "/__state") {
     const snapshot = store._snapshot();
+    const terminalSeqOf = (id) => snapshot.events.find((e) => e.turnId === id && TERMINAL_STATES.includes(e.name))?.seq ?? Infinity;
     return send(200, JSON.stringify({
       providerCount: providerRequests.length,
       terminals: snapshot.events.filter((e) => TERMINAL_STATES.includes(e.name)).map((e) => ({ turnId: e.turnId, name: e.name, seq: e.seq })),
       generation: snapshot.generation.map(([id, g]) => ({ id, state: g.state, terminal: g.terminal, attemptStarted: g.attemptStarted })),
+      lateDeltaCount: snapshot.events.filter((e) => e.name === "ask-delta" && e.seq > terminalSeqOf(e.turnId)).length,
     }), { "Content-Type": "application/json" });
   }
   if (p === "/__redeliver" && lastAsk) {

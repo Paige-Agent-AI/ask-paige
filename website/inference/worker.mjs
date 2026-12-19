@@ -112,6 +112,7 @@ export function createGenerationWorker({
     let served = null;
     let usage = null;
     let seq = 0;
+    let streamClosed = false;
     let heartbeat = null;
     try {
       const history = boundedHistory(await readHistory({ actor, scope, session, chatId }));
@@ -133,7 +134,16 @@ export function createGenerationWorker({
       })) {
         if (chunk.type === "delta") {
           reply += chunk.text;
-          await publish("ask-delta", { turn_id: turnId, chat_id: chatId, seq: ++seq, text: chunk.text });
+          // A definitive terminal (e.g. a recovery watcher's WITHHELD) closes the
+          // stream: stop publishing deltas, but finish consuming this attempt so
+          // the confirmed late reply is preserved through history on save.
+          if (!streamClosed) {
+            const published = await publish("ask-delta", { turn_id: turnId, chat_id: chatId, seq: ++seq, text: chunk.text });
+            if (!published) {
+              const state = await generationState(turnId).catch(() => null);
+              if (state?.terminal) streamClosed = true;
+            }
+          }
         } else if (chunk.type === "done") {
           served = chunk.served;
           usage = chunk.usage;
