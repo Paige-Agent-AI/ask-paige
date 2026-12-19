@@ -91,7 +91,9 @@ test("a genuine turn carries bounded history, streams deltas and records the tur
     assert.equal(body.served, "meta/muse-ember-1.1:free");
     assert.deepEqual(body.usage, { prompt_tokens: 5, completion_tokens: 2 });
     assert.equal(server.requests[0].body.model, "openrouter/free");
-    assert.deepEqual(server.requests[0].body.messages.map((m) => m.role), ["user", "assistant", "user"]);
+    assert.deepEqual(server.requests[0].body.messages.map((m) => m.role), ["system", "user", "assistant", "user"]);
+    assert.match(server.requests[0].body.messages[0].content, /You are PAIGE/,
+      "PAIGE's identity leads the request and cannot be replaced by a client message");
     assert.equal(server.requests[0].body.messages.at(-1).content, "Hello PAIGE");
     assert.deepEqual(p.deltas, ["Hello", " owner"]);
     assert.equal(p.turns.length, 1);

@@ -16,6 +16,7 @@
  * Absent ports fail closed: nothing is transmitted or reported as saved.
  */
 import { InferenceError, PAIGE_AUTO, createInferenceService, createOpenRouterProvider } from "./service.mjs";
+import { buildSystemInstructions } from "./persona.mjs";
 
 const commandsPath = "/api/ask/v1/commands";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -133,7 +134,8 @@ export function createInferenceHandler({
       const provider = createOpenRouterProvider({ apiKey, baseUrl, fetchImpl });
       const service = createInferenceService({ provider, clock });
       for await (const chunk of service.respond({
-        messages: [...history, { role: "user", content: args.message }],
+        messages: [{ role: "system", content: buildSystemInstructions() }, ...history,
+          { role: "user", content: args.message }],
         signal,
         conversationId: identity.chatId,
         actorId: identity.actor,
