@@ -47,19 +47,19 @@ test("a durable adapter-driven turn returns a permanent chatId reused by the fol
     };
     const handle = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin, ...wire });
     const first = await handle(event(JSON.stringify({ command: "ask_send", args: { chatId: null, message: "Hello PAIGE, what is 2 + 2?" } })));
-    assert.equal(first.statusCode, 200, first.body);
+    assert.equal(first.statusCode, 202, first.body);
     const firstBody = JSON.parse(first.body);
-    assert.match(firstBody.chatId, /^[0-9a-f-]{36}$/, "new chat receives a permanent ID");
+    assert.match(firstBody.chat_id, /^[0-9a-f-]{36}$/, "new chat receives a permanent ID");
 
-    const second = await handle(event(JSON.stringify({ command: "ask_send", args: { chatId: firstBody.chatId, message: "Now add 3." } })));
-    assert.equal(second.statusCode, 200, second.body);
-    assert.equal(JSON.parse(second.body).chatId, firstBody.chatId);
+    const second = await handle(event(JSON.stringify({ command: "ask_send", args: { chatId: firstBody.chat_id, message: "Now add 3." } })));
+    assert.equal(second.statusCode, 202, second.body);
+    assert.equal(JSON.parse(second.body).chat_id, firstBody.chat_id);
 
     // Context: the follow-up request must carry the stored history.
     assert.deepEqual(server.requests[1].messages.map((m) => m.role), ["system", "user", "assistant", "user"]);
     assert.equal(server.requests[1].messages[2].content, "Hello owner", "the stored reply is the follow-up's context");
 
-    const history = await store.readHistory({ actor, chatId: firstBody.chatId });
+    const history = await store.readHistory({ actor, chatId: firstBody.chat_id });
     assert.equal(history.length, 4, "both turns are durably stored");
     const listing = await store.listConversations(actor);
     assert.equal(listing.length, 1);
@@ -90,8 +90,8 @@ test("an interrupted save reconciles across handler instances with one inference
     const recovering = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin, ...wire });
     const recovered = await recovering.event ?? event;
     const result = await recovering(event(JSON.stringify({ command: "ask_send", args: { chatId: null, message: "Hello" } }), key));
-    assert.equal(result.statusCode, 200, result.body);
-    assert.equal(JSON.parse(result.body).reply, "Hello owner");
+    assert.equal(result.statusCode, 202, result.body);
+    assert.match(JSON.parse(result.body).turn_id, /^[0-9a-f-]{36}$/);
     assert.equal(server.requests.length, 1, "recovery never repeats inference");
   } finally {
     await server.close();
@@ -106,7 +106,7 @@ test("cross-identity isolation is enforced end to end", async () => {
       claimOperation: store.claimOperation, readHistory: store.readHistory, recordTurn: store.recordTurn,
       privacyQualified: () => true });
     const first = await handle(event(JSON.stringify({ command: "ask_send", args: { chatId: null, message: "Private" } })));
-    const chatId = JSON.parse(first.body).chatId;
+    const chatId = JSON.parse(first.body).chat_id;
     const foreignEvent = { ...event(JSON.stringify({ command: "ask_send", args: { chatId, message: "Let me in" } })),
       requestContext: { stage: "$default", http: { method: "POST" },
         authorizer: { lambda: { ...authority, productionActor: "99999999-8888-4777-a666-555555555555" } } } };

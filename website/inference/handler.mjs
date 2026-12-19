@@ -30,6 +30,14 @@ function json(statusCode, data) {
   return { statusCode, headers: { ...headers, "content-type": "application/json; charset=utf-8" }, body: JSON.stringify(data) };
 }
 
+/** The hosted browser contract: an accepted turn is acknowledged with HTTP 202
+ * carrying { turn_id, chat_id } (snake_case), exactly what web.ts validates.
+ * Deltas are published during generation; this receipt confirms the stored turn. */
+function accepted(turn) {
+  return json(202, { turn_id: turn.turnId, chat_id: turn.chatId, model: PAIGE_AUTO,
+    served: turn.served ?? null, usage: turn.usage ?? null });
+}
+
 function boundedHistory(value) {
   if (!Array.isArray(value)) return null;
   const history = value.filter((entry) => entry && ["user", "assistant"].includes(entry.role) && typeof entry.content === "string" && entry.content.trim());
@@ -96,10 +104,10 @@ export function createInferenceHandler({
       // A held reply from an interrupted save is reconciled by operation id:
       // finish the save and replay it, never call the model again.
       if (claim?.state === "prior") {
-        if (claim.saved === true && claim.response) return json(200, claim.response);
+        if (claim.saved === true && claim.response) return accepted(claim.response);
         if (claim.turn) {
           const saved = await recordTurn(claim.turn).catch(() => false);
-          if (saved === true && claim.response) return json(200, claim.response);
+          if (saved === true && claim.response) return accepted(claim.response);
         }
       }
       return json(503, { error: "operation_state_unavailable" });
@@ -178,7 +186,7 @@ export function createInferenceHandler({
         return json(503, { error: "turn_not_saved",
           message: "The reply could not be stored. Retry with the same message." });
       }
-      return json(200, { turnId: current, chatId: identity.chatId, model: PAIGE_AUTO, served, usage, reply });
+      return accepted({ turnId: current, chatId: identity.chatId, served, usage });
     } catch (error) {
       const code = error instanceof InferenceError ? error.code : "provider_error";
       if (code === "cancelled") return json(499, { error: "cancelled" });

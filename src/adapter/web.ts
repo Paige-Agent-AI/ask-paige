@@ -415,10 +415,23 @@ export const webHostAdapter: HostAdapter = {
         historyReadVersion++;
       }
       let detail = `PAIGE Cloud returned HTTP ${response.status} for "${cmd}".`;
+      let refusal = "";
       try {
-        detail = hostedErrorDetail(await response.json(), detail);
+        const payload = await response.json() as { error?: unknown } | null;
+        if (payload && typeof payload.error === "string") refusal = payload.error;
+        detail = hostedErrorDetail(payload, detail);
       } catch {
         /* non-JSON error body: keep the status detail */
+      }
+      if (cmd === "ask_send" && sendScope) {
+        if (refusal === "operation_state_unavailable") {
+          // The server holds this operation but nothing is recoverable: drop
+          // the claim so the user's explicit resubmission creates a genuinely
+          // new operation instead of silently re-inferring the old one.
+          writePendingSends(sendScope, readPendingSends(sendScope).filter((send) => send.key !== key));
+        }
+        // "turn_not_saved" (held or uncertain) keeps the same key: the retry
+        // reconciles the original operation without a second model call.
       }
       throw new HostAdapterError(
         unauthorized ? "UNAUTHORIZED" : "FAILED",

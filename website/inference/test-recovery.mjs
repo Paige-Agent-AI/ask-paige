@@ -105,8 +105,8 @@ test("an uncertain recordTurn throw is held and recovers with one inference", as
     };
     const recovering = make(server, store2);
     const second = await recovering(event(key));
-    assert.equal(second.statusCode, 200, second.body);
-    assert.equal(JSON.parse(second.body).reply, "Hello owner");
+    assert.equal(second.statusCode, 202, second.body);
+    assert.match(JSON.parse(second.body).turn_id, /^[0-9a-f-]{36}$/);
     assert.equal(server.requests.length, 1, "recovery never repeats inference");
     assert.equal(store2.calls.record, 2, "the save was reconciled from the held reply");
   } finally {
@@ -136,8 +136,8 @@ test("a failed save with a failed hold is reported honestly, never as retryable-
     assert.equal(server.requests.length, 1, "no second inference for the same operation");
     // A deliberate resubmission uses a NEW key and is a genuinely new operation.
     const third = await handle(event(crypto.randomUUID()));
-    assert.equal(third.statusCode, 200, third.body);
-    assert.equal(JSON.parse(third.body).reply, "Hello owner");
+    assert.equal(third.statusCode, 202, third.body);
+    assert.match(JSON.parse(third.body).turn_id, /^[0-9a-f-]{36}$/);
     assert.equal(server.requests.length, 2, "the new key made exactly one new inference");
     assert.equal(store.calls.record, 2, "the deliberate resubmission completed the save");
   } finally {
@@ -163,7 +163,7 @@ test("a hold that throws is still reported honestly with no duplicate inference"
     assert.equal(server.requests.length, 1, "no duplicate inference for the same operation");
     // Deliberate resubmission with a new key is a new operation.
     const third = await handle(event(crypto.randomUUID()));
-    assert.equal(third.statusCode, 200, third.body);
+    assert.equal(third.statusCode, 202, third.body);
     assert.equal(server.requests.length, 2, "the new key made exactly one new inference");
   } finally {
     await server.close();
@@ -176,15 +176,15 @@ test("a lost acknowledgment after a successful save replays without inference", 
     const store = probeStore({});
     const key = crypto.randomUUID();
     const first = make(server, store);
-    assert.equal((await first(event(key))).statusCode, 200);
+    assert.equal((await first(event(key))).statusCode, 202);
     // Fresh instance, saved state only: the retry must replay the stored response.
     const store2 = probeStore({});
     store2.saved.set(key, { turnId: "11111111-2222-4333-8444-555555555555", chatId: null,
       model: "openrouter/free", served: "meta/muse-ember-1.1:free", usage: { prompt_tokens: 5 }, reply: "Hello owner" });
     const second = make(server, store2);
     const replay = await second(event(key));
-    assert.equal(replay.statusCode, 200, replay.body);
-    assert.equal(JSON.parse(replay.body).reply, "Hello owner");
+    assert.equal(replay.statusCode, 202, replay.body);
+    assert.match(JSON.parse(replay.body).turn_id, /^[0-9a-f-]{36}$/);
     assert.equal(server.requests.length, 1);
   } finally {
     await server.close();

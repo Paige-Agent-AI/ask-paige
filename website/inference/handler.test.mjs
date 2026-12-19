@@ -84,9 +84,9 @@ test("a genuine turn carries bounded history, streams deltas and records the tur
     const p = ports();
     const handle = createInferenceHandler({ readApiKey: async () => "server-key", baseUrl: server.origin, ...p });
     const result = await handle(event());
-    assert.equal(result.statusCode, 200, result.body);
+    assert.equal(result.statusCode, 202, result.body);
     const body = JSON.parse(result.body);
-    assert.equal(body.reply, "Hello owner");
+    assert.match(body.turn_id, /^[0-9a-f]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/, "the hosted adapter's required receipt field");
     assert.equal(body.model, "openrouter/free");
     assert.equal(body.served, "meta/muse-ember-1.1:free");
     assert.deepEqual(body.usage, { prompt_tokens: 5, completion_tokens: 2 });
@@ -97,8 +97,8 @@ test("a genuine turn carries bounded history, streams deltas and records the tur
     assert.equal(server.requests[0].body.messages.at(-1).content, "Hello PAIGE");
     assert.deepEqual(p.deltas, ["Hello", " owner"]);
     assert.equal(p.turns.length, 1);
-    assert.match(body.chatId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/, "a new chat receives a permanent ID");
-    assert.equal(p.turns[0].chatId, body.chatId, "the saved turn uses the returned conversation ID");
+    assert.match(body.chat_id, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/, "a new chat receives a permanent ID");
+    assert.equal(p.turns[0].chatId, body.chat_id, "the saved turn uses the returned conversation ID");
     assert.equal(p.turns[0].assistant, "Hello owner");
     assert.equal(p.turns[0].user, "Hello PAIGE");
     assert.equal(p.turns[0].actor, actor);
@@ -112,7 +112,7 @@ test("durable reconciliation prevents a second inference for the same operation"
   const server = await provider();
   try {
     const handle = createInferenceHandler({ readApiKey: async () => "server-key", baseUrl: server.origin, ...ports() });
-    assert.equal((await handle(event())).statusCode, 200);
+    assert.equal((await handle(event())).statusCode, 202);
     const duplicate = await handle(event());
     assert.equal(duplicate.statusCode, 409);
     assert.equal(JSON.parse(duplicate.body).error, "duplicate_request");
@@ -209,14 +209,14 @@ test("a held reply is reconciled across fresh instances with one inference", asy
     compact.recordTurn = true;
     const second = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin, ...ports({ ...store }) });
     const recovered = await second(event());
-    assert.equal(recovered.statusCode, 200, recovered.body);
-    assert.equal(JSON.parse(recovered.body).reply, "Hello owner");
+    assert.equal(recovered.statusCode, 202, recovered.body);
+    assert.equal(JSON.parse(recovered.body).turn_id, "11111111-2222-4333-8444-555555555555");
     assert.equal(server.requests.length, 1, "recovery never repeats inference");
     assert.equal(turns.length, 1, "exactly one saved turn");
 
     const replay = await second(event());
-    assert.equal(replay.statusCode, 200);
-    assert.equal(JSON.parse(replay.body).reply, "Hello owner");
+    assert.equal(replay.statusCode, 202);
+    assert.equal(JSON.parse(replay.body).turn_id, "11111111-2222-4333-8444-555555555555");
     assert.equal(server.requests.length, 1);
   } finally {
     await server.close();
