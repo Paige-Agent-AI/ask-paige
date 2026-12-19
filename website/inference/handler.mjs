@@ -37,6 +37,7 @@ export function createInferenceHandler({
   readApiKey, baseUrl, fetchImpl, clock = Date.now,
   claimOperation = async () => "unavailable",
   acceptTurn = async () => false,
+  claimGeneration = async () => "unavailable",
   holdReply = async () => false,
   readHistory = async () => [],
   appendEvent = async () => false,
@@ -50,12 +51,14 @@ export function createInferenceHandler({
 }) {
   if (typeof readApiKey !== "function") throw new TypeError("A server-side credential reader is required.");
 
-  // Default dispatch: run the worker in-process and return its promise so a
-  // caller can await completion. Production overrides this with an async
-  // Lambda invocation; the accept handler never awaits generation.
+  // Default dispatch: durably enqueue (the user turn is already persisted by
+  // acceptTurn) and run the worker in-process. `ack` resolves once the job is
+  // durably queued; `done` resolves when generation finishes. Production
+  // overrides this with an async Lambda invocation whose ack is the durable
+  // Invoke-Event acknowledgment. The accept handler awaits ack, never done.
   const worker = createGenerationWorker({ readApiKey, baseUrl, fetchImpl, clock, readHistory,
-    appendEvent, recordTurn, holdReply, rowId, signal });
-  const dispatch = startGeneration ?? ((context) => worker(context));
+    appendEvent, recordTurn, holdReply, rowId, signal, claimGeneration });
+  const dispatch = startGeneration ?? ((context) => ({ ack: Promise.resolve(), done: worker(context) }));
 
   return async function handle(event) {
     const request = event?.requestContext;
@@ -95,6 +98,19 @@ export function createInferenceHandler({
     if (claim !== "fresh") {
       if (claim?.state === "prior") {
         if (claim.saved === true && claim.response) return accepted(claim.response);
+        // Accepted work (generating or dispatch-pending): re-dispatch idempotently
+        // (the worker claims execution exactly-once) and replay the ORIGINAL
+        // receipt, preserving the key through uncertainty.
+        if (claim.generating === true && claim.turnId && claim.chatId) {
+          const job = dispatch({ ...identity, chatId: claim.chatId, turnId: claim.turnId, idempotencyKey, message: claim.user });
+          try { await job.ack; } catch {
+            return json(503, { error: "dispatch_unavailable",
+              message: "PAIGE accepted your message but could not start the reply yet. Retry to continue." });
+          }
+          const replay = accepted({ turnId: claim.turnId, chatId: claim.chatId });
+          replay.generation = job.done;
+          return replay;
+        }
         if (claim.turn) {
           const saved = await recordTurn(claim.turn).catch(() => false);
           if (saved === true && claim.response) return accepted(claim.response);
@@ -120,11 +136,21 @@ export function createInferenceHandler({
         message: "PAIGE could not accept this message yet. Your draft is kept." });
     }
 
-    // Dispatch generation without awaiting it: the browser receives the receipt
-    // now and follows incremental events while the provider is still working.
-    const generation = dispatch({ ...identity, turnId: current, idempotencyKey, message: args.message });
+    // Confirm durable dispatch BEFORE acknowledging. Generation itself runs
+    // asynchronously; the browser receives the receipt now and follows
+    // incremental events while the provider is still working. A failed or
+    // uncertain dispatch never loses the message (already persisted above) and
+    // preserves the operation key so a retry re-dispatches the accepted work.
+    let job;
+    try {
+      job = dispatch({ ...identity, turnId: current, idempotencyKey, message: args.message });
+      await job.ack;
+    } catch {
+      return json(503, { error: "dispatch_unavailable",
+        message: "PAIGE accepted your message but could not start the reply yet. Retry to continue." });
+    }
     const receipt = accepted({ turnId: current, chatId: identity.chatId });
-    receipt.generation = generation; // in-process handle; ignored by API Gateway
+    receipt.generation = job.done; // in-process handle; ignored by API Gateway
     return receipt;
   };
 }

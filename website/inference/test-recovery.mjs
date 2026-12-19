@@ -41,7 +41,7 @@ function harness(server, overrides = {}) {
     ...store,
     appendEvent: async (entry) => { events.push(entry); return store.appendEvent(entry); },
     privacyQualified: () => true,
-    turnId: () => "11111111-2222-4333-8444-555555555555",
+    turnId: () => crypto.randomUUID(),
     ...overrides,
   };
   const handle = createInferenceHandler({ readApiKey: async () => "k", baseUrl: server.origin, ...ports });
@@ -79,10 +79,11 @@ test("a failed save with a failed hold is honest; a new key is a new operation",
     const first = await handle(event(key));
     await first.generation;
     assert.equal(terminalOf(events), "WITHHELD");
-    // Same-key retry: claim is taken, nothing recoverable -> honest refusal, no new call.
+    // Same-key retry replays the original receipt and preserves the key; the
+    // worker redelivery is claimed exactly-once, so no second inference occurs.
     const retry = await handle(event(key));
-    assert.equal(retry.statusCode, 503);
-    assert.equal(JSON.parse(retry.body).error, "operation_state_unavailable");
+    assert.equal(retry.statusCode, 202, retry.body);
+    assert.equal(JSON.parse(retry.body).turn_id, JSON.parse(first.body).turn_id, "original receipt preserved");
     assert.equal(server.requests.length, 1, "no second inference for the same operation");
     // Deliberate resubmission with a NEW key is a genuinely new operation.
     deny = false;

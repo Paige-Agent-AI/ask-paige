@@ -36,6 +36,7 @@ export function createGenerationWorker({
   appendEvent = async () => false,
   recordTurn = async () => false,
   holdReply = async () => false,
+  claimGeneration = async () => "fresh",
   rowId = () => crypto.randomUUID(),
   signal,
 }) {
@@ -43,6 +44,11 @@ export function createGenerationWorker({
 
   /** Generate one accepted turn. Resolves with the terminal state emitted. */
   return async function generate({ actor, scope, session, chatId, turnId, idempotencyKey, message }) {
+    // Exactly-once: durably claim execution before any inference. Concurrent or
+    // sequential redelivery of the same turn never produces a second call.
+    const claim = await claimGeneration({ turnId, actor }).catch(() => "unavailable");
+    if (claim === "already") return "already";
+    if (claim !== "fresh") return "refused";
     const publish = (name, data) => appendEvent({ name, data, chatId, turnId });
     let reply = "";
     let served = null;

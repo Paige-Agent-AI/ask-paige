@@ -20,6 +20,7 @@ export function createConversationStore({ now = Date.now } = {}) {
   const conversations = new Map(); // chatId -> { actor, created, messages }
   const held = new Map(); // operationId -> held reply
   const accepted = new Map(); // turnId -> { user, chatId, actor }
+  const generation = new Map(); // turnId -> { actor, state: generating|saved }
   const log = createEventLog({ now });
 
   const serializeTurn = (turn) => ({
@@ -37,7 +38,7 @@ export function createConversationStore({ now = Date.now } = {}) {
   };
 
   return Object.freeze({
-    /** Identity-scoped operation claim: fresh | prior(saved/held) | conflict. */
+    /** Identity-scoped operation claim: fresh | prior(saved/generating/held) | conflict. */
     claimOperation: async ({ idempotencyKey, actor, chatId }) => {
       if (!uuid.test(idempotencyKey ?? "") || !uuid.test(actor ?? "")) return "unavailable";
       const existing = operations.get(idempotencyKey);
@@ -47,6 +48,12 @@ export function createConversationStore({ now = Date.now } = {}) {
       }
       if (existing.actor !== actor) return "conflict";
       if (existing.state === "saved") return { state: "prior", saved: true, response: existing.response };
+      // Accepted but still generating: replay the ORIGINAL receipt and preserve
+      // the key through uncertainty (never report unavailable for live work).
+      if (existing.turnId && (existing.state === "accepted" || existing.state === "generating")) {
+        return { state: "prior", saved: false, generating: true, turnId: existing.turnId, chatId: existing.chatId,
+          user: accepted.get(existing.turnId)?.user ?? "" };
+      }
       return { state: "prior", saved: false, turn: held.get(idempotencyKey)?.turn ?? null,
         response: held.get(idempotencyKey)?.response ?? null };
     },
@@ -58,11 +65,30 @@ export function createConversationStore({ now = Date.now } = {}) {
       if (!operation || operation.actor !== turn.actor) return false;
       const conversation = conversations.get(turn.chatId) ?? { actor: turn.actor, created: now(), messages: [] };
       if (conversation.actor !== turn.actor) return false;
-      conversation.messages.push({ role: "user", content: turn.user, at: now(), turnId: turn.turnId });
-      conversations.set(turn.chatId, conversation);
-      accepted.set(turn.turnId, { user: turn.user, chatId: turn.chatId, actor: turn.actor });
+      if (!accepted.has(turn.turnId)) {
+        conversation.messages.push({ role: "user", content: turn.user, at: now(), turnId: turn.turnId });
+        conversations.set(turn.chatId, conversation);
+        accepted.set(turn.turnId, { user: turn.user, chatId: turn.chatId, actor: turn.actor });
+      }
       operation.state = "accepted";
+      operation.turnId = turn.turnId;
+      operation.chatId = turn.chatId;
       return true;
+    },
+
+    /** Exactly-once generation claim: atomic accepted->generating transition.
+     * Redelivery of the same turn (concurrent or sequential) never re-infers. */
+    claimGeneration: async ({ turnId, actor }) => {
+      if (!uuid.test(turnId ?? "") || !uuid.test(actor ?? "")) return "unavailable";
+      const acceptedTurn = accepted.get(turnId);
+      if (!acceptedTurn) return "unavailable";
+      if (acceptedTurn.actor !== actor) return "conflict";
+      const existing = generation.get(turnId);
+      if (existing) return existing.state === "saved" ? "already" : (existing.actor === actor ? "already" : "conflict");
+      generation.set(turnId, { actor, state: "generating" });
+      const operation = [...operations.values()].find((op) => op.turnId === turnId);
+      if (operation) operation.state = "generating";
+      return "fresh";
     },
 
     /** Durable history for the actor's chat; never crosses identities. */
@@ -91,6 +117,7 @@ export function createConversationStore({ now = Date.now } = {}) {
       conversations.set(turn.chatId, conversation);
       operation.state = "saved";
       operation.response = serializeTurn({ ...turn, chatId: turn.chatId });
+      generation.set(turn.turnId, { actor: turn.actor, state: "saved" });
       held.delete(turn.idempotencyKey);
       return true;
     },
@@ -162,5 +189,38 @@ export async function verifyConversationAdapter(store, { actor = "11111111-2222-
   if (Array.isArray(foreign) && foreign.some((row) => row.chatId === chat)) return "list: cross-identity leak";
   const foreignRead = await store.readConversation(other, chat);
   if (foreignRead !== null && foreignRead !== undefined) return "read: cross-identity leak";
+
+  // --- Streaming contract: acceptTurn, exactly-once generation, event log ---
+  const key2 = crypto.randomUUID();
+  const chat2 = "22345678-1234-4234-8234-123456789abc";
+  const turn2 = crypto.randomUUID();
+  const base2 = { turnId: turn2, idempotencyKey: key2, chatId: chat2, actor };
+
+  if (await store.claimOperation({ idempotencyKey: key2, actor, chatId: chat2 }) !== "fresh") return "stream claim: not fresh";
+  if (await store.acceptTurn({ ...base2, user: "Hi", state: "generating" }) !== true) return "acceptTurn: failed";
+  // Retry while generating replays the ORIGINAL receipt and preserves the key.
+  const whileGenerating = await store.claimOperation({ idempotencyKey: key2, actor, chatId: chat2 });
+  if (whileGenerating?.generating !== true || whileGenerating.turnId !== turn2 || whileGenerating.chatId !== chat2) {
+    return "retry-while-generating: original receipt not replayed";
+  }
+  // Exactly-once generation claim: first fresh, redelivery already, foreign conflict.
+  if (await store.claimGeneration({ turnId: turn2, actor }) !== "fresh") return "claimGeneration: not fresh";
+  if (await store.claimGeneration({ turnId: turn2, actor }) !== "already") return "claimGeneration: redelivery not idempotent";
+  if (await store.claimGeneration({ turnId: turn2, actor: other }) !== "conflict") return "claimGeneration: identity not enforced";
+  // Ordered event log with identity isolation.
+  const seq1 = await store.appendEvent({ name: "ask-delta", data: { turn_id: turn2, chat_id: chat2, seq: 1, text: "Hello" }, chatId: chat2, turnId: turn2 });
+  const seq2 = await store.appendEvent({ name: "ask-delta", data: { turn_id: turn2, chat_id: chat2, seq: 2, text: " owner" }, chatId: chat2, turnId: turn2 });
+  if (!(seq2 > seq1)) return "events: not ordered";
+  const events = await store.readEvents({ actor, chatId: chat2, turnId: turn2, after: 0 });
+  if (!Array.isArray(events) || events.length !== 2 || events[0].data.text !== "Hello") return "events: wrong replay";
+  const afterFirst = await store.readEvents({ actor, chatId: chat2, turnId: turn2, after: seq1 });
+  if (afterFirst.length !== 1 || afterFirst[0].data.text !== " owner") return "events: cursor reconnect failed";
+  const foreignEvents = await store.readEvents({ actor: other, chatId: chat2, turnId: turn2, after: 0 });
+  if (foreignEvents !== null && Array.isArray(foreignEvents) && foreignEvents.length) return "events: cross-identity leak";
+  // Finalize and confirm the saved receipt replays.
+  if (await store.recordTurn({ ...base2, user: "Hi", assistant: "Hello owner", served: "meta/muse-ember-1.1:free", usage: { prompt_tokens: 1 } }) !== true) return "stream record: failed";
+  const savedReplay = await store.claimOperation({ idempotencyKey: key2, actor, chatId: chat2 });
+  if (savedReplay?.saved !== true || !savedReplay.response) return "saved replay: missing receipt";
+
   return null; // all checks passed
 }
