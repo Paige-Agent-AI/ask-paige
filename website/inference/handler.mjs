@@ -148,14 +148,35 @@ export function createInferenceHandler({
           usage = chunk.usage;
         }
       }
-      const saved = await recordTurn({ turnId: current, idempotencyKey, user: args.message, assistant: reply,
-        served, usage, ...identity });
+      // Durable finalize: the turn is saved or held; a crash between the two is
+      // reconciled by operation id on retry. An uncertain write (throw) or a
+      // failed save+hold is reported honestly - never as a completed turn and
+      // never with a promise storage cannot keep.
+      let saved;
+      try {
+        saved = await recordTurn({ turnId: current, idempotencyKey, user: args.message, assistant: reply,
+          served, usage, ...identity });
+      } catch {
+        saved = "uncertain";
+      }
       if (saved !== true) {
-        // Hold the generated reply by operation id so a retry can finish the
-        // save without a second inference.
-        await holdReply({ turnId: current, idempotencyKey, user: args.message, assistant: reply,
-          served, usage, ...identity }).catch(() => false);
-        return json(503, { error: "turn_not_saved", message: "The reply could not be saved. Retry with the same message." });
+        let held = false;
+        try {
+          held = await holdReply({ turnId: current, idempotencyKey, user: args.message, assistant: reply,
+            served, usage, ...identity }) === true;
+        } catch {
+          held = false;
+        }
+        if (held) {
+          return json(503, { error: "turn_not_saved",
+            message: "The reply could not be saved. Retry with the same message to finish saving it." });
+        }
+        if (saved === "uncertain") {
+          return json(503, { error: "save_uncertain",
+            message: "Saving the reply was interrupted. Retry with the same message; PAIGE will not repeat the model call." });
+        }
+        return json(503, { error: "turn_not_saved",
+          message: "The reply could not be stored. Retry with the same message." });
       }
       return json(200, { turnId: current, chatId: identity.chatId, model: PAIGE_AUTO, served, usage, reply });
     } catch (error) {
