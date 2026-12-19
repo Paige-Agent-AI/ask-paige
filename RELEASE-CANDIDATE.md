@@ -24,6 +24,12 @@ SDK clients 3.1178.0 in both; contents verified entry-by-entry):
 `cloud-conversation.zip` 5,551,476 B `33d55146fd73770660f4c5711e7952c1f5e8a9499a80933a25cd8649f9c05651`
 (base64 `M9VRRv1zdwZg9MVxHnlSwfXoqUmagJM6Jc2GSfnAVlE=`);
 artifact keys `staging-conversation/<sha>.zip`; upload/deploy authority-gated (Cloud).
+**TRANSFERRED 2026-12-19 via approved custody** (Owner-directed): ask-inference VersionId
+`.c_Wgj_ckpTe9EkhVJqjDGuVtCVug4o9`; cloud-conversation VersionId `de_D00HRzFotnzLSjSf5qAl7knMKdxFV`;
+hosted workspace `staging-conversation/ask-hosted-workspace-7408aabd.zip` (dist + shell +
+owner-auth source + DEPLOY-CONFIG.md) sha256 `7408aabdd9f104f59633f3adce42cead2586c8ba5e7edabe260fe14f160d47bc`,
+VersionId `rcX4TctwHlZbBUnsgsXh6RsXsA33u0ks`. Stored ChecksumSHA256 verified equal to build
+checksums for all three. Cloud ACK of receipt/checksums/readiness requested (ANT-169 `35a3c649`).
 Prior artifacts preserved under `ask-staging-build/history/` (c60a17d: `8690d767…`, `5e3620dd…`;
 6b5a4d9: `b45bfb72…`, `e3b81226…`; 8eb093b: `ac7b4d25…`, `36f76900…`) for rollback reference.
 Instrument self-qualification (local controlled origin): **25/25 checks verified** incl. honest
