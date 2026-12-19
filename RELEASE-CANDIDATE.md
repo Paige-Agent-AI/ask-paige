@@ -49,12 +49,18 @@ credential read only from Secrets Manager `paige-cloud/ask-hosted-inference-open
 - Contract coordination: ANT-169 `4ee9c83c` (13 functions), `8095a805` (ordering invariants +
   reopen projection), `22586dc8` (seven-surface agreement), `0de2d800` (requestCancel addendum),
   atomic-rule addendum posted with this candidate.
-- Staging qualification instrument: `scripts/staging-qualification.mjs` (anonymous denial → session
-  → status/scope → saved load → 202 → progressive SSE timing → terminal → cursor reconnect → saved
-  projection → sign-out/return). Ask's AWS session is EXPIRED (`aws login` reauthentication
-  required); the authenticated staging run therefore executes under Cloud authority with this
-  script; anonymous-denial and local/staging-mode compatibility evidence remain Ask-side.
-
+- Staging qualification instrument: `scripts/staging-qualification.mjs` CORRECTED per review
+  `21af9727` (anonymous denial separate; DELTA-cursor reconnect before completion; FINAL + matching
+  nonempty saved reply required; progressive-before-completion; sign-out denial → re-sign-in → same
+  transcript → CloudWatch worker-Invocations compare; both cancel orderings + immediate follow-up;
+  staging-origin allowlist, production refused). Owner AWS reauthentication COMPLETE; profile
+  verified operational. **Staging storage contract VERIFIED: verifier null on the real staging
+  Aurora** (`--staging`, Cloud `8eb093b`), all cancellation probes true. Deployed staging edge
+  (compute/identity/distribution) remains Cloud's reviewed assignment; exact runbook in ANT-169
+  `01a49418` (parameterization spec, fingerprint secret, staging-pool identity + Accounts registry
+  seeding, package/stack/distribution order, env contract, rollback). Ask supplies
+  `website/inference/lambda.mjs` (accept+worker over the Cloud adapter) and
+  `scripts/build-staging-packages.mjs` (ZIPs + sha256/base64 checksums + upload commands).
 ## 4. Customer-journey evidence (controlled local integration; simulated free provider)
 
 Actual built React workspace + real accept handler/worker/events role + durable store; fixture
@@ -99,8 +105,10 @@ output without trailing slash; CloudFront behaviors split `/api/ask/v1/events` (
 1. Cloud forward migration 066 on staging (065 already applied at `7b222f4`; checksums of
    022/061–065 preserved); Ask verifier `null` in local AND staging modes (report both SHAs).
 2. Cloud template corrections + staging deployment of accept/worker/events roles.
-3. Staging streaming path exercise under existing authority: authenticated incremental before
-   completion, anonymous 401, cursor reconnect, saved history after restart, rollback drill.
+3. Staging streaming path exercise under Cloud authority per runbook ANT-169 `01a49418`:
+   authenticated incremental before completion, anonymous 401, delta-cursor reconnect, saved
+   history after restart, rollback drill; Ask qualifies with the corrected instrument + real
+   signed-in browser (dedicated staging identity) the moment the edge is live.
 4. Owner identity mapping evidence (or exact remaining authority).
 5. Coordinator independent assurance of the integrated candidate (this document + evidence).
 6. Antonio final production approval.
@@ -128,8 +136,10 @@ exercise stays within the existing ceiling under Cloud authority.
 
 ## 9. Remaining production approval requirements
 
-Cloud 066 (`request_cancel_v1`, atomic cancel-vs-completion rule) + verifier null (both modes);
-authenticated staging qualification via `scripts/staging-qualification.mjs` under Cloud authority
-(Ask AWS session expired — exact credential gap recorded); Cloud staging streaming/status + identity
-evidence; Coordinator integrated independent assurance; Antonio final release approval. Until then
-the application is NOT declared complete and production remains untouched.
+Cloud 066 (`request_cancel_v1`, atomic cancel-vs-completion rule) + verifier null (both modes) —
+**DONE at Cloud `8eb093b` / Ask `c86ef8b`+ (local AND staging)**; deployed staging edge per runbook
+ANT-169 `01a49418` (Cloud change control: identity parameterization, fingerprint secret, staging-pool
+identity + Accounts registry seeding, stacks/distribution); authenticated staging qualification
+(corrected instrument + real browser, dedicated staging identity); Cloud staging streaming/status +
+identity evidence; Coordinator integrated independent assurance; Antonio final release approval.
+Until then the application is NOT declared complete and production remains untouched.
