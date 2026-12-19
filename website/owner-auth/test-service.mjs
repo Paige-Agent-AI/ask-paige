@@ -144,3 +144,26 @@ test('workspace verification outages show a retry without account details', asyn
   assert.match(result.body, /<a href="\/app\/">Try again<\/a>/);
   assert.doesNotMatch(result.body, /data-owner-account-number/);
 });
+
+test('additional authorized staging identities sign in and derive their own account number', async () => {
+  const subB = '00000000-0000-4000-8000-000000000002';
+  const emailB = 'second@example.test';
+  const tokenB = access({ sub: subB });
+  const provider = {
+    signIn: (name) => ({ AuthenticationResult: { AccessToken: name === emailB ? tokenB : token, RefreshToken: 'renewal.fixture' } }),
+    verify: () => signedIn,
+    user: (t) => (t === tokenB ? { sub: subB, email: emailB, email_verified: 'true' } : expected),
+    revoke: () => {},
+  };
+  const handle = createOwnerAuth({ owner, subject, client, issuer, provider, additionalOwners: [{ email: emailB, subject: subB }] });
+  const signed = await handle(request('sign-in', { email: emailB, password: 'fixture-password' }));
+  assert.equal(signed.statusCode, 204);
+  const cookies = signed.cookies.map((v) => v.split(';')[0]);
+  assert.equal((await handle(request('session', undefined, cookies))).statusCode, 204);
+  const ws = await handle({ rawPath: '/app/', cookies, headers: { origin }, requestContext: { http: { method: 'GET' } } });
+  assert.equal(ws.statusCode, 200);
+  assert.ok(!ws.body.includes('{{accountNumber}}'), 'account number derived for the second identity');
+  const signedA = await handle(request('sign-in', credentials));
+  assert.equal(signedA.statusCode, 204, 'primary owner unaffected');
+  assert.equal((await handle(request('sign-in', { email: 'stranger@else.test', password: 'x' }))).statusCode, 401, 'unrelated emails remain closed');
+});

@@ -242,7 +242,7 @@ test("a refused or incorrectly scoped acceptance never opens a feed", async () =
   await web.webHostAdapter.listen(web.HOSTED_CONVERSATION_EVENT, () => assert.fail("unexpected terminal"));
   const send = () => web.webHostAdapter.invoke("ask_send", { request: { chat_id: chatId, message: "Hello" } });
   respond(200, { error: "original_refusal" });
-  await assert.rejects(send, { message: "PAIGE Cloud declined the request." });
+  await assert.rejects(send, { message: "PAIGE Cloud declined this request. Your message is saved — retry or rephrase." });
   for (const invalid of [
     [202, { turn_id: intentId }], [202, { ...accepted, chat_id: newerChat }],
     [202, { ...accepted, turnId: newerChat }], [202, { ...accepted, turn_id: "not-a-uuid" }], [200, accepted],

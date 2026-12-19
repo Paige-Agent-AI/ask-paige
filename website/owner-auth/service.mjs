@@ -67,17 +67,22 @@ function body(event) {
   } catch { return null; }
 }
 
-export function createOwnerAuth({ owner, subject, client, issuer, provider }) {
+export function createOwnerAuth({ owner, subject, client, issuer, provider, additionalOwners = [] }) {
   if (!owner || !subject || !client || !issuer) throw new Error('The existing PAIGE owner and Cognito client must be bound.');
+  // Staging qualification may bind additional authorized identities (same pool/client);
+  // production omits them and behaves exactly as the accepted single-owner service.
+  const identities = [{ email: owner, subject }, ...additionalOwners.filter((i) => i && typeof i.email === 'string' && typeof i.subject === 'string')];
 
   async function current(token) {
     if (!credential.test(token)) return false;
     try {
       // Unverified claims can reject a request early. Only Cognito can accept the token.
       const claims = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'));
-      if (claims?.iss !== issuer || claims.client_id !== client || claims.token_use !== 'access' || claims.sub !== subject) return false;
+      if (claims?.iss !== issuer || claims.client_id !== client || claims.token_use !== 'access'
+          || !identities.some((i) => i.subject === claims.sub)) return false;
       const identity = await provider.user(token);
-      return identity.sub === subject && identity.email?.toLowerCase() === owner && identity.email_verified === 'true';
+      return identities.find((i) => identity.sub === i.subject && identity.email?.toLowerCase() === i.email
+        && identity.email_verified === 'true') ?? false;
     } catch (error) {
       if (error?.name === 'NotAuthorizedException' || error?.name === 'UserNotFoundException' || error instanceof SyntaxError) return false;
       throw error;
@@ -97,13 +102,14 @@ export function createOwnerAuth({ owner, subject, client, issuer, provider }) {
     if ((path === workspacePath || path === '/app') && (method === 'GET' || method === 'HEAD')) {
       if (path === '/app') return { statusCode: 308, headers: { ...privateHeaders, Location: workspacePath } };
       try {
-        if (!await current(getCookie(event, session))) {
+        const who = await current(getCookie(event, session));
+        if (!who) {
           return { statusCode: 303, headers: { ...privateHeaders, Location: '/account.html' } };
         }
         return {
           statusCode: 200,
           headers: privateHeaders,
-          ...(method === 'GET' ? { body: workspace.replace('{{accountNumber}}', accountNumber(issuer, subject)) } : {}),
+          ...(method === 'GET' ? { body: workspace.replace('{{accountNumber}}', accountNumber(issuer, who.subject)) } : {}),
         };
       } catch {
         return {
@@ -143,17 +149,21 @@ export function createOwnerAuth({ owner, subject, client, issuer, provider }) {
         const stored = getCookie(event, challenge);
         const split = stored.indexOf(':');
         const mode = stored.slice(0, split);
-        const upstream = split > 0 ? stored.slice(split + 1) : '';
+        const rest = split > 0 ? stored.slice(split + 1) : '';
+        const second = rest.indexOf(':');
+        const email = second > 0 ? rest.slice(0, second) : owner;
+        const upstream = second > 0 ? rest.slice(second + 1) : rest;
         if (!Object.hasOwn(challengeNames, mode) || !credential.test(upstream) || !/^\d{6}$/.test(data.code ?? '')) {
           return response(400, 'invalid_code');
         }
-        return await completed(await provider.verify(owner, mode, data.code, upstream));
+        return await completed(await provider.verify(email, mode, data.code, upstream));
       }
-      if (typeof data.email !== 'string' || data.email.trim().toLowerCase() !== owner || typeof data.password !== 'string'
+      const email = typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
+      if (!identities.some((i) => i.email === email) || typeof data.password !== 'string'
           || !data.password || data.password.length > 256) return response(401, 'invalid');
-      const result = await provider.signIn(owner, data.password);
+      const result = await provider.signIn(email, data.password);
       if (Object.hasOwn(challengeNames, result?.ChallengeName) && credential.test(result.Session ?? '')) {
-        return response(202, challengeNames[result.ChallengeName], [setCookie(challenge, `${result.ChallengeName}:${result.Session}`, 180)]);
+        return response(202, challengeNames[result.ChallengeName], [setCookie(challenge, `${result.ChallengeName}:${email}:${result.Session}`, 180)]);
       }
       return await completed(result);
     } catch (error) {

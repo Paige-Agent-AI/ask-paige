@@ -4,7 +4,13 @@ import { GetParameterCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { createOwnerAuth } from './service.mjs';
 
 const { ASK_OWNER_EMAIL: owner, ASK_OWNER_SUB: subject, COGNITO_CLIENT_ID: client,
-  COGNITO_SECRET_PARAMETER: parameter, COGNITO_USER_POOL: pool, AWS_REGION: region } = process.env;
+  COGNITO_SECRET_PARAMETER: parameter, COGNITO_USER_POOL: pool, AWS_REGION: region,
+  ASK_OWNER_ADDITIONAL_OWNERS: additionalJson } = process.env;
+let additionalOwners = [];
+if (additionalJson) {
+  try { additionalOwners = JSON.parse(additionalJson); } catch { additionalOwners = []; }
+  if (!Array.isArray(additionalOwners)) additionalOwners = [];
+}
 const sdk = new CognitoIdentityProviderClient({ maxAttempts: 1 });
 const parameters = new SSMClient({ maxAttempts: 1 });
 const issuer = `https://cognito-idp.${region}.amazonaws.com/${pool}`;
@@ -35,4 +41,4 @@ const provider = {
   revoke: async (token) => send(new RevokeTokenCommand({ Token: token, ClientId: client, ClientSecret: await readSecret() })),
 };
 
-export const handler = createOwnerAuth({ owner, subject, client, issuer, provider });
+export const handler = createOwnerAuth({ owner, subject, client, issuer, provider, additionalOwners });

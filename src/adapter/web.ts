@@ -238,7 +238,7 @@ async function pendingSendKey(scope: string, chatId: string | null, body: string
 function hostedErrorDetail(payload: unknown, fallback: string): string {
   const detail = payload as { error?: unknown; message?: unknown } | null | undefined;
   const error = typeof detail?.error === "string" ? detail.error : "";
-  if (error === "original_refusal") return "PAIGE Cloud declined the request.";
+  if (error === "original_refusal") return "PAIGE Cloud declined this request. Your message is saved — retry or rephrase.";
   if (error === "answer_required") return "PAIGE needs your input before this work can continue.";
   return error || (typeof detail?.message === "string" ? detail.message : "") || fallback;
 }

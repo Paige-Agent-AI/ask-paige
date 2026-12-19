@@ -22,12 +22,24 @@ deployed staging edge with `openrouter/free` attribution, or production after ap
 - Worker function name for CloudWatch Invocations comparison (`STAGING_WORKER_FUNCTION`).
 
 ## Synthetic conversation content (non-sensitive)
-1. Opening (Antonio's intended first message, reused for qualification):
-   "Good morning PAIGE. Are you online and ready to work with me?"
-2. Follow-up: "What is 2 + 2? Answer briefly."
-3. Interrupt target: "Count slowly to twenty, one number per line."
-4. Post-interrupt follow-up: "Never mind the count. What is 3 + 3?"
-5. Identity-B probe: "Hello from the second qualification identity."
+Owner-approved example conversations for the staging acceptance (2026-12-19 direction):
+1. "Good morning PAIGE. Are you online and ready to work with me?"
+2. "Tell me about yourself and what you can actually help me accomplish today."
+3. "My name is Antonio. I'm building PAIGE Agent AI and I want you to become my everyday working partner."
+4. "What did I just tell you about myself and what I'm building?" (within-conversation continuity)
+5. Ask PAIGE for a detailed plan; interrupt mid-response; immediately redirect to a shorter alternative.
+6. Refresh the browser; reopen the conversation; verify continuity.
+7. Sign out; sign back in; verify the saved conversation remains accessible.
+Additional instrument probes (non-sensitive): "What is 2 + 2? Answer briefly.",
+"Count slowly to twenty, one number per line." (interrupt target),
+"Never mind the count. What is 3 + 3?" (post-interrupt), identity-B probe
+"Hello from the second qualification identity."
+
+Evaluation criteria (record observations, not just pass/fail): naturalness, reasoning,
+conversational continuity, warmth, interruption responsiveness, honesty about available
+capabilities. PAIGE must NOT claim company knowledge, persistent cross-conversation memory,
+or tool capabilities that are not implemented (persona `paige.persona.v1` enforces honesty;
+within-conversation context IS implemented via durable history).
 
 ## Journey steps (driver actions → assertions → evidence)
 1. **Sign in (A).** Navigate `${STAGING_ORIGIN}/account.html`; fill `textbox "Email "` /

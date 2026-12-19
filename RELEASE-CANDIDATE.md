@@ -30,6 +30,11 @@ hosted workspace `staging-conversation/ask-hosted-workspace-7408aabd.zip` (dist 
 owner-auth source + DEPLOY-CONFIG.md) sha256 `7408aabdd9f104f59633f3adce42cead2586c8ba5e7edabe260fe14f160d47bc`,
 VersionId `rcX4TctwHlZbBUnsgsXh6RsXsA33u0ks`. Stored ChecksumSHA256 verified equal to build
 checksums for all three. Cloud ACK of receipt/checksums/readiness requested (ANT-169 `35a3c649`).
+**SUPERSEDED workspace artifact (current):** `staging-conversation/ask-hosted-workspace-67135bb4.zip`
+sha256 `67135bb4e32f91ee3d870061b1df44371900081c345f8d005eeb556d7a924c17` (233,030 B),
+VersionId `d0mT2U3HLcLYEfwRnw_fywMq0PHiuu0F`, stored `ZxNbtOMvke49hwBhsd9ENxkACBw0X40AXutVbXqSTBc=`;
+rebuilt dist index.mjs `a29286f186aa8f37` + parameterized owner-auth (multi-identity staging support,
+production default unchanged). DO-NOT-USE superseded: `7408aabd…`, `c51efbde…` (nested-dist error).
 Prior artifacts preserved under `ask-staging-build/history/` (c60a17d: `8690d767…`, `5e3620dd…`;
 6b5a4d9: `b45bfb72…`, `e3b81226…`; 8eb093b: `ac7b4d25…`, `36f76900…`) for rollback reference.
 Instrument self-qualification (local controlled origin): **25/25 checks verified** incl. honest

@@ -1929,8 +1929,8 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
                     {websiteDraftRecoveryCopy[websiteDraftRecovery.reason].action}
                   </a>}
             </div> : hosted && !canSubmit && <div className="ask-hosted-status" id="ask-hosted-status" role="status">
-              <span>{ask.statusFailure === "access" ? "This session can’t access the conversation service."
-                : ask.statusFailure === "unavailable" ? "The conversation service is currently unavailable."
+              <span>{ask.statusFailure === "access" ? "This session can’t access the conversation service. Sign out and sign back in."
+                : ask.statusFailure === "unavailable" ? "The conversation service is currently unavailable. Your message is safe — try again in a moment."
                 : ask.status && historyLoaded ? "Reload conversations to verify this workspace before sending."
                 : "Checking the conversation service…"}</span>
               {ask.statusFailure ? <Button variant="ghost" size="sm" onClick={() => void ask.refresh()}>Retry</Button>

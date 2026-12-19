@@ -19,10 +19,10 @@ import type { WorkflowRequest } from "../types/chats";
 
 const hostedReplyErrors: Record<HostedConversationEvent["state"], string | null> = {
   FINAL: null,
-  REFUSED: "PAIGE Cloud declined the request.",
-  WITHHELD: "PAIGE Cloud held the response.",
+  REFUSED: "PAIGE Cloud declined this request. Your message is saved — retry or rephrase.",
+  WITHHELD: "PAIGE Cloud held this response pending confirmation. Your message is saved — reload to see the confirmed reply.",
   INTERRUPTED: "The PAIGE response was interrupted.",
-  LIMIT_REACHED: "The PAIGE response reached its limit.",
+  LIMIT_REACHED: "PAIGE’s free model capacity is temporarily exhausted. Your message is saved — try again shortly.",
   disconnected: "Reply updates disconnected. Refresh to check for a saved reply.",
 };
 
