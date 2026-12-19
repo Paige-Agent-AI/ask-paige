@@ -77,9 +77,13 @@ export function composeAwsInference(store, {
 
   // Events role: authenticated SSE replay (wrap with awslambda.streamifyResponse).
   const eventsHandler = async (event, responseStream) => {
-    const cookie = event?.headers?.cookie ?? event?.headers?.Cookie ?? "";
+    // A Lambda function URL v2 event may carry cookies as an array OR a cookie
+    // header string; accept both representations and normalize for the verifier.
+    const headerCookie = event?.headers?.cookie ?? event?.headers?.Cookie ?? "";
+    const cookie = headerCookie || (Array.isArray(event?.cookies) ? event.cookies.join("; ") : "");
     const identity = await verifySession(cookie).catch(() => null);
     if (!identity?.actor) {
+      responseStream.setStatus?.(401);
       responseStream.setContentType("application/json");
       responseStream.write(JSON.stringify({ error: "unauthorized" }));
       return responseStream.end();
@@ -87,7 +91,8 @@ export function composeAwsInference(store, {
     const query = event?.queryStringParameters ?? {};
     const chatId = query.chat_id;
     const turnId = query.intent_id;
-    let cursor = cursorFromLastEventId(event?.headers?.["last-event-id"]);
+    const lastEventId = event?.headers?.["last-event-id"] ?? event?.headers?.["Last-Event-ID"];
+    let cursor = cursorFromLastEventId(lastEventId);
     responseStream.setContentType("text/event-stream");
     const deadline = Date.now() + eventsMaxMs;
     let done = false;

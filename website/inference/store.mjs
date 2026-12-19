@@ -11,11 +11,11 @@
  * before acknowledgment; appendEvent/readEvents form the ordered event log
  * the worker publishes to and the SSE endpoint replays from.
  */
-import { createEventLog } from "./events.mjs";
+import { createEventLog, TERMINAL_STATES } from "./events.mjs";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
-export function createConversationStore({ now = Date.now } = {}) {
+export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs = 30_000 } = {}) {
   const operations = new Map(); // idempotencyKey -> { actor, state, turn, response }
   const conversations = new Map(); // chatId -> { actor, created, messages }
   const held = new Map(); // operationId -> held reply
@@ -48,14 +48,16 @@ export function createConversationStore({ now = Date.now } = {}) {
       }
       if (existing.actor !== actor) return "conflict";
       if (existing.state === "saved") return { state: "prior", saved: true, response: existing.response };
+      // A held reply (failed save) is recoverable: return it for reconciliation.
+      const heldEntry = held.get(idempotencyKey);
+      if (heldEntry) return { state: "prior", saved: false, turn: heldEntry.turn, response: heldEntry.response };
       // Accepted but still generating: replay the ORIGINAL receipt and preserve
       // the key through uncertainty (never report unavailable for live work).
       if (existing.turnId && (existing.state === "accepted" || existing.state === "generating")) {
         return { state: "prior", saved: false, generating: true, turnId: existing.turnId, chatId: existing.chatId,
           user: accepted.get(existing.turnId)?.user ?? "" };
       }
-      return { state: "prior", saved: false, turn: held.get(idempotencyKey)?.turn ?? null,
-        response: held.get(idempotencyKey)?.response ?? null };
+      return { state: "prior", saved: false, turn: null, response: null };
     },
 
     /** Durably accept the user's message before the 202 acknowledgment. */
@@ -66,7 +68,7 @@ export function createConversationStore({ now = Date.now } = {}) {
       const conversation = conversations.get(turn.chatId) ?? { actor: turn.actor, created: now(), messages: [] };
       if (conversation.actor !== turn.actor) return false;
       if (!accepted.has(turn.turnId)) {
-        conversation.messages.push({ role: "user", content: turn.user, at: now(), turnId: turn.turnId });
+        conversation.messages.push({ role: "user", content: turn.user, at: now(), turnId: turn.turnId, rowId: crypto.randomUUID() });
         conversations.set(turn.chatId, conversation);
         accepted.set(turn.turnId, { user: turn.user, chatId: turn.chatId, actor: turn.actor });
       }
@@ -76,19 +78,44 @@ export function createConversationStore({ now = Date.now } = {}) {
       return true;
     },
 
-    /** Exactly-once generation claim: atomic accepted->generating transition.
-     * Redelivery of the same turn (concurrent or sequential) never re-infers. */
-    claimGeneration: async ({ turnId, actor }) => {
+    /** Exactly-once generation claim with a lease and progress tracking.
+     *  - saved                  -> already (completed; never re-infer)
+     *  - generating + progress  -> uncertain (provider started; never silently regenerate)
+     *  - generating + live lease-> already (an active worker owns it)
+     *  - generating + expired   -> fresh (pre-execution worker loss; safe takeover)
+     *  - accepted / unclaimed   -> fresh
+     *  Redelivery never duplicates inference for a turn that already progressed. */
+    claimGeneration: async ({ turnId, actor, now = Date.now(), leaseMs = storeLeaseMs }) => {
       if (!uuid.test(turnId ?? "") || !uuid.test(actor ?? "")) return "unavailable";
       const acceptedTurn = accepted.get(turnId);
       if (!acceptedTurn) return "unavailable";
       if (acceptedTurn.actor !== actor) return "conflict";
       const existing = generation.get(turnId);
-      if (existing) return existing.state === "saved" ? "already" : (existing.actor === actor ? "already" : "conflict");
-      generation.set(turnId, { actor, state: "generating" });
+      if (existing) {
+        if (existing.state === "saved") return "already";
+        if (existing.actor !== actor) return "conflict";
+        if (existing.hasProgress) return "uncertain";
+        if (existing.leaseExpires > now) return "already";
+        existing.leaseExpires = now + leaseMs; // pre-execution loss: take over
+        return "fresh";
+      }
+      generation.set(turnId, { actor, state: "generating", leaseExpires: now + leaseMs, hasProgress: false });
       const operation = [...operations.values()].find((op) => op.turnId === turnId);
       if (operation) operation.state = "generating";
       return "fresh";
+    },
+
+    /** Generation state for recovery decisions (terminal re-emit, uncertainty). */
+    generationState: async (turnId) => {
+      const state = generation.get(turnId);
+      if (!state) return null;
+      const terminal = log._events.some((e) => e.turnId === turnId && TERMINAL_STATES.includes(e.name));
+      let rowId = null;
+      for (const conversation of conversations.values()) {
+        const assistant = conversation.messages.find((m) => m.role === "assistant" && m.turnId === turnId);
+        if (assistant) { rowId = assistant.rowId ?? null; break; }
+      }
+      return { state: state.state, hasProgress: state.hasProgress, terminal, rowId };
     },
 
     /** Durable history for the actor's chat; never crosses identities. */
@@ -130,7 +157,19 @@ export function createConversationStore({ now = Date.now } = {}) {
     },
 
     /** Ordered event log for progressive delivery and reconnection. */
-    appendEvent: log.appendEvent,
+    appendEvent: async (entry) => {
+      const seq = await log.appendEvent(entry);
+      // A published delta proves the provider started: mark progress and refresh
+      // the generation lease so a lost worker is distinguishable from an active one.
+      if (seq && entry.name === "ask-delta") {
+        const state = generation.get(entry.turnId);
+        if (state && state.state === "generating") {
+          state.hasProgress = true;
+          state.leaseExpires = now() + storeLeaseMs;
+        }
+      }
+      return seq;
+    },
     readEvents: (query) => log.readEvents({ ...query, owns }),
 
     /** Owned-chat listing for the sidebar. */
@@ -221,6 +260,27 @@ export async function verifyConversationAdapter(store, { actor = "11111111-2222-
   if (await store.recordTurn({ ...base2, user: "Hi", assistant: "Hello owner", served: "meta/muse-ember-1.1:free", usage: { prompt_tokens: 1 } }) !== true) return "stream record: failed";
   const savedReplay = await store.claimOperation({ idempotencyKey: key2, actor, chatId: chat2 });
   if (savedReplay?.saved !== true || !savedReplay.response) return "saved replay: missing receipt";
+
+  // --- Held-reply recovery: a failed save must be recoverable via holdReply ---
+  for (const fn of ["claimOperation", "acceptTurn", "claimGeneration", "readHistory", "recordTurn",
+    "holdReply", "appendEvent", "readEvents", "listConversations", "readConversation"]) {
+    if (typeof store[fn] !== "function") return `contract: missing ${fn}`;
+  }
+  const key3 = crypto.randomUUID();
+  const chat3 = "32345678-1234-4234-8234-123456789abc";
+  const turn3 = crypto.randomUUID();
+  const base3 = { turnId: turn3, idempotencyKey: key3, chatId: chat3, actor };
+  if (await store.claimOperation({ idempotencyKey: key3, actor, chatId: chat3 }) !== "fresh") return "held claim: not fresh";
+  if (await store.acceptTurn({ ...base3, user: "Hold me", state: "generating" }) !== true) return "held accept: failed";
+  if (await store.claimGeneration({ turnId: turn3, actor }) !== "fresh") return "held generation: not fresh";
+  const heldTurn = { ...base3, user: "Hold me", assistant: "Held reply", served: "meta/muse-ember-1.1:free", usage: { prompt_tokens: 1 } };
+  if (await store.holdReply(heldTurn) !== true) return "holdReply: failed to hold";
+  // A retry reconciles the held reply into a saved turn without re-inference.
+  const heldClaim = await store.claimOperation({ idempotencyKey: key3, actor, chatId: chat3 });
+  if (!heldClaim?.turn || heldClaim.turn.assistant !== "Held reply") return "held claim: held turn not returned";
+  if (await store.recordTurn(heldClaim.turn) !== true) return "held reconcile: record failed";
+  const heldReplay = await store.claimOperation({ idempotencyKey: key3, actor, chatId: chat3 });
+  if (heldReplay?.saved !== true || heldReplay.response?.reply !== "Held reply") return "held replay: missing saved receipt";
 
   return null; // all checks passed
 }

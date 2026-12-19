@@ -38,6 +38,7 @@ export function createInferenceHandler({
   claimOperation = async () => "unavailable",
   acceptTurn = async () => false,
   claimGeneration = async () => "unavailable",
+  generationState = async () => null,
   holdReply = async () => false,
   readHistory = async () => [],
   appendEvent = async () => false,
@@ -57,7 +58,7 @@ export function createInferenceHandler({
   // overrides this with an async Lambda invocation whose ack is the durable
   // Invoke-Event acknowledgment. The accept handler awaits ack, never done.
   const worker = createGenerationWorker({ readApiKey, baseUrl, fetchImpl, clock, readHistory,
-    appendEvent, recordTurn, holdReply, rowId, signal, claimGeneration });
+    appendEvent, recordTurn, holdReply, rowId, signal, claimGeneration, generationState });
   const dispatch = startGeneration ?? ((context) => ({ ack: Promise.resolve(), done: worker(context) }));
 
   return async function handle(event) {
@@ -102,8 +103,11 @@ export function createInferenceHandler({
         // (the worker claims execution exactly-once) and replay the ORIGINAL
         // receipt, preserving the key through uncertainty.
         if (claim.generating === true && claim.turnId && claim.chatId) {
-          const job = dispatch({ ...identity, chatId: claim.chatId, turnId: claim.turnId, idempotencyKey, message: claim.user });
-          try { await job.ack; } catch {
+          let job;
+          try {
+            job = dispatch({ ...identity, chatId: claim.chatId, turnId: claim.turnId, idempotencyKey, message: claim.user });
+            await job.ack;
+          } catch {
             return json(503, { error: "dispatch_unavailable",
               message: "PAIGE accepted your message but could not start the reply yet. Retry to continue." });
           }

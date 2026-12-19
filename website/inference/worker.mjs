@@ -37,6 +37,7 @@ export function createGenerationWorker({
   recordTurn = async () => false,
   holdReply = async () => false,
   claimGeneration = async () => "fresh",
+  generationState = async () => null,
   rowId = () => crypto.randomUUID(),
   signal,
 }) {
@@ -44,12 +45,33 @@ export function createGenerationWorker({
 
   /** Generate one accepted turn. Resolves with the terminal state emitted. */
   return async function generate({ actor, scope, session, chatId, turnId, idempotencyKey, message }) {
-    // Exactly-once: durably claim execution before any inference. Concurrent or
-    // sequential redelivery of the same turn never produces a second call.
-    const claim = await claimGeneration({ turnId, actor }).catch(() => "unavailable");
-    if (claim === "already") return "already";
-    if (claim !== "fresh") return "refused";
     const publish = (name, data) => appendEvent({ name, data, chatId, turnId });
+    const terminalData = (row) => ({ role: "assistant", turn_id: row, thread_id: chatId, interactive_intent_id: turnId });
+
+    // Exactly-once: durably claim execution before any inference. Every path
+    // reaches a visible, truthful terminal outcome - no silent stall or loss.
+    const claim = await claimGeneration({ turnId, actor }).catch(() => "unavailable");
+    if (claim === "already") {
+      // Completed work: if the terminal event was lost, re-emit it from the
+      // saved turn so the browser stops waiting (terminal-write recovery).
+      const state = await generationState(turnId).catch(() => null);
+      if (state?.state === "saved" && !state.terminal) {
+        await publish("FINAL", terminalData(state.rowId ?? rowId()));
+      }
+      return "already";
+    }
+    if (claim === "uncertain") {
+      // The provider may already have run; never silently regenerate. Surface a
+      // truthful recoverable outcome and keep the draft recoverable.
+      await publish("WITHHELD", terminalData(rowId()));
+      return "uncertain";
+    }
+    if (claim !== "fresh") {
+      // Retryable pre-execution failure (temporary claim error / conflict): make
+      // the outcome visible rather than stalling or silently dropping.
+      await publish("REFUSED", terminalData(rowId()));
+      return "refused";
+    }
     let reply = "";
     let served = null;
     let usage = null;
