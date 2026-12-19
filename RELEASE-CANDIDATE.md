@@ -10,19 +10,27 @@ new reservation or spend is authorized by this document.
 |---|---|---|
 | Ask implementation | `7ed6c9c` (branch `ask-owner-workspace-conversation`, `Paige-Agent-AI/ask-paige`) | Accepted baseline `badc382` + owner-interruption increment; records `ee33fe7` + this candidate |
 | Ask accepted baseline | `badc382` | Coordinator PASS `c05b78a1` (79/79 focused, 100/100 concurrent reconnect stress) |
-| Cloud shared services | `6b5a4d9d7825369c41ffb194b4cf6bc91d85fde7` (branch `engineering/opencode-plan-a-2026-12-18`, `Paige-Agent-AI/paige-cloud`) | AUTHORITATIVE reconciled revision (Cloud-owned): 066 installed in staging (`gen_cancel`); 14-function verifier null local+staging; Ask `8eb093b` retired to historical input (ANT-169 `8d8089a3`). PENDING: staging conversation routes/gateway/accept/worker, distribution+events OAC behavior, identity parameterization, fingerprint secret, registry + two staging test identities |
+| Cloud shared services | `c60a17d` (branch `engineering/opencode-plan-a-2026-12-18`, `Paige-Agent-AI/paige-cloud`; successor to authoritative 066 `6b5a4d9`) | identity parameterization (`askIdentityConfig`: ASK_OWNER_POOL_ID / ASK_OWNER_CLIENT_ID / ASK_CONVERSATION_ORIGIN; production defaults byte-identical; scope projection intentionally shared); 066 unchanged; Ask `8eb093b` historical input only. PENDING: staging conversation routes/gateway/accept/worker, distribution+events OAC behavior, fingerprint secret, Accounts-workflow staging identities |
 | Live production site (unchanged) | `261bf667eb23e1583685a89978097cbcdaff8d0d916f5c4a1a0b24a393b4b9fc` | CloudFront `ELFDMUN6AZQT6`, bucket `paige-cloud-ask-production-https-website-gcmbghykvn9p` |
 | Live owner-auth artifact (unchanged) | `5537e8da78d846604c3945cfc1070963bc1f67a43520bfc0bf646b9cc2c84c19.zip` | VersionId `NVPfpI5JYIYKcRi2KFn31xa.WN23R5hn` |
 
 ## 2. Verified artifacts
 
-Staging deployment packages (rebuilt at Ask `0910d5b` / Cloud `6b5a4d9`, sha256):
-`ask-inference.zip` 2,962,182 B `b45bfb72c66c87d9ce90ed88930cd91e709482592fc43c43f81cd90b7d02be0b`;
-`cloud-conversation.zip` 5,550,925 B `e3b8122663de1ffa49b3f09b58763769f6efb855937af8bc0e02cc4eec529574`;
+Staging deployment packages (rebuilt at Ask `9652ec4` / Cloud `c60a17d6b581a0d097d894990cc6a26da5d246e0`,
+sha256; **mutually compatible: identical conversation-adapter SHA `4c3d9f0f946611838aaa830bb0e21ee2da2ffcb17e0086ffe3fae362f00c0d15` in both**;
+SDK clients 3.1178.0 in both; contents verified entry-by-entry):
+`ask-inference.zip` 2,962,182 B `8690d767f0886bffb5a1d93fc55a9298f70706c41897f9b8d2b2e52d6f18254f`
+(base64 `hpDXZ/CIa/+1odk/xVqSmPcHBsQYl/m40rLlLW8YJU8=`);
+`cloud-conversation.zip` 5,551,363 B `5e3620dd91255b9098690ca619fd6ec74e52b68cceb7a7f6f15a6cb57c92283c`
+(base64 `XjYg3ZElW5CYaQymGf1ux05StozOt6f28VpstXySKDw=`);
 artifact keys `staging-conversation/<sha>.zip`; upload/deploy authority-gated (Cloud).
+Prior artifacts preserved under `ask-staging-build/history/` (6b5a4d9: `b45bfb72…`, `e3b81226…`;
+8eb093b: `ac7b4d25…`, `36f76900…`) for rollback reference.
 
-Frontend (`npm run build:hosted` at `7ed6c9c`, sha256 prefixes):
-`assets/index.mjs F9AB0BA1701CAAD8`, `assets/index.css 4CD2E145317C6C7A`, `index.html 312A96E2A5A0E61C`,
+Frontend (`npm run build:hosted` at accepted src `c86ef8b`, rebuilt 2026-12-19; sha256 prefixes):
+`assets/index.mjs 4FCDBFCC4FA10474` (supersedes earlier `F9AB0BA1701CAAD8` intermediate build;
+current dist verified to contain the accepted interruption UI and `openrouter/free`),
+`assets/index.css 4CD2E145317C6C7A`, `index.html 312A96E2A5A0E61C`,
 `favicon.png D55998601E1C1035`, `paige-command-mark.svg 20E326BB860FAF87`, `tauri.svg E5D2738BBAA5543C`,
 `vite.svg 4A748AFD443918BB`, `assets/linear.svg 9326C9BB47752FE5`, `assets/omniroute.png 65C42E5644B32479`.
 
@@ -96,6 +104,28 @@ Failure-scenario evidence: slow provider + redelivery (one call/one FINAL), term
 auto-recovery on reconnect, live-lease redelivery suppression, late-delta fencing with late reply
 preserved in history and consistent reopen, genuine SIGKILL-equivalent restart recovery.
 
+### 4b. Prepared real-browser acceptance journey (executes when Cloud supplies the staging origin)
+
+`scripts/staging-browser-journey.md` — complete 14-step manifest (sign-in; new conversation;
+Enter AND Send submission; 202 receipt; progressive words before completion; genuine Free Auto
+response where staging custody/privacy permit; contextual follow-up; mid-response interruption;
+immediate post-interrupt follow-up; cancellation-first AND completion-first outcomes; refresh/reopen;
+sign-out/sign-in/restore; zero extra inference via CloudWatch worker Invocations; isolation with the
+second authorized staging identity) PLUS intermediate delta-cursor reconnection, honest interruption
+messages, durable history and execution-environment restart recovery. Synthetic non-sensitive content
+fixed in the manifest. Evidence classification rules mandatory (simulated/local ≠ genuine hosted).
+Credentials entered only into the hosted form; never exported.
+
+### 4c. Antonio's first conversation (prepared, no code change)
+
+Opening interaction: **"Good morning PAIGE. Are you online and ready to work with me?"**
+The accepted persona (`paige.persona.v1`) already mandates honest capability answers ("Do not claim
+to be a PAIGE-trained model or to have capabilities you were not given"; honest action state; plain
+uncertainty). With `openrouter/free` through the gateway, PAIGE answers naturally and honestly about
+her actual available capabilities; streaming, interruption, continuation and saved conversations
+require no technical intervention. Provider-independent architecture preserved: a future
+PAIGE-controlled model consumes the same persona revision and customer experience.
+
 ## 5. Configuration requirements
 
 Ask runtime env: `INFERENCE_SECRET_ARN`, `INFERENCE_BASE_URL`, `WORKER_FUNCTION_NAME`,
@@ -106,6 +136,12 @@ output without trailing slash; CloudFront behaviors split `/api/ask/v1/events` (
 `/api/ask/v1/commands` (buffered API); owner authorizer + `verifySession` for the function URL;
 `find_verified_identity` mapping for Ask pool `us-east-2_7GELbwTCI`, client
 `nckqtkqnsqs6p8dq4p344990p`, owner sub `81eb55c0-5091-70c1-1444-fe9554718075`.
+Cloud `c60a17d` adds staging identity parameters (production defaults byte-identical):
+`ASK_OWNER_POOL_ID`, `ASK_OWNER_CLIENT_ID`, `ASK_CONVERSATION_ORIGIN` (stream template params
+`AskOwnerPoolId`/`AskOwnerClientId`/`AskConversationOrigin`); the scope projection
+(org/project/application/production) is intentionally shared against the staging cluster.
+Staging identities are created by Cloud through the genuine Accounts registration workflow
+(Owner-authorized 2026-12-19); two dedicated qualification identities required for isolation.
 
 ## 6. Deployment sequence
 

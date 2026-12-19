@@ -9,7 +9,7 @@
  * Env: CLOUD_REPO (default isolated integration worktree), ASK_STAGING_BUILD dir.
  */
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,21 +56,45 @@ for (const f of ["ask-conversation-runtime.mjs", "ask-gateway.mjs", "ask-events-
 }
 cpSync(path.join(cloudAccounts, "node_modules"), path.join(cloudDir, "node_modules"), { recursive: true });
 
-// --- ZIP + checksums ---
+// --- ZIP + checksums + content verification + history preservation ---
+const shaOf = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
 const report = [];
+const history = path.join(build, "history");
+mkdirSync(history, { recursive: true });
 for (const [name, dir] of [["ask-inference", askDir], ["cloud-conversation", cloudDir]]) {
   const zip = path.join(build, `${name}.zip`);
+  if (existsSync(zip)) {
+    const oldSha = shaOf(zip);
+    const preserved = path.join(history, `${name}-${oldSha}.zip`);
+    if (!existsSync(preserved)) cpSync(zip, preserved); // preserve prior artifacts for rollback
+  }
   if (existsSync(zip)) run("powershell", ["-NoProfile", "-Command", `Remove-Item '${zip}'`]);
   run("powershell", ["-NoProfile", "-Command", `Compress-Archive -Path '${dir}\\*' -DestinationPath '${zip}'`]);
   const buf = readFileSync(zip);
   const sha = createHash("sha256").update(buf).digest("hex");
   const b64 = createHash("sha256").update(buf).digest("base64");
-  report.push({ name, zip, bytes: buf.length, sha256: sha, checksumBase64: b64,
-    artifactKey: `staging-conversation/${sha}.zip` });
+  const entries = readdirSync(dir).filter((f) => f !== "node_modules");
+  const adapterFile = name === "ask-inference" ? path.join(dir, "cloud-adapter", "ask-conversation-store.mjs") : path.join(dir, "ask-conversation-store.mjs");
+  const sdk = (pkg) => {
+    const p = path.join(dir, "node_modules", pkg, "package.json");
+    return existsSync(p) ? JSON.parse(readFileSync(p, "utf8")).version : null;
+  };
+  report.push({
+    name, zip, bytes: buf.length, sha256: sha, checksumBase64: b64,
+    artifactKey: `staging-conversation/${sha}.zip`,
+    contents: entries,
+    adapterSha256: shaOf(adapterFile),
+    sdkVersions: { lambda: sdk("@aws-sdk/client-lambda"), rdsData: sdk("@aws-sdk/client-rds-data"), secrets: sdk("@aws-sdk/client-secrets-manager"), cognito: sdk("@aws-sdk/client-cognito-identity-provider"), jwtVerify: sdk("aws-jwt-verify") },
+    nodeModulePackages: existsSync(path.join(dir, "node_modules")) ? readdirSync(path.join(dir, "node_modules")).filter((d) => !d.startsWith(".")).length : 0,
+  });
 }
+const askAdapter = report.find((r) => r.name === "ask-inference").adapterSha256;
+const cloudAdapter = report.find((r) => r.name === "cloud-conversation").adapterSha256;
 console.log(JSON.stringify({
   build, cloudRevision: run("git", ["-C", cloudRepo, "rev-parse", "HEAD"]).trim(),
   askRevision: run("git", ["-C", root, "rev-parse", "HEAD"]).trim(),
+  compatible: askAdapter === cloudAdapter,
   packages: report,
+  preservedHistory: readdirSync(history),
   uploadCommands: report.map((p) => `aws s3api put-object --profile PAIGECLOUD --region us-east-2 --bucket <ArtifactBucket> --key ${p.artifactKey} --body "${p.zip}" --checksum-sha256 ${p.checksumBase64}`),
 }, null, 2));
