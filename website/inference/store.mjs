@@ -20,6 +20,7 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
   const conversations = new Map(); // chatId -> { actor, created, messages }
   const held = new Map(); // operationId -> held reply
   const accepted = new Map(); // turnId -> { user, chatId, actor }
+  const cancelPending = new Map(); // turnId -> actor (cancel requested before claim)
   // turnId -> { actor, state: generating|saved, leaseExpires, hasProgress,
   //             attemptStarted, attempt, terminal }
   const generation = new Map();
@@ -29,6 +30,7 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
     for (const [k, v] of persisted.conversations ?? []) conversations.set(k, v);
     for (const [k, v] of persisted.held ?? []) held.set(k, v);
     for (const [k, v] of persisted.accepted ?? []) accepted.set(k, v);
+    for (const [k, v] of persisted.cancelPending ?? []) cancelPending.set(k, v);
     for (const [k, v] of persisted.generation ?? []) generation.set(k, v);
   }
   const log = createEventLog({ now, initialEvents: persisted?.events ?? [] });
@@ -126,7 +128,9 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
         return "fresh";
       }
       generation.set(turnId, { actor, state: "generating", leaseExpires: now + leaseMs,
-        hasProgress: false, attemptStarted: false, attempt: 1, terminal: null });
+        hasProgress: false, attemptStarted: false, attempt: 1, terminal: null,
+        cancelRequested: cancelPending.get(turnId) === actor });
+      cancelPending.delete(turnId);
       const operation = [...operations.values()].find((op) => op.turnId === turnId);
       if (operation) operation.state = "generating";
       return "fresh";
@@ -154,6 +158,24 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
       return true;
     },
 
+    /** Owner-requested interruption: durable cancel flag the running worker polls.
+     * A cancel arriving before the worker claims is remembered and inherited by
+     * the claim, so the attempt never starts. False once saved/terminal or for a
+     * foreign actor (never crosses identities). */
+    requestCancel: async ({ turnId, actor }) => {
+      if (!uuid.test(turnId ?? "") || !uuid.test(actor ?? "")) return false;
+      const acceptedTurn = accepted.get(turnId);
+      if (!acceptedTurn || acceptedTurn.actor !== actor) return false;
+      const state = generation.get(turnId);
+      if (state) {
+        if (state.state !== "generating" || state.actor !== actor || state.terminal) return false;
+        state.cancelRequested = true;
+        return true;
+      }
+      cancelPending.set(turnId, actor);
+      return true;
+    },
+
     /** Generation state for recovery decisions (terminal re-emit, uncertainty). */
     generationState: async (turnId) => {
       const state = generation.get(turnId);
@@ -164,7 +186,8 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
         if (assistant) { rowId = assistant.rowId ?? null; break; }
       }
       return { state: state.state, hasProgress: state.hasProgress, attemptStarted: state.attemptStarted,
-        terminal: state.terminal ?? null, rowId, leaseExpires: state.leaseExpires };
+        terminal: state.terminal ?? null, rowId, leaseExpires: state.leaseExpires,
+        cancelRequested: state.cancelRequested === true };
     },
 
     /** Durable history for the actor's chat; never crosses identities. */
@@ -278,7 +301,8 @@ export function createConversationStore({ now = Date.now, leaseMs: storeLeaseMs 
     /** Serializable durable state for journaling / service-restart rehydration. */
     _snapshot: () => ({
       operations: [...operations], conversations: [...conversations], held: [...held],
-      accepted: [...accepted], generation: [...generation], events: log._events.map((e) => ({ ...e })),
+      accepted: [...accepted], generation: [...generation], cancelPending: [...cancelPending],
+      events: log._events.map((e) => ({ ...e })),
     }),
   });
 }
@@ -351,7 +375,7 @@ export async function verifyConversationAdapter(store, { actor = "11111111-2222-
   // --- Held-reply recovery: a failed save must be recoverable via holdReply ---
   for (const fn of ["claimOperation", "acceptTurn", "claimGeneration", "readHistory", "recordTurn",
     "holdReply", "appendEvent", "readEvents", "listConversations", "readConversation",
-    "generationState", "beginAttempt", "renewLease"]) {
+    "generationState", "beginAttempt", "renewLease", "requestCancel"]) {
     if (typeof store[fn] !== "function") return `contract: missing ${fn}`;
   }
   const key3 = crypto.randomUUID();
@@ -461,6 +485,19 @@ export async function verifyConversationAdapter(store, { actor = "11111111-2222-
   if (history8.at(-1)?.content !== "Confirmed late reply") return "ordering: late reply missing from history";
   const log8b = await store.readEvents({ actor, chatId: chat8, turnId: turn8, after: 0 });
   if (log8b.length !== log8.length) return "ordering: completed stream reopened by late save";
+  // Owner interruption: durable cancel flag while generating; refused after terminal.
+  const key9 = crypto.randomUUID();
+  const chat9 = "a3345678-1234-4234-8234-123456789abc";
+  const turn9 = crypto.randomUUID();
+  const base9 = { turnId: turn9, idempotencyKey: key9, chatId: chat9, actor };
+  await store.claimOperation({ idempotencyKey: key9, actor, chatId: chat9 });
+  await store.acceptTurn({ ...base9, user: "Cancel me", state: "generating" });
+  await store.claimGeneration({ turnId: turn9, actor });
+  if (await store.requestCancel({ turnId: turn9, actor }) !== true) return "cancel: not accepted while generating";
+  if (await store.requestCancel({ turnId: turn9, actor: other }) !== false) return "cancel: identity not enforced";
+  if ((await store.generationState(turn9))?.cancelRequested !== true) return "cancel: flag not visible to worker";
+  await store.appendEvent({ name: "INTERRUPTED", data: { role: "assistant", turn_id: turn9, thread_id: chat9, interactive_intent_id: turn9 }, chatId: chat9, turnId: turn9 });
+  if (await store.requestCancel({ turnId: turn9, actor }) !== false) return "cancel: accepted after definitive terminal";
 
   return null; // all checks passed
 }

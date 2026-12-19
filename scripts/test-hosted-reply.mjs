@@ -379,6 +379,24 @@ test("a known terminal UUID never renders as a legacy row without its matching a
   assert.equal(recovered.chats[0].messages.at(-1)?.text, assistant.content);
 });
 
+test("an interrupted turn raises no unconfirmed-saved-reply banner (nothing was saved)", async () => {
+  const { history } = browser();
+  const interrupted = { chat_id: chatId, turn_id: intentId, state: "INTERRUPTED", rowId: replyId };
+  history.guardHostedReply(accepted, interrupted);
+  const userOnly = [{ id: userId, role: "user", content: "Hello, PAIGE.", seq: 1 }];
+  const listed = await history.readHostedChatList([summary], async () => userOnly, chatId);
+  assert.equal(listed.reply_unconfirmed, undefined, "interrupted saved nothing; the notice is the outcome");
+  assert.deepEqual(listed.chats[0].messages.map((m) => m.text), ["Hello, PAIGE."]);
+  // Expected-reply verification must not demand a saved row for a non-saved terminal.
+  const decoded = history.decodeHostedMessages(userOnly, chatId, interrupted);
+  assert.deepEqual(decoded.map((m) => m.text), ["Hello, PAIGE."]);
+  // A FINAL guard whose saved row is missing still reports unconfirmed (preserved).
+  const finalGuard = { chat_id: chatId, turn_id: intentId, state: "FINAL", rowId: replyId };
+  history.guardHostedReply(accepted, finalGuard);
+  const missing = await history.readHostedChatList([summary], async () => userOnly, chatId);
+  assert.equal(missing.reply_unconfirmed, true);
+});
+
 test("a confirmed late reply resolves a provisional WITHHELD guard on reopen without reopening the stream", async () => {
   const { history, storage } = browser();
   const withheldRow = "66666666-6666-4666-8666-666666666666";

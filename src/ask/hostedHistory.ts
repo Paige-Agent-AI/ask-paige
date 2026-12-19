@@ -86,17 +86,25 @@ export async function readHostedChatList(
   });
 
   const selected = chats.find((chat) => chat.id === (expected?.chat_id ?? preferredId));
-  if (expected && (!selected || !readTurns)) throw new Error("The saved reply couldn’t be confirmed in this conversation.");
+  // Only FINAL receipts and provisional WITHHELD guards expect a saved reply;
+  // INTERRUPTED / REFUSED / LIMIT_REACHED saved nothing and must not demand a row.
+  const expectsSavedReply = expected && (expected.state === "FINAL" || expected.state === "WITHHELD");
+  if (expectsSavedReply && (!selected || !readTurns)) throw new Error("The saved reply couldn’t be confirmed in this conversation.");
   if (!readTurns) return { chats, active_id: null };
   const current = selected ?? chats.find((chat) => !chat.archived);
   if (current) current.messages = decodeHostedMessages(await readTurns(current.id), current.id, expected);
   const guard = current && [...guardsFor(current.id).values()].pop();
+  // Only guards that expect a saved reply (FINAL receipt, or a provisional
+  // WITHHELD awaiting confirmation) can be "unconfirmed". INTERRUPTED / REFUSED /
+  // LIMIT_REACHED saved nothing: their terminal notice is the truthful outcome.
+  const expectsSaved = guard && (guard.state === "FINAL" || guard.state === "WITHHELD");
   return { chats, active_id: current?.id ?? null,
-    ...(guard && !current?.messages.some((message) => message.turn_id === guard.rowId) ? { reply_unconfirmed: true } : {}) };
+    ...(expectsSaved && !current?.messages.some((message) => message.turn_id === guard.rowId) ? { reply_unconfirmed: true } : {}) };
 }
 
 export function decodeHostedMessages(value: unknown, chatId: string, expected?: HostedReply): ChatMessage[] {
   if (!Array.isArray(value)) throw new Error("The saved conversation could not be loaded.");
+  const expectsSavedReply = expected && (expected.state === "FINAL" || expected.state === "WITHHELD");
   const guards = guardsFor(chatId);
   const terminalRows = new Map<string, HostedReply>();
   for (const reply of guards.values()) if (reply) terminalRows.set(reply.rowId, reply);
@@ -142,6 +150,6 @@ export function decodeHostedMessages(value: unknown, chatId: string, expected?: 
       messages.push({ role: row.role, text: row.content, turn_id: row.role === "assistant" ? row.id : undefined });
     }
   }
-  if (expected && !verifiedReply) throw new Error("The saved reply couldn’t be confirmed in this conversation.");
+  if (expectsSavedReply && !verifiedReply) throw new Error("The saved reply couldn’t be confirmed in this conversation.");
   return messages;
 }

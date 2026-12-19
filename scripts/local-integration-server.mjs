@@ -182,9 +182,9 @@ const server = createServer(async (req, res) => {
       }
       return send(200, JSON.stringify(rows), { "Content-Type": "application/json", "X-Paige-Conversation-Scope": CONVERSATION_SCOPE });
     }
-    if (cmd?.command === "ask_send") {
+    if (cmd?.command === "ask_send" || cmd?.command === "ask_cancel") {
       const event = { version: "2.0", routeKey: "POST /api/ask/v1/commands", rawPath: "/api/ask/v1/commands",
-        headers: { "content-type": "application/json", "idempotency-key": req.headers["idempotency-key"] },
+        headers: { "content-type": "application/json", "idempotency-key": req.headers["idempotency-key"] ?? crypto.randomUUID() },
         body, requestContext: { stage: "$default", http: { method: "POST" }, authorizer: { lambda: authority } } };
       const result = await handler(event);
       if (result.statusCode === 202) {

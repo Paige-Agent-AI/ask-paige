@@ -351,6 +351,44 @@ test("late deltas after a definitive terminal are refused; the late reply surviv
   } finally { release?.(); await server.close(); }
 });
 
+test("owner cancel interrupts the attempt without saving a partial reply", async () => {
+  const server = await provider({ pauseMs: 1500 });
+  try {
+    const store = createConversationStore();
+    const { events, ports } = tracked(store);
+    const t = await acceptedTurn(store);
+    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports, cancelPollMs: 50 });
+    const run = worker(ctx(t));
+    await sleep(300); // first delta committed; generation in flight
+    assert.equal(await store.requestCancel({ turnId: t.turnId, actor }), true);
+    assert.equal(await run, "INTERRUPTED");
+    assert.equal(server.requests.length, 1);
+    assert.deepEqual(terminals(events).map((e) => e.name), ["INTERRUPTED"], "one truthful interrupted outcome");
+    const history = await store.readConversation(actor, t.chatId);
+    assert.equal(history.messages.length, 1, "no partial reply saved as complete");
+    assert.equal(history.messages[0].role, "user");
+    // Recovery: a follow-up turn generates normally after the interruption.
+    const t2 = await acceptedTurn(store, { message: "After cancel", chatId: t.chatId });
+    const worker2 = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports, cancelPollMs: 50 });
+    assert.equal(await worker2(ctx(t2)), "FINAL");
+    assert.equal(server.requests.length, 2);
+  } finally { await server.close(); }
+});
+
+test("a cancel requested before the worker claims prevents the provider call", async () => {
+  const server = await provider();
+  try {
+    const store = createConversationStore();
+    const { events, ports } = tracked(store);
+    const t = await acceptedTurn(store);
+    assert.equal(await store.requestCancel({ turnId: t.turnId, actor }), true, "cancel accepted in the accept→claim window");
+    const worker = createGenerationWorker({ readApiKey: async () => "k", baseUrl: server.origin, ...ports, cancelPollMs: 50 });
+    assert.equal(await worker(ctx(t)), "INTERRUPTED");
+    assert.equal(server.requests.length, 0, "the cancelled attempt never reached the provider");
+    assert.deepEqual(terminals(events).map((e) => e.name), ["INTERRUPTED"]);
+  } finally { await server.close(); }
+});
+
 test("conversations survive a genuine service restart via durable journaling", async () => {
   const server = await provider();
   const dir = mkdtempSync(path.join(tmpdir(), "ask-restart-"));

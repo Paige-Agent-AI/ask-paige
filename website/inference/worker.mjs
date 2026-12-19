@@ -44,6 +44,7 @@ export function createGenerationWorker({
   watchMs = 2_000,
   terminalRetries = 3,
   retryDelayMs = 40,
+  cancelPollMs = 200,
   rowId = () => crypto.randomUUID(),
   signal,
 }) {
@@ -108,6 +109,13 @@ export function createGenerationWorker({
     // call. A superseded pre-attempt worker gets false and never infers.
     const attempt = await beginAttempt({ turnId, actor }).catch(() => false);
     if (!attempt) return "already";
+    // Owner interruption: a durable cancel flag aborts this attempt; the worker
+    // emits INTERRUPTED and never saves a partial reply as complete.
+    const controller = new AbortController();
+    const attemptSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const cancelPoll = setInterval(() => {
+      generationState(turnId).then((state) => { if (state?.cancelRequested) controller.abort(); }, () => {});
+    }, cancelPollMs);
     let reply = "";
     let served = null;
     let usage = null;
@@ -125,12 +133,15 @@ export function createGenerationWorker({
       if (context.at(-1)?.role !== "user" || context.at(-1)?.content !== message) {
         context.push({ role: "user", content: message });
       }
+      // A cancel requested before the external call prevents the call entirely.
+      const preState = await generationState(turnId).catch(() => null);
+      if (preState?.cancelRequested) controller.abort();
       // Heartbeat: a slow provider never looks like a lost worker while this
       // worker is alive and renewing its lease.
       heartbeat = setInterval(() => { renewLease({ turnId, actor }).catch(() => {}); }, heartbeatMs);
       for await (const chunk of service.respond({
         messages: [{ role: "system", content: buildSystemInstructions() }, ...context],
-        signal, conversationId: chatId, actorId: actor,
+        signal: attemptSignal, conversationId: chatId, actorId: actor,
       })) {
         if (chunk.type === "delta") {
           reply += chunk.text;
@@ -169,6 +180,7 @@ export function createGenerationWorker({
       return settled(await publishTerminal(name, terminalData(turnId)), name);
     } finally {
       if (heartbeat) clearInterval(heartbeat);
+      clearInterval(cancelPoll);
     }
   };
 }

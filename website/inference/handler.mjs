@@ -39,6 +39,7 @@ export function createInferenceHandler({
   acceptTurn = async () => false,
   claimGeneration = async () => "unavailable",
   generationState = async () => null,
+  requestCancel = async () => false,
   beginAttempt = async () => false,
   renewLease = async () => false,
   heartbeatMs = 10_000,
@@ -78,12 +79,19 @@ export function createInferenceHandler({
       return json(404, { error: "not_found" });
     }
 
-    const idempotencyKey = event.headers?.["idempotency-key"];
-    if (!uuid.test(idempotencyKey ?? "")) return json(400, { error: "idempotency_key_required" });
-
     let command;
     try { command = JSON.parse(event.body ?? ""); } catch { return json(400, { error: "invalid_request" }); }
     const args = command?.args;
+    // Owner-scoped interruption: durably request cancel; the running worker aborts
+    // its attempt and emits INTERRUPTED without saving a partial reply as complete.
+    if (command?.command === "ask_cancel") {
+      const turnId = args?.turnId ?? args?.turn_id;
+      if (!uuid.test(turnId ?? "")) return json(400, { error: "invalid_request" });
+      const cancelled = await requestCancel({ turnId, actor: authority.productionActor }).catch(() => false);
+      return json(200, { cancelled: cancelled === true });
+    }
+    const idempotencyKey = event.headers?.["idempotency-key"];
+    if (!uuid.test(idempotencyKey ?? "")) return json(400, { error: "idempotency_key_required" });
     if (command?.command !== "ask_send" || !args || typeof args !== "object" ||
         typeof args.message !== "string" || !args.message.trim() || Buffer.byteLength(args.message) > maxMessageBytes ||
         (args.chatId !== null && args.chatId !== undefined && !uuid.test(args.chatId ?? ""))) {
