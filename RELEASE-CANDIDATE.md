@@ -10,7 +10,7 @@ new reservation or spend is authorized by this document.
 |---|---|---|
 | Ask implementation | `7ed6c9c` (branch `ask-owner-workspace-conversation`, `Paige-Agent-AI/ask-paige`) | Accepted baseline `badc382` + owner-interruption increment; records `ee33fe7` + this candidate |
 | Ask accepted baseline | `badc382` | Coordinator PASS `c05b78a1` (79/79 focused, 100/100 concurrent reconnect stress) |
-| Cloud shared services | `7b222f474f84e7ae9562a9875b8ca4802a8d4b0e` (branch `engineering/opencode-plan-a-2026-12-18`, `Paige-Agent-AI/paige-cloud`) | 065 COMPLETE (13-function recovery contract + ordering invariants verified against real SQL); PENDING forward 066 `request_cancel_v1` (atomic cancel-vs-completion rule); template alias/OAC corrections per Cloud review `6c798e87` |
+| Cloud shared services | `6b5a4d9d7825369c41ffb194b4cf6bc91d85fde7` (branch `engineering/opencode-plan-a-2026-12-18`, `Paige-Agent-AI/paige-cloud`) | AUTHORITATIVE reconciled revision (Cloud-owned): 066 installed in staging (`gen_cancel`); 14-function verifier null local+staging; Ask `8eb093b` retired to historical input (ANT-169 `8d8089a3`). PENDING: staging conversation routes/gateway/accept/worker, distribution+events OAC behavior, identity parameterization, fingerprint secret, registry + two staging test identities |
 | Live production site (unchanged) | `261bf667eb23e1583685a89978097cbcdaff8d0d916f5c4a1a0b24a393b4b9fc` | CloudFront `ELFDMUN6AZQT6`, bucket `paige-cloud-ask-production-https-website-gcmbghykvn9p` |
 | Live owner-auth artifact (unchanged) | `5537e8da78d846604c3945cfc1070963bc1f67a43520bfc0bf646b9cc2c84c19.zip` | VersionId `NVPfpI5JYIYKcRi2KFn31xa.WN23R5hn` |
 
@@ -32,14 +32,12 @@ credential read only from Secrets Manager `paige-cloud/ask-hosted-inference-open
   (incl. concurrent-reconnect atomic terminal, closed-stream late-delta fence, read-path recovery,
   held-reply recovery, interrupt, **fast-response cancel race both orderings at the default 200 ms
   poll incl. reopen**, restart journaling, real-HTTP 401/SSE/cursor).
-- Cloud adapter at `7b222f4` joined to the REAL SQL via `scripts/cloud-adapter-compat-report.mjs`:
-  local PostgreSQL 16 scratch cluster, migrations 022/061–065 forward (066 applied when present),
-  named-parameter executor identical in shape to the Data API executor; staging mode uses Cloud's
-  `createDataApiExecutor` under Cloud authority. Report at `7b222f4`: **065 invariants pass**
-  (`atomicTerminal.secondRefused=true`, `closedStream=true`, `terminalLast=true`,
-  `readPathRecovery.finalOnRead=true`, generationState/beginAttempt/renewLease present); verifier
-  `contract: missing requestCancel`; cancellation probe `present=false` — the deterministic repro
-  for Cloud's forward 066.
+- Cloud adapter at `6b5a4d9` (AUTHORITATIVE; staging-installed `gen_cancel` implementation) joined to
+  the REAL SQL via `scripts/cloud-adapter-compat-report.mjs`: local PostgreSQL 16 (022/061–066
+  forward) AND real staging Aurora both return **verifier null** with all ordering + cancellation
+  probes true (incl. tooLateAfterCompletion). Ask's competing `8eb093b` (column `cancel_requested`)
+  is retired to historical input; Cloud owns the shared migration; no Ask migration applied.
+  Reconciliation: ANT-169 `8d8089a3`.
 - **Atomic cancel-vs-completion rule (Ask reference, for Cloud 066):** one synchronous decision
   point at save — `recordTurn` refuses if `cancelRequested`; `requestCancel` refuses once
   saved/terminal (too late). A won cancellation fences later deltas and non-INTERRUPTED terminals;
@@ -49,18 +47,22 @@ credential read only from Secrets Manager `paige-cloud/ask-hosted-inference-open
 - Contract coordination: ANT-169 `4ee9c83c` (13 functions), `8095a805` (ordering invariants +
   reopen projection), `22586dc8` (seven-surface agreement), `0de2d800` (requestCancel addendum),
   atomic-rule addendum posted with this candidate.
-- Staging qualification instrument: `scripts/staging-qualification.mjs` CORRECTED per review
-  `21af9727` (anonymous denial separate; DELTA-cursor reconnect before completion; FINAL + matching
-  nonempty saved reply required; progressive-before-completion; sign-out denial → re-sign-in → same
-  transcript → CloudWatch worker-Invocations compare; both cancel orderings + immediate follow-up;
-  staging-origin allowlist, production refused). Owner AWS reauthentication COMPLETE; profile
-  verified operational. **Staging storage contract VERIFIED: verifier null on the real staging
-  Aurora** (`--staging`, Cloud `8eb093b`), all cancellation probes true. Deployed staging edge
-  (compute/identity/distribution) remains Cloud's reviewed assignment; exact runbook in ANT-169
-  `01a49418` (parameterization spec, fingerprint secret, staging-pool identity + Accounts registry
-  seeding, package/stack/distribution order, env contract, rollback). Ask supplies
-  `website/inference/lambda.mjs` (accept+worker over the Cloud adapter) and
-  `scripts/build-staging-packages.mjs` (ZIPs + sha256/base64 checksums + upload commands).
+- Staging qualification instrument: `scripts/staging-qualification.mjs` CORRECTED twice (reviews
+  `21af9727` + EventSource finding): Node EventSource withCredentials reliance REMOVED — SSE consumed
+  via fetch-stream with the custody-held session header; PRIMARY acceptance instrument is a genuine
+  authenticated browser context (Playwright-equivalent in-app browser driver) covering all 14 items
+  (anonymous denial; workspace load; composer/202; progressive before completion; intermediate
+  delta-cursor reconnect; FINAL + matching nonempty durable reply; context follow-up; mid-response
+  interruption with prompt feedback; immediate follow-up; completion-first too-late; refresh/reopen
+  zero extra inference via CloudWatch worker Invocations; sign-out/denial/sign-in/restore;
+  cross-identity isolation with a second authorized test identity). Credentials/cookies/tokens never
+  exported. Executed against deployed staging origin today: anonymous events/commands = **404**
+  (routes absent) — evidenced blocker, not denial.
+- Deployed staging state (inspected today): staging API `hpo5v1gbtf` serves site proxy + accounts
+  only; `/app/`, commands, events, session = 404. Streaming events function deployed
+  (`paige-cloud-staging-ask-streaming`, hostname `dwjbxu7je5rxiwvtfl5j3t5lmy0nmgau.lambda-url.us-east-2.on.aws`,
+  OAC `E1ERAA1E1XGK1F`) but no distribution/behavior; no gateway/accept/worker functions. Cloud
+  completes per runbook `01a49418` + reconciliation `8d8089a3`; Ask qualifies the moment the edge is live.
 ## 4. Customer-journey evidence (controlled local integration; simulated free provider)
 
 Actual built React workspace + real accept handler/worker/events role + durable store; fixture
@@ -136,10 +138,11 @@ exercise stays within the existing ceiling under Cloud authority.
 
 ## 9. Remaining production approval requirements
 
-Cloud 066 (`request_cancel_v1`, atomic cancel-vs-completion rule) + verifier null (both modes) —
-**DONE at Cloud `8eb093b` / Ask `c86ef8b`+ (local AND staging)**; deployed staging edge per runbook
-ANT-169 `01a49418` (Cloud change control: identity parameterization, fingerprint secret, staging-pool
-identity + Accounts registry seeding, stacks/distribution); authenticated staging qualification
-(corrected instrument + real browser, dedicated staging identity); Cloud staging streaming/status +
-identity evidence; Coordinator integrated independent assurance; Antonio final release approval.
-Until then the application is NOT declared complete and production remains untouched.
+Cloud 066 reconciled to Cloud-owned `6b5a4d9` (verifier null local+staging; Ask competing branch
+retired) — **DONE**; deployed staging edge per runbook ANT-169 `01a49418` + `8d8089a3` (Cloud change
+control: conversation routes/gateway/accept/worker, distribution+events OAC behavior, identity
+parameterization, fingerprint secret, registry + two staging test identities, `/app/` assets);
+authenticated 14-item browser qualification + corrected instrument the moment the edge is live;
+Cloud staging streaming/status + identity evidence; Coordinator integrated independent assurance;
+Antonio final release approval. Until then the application is NOT declared complete and production
+remains untouched.
