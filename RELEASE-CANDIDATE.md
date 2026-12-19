@@ -16,6 +16,11 @@ new reservation or spend is authorized by this document.
 
 ## 2. Verified artifacts
 
+Staging deployment packages (rebuilt at Ask `0910d5b` / Cloud `6b5a4d9`, sha256):
+`ask-inference.zip` 2,962,182 B `b45bfb72c66c87d9ce90ed88930cd91e709482592fc43c43f81cd90b7d02be0b`;
+`cloud-conversation.zip` 5,550,925 B `e3b8122663de1ffa49b3f09b58763769f6efb855937af8bc0e02cc4eec529574`;
+artifact keys `staging-conversation/<sha>.zip`; upload/deploy authority-gated (Cloud).
+
 Frontend (`npm run build:hosted` at `7ed6c9c`, sha256 prefixes):
 `assets/index.mjs F9AB0BA1701CAAD8`, `assets/index.css 4CD2E145317C6C7A`, `index.html 312A96E2A5A0E61C`,
 `favicon.png D55998601E1C1035`, `paige-command-mark.svg 20E326BB860FAF87`, `tauri.svg E5D2738BBAA5543C`,
