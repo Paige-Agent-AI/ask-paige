@@ -13,7 +13,9 @@ import { finishWebsiteDraft, isWebsiteDraftEntry, readWebsiteDraft, retainWebsit
 import { Welcome } from "../ask/Welcome";
 import { Button } from "../components/Button";
 import { Card } from "../components/Card";
-import { ActivityIcon, ArrowUpIcon, BookIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, CpuIcon, FileTextIcon, FolderIcon, MoonIcon, NewChatIcon, SettingsIcon, SidebarIcon, SignOutIcon, SpeakerIcon, SpeakerOffIcon, SunIcon, ThumbsDownIcon, ThumbsUpIcon } from "../components/Icons";
+import { ActivityIcon, ArrowUpIcon, BookIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, CpuIcon, FileTextIcon, FolderIcon, MicIcon, MoonIcon, NewChatIcon, SettingsIcon, SidebarIcon, SignOutIcon, SunIcon, ThumbsDownIcon, ThumbsUpIcon } from "../components/Icons";
+import { ReadAloud } from "../voice/ReadAloud";
+import { VoiceConversation } from "../voice/VoiceConversation";
 import type { Screen } from "../components/Layout";
 import { PaigeCommandMark } from "../components/brand/PaigeCommandMark";
 import { requestsVisualProposal, resolveChatIntent } from "../conversationIntent";
@@ -249,8 +251,6 @@ function turnRanNoTools(events: ExecutionEvent[]): boolean {
   }
 }
 
-const speechSupported = () => typeof window !== "undefined" && "speechSynthesis" in window;
-
 function CodePre({ children }: { children?: ReactNode }) {
   const ref = useRef<HTMLPreElement>(null);
   const [copied, setCopied] = useState(false);
@@ -272,10 +272,7 @@ function CodePre({ children }: { children?: ReactNode }) {
 function ReplyActions({ text, onActivity }: { text: string; onActivity?: (trigger: HTMLButtonElement | null) => void }) {
   const [note, setNote] = useState("");
   const [vote, setVote] = useState<"up" | "down" | null>(null);
-  const [speaking, setSpeaking] = useState(false);
   const activityRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => () => { if (speechSupported()) window.speechSynthesis.cancel(); }, []);
 
   const copy = async () => {
     try { await navigator.clipboard.writeText(text); setNote("Copied to clipboard"); }
@@ -297,17 +294,6 @@ function ReplyActions({ text, onActivity }: { text: string; onActivity?: (trigge
     setNote(next ? "Noted on this device. Thank you — sharing feedback with PAIGE arrives with the feedback service." : "Feedback removed on this device.");
   };
 
-  const readAloud = () => {
-    if (!speechSupported()) return;
-    if (speaking) { window.speechSynthesis.cancel(); setSpeaking(false); return; }
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.onend = () => setSpeaking(false);
-    utterance.onerror = () => setSpeaking(false);
-    setSpeaking(true);
-    window.speechSynthesis.speak(utterance);
-  };
-
   return (
     <div className="ask-reply-actions" role="group" aria-label="Reply actions">
       <button type="button" className="ask-action" onClick={copy} title="Copy reply" aria-label="Copy reply">
@@ -321,11 +307,7 @@ function ReplyActions({ text, onActivity }: { text: string; onActivity?: (trigge
         title="Needs improvement" aria-label="Needs improvement" aria-pressed={vote === "down"}>
         <ThumbsDownIcon width={15} height={15} aria-hidden />
       </button>
-      <button type="button" className={`ask-action${speaking ? " on" : ""}`} onClick={readAloud}
-        disabled={!speechSupported()} title={speechSupported() ? (speaking ? "Stop reading" : "Read aloud") : "Read aloud unavailable in this browser"}
-        aria-label={speaking ? "Stop reading" : "Read aloud"} aria-pressed={speaking}>
-        {speaking ? <SpeakerOffIcon width={15} height={15} aria-hidden /> : <SpeakerIcon width={15} height={15} aria-hidden />}
-      </button>
+      <ReadAloud text={text} />
       {onActivity && <button type="button" className="ask-action ask-action-activity" ref={activityRef}
         onClick={() => onActivity(activityRef.current)} title="View activity" aria-label="View activity">
         <ActivityIcon width={15} height={15} aria-hidden />
@@ -392,6 +374,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
   const pendingPinRef = useRef<{ chatId: string; root: string } | null>(null);
   const [mode, setMode] = useState<AskMode>("plan");
   const [leftOpen, setLeftOpen] = useState(() => !window.matchMedia("(max-width: 720px)").matches);
+  const [voiceOpen, setVoiceOpen] = useState(false);
   const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 1020px)").matches);
   const [compactHistory, setCompactHistory] = useState(() => window.matchMedia("(max-width: 720px)").matches);
   const [rightOpen, setRightOpen] = useState(false);
@@ -526,6 +509,10 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     [chats, activeChatId],
   );
   const messages = activeChat?.messages;
+  const lastAssistant = useMemo(() => {
+    const m = [...(messages ?? [])].reverse().find((x) => x.role === "assistant");
+    return m?.text ?? null;
+  }, [messages]);
   const team = activeChat?.team;
   const specialists = [...(activeChat?.specialists ?? []), ...(team?.members ?? [])];
   const pinnedWorkspace = activeChat?.project_roots[0];
@@ -948,9 +935,9 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     inputRef.current?.focus();
   };
 
-  const send = () => void withChatAction(async () => {
+  const send = (override?: string) => void withChatAction(async () => {
     if (staged.pending || staged.entries.length) return;
-    const text = input.trim();
+    const text = (override ?? input).trim();
     if (!canSubmit || !historyLoaded || !text || projectPicker || ask.busy || runningChatId || activeChat?.archived) return;
     if (!recheckActiveWebsiteDraft()) return;
     const expectedHostedScope = activeWebsiteDraft.current?.scope ?? undefined;
@@ -1663,11 +1650,17 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
           aria-expanded={rightOpen} aria-controls="ask-right-panel">
           <ActivityIcon width={14} height={14} aria-hidden /> Workbench
         </button>
+        {hosted && <button type="button" className="ask-theme-toggle" onClick={() => setVoiceOpen(true)}
+          title="Voice conversation" aria-label="Open voice conversation">
+          <MicIcon width={16} height={16} aria-hidden />
+        </button>}
         {hosted && <button type="button" className="ask-theme-toggle" onClick={onToggleTheme}
           title="Switch light / dark theme" aria-label="Switch light or dark theme">
           {document.documentElement.dataset.theme === "dark" ? <SunIcon width={16} height={16} aria-hidden /> : <MoonIcon width={16} height={16} aria-hidden />}
         </button>}
       </div>
+      <VoiceConversation open={voiceOpen} onClose={() => setVoiceOpen(false)} busy={ask.busy}
+        lastAssistant={lastAssistant} onSend={(t) => send(t)} onCancel={() => void ask.cancel()} />
 
       <div className="ask-layout">
         {/* LEFT — Conversations */}

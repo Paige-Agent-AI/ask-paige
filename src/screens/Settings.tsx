@@ -6,6 +6,7 @@ import { Button } from "../components/Button";
 import type { Appearance, StartupExperience } from "../App";
 import { SkillDiscovery } from "../components/SkillDiscovery";
 import type { InstalledSkill, SkillInfo } from "../skills";
+import { VoiceSettings } from "../voice/VoiceSettings";
 import "./Settings.css";
 
 type ScopeMode = "observe" | "selected" | "full";
@@ -207,7 +208,7 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
     { name: "Engineering and research", entries: skills.filter((skill) => !skill.design && !skill.repository) },
   ];
   const [version, setVersion] = useState<string | null>(null);
-  const [category, setCategory] = useState<"appearance" | "general" | "skills" | "trust" | "personal" | "about">("appearance");
+  const [category, setCategory] = useState<"appearance" | "general" | "voice" | "skills" | "trust" | "personal" | "about">("appearance");
   useEffect(() => {
     let mounted = true;
     if (native) {
@@ -221,6 +222,7 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
   const categories: { id: typeof category; label: string; group: string }[] = [
     { id: "personal", label: "Personalization", group: "Personal" },
     { id: "appearance", label: "Appearance", group: "Application" },
+    { id: "voice", label: "Voice", group: "Application" },
     { id: "general", label: "General", group: "Application" },
     { id: "skills", label: "Skills", group: "Application" },
     { id: "trust", label: "Privacy & Security", group: "Trust and data" },
@@ -239,6 +241,7 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
         ))}
       </nav>
       <div className="settings-panels">
+      {category === "voice" && <VoiceSettings />}
       {category === "appearance" && (
       <>
       <section className="settings-section" aria-labelledby="settings-appearance">

@@ -121,4 +121,18 @@ Updated: 2026-12-19 (UTC). Authoritative execution record: `ANT-168.md` (same fo
 - Evidence before/after (desktop light+dark, tablet, mobile) in evidence/experience-first/.
 - Next: commit+push; submit Milestone 1 to Coordinator/Antonio with staging URL + screenshots; continue
   Milestone 2 (Workbench/settings/account polish) and resolve B registry-grant via authorized interface.
+
+## Checkpoint 2026-12-19 (latest) — personal identity + official voice + Milestone 2
+
+- Personal staging identity provisioned via supported Accounts workflow (record_verified_identity +
+  provisioner membership + registry_grants). Antonio antonio.cook@paigeagent.ai, derived AP-B9DB-NFCC-KG0Q-GMYF.
+  Password only in Secrets Manager paige-cloud/staging-ask-personal-antonio. Verified sign-in/list/send/reply.
+- B membership granted; two-account isolation demonstrated (0 own chats, 404/403 on A's data). Adapter v12
+  multi-identity eligibility from shared ports (no fork).
+- Official voice Alijah PAIGE (ElevenLabs yTAx29wOgRVdyu9qE2Kt). Three-capability provider-independent
+  architecture; server fail-closed adapter (4/4); Read Aloud play/pause/resume/stop; turn-based voice overlay;
+  Settings→Voice. Genuine ElevenLabs pending Owner key-provision + budget approval (docs/VOICE.md, cost table).
+- Regression green (58/45/28+22/4, tsc clean). Screenshots: personal welcome, voice overlay, settings voice.
+- Next: commit+push; submit to Coordinator/Antonio (personal URL + voice config + costs + outstanding decisions);
+  continue Milestone 2 polish; await Owner voice-budget + key decision; production gate unchanged.
 - Queued post-acceptance UI/UX: per-message Copy / Feedback / Read Aloud icons.

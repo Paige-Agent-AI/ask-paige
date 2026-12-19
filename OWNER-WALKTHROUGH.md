@@ -32,6 +32,15 @@ are needed at any step.
    password shown there are the staging sign-in credentials. They stay in your AWS custody; they are
    never written into reports, code or screenshots.
 
+### Your personal account (recommended)
+A personal staging identity has been provisioned for you with full membership:
+- **Email:** `antonio.cook@paigeagent.ai`
+- **Password:** AWS console → Secrets Manager → us-east-2 →
+  `paige-cloud/staging-ask-personal-antonio` → “Retrieve secret value”.
+Sign in at the staging URL with that email + password. Your conversations are private to your account
+(derived account number shown bottom-left). You can change the password later via the account service;
+the initial value lives only in your AWS custody.
+
 ## 3. What PAIGE can actually do today
 - Hold a natural, warm, intelligent conversation in your browser, with replies that stream
   word-by-word as she thinks.

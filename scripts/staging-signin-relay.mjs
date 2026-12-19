@@ -11,7 +11,9 @@ import { createServer } from "node:http";
 import { spawnSync } from "node:child_process";
 const identity = process.argv[2] ?? "owner";
 const port = Number(process.argv[3] ?? 4175);
-const name = identity === "other" ? "paige-cloud/staging-ask-qualification-staging-ask-other" : "paige-cloud/staging-ask-qualification-staging-ask-owner";
+const name = identity === "other" ? "paige-cloud/staging-ask-qualification-staging-ask-other"
+  : identity === "antonio" ? "paige-cloud/staging-ask-personal-antonio"
+  : "paige-cloud/staging-ask-qualification-staging-ask-owner";
 const list = JSON.parse(spawnSync("aws", ["secretsmanager", "list-secrets", "--region", "us-east-2", "--profile", "PAIGECLOUD", "--output", "json"], { encoding: "utf8" }).stdout);
 const arn = list.SecretList.find((s) => s.Name === name).ARN;
 const secret = JSON.parse(spawnSync("aws", ["secretsmanager", "get-secret-value", "--region", "us-east-2", "--profile", "PAIGECLOUD", "--secret-id", arn, "--output", "json"], { encoding: "utf8" }).stdout).SecretString;
