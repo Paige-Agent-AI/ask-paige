@@ -14,7 +14,8 @@ export function createEnterpriseMemoryOpener({ resolve, reviewed }) {
     const client = binding.client ?? createReviewedDataApiClient({ ...binding.dataApi, identity,
       deployment: binding.deployment, tenant: scope.tenantId });
     async function current() {
-      return scope.isCurrent() === true && await binding.authorized() === true;
+      if (scope.isCurrent() !== true || await binding.authorized() !== true) return false;
+      return scope.isCurrent() === true;
     }
     async function selected() {
       if (!await current()) throw new Error("Scope unavailable");

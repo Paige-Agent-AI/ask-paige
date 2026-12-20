@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createEnterpriseMemoryOpener } from "./enterprise-memory.mjs";
 import { createReviewedDataApiClient } from "./reviewed-data-api.mjs";
 
 const actor = "aaaaaaaa-bbbb-4ccc-8ddd-000000000001", tenant = "aaaaaaaa-bbbb-4ccc-8ddd-000000000002";
@@ -49,4 +50,21 @@ test("unknown RPC or caller override is refused before opening any transaction",
   for (const name of ["toString","legacy_save","get_paige_memory"])
     await assert.rejects(f.client.rpc(name,{p_user_id:actor,p_review:{expected_actor:actor,expected_tenant:tenant}}));
   assert.deepEqual(f.names(),[]);
+});
+
+test("switching workspaces during an authorization read withholds the old catalog", async () => {
+  let active = true;
+  let catalogReads = 0;
+  const open = createEnterpriseMemoryOpener({
+    reviewed: {},
+    resolve: async () => ({
+      client: {},
+      scope: { isCurrent: () => active },
+      authorized: async () => { active = false; return true; },
+      catalog: async () => { catalogReads++; return { scopes: [], selections: [] }; },
+    }),
+  });
+  const port = await open({ issuer: "test", subject: "ordinary-user" });
+  await assert.rejects(port.list(), /Scope unavailable/);
+  assert.equal(catalogReads, 0);
 });
