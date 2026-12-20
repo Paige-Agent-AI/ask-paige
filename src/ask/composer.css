@@ -70,7 +70,7 @@
 .ap-btn.icon { padding: 5px 9px; font-size: 13px; }
 .ap-btn.on { color: var(--pd-accent); border-color: var(--pd-accent); }
 .ap-btn[aria-disabled="true"] { color: var(--pd-text-dim); cursor: not-allowed; }
-.ap-attachment-button, .ap-mic { inline-size: 34px; block-size: 34px; padding: 0; }
+.ap-attachment-button, .ap-mic, .ap-phone { inline-size: 34px; block-size: 34px; padding: 0; }
 
 .ap-send {
   margin-left: auto; display: inline-flex; align-items: center; justify-content: center;

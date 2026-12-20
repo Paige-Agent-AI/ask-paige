@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { ArrowUpIcon, MicIcon, PaperclipIcon } from "../components/Icons";
+import { ArrowUpIcon, MicIcon, PaperclipIcon, PhoneIcon } from "../components/Icons";
 import "./composer.css";
 
 /**
@@ -45,6 +45,8 @@ export function Composer({
   workspaceLabel,
   onWorkspaceOpen,
   projectPickerOpen,
+  onOpenVoice,
+  onPickFiles,
   accessLabel,
   accessFull,
   accessTitle,
@@ -75,6 +77,8 @@ export function Composer({
   workspaceLabel: string;
   onWorkspaceOpen: () => void;
   projectPickerOpen: boolean;
+  onOpenVoice?: () => void;
+  onPickFiles?: () => void;
   accessLabel: string;
   accessFull: boolean;
   accessTitle: string;
@@ -164,7 +168,8 @@ export function Composer({
       <div className="ap-controls">
         {menuTriggerNode}
         {hosted && <>
-          <button type="button" className="ap-btn ap-attachment-button" aria-disabled="true" aria-label="File uploads unavailable" title="File uploads arrive with the attachments service">
+          <button type="button" className="ap-btn ap-attachment-button" aria-disabled={!onPickFiles} aria-label={onPickFiles ? "Attach files" : "File uploads unavailable"} title={onPickFiles ? "Attach files (bulk selection allowed)" : "File uploads arrive with the attachments service"}
+            onClick={onPickFiles}>
             <PaperclipIcon width={16} height={16} aria-hidden />
           </button>
           <button type="button" className={`ap-btn ap-mic${listening ? " on" : ""}`} onClick={toggleDictation}
@@ -173,6 +178,12 @@ export function Composer({
             title={dictationSupported ? (listening ? "Stop dictation" : "Dictate message") : "Dictation unavailable in this browser"}>
             <MicIcon width={16} height={16} aria-hidden />
           </button>
+          {hosted && onOpenVoice && (
+            <button type="button" className="ap-btn ap-phone" aria-label="Open voice conversation" title="Voice conversation"
+              onClick={onOpenVoice}>
+              <PhoneIcon width={16} height={16} aria-hidden />
+            </button>
+          )}
         </>}
         {!hosted && <div className="ap-menu-anchor" ref={styleRef}>
           <button type="button" className="ap-btn icon" title="Working style — how Ask PAIGE executes"

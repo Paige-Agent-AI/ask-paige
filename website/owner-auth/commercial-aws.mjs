@@ -29,16 +29,19 @@ async function readSecret() {
 const hash = async (name) => createHmac('sha256', await readSecret()).update(name + client).digest('base64');
 const send = (c) => sdk.send(c, { abortSignal: AbortSignal.timeout(5000) });
 
+const noSecret = process.env.ASK_CLIENT_NO_SECRET === 'true';
+const sh = (name) => noSecret ? {} : { SECRET_HASH: hashSync(name) };
+const shA = async (name) => noSecret ? {} : { SecretHash: await hash(name) };
 const provider = {
-  signIn: (name, password) => send(new InitiateAuthCommand({ ClientId: client, AuthFlow: 'USER_PASSWORD_AUTH', AuthParameters: { USERNAME: name, PASSWORD: password, SECRET_HASH: hashSync(name) } })),
-  verify: (name, mode, code, upstream) => send(new RespondToAuthChallengeCommand({ ClientId: client, ChallengeName: mode, Session: upstream, ChallengeResponses: { USERNAME: name, SECRET_HASH: hashSync(name), [mode === 'EMAIL_OTP' ? 'EMAIL_OTP_CODE' : `${mode}_CODE`]: code } })),
+  signIn: (name, password) => send(new InitiateAuthCommand({ ClientId: client, AuthFlow: 'USER_PASSWORD_AUTH', AuthParameters: { USERNAME: name, PASSWORD: password, ...sh(name) } })),
+  verify: (name, mode, code, upstream) => send(new RespondToAuthChallengeCommand({ ClientId: client, ChallengeName: mode, Session: upstream, ChallengeResponses: { USERNAME: name, ...sh(name), [mode === 'EMAIL_OTP' ? 'EMAIL_OTP_CODE' : `${mode}_CODE`]: code } })),
   async user(token) { const u = await send(new GetUserCommand({ AccessToken: token })); return Object.fromEntries(u.UserAttributes.map(({ Name, Value }) => [Name, Value])); },
-  revoke: (token) => send(new RevokeTokenCommand({ Token: token, ClientId: client, ClientSecret: readSecretSync() })),
-  signUp: async (name, password) => send(new SignUpCommand({ ClientId: client, SecretHash: await hash(name), Username: name, Password: password, UserAttributes: [{ Name: 'email', Value: name }] })),
-  confirm: async (name, code) => send(new ConfirmSignUpCommand({ ClientId: client, SecretHash: await hash(name), Username: name, ConfirmationCode: code })),
-  resend: async (name) => send(new ResendConfirmationCodeCommand({ ClientId: client, SecretHash: await hash(name), Username: name })),
-  forgot: async (name) => send(new ForgotPasswordCommand({ ClientId: client, SecretHash: await hash(name), Username: name })),
-  reset: async (name, code, password) => send(new ConfirmForgotPasswordCommand({ ClientId: client, SecretHash: await hash(name), Username: name, ConfirmationCode: code, Password: password })),
+  revoke: (token) => send(new RevokeTokenCommand({ Token: token, ClientId: client, ...(noSecret ? {} : { ClientSecret: readSecretSync() }) })),
+  signUp: async (name, password) => send(new SignUpCommand({ ClientId: client, ...(await shA(name)), Username: name, Password: password, UserAttributes: [{ Name: 'email', Value: name }] })),
+  confirm: async (name, code) => send(new ConfirmSignUpCommand({ ClientId: client, ...(await shA(name)), Username: name, ConfirmationCode: code })),
+  resend: async (name) => send(new ResendConfirmationCodeCommand({ ClientId: client, ...(await shA(name)), Username: name })),
+  forgot: async (name) => send(new ForgotPasswordCommand({ ClientId: client, ...(await shA(name)), Username: name })),
+  reset: async (name, code, password) => send(new ConfirmForgotPasswordCommand({ ClientId: client, ...(await shA(name)), Username: name, ConfirmationCode: code, Password: password })),
   deleteUser: (token) => send(new DeleteUserCommand({ AccessToken: token })),
 };
 // SECRET_HASH needs the secret synchronously inside command construction; cache it.

@@ -108,8 +108,48 @@ export function useAttachments({ chatId, project, generation, enabled }: {
     return () => { cancelled = true; void stop.then((unlisten) => unlisten(), () => {}); };
   }, [enabled]);
 
+  const stageWebFiles = (files: File[]) => {
+    if (!enabled || working.current !== null) return;
+    const started = epoch.current;
+    const seen = new Set(entries.map((entry) => entry.path.toLowerCase()));
+    const fresh: File[] = [];
+    for (const file of files) {
+      const key = file.name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      fresh.push(file);
+    }
+    let capacity = MAX_ITEMS - entries.length;
+    const candidates = fresh.filter(() => capacity-- > 0);
+    if (fresh.length > candidates.length) show(`Up to ${MAX_ITEMS} attachments per draft. Remove one to add more.`);
+    if (!candidates.length) return;
+    const newEntries: Entry[] = candidates.map((file, index) => {
+      const kind: Inspection["kind"] = file.type.startsWith("image/") ? "image"
+        : (file.type.startsWith("text/") ? "text" : "file");
+      const entry: Entry = { path: `web-${Date.now()}-${index}`, state: "ready", kind, bytes: file.size };
+      if (kind === "image") (entry as { thumbnail?: string }).thumbnail = URL.createObjectURL(file);
+      return entry;
+    });
+    if (epoch.current !== started) return;
+    setEntries((previous) => [...previous, ...newEntries]);
+  };
+  const pickWeb = () => {
+    if (!enabled || working.current !== null) return;
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.style.display = "none";
+    input.addEventListener("change", () => {
+      const files = Array.from(input.files ?? []);
+      input.remove();
+      if (files.length) stageWebFiles(files);
+    });
+    document.body.appendChild(input);
+    input.click();
+  };
   return { entries, pending, dragging, notice: notice.key === key ? notice.text : "",
     pick: (folder: boolean) => stage(() => invoke<string[]>("attachment_pick", { folder })),
+    pickWeb,
     retry: (path: string) => stage(async () => [path]),
     remove: (path: string) => setEntries((previous) => previous.filter((entry) => entry.path !== path)),
     clear: () => setEntries(() => []),

@@ -13,7 +13,7 @@ import { finishWebsiteDraft, isWebsiteDraftEntry, readWebsiteDraft, retainWebsit
 import { Welcome } from "../ask/Welcome";
 import { Button } from "../components/Button";
 import { Card } from "../components/Card";
-import { ActivityIcon, ArrowUpIcon, BookIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, CpuIcon, FileTextIcon, FolderIcon, MicIcon, MoonIcon, NewChatIcon, SettingsIcon, SidebarIcon, SignOutIcon, SunIcon, ThumbsDownIcon, ThumbsUpIcon } from "../components/Icons";
+import { ActivityIcon, ArrowUpIcon, BookIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, CpuIcon, FileTextIcon, FolderIcon, MoonIcon, NewChatIcon, SettingsIcon, SidebarIcon, SignOutIcon, SunIcon, ThumbsDownIcon, ThumbsUpIcon } from "../components/Icons";
 import { ReadAloud } from "../voice/ReadAloud";
 import { VoiceConversation } from "../voice/VoiceConversation";
 import type { Screen } from "../components/Layout";
@@ -1650,10 +1650,6 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
           aria-expanded={rightOpen} aria-controls="ask-right-panel">
           <ActivityIcon width={14} height={14} aria-hidden /> Workbench
         </button>
-        {hosted && <button type="button" className="ask-theme-toggle" onClick={() => setVoiceOpen(true)}
-          title="Voice conversation" aria-label="Open voice conversation">
-          <MicIcon width={16} height={16} aria-hidden />
-        </button>}
         {hosted && <button type="button" className="ask-theme-toggle" onClick={onToggleTheme}
           title="Switch light / dark theme" aria-label="Switch light or dark theme">
           {document.documentElement.dataset.theme === "dark" ? <SunIcon width={16} height={16} aria-hidden /> : <MoonIcon width={16} height={16} aria-hidden />}
@@ -1666,6 +1662,30 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
         {/* LEFT — Conversations */}
         {compactHistory && leftOpen && <button type="button" className="ask-history-scrim" tabIndex={-1}
           aria-label="Close conversations" onClick={() => { setLeftOpen(false); historyToggle.current?.focus(); }} />}
+        {hosted && !leftOpen && !compactHistory && (
+          <aside className="ask-left ask-left-rail" aria-label="Navigation">
+            <div className="ask-left-brand">
+              <PaigeCommandMark className="ask-left-brand-mark" plated={false} label={null} />
+            </div>
+            <div className="ask-left-head">
+              <button type="button" className="ask-new-chat ask-rail-btn" onClick={() => newChat()} disabled={!canOpenDraft} title="New conversation" aria-label="New conversation">
+                <NewChatIcon width={18} height={18} aria-hidden />
+              </button>
+            </div>
+            <div className="ask-rail-spacer" aria-hidden="true" />
+            <nav className="ask-left-nav-hosted ask-rail-nav" aria-label="App navigation">
+              <button type="button" title="Projects" aria-label="Projects" onClick={() => onNavigate("projects")}><FolderIcon aria-hidden /></button>
+              <button type="button" title="Library" aria-label="Library" onClick={() => onNavigate("library")}><BookIcon aria-hidden /></button>
+              <button type="button" title="Connections" aria-label="Connections" onClick={() => onNavigate("models")}><CpuIcon aria-hidden /></button>
+              <button type="button" title="Settings" aria-label="Settings" onClick={() => onNavigate("settings")}><SettingsIcon aria-hidden /></button>
+            </nav>
+            <div className="ask-left-footer ask-rail-footer">
+              {owner?.ownerAccount && <button type="button" className="ask-left-signout ask-rail-btn" disabled={owner.ownerSigningOut} onClick={() => owner.onOwnerSignOut()} title={owner.ownerSigningOut ? "Signing out…" : "Sign out"} aria-label={owner.ownerSigningOut ? "Signing out" : "Sign out"}>
+                <SignOutIcon width={18} height={18} aria-hidden />
+              </button>}
+            </div>
+          </aside>
+        )}
         {leftOpen && (
           <aside className="ask-left" id="ask-left-panel" aria-label="Projects and conversations">
             {hosted && <div className="ask-left-brand">
@@ -1855,8 +1875,6 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
                 {m.role === "assistant" ? (
                   <div className="ask-msg-heading">
                     <div className="ask-msg-role">PAIGE</div>
-                    <ReplyActions text={m.text} onActivity={m.turn_id && evidenceOf(m).some((event) => event.kind === "tool" || event.kind === "handoff")
-                      ? (trigger) => showEvidence(m.turn_id ?? null, "Activity", trigger) : undefined} />
                   </div>
                 ) : <div className="ask-msg-role">You</div>}
                 {m.role === "assistant" && !connectorReceiptLabels[m.gateway ?? ""] && m.gateway !== "file-broker" ? (
@@ -1903,6 +1921,8 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
                   !activeChat?.recorded_turn_ids.includes(m.turn_id) && (
                   <div className="ask-msg-model">Turn interrupted. Check the recorded activity before retrying.</div>
                 )}
+                {m.role === "assistant" && <ReplyActions text={m.text} onActivity={m.turn_id && evidenceOf(m).some((event) => event.kind === "tool" || event.kind === "handoff")
+                  ? (trigger) => showEvidence(m.turn_id ?? null, "Activity", trigger) : undefined} />}
               </div>
               {connectorReceipt && (
                 <button type="button" className="ask-inline-receipt"
@@ -2241,9 +2261,9 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
                   setComposerMenu(null); setAttachOpen(true);
                 }}>Attach a project file</button>
                 <button type="button" className="ask-palette-item" disabled={staged.pending}
-                  onClick={() => void pickAttachments(false)}>Choose files…</button>
-                <button type="button" className="ask-palette-item" disabled={staged.pending}
-                  onClick={() => void pickAttachments(true)}>Choose a folder…</button>
+                  onClick={() => { if (hosted) { staged.pickWeb(); setComposerMenu(null); inputRef.current?.focus(); } else void pickAttachments(false); }}>Choose files…</button>
+                {!hosted && <button type="button" className="ask-palette-item" disabled={staged.pending}
+                  onClick={() => void pickAttachments(true)}>Choose a folder…</button>}
                 <button type="button" className="ask-palette-item" onClick={() => {
                   setSkillQuery(""); setComposerMenu("skills");
                 }}>Use a skill…</button>
@@ -2298,6 +2318,8 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
                 mode={composerMode}
                 onSetMode={setMode}
                 modeLocked={!!workflowDraft}
+                onOpenVoice={hosted ? () => setVoiceOpen(true) : undefined}
+                onPickFiles={hosted ? () => void staged.pickWeb() : undefined}
                 workspaceLabel={(pinnedWorkspace ?? pendingWorkspace) ? "▦ " + folderName((pinnedWorkspace ?? pendingWorkspace) as string) : "◇ No project"}
                 onWorkspaceOpen={() => {
                   if (pinnedWorkspace && !needsSavedWorkspace) {

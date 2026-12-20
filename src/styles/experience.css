@@ -317,3 +317,13 @@
   .ap-welcome-hosted .ap-welcome-sugg button:hover { transform: none; }
   * { transition-duration: 0ms !important; }
 }
+/* Collapsed left rail (hosted) - keeps icon vertical positions consistent with expanded nav */
+.ask-hosted .ask-left.ask-left-rail { width: 68px; min-width: 68px; padding: 24px var(--pd-space-2) var(--pd-space-3); align-items: center; gap: 10px; }
+.ask-left-rail .ask-left-brand { padding: 0; justify-content: center; }
+.ask-left-rail .ask-left-head { padding: 0; width: 100%; display: flex; justify-content: center; }
+.ask-left-rail .ask-new-chat.ask-rail-btn { width: 44px; height: 44px; padding: 0; justify-content: center; border-radius: 12px; }
+.ask-rail-spacer { flex: 1 1 auto; width: 100%; }
+.ask-left-rail .ask-rail-nav { width: 100%; align-items: center; margin-top: 0; gap: 8px; }
+.ask-left-rail .ask-rail-nav button { width: 40px; height: 40px; padding: 0; justify-content: center; border-radius: 10px; }
+.ask-left-rail .ask-rail-footer { width: 100%; align-items: center; margin-top: 0; }
+.ask-left-rail .ask-left-signout.ask-rail-btn { width: 40px; height: 40px; padding: 0; justify-content: center; border-radius: 10px; }

@@ -1,6 +1,26 @@
-<section class="page-intro account-intro" aria-labelledby="page-title"{{accountEntry}}>
-  <h1 id="page-title">{{accountHeading}}</h1>
-  <p{{accountStatus}}>{{accountMessage}}</p>
-  <div class="page-actions"{{accountGuestActions}}>{{accountActions}}</div>{{accountSession}}
-</section>
-{{betaAccess}}
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Ask PAIGE</title>
+<link rel="stylesheet" href="account.css">
+</head><body>
+<main class="shell"><div class="card">
+  <div class="brand"><svg class="mark" viewBox="0 0 48 48" fill="none" aria-hidden="true"><polygon class="slash" points="21,13.6 30.5,13.6 21,34.4 11.5,34.4"/><circle class="orb" cx="34.5" cy="30.5" r="5.5"/></svg></div>
+  <p class="wordmark">Ask <b>PAIGE</b></p>
+  <h1 id="title">Welcome back</h1>
+  <p class="sub" id="sub">Sign in to your workspace.</p>
+  <div class="tabs" role="tablist"><button id="tab-in" class="on" type="button">Sign in</button><button id="tab-up" type="button">Create account</button></div>
+  <form id="form">
+    <div id="email-row"><label for="email">Email</label><input id="email" type="email" autocomplete="email" required></div>
+    <div id="pass-row"><label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required></div>
+    <div id="code-row" hidden><label for="code">Verification code</label><input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code"></div>
+    <button class="submit" id="submit" type="submit">Sign in</button>
+    <p class="err" id="err" role="alert" hidden></p>
+    <p class="ok" id="ok" role="status" hidden></p>
+  </form>
+  <button class="link" id="forgot" type="button">Forgot password?</button>
+  <button class="link" id="resend" type="button" hidden>Resend code</button>
+  <button class="link" id="back" type="button" hidden>Back to sign in</button>
+  <p class="note">Your conversations are private to your account.</p>
+</div></main>
+<script src="account.js"></script>
+</body></html>

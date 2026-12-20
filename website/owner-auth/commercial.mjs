@@ -74,14 +74,29 @@ export function createCommercialAuth({ client, issuer, provider, provision, depr
     return completed(result);
   }
 
+  const slugOf = (who) => accountNumber(issuer, who.subject).replace(/[^0-9A-Za-z]/g, '').toLowerCase();
+  const redirect = (loc) => ({ statusCode: 303, headers: { ...privateHeaders, Location: loc } });
+
   return async (event) => {
     const method = event.requestContext?.http?.method;
     const path = event.rawPath;
-    if ((path === workspacePath || path === '/app') && (method === 'GET' || method === 'HEAD')) {
-      if (path === '/app') return { statusCode: 308, headers: { ...privateHeaders, Location: workspacePath } };
+    // Per-account URLs: every account has a distinct, private workspace link derived
+    // from its account number. The session (not the URL) grants access; a mismatched
+    // slug is redirected to the signed-in account's own link.
+    const appMatch = path?.match(/^\/app\/([0-9a-z]{12,20})\/?$/);
+    const personalMatch = path?.match(/^\/u\/([0-9a-z]{12,20})\/?$/);
+    if ((path === workspacePath || path === '/app' || appMatch || personalMatch) && (method === 'GET' || method === 'HEAD')) {
       try {
         const who = await current(getCookie(event, session));
-        if (!who) return { statusCode: 303, headers: { ...privateHeaders, Location: '/account.html' } };
+        if (personalMatch) {
+          if (who && slugOf(who) === personalMatch[1]) return redirect(`/app/${personalMatch[1]}/`);
+          return redirect(`/account.html?u=${personalMatch[1]}`);
+        }
+        if (!who) return redirect('/account.html');
+        const own = slugOf(who);
+        if (path === '/app') return { statusCode: 308, headers: { ...privateHeaders, Location: `/app/${own}/` } };
+        if (path === workspacePath) return redirect(`/app/${own}/`);
+        if (appMatch && appMatch[1] !== own) return redirect(`/app/${own}/`);
         return { statusCode: 200, headers: privateHeaders, ...(method === 'GET' ? { body: workspace.replace('{{accountNumber}}', accountNumber(issuer, who.subject)) } : {}) };
       } catch { return { statusCode: 503, headers: privateHeaders }; }
     }
