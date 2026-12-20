@@ -1,0 +1,137 @@
+import { useEffect, useRef, useState } from "react";
+import { Button } from "../components/Button";
+
+type Item = { id: string; scope: string; content: string; updatedAt: string; source: string; application: string; reason: string };
+type Inventory = { version: 1; items: Item[]; scopes: { id: string; label: string }[] };
+type Form = { action: "save" | "correct" | "forget"; scope: string; content: string; item?: Item };
+
+async function readView(account: string, action: Record<string, unknown>, signal: AbortSignal): Promise<Inventory> {
+  const body = JSON.stringify({ version: 1, ...action });
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
+  const response = await fetch("/api/ask-owner/auth/memory", { method: "POST", credentials: "same-origin",
+    cache: "no-store", redirect: "error", headers: { "Content-Type": "application/json", "X-Ask-Workspace-Account": account,
+      "x-amz-content-sha256": Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2,"0")).join("") }, body, signal });
+  if (response.status === 409) throw new Error("changed");
+  if (response.status === 401 || response.status === 403) throw new Error("denied");
+  if (!response.ok || response.headers.get("X-Ask-Workspace-Account") !== account) throw new Error("unavailable");
+  const result = await response.json();
+  if (result.version !== 1 || !Array.isArray(result.items) || !Array.isArray(result.scopes)) throw new Error("unavailable");
+  return result;
+}
+
+export function MemorySettings({ account, returnToChat }: { account: string | null; returnToChat: () => void }) {
+  const [view, setView] = useState<Inventory | null>(null);
+  const [form, setForm] = useState<Form | null>(null);
+  const [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [reload, setReload] = useState(0);
+  const submitting = useRef(false);
+  const active = useRef<AbortController | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const cancel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (form?.action === "forget") cancel.current?.querySelector("button")?.focus();
+    else if (form) input.current?.focus();
+  }, [form?.action, form?.item?.id]);
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      submitting.current = false;
+      active.current?.abort();
+      const controller = new AbortController();
+      active.current = controller;
+      setView(null); setForm(null); setStatus(""); setBusy(false);
+      if (!account || document.hidden) return;
+      setBusy(true);
+      try {
+        const result = await readView(account, { action: "list" }, controller.signal);
+        if (alive && !controller.signal.aborted) setView(result);
+      } catch (error) {
+        if (alive && !controller.signal.aborted) setStatus(error instanceof Error && error.message === "denied"
+          ? "Saved memories are unavailable for this session."
+          : "Cross-chat memory is unavailable in this workspace.");
+      } finally { if (alive && !controller.signal.aborted) setBusy(false); }
+    };
+    void load();
+    document.addEventListener("visibilitychange", load);
+    return () => { alive = false; active.current?.abort(); document.removeEventListener("visibilitychange", load); };
+  }, [account, reload]);
+  const submit = async () => {
+    if (!account || !form || busy || submitting.current || !view || !active.current || active.current.signal.aborted) return;
+    submitting.current = true;
+    const action = form.action;
+    const command = { action, intent: crypto.randomUUID(),
+      ...(form.item ? { id: form.item.id, updatedAt: form.item.updatedAt } : { scope: form.scope }),
+      ...(action === "forget" ? {} : { content: form.content.trim() }) };
+    active.current.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    setBusy(true); setStatus("");
+    try {
+      const result = await readView(account, command, controller.signal);
+      if (controller.signal.aborted) return;
+      setView(result); setForm(null);
+      setStatus(action === "forget" ? "Removed from saved memories." : "Memory saved.");
+      heading.current?.focus();
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setView(null); setForm(null);
+      setStatus(error instanceof Error && error.message === "changed"
+        ? "This memory changed. Reload it before editing."
+        : "The change could not be confirmed. Reload your memories to check before trying again.");
+    } finally {
+      if (!controller.signal.aborted) { submitting.current = false; setBusy(false); }
+    }
+  };
+  return <section className="settings-section" aria-labelledby="settings-memory">
+    <div className="settings-section-title">
+      <h2 id="settings-memory" ref={heading} tabIndex={-1}>Memory</h2>
+      <p>Choose what PAIGE may use in future conversations.</p>
+    </div>
+    <div className="settings-scope-body memory-management">
+      <h3>Saved memories</h3>
+      <p role="status">{status || (busy ? "Checking saved memories…" : !account ? "Saved memories are unavailable on this device." :
+        view?.items.length === 0 ? "You haven’t saved any memories here." : "")}</p>
+      {account && !busy && !view && <div><Button size="sm" onClick={() => setReload(n => n + 1)}>Check availability</Button></div>}
+      {view && !form && <>
+        {view.items.map(item => <article className="memory-item" key={item.id}>
+          <p>{item.content}</p>
+          <small>{view.scopes.find(s => s.id === item.scope)?.label} · {item.application}</small>
+          <details><summary>Why does PAIGE remember this?</summary>
+            <p>{item.reason}</p><p>Source · {item.source}</p>
+            <p>Updated <time dateTime={item.updatedAt}>{new Date(item.updatedAt).toLocaleString()}</time></p>
+          </details>
+          <div className="settings-scope-actions">
+            <Button size="sm" onClick={() => setForm({ action: "correct", item, content: item.content, scope: item.scope })}>Correct</Button>
+            <Button size="sm" onClick={() => setForm({ action: "forget", item, content: item.content, scope: item.scope })}>Forget</Button>
+          </div>
+        </article>)}
+        {view.scopes.length > 0 && <div><Button size="sm" onClick={() => setForm({
+          action: "save", scope: view.scopes[0].id, content: "" })}>Add a memory</Button></div>}
+      </>}
+      {form && view && <form onSubmit={e => { e.preventDefault(); void submit(); }}>
+        {form.action === "forget" ? <><h3>Forget this memory?</h3><p>{form.content}</p>
+          <p>PAIGE will stop recalling it as a saved memory. Its original conversation or source keeps its own history.</p></> :
+          <><label htmlFor="memory-text">What should PAIGE remember?</label>
+            <textarea id="memory-text" ref={input} value={form.content} maxLength={500} required
+              disabled={busy} onChange={e => setForm({ ...form, content: e.target.value })}/>
+            {form.action === "save" ? <><label htmlFor="memory-scope">Use within</label>
+              <select id="memory-scope" value={form.scope} disabled={busy} onChange={e => setForm({ ...form, scope: e.target.value })}>
+                {view.scopes.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
+              </select></> : <p>Use within {view.scopes.find(s => s.id === form.scope)?.label}.</p>}
+          </>}
+        <div className="settings-scope-actions" ref={cancel}>
+          <Button type="button" size="sm" disabled={busy} onClick={() => { setForm(null); heading.current?.focus(); }}>Cancel</Button>
+          <Button type="submit" size="sm" variant={form.action === "forget" ? "danger" : "primary"}
+            disabled={busy || (form.action !== "forget" && !form.content.trim())}>
+            {form.action === "forget" ? "Confirm forget" : "Save memory"}
+          </Button>
+        </div>
+      </form>}
+      <h3>Conversation history</h3>
+      <p>Reopen a chat to continue with its messages. Opening it does not generate another reply.</p>
+      <div><Button size="sm" onClick={returnToChat}>Return to conversation</Button></div>
+    </div>
+  </section>;
+}

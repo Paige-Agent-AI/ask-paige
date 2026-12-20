@@ -19,6 +19,8 @@ export function createReviewedContextReader({ authorize, inspect, current }) {
     const grant = await authorize(turn);
     if (!grant || grant.version !== 1 || grant.recall !== true || grant.temporary !== false ||
         grant.actor !== turn.actor || grant.scope !== turn.scope || grant.chat !== turn.chatId ||
+        !/^[0-9a-f]{64}$/.test(turn.session ?? "") || grant.session !== turn.session ||
+        grant.purpose !== "conversation-reply" || grant.providerContextAllowed !== true ||
         !uuid(grant.actor) || !uuid(grant.tenant) || !nonempty(grant.application) ||
         !(grant.project === null || nonempty(grant.project)) || !Array.isArray(grant.selections)) return [];
     const items = [];

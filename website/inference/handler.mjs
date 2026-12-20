@@ -47,6 +47,7 @@ export function createInferenceHandler({
   terminalRetries = 3,
   holdReply = async () => false,
   readHistory = async () => [],
+  readReviewedContext,
   appendEvent = async () => false,
   recordTurn = async () => false,
   privacyQualified = () => false,
@@ -63,7 +64,7 @@ export function createInferenceHandler({
   // durably queued; `done` resolves when generation finishes. Production
   // overrides this with an async Lambda invocation whose ack is the durable
   // Invoke-Event acknowledgment. The accept handler awaits ack, never done.
-  const worker = createGenerationWorker({ readApiKey, baseUrl, fetchImpl, clock, readHistory,
+  const worker = createGenerationWorker({ readApiKey, baseUrl, fetchImpl, clock, readHistory, readReviewedContext,
     appendEvent, recordTurn, holdReply, rowId, signal, claimGeneration, generationState,
     beginAttempt, renewLease, heartbeatMs, watchMs, terminalRetries });
   const dispatch = startGeneration ?? ((context) => ({ ack: Promise.resolve(), done: worker(context) }));

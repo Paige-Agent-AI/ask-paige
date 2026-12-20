@@ -1,3 +1,4 @@
+import { MemorySettings } from "./MemorySettings";
 import { useContext, useEffect, useState } from "react";
 import { OwnerContext } from "../components/ownerContext";
 import { useWorkspaceHistory, type SettingsSection } from "../workspaceNavigation";
@@ -345,20 +346,8 @@ export function Settings({ addPreferenceToChat, appearance, onAppearanceChange, 
         </div>
       </section>)}
 
-      {category === "memory" && (
-      <section className="settings-section" aria-labelledby="settings-memory">
-        <div className="settings-section-title">
-          <h2 id="settings-memory">Memory</h2>
-          <p>Manage what PAIGE can carry into another conversation.</p>
-        </div>
-        <div className="settings-scope-body">
-          <strong>Saved memories</strong>
-          <p>Cross-chat memory is unavailable in this workspace. You can still return to a saved conversation.</p>
-          <strong>Conversation history</strong>
-          <p>Reopen a chat to continue with its messages. Opening it does not generate another reply.</p>
-          <div><Button size="sm" onClick={() => history?.returnToConversation()}>Return to conversation</Button></div>
-        </div>
-      </section>)}
+      {category === "memory" && <MemorySettings key={owner?.ownerAccount ?? "local"} account={owner?.ownerAccount ?? null}
+        returnToChat={() => history?.returnToConversation()} />}
 
       {category === "skills" && !native && <p role="status">Skill discovery and attachment are unavailable in this workspace.</p>}
       {category === "skills" && native && (

@@ -5,11 +5,11 @@ import { createReviewedContextReader } from "./reviewed-context.mjs";
 const [actor, tenant, intent, memoryId, chatId] = Array.from({ length: 5 }, (_, i) =>
   "aaaaaaaa-bbbb-4ccc-8ddd-" + String(i + 1).padStart(12, "0"));
 const stamp = "2026-12-18T12:00:00Z";
-const turn = { actor, scope: "signed-scope", chatId };
+const turn = { actor, scope: "signed-scope", session: "a".repeat(64), chatId };
 function fixture(application = "first", project = "alpha") {
   const selection = { actor, tenant, application, project, intent, memoryId, updatedAt: stamp };
   const grant = { version: 1, ...turn, chat: chatId, tenant, application, project,
-    temporary: false, recall: true, selections: [selection] };
+    purpose: "conversation-reply", providerContextAllowed: true, temporary: false, recall: true, selections: [selection] };
   const memory = { status: "present", eligibleForContext: true, sourceState: "current",
     memoryId, updatedAt: stamp, content: "Use short headings.", review: {
       expected_actor: actor, expected_tenant: tenant, intent_id: intent } };
@@ -27,6 +27,7 @@ for (const app of ["first", "independent-consumer"]) {
 }
 for (const [entity, key, value] of [
   ["grant", "actor", tenant], ["grant", "scope", "other"], ["grant", "chat", memoryId],
+  ["grant","purpose","other"], ["grant","session","b".repeat(64)], ["grant","providerContextAllowed",false],
   ["grant","temporary",true], ["grant","recall",false],
   ["selection","project","other"], ["selection","application","other"], ["selection","tenant",actor],
   ["selection","actor",tenant], ["selection","project",undefined],

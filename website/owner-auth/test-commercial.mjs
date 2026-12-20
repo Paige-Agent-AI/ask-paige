@@ -75,3 +75,19 @@ test("weak password and bad email are rejected at sign-up", async () => {
   assert.equal((await auth(ev("sign-up", { email: "bad", password: "Str0ng!pass" }))).statusCode, 400);
   assert.equal((await auth(ev("sign-up", { email: "a@b.test", password: "short" }))).statusCode, 400);
 });
+
+test("memory uses the same-origin verified session and rejects a changed account before opening a port", async () => {
+  const { auth } = fixture();
+  const list = { version: 1, action: "list" };
+  const cookies = ["__Host-ask-owner-session=" + token("sub-example@customer.test")];
+  const get = ev("session", {}, cookies);
+  get.requestContext.http.method = "GET";
+  const account = (await auth(get)).headers["X-Ask-Workspace-Account"];
+  assert.ok(account);
+  const event = ev("memory", list, cookies);
+  assert.equal((await auth({ ...event, cookies: [] })).statusCode, 401);
+  assert.equal((await auth({ ...event, headers: { ...event.headers, origin: "https://other.test" } })).statusCode, 403);
+  assert.equal((await auth(event)).statusCode, 403);
+  event.headers["x-ask-workspace-account"] = account;
+  assert.equal((await auth(event)).statusCode, 503);
+});

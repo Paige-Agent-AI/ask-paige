@@ -1,5 +1,15 @@
 # Ask PAIGE continuation record
 
+## Memory, personality and continuity candidate · 20 December 2026 UTC
+
+Ask Product owns the candidate on `codex/ask-memory-continuity`. Compare draft PR #24 to `codex/ask-alijah-v4` at `492fa611`, the workspace revision accepted for voice. The earlier conversation notes below describe that line’s history. Production memory is unconfigured.
+
+The authenticated Memory settings handler in `website/owner-auth/memory.mjs` requires an original service capability for the verified subject and issuer, current personal or project permissions, and checked write/readback. A retry after uncertain acknowledgement begins with a fresh list. The generation worker consumes only source-current, confirmed selections from the original service with explicit permission for this application, session, project and conversation purpose. Removing a saved memory retires the selected item. The source transcript, related representations and backups each have separate retention requirements.
+
+Run the hosted build and public site build before `scripts/test-voice-playback.mjs`. Run the inference and account test globs in the workspace CI workflow. `node scripts/test-enterprise-memory-compatibility.mjs <path-to-original-paige-memory-review-service.ts>` uses the verified enterprise source bytes with a disposable RPC double. It runs offline and verifies the required source digest. Browser tests use synthetic accounts and never call a model or a voice provider.
+
+The next integration requires an active, authorized original Memory service and server-side mapping from the verified account to its original actor, tenant, permitted application and project. Verify two separate accounts, correction and retirement before admitting one project. Independently review and verify temporary-chat storage and provider retention before offering temporary mode. Keep the current voice release for recovery. Do not infer deployment or live model recall from these tests.
+
 Updated: 2026-12-19 (UTC). Authoritative execution record: `ANT-168.md` (same folder). Engineering model: Qwen4 Max (continuing GLM 5.3's implementation).
 
 ## Current revisions

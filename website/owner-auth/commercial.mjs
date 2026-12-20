@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { hostedVoice } from './voice/hosted.mjs';
+import { manageMemory } from './memory.mjs';
+import { createEnterpriseMemoryOpener } from './enterprise-memory.mjs';
 import { workspaceReturn } from './workspace-return.mjs';
 
 const origin = process.env.ASK_OWNER_ORIGIN || 'https://ask.paigeagent.ai';
@@ -49,7 +51,7 @@ const passwordOk = (p) => typeof p === 'string' && p.length >= 8 && p.length <= 
 /** Commercial customer lifecycle. No email allowlists: any verified Cognito user in
  * the pool may sign in; registration auto-provisions a private workspace (member).
  */
-export function createCommercialAuth({ client, issuer, provider, provision, deprovision, voice }) {
+export function createCommercialAuth({ client, issuer, provider, provision, deprovision, voice, enterpriseMemory, openMemory = enterpriseMemory && createEnterpriseMemoryOpener(enterpriseMemory) }) {
   async function current(token) {
     if (!credential.test(token)) return false;
     try {
@@ -106,6 +108,15 @@ export function createCommercialAuth({ client, issuer, provider, provision, depr
     const verifiedSession = () => current(getCookie(event, session));
     if (endpoint === 'voice' && method === 'POST') return hostedVoice(event, { origin, session: verifiedSession, voice,
       remainingTime: context?.getRemainingTimeInMillis ? () => context.getRemainingTimeInMillis() : undefined });
+    if (endpoint === 'memory' && method === 'POST') {
+      if (event.headers?.origin !== origin) return response(403, 'denied');
+      try {
+        const who = await verifiedSession();
+        if (!who) return response(401, 'signed_out');
+        return await manageMemory({ input: body(event), account: accountNumber(issuer, who.subject),
+          expectedAccount: event.headers?.['x-ask-workspace-account'], subject: who.subject, issuer, openMemory });
+      } catch { return response(503, 'unavailable'); }
+    }
     if (endpoint === 'session' && method === 'GET') {
       try {
         const who = await verifiedSession();

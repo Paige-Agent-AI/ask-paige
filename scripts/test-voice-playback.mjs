@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { memoryFixture } from "./fixture-reviewed-memory.mjs";
 import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -89,7 +90,13 @@ async function exercise(width, baseline = false) {
         interactive_intent_id: turn.intent, interactive_terminal_state: "FINAL" },
     ]),
   ];
+  const memoryPorts = new Map(Object.values(subjects).map(subject => [subject, memoryFixture()]));
+  let memoryAvailable = false;
   const auth = createCommercialAuth({
+    openMemory({ issuer: actualIssuer, subject }) {
+      if (!memoryAvailable) throw new Error("Fixture service unavailable");
+      return actualIssuer === issuer ? memoryPorts.get(subject) : null;
+    },
     client, issuer, provision: async () => {}, deprovision: async () => {},
     provider: {
       signIn: async (email, password) => email in subjects && password === "Local fixture only" ?
@@ -316,7 +323,58 @@ async function exercise(width, baseline = false) {
   await selectSettingsSection("trust", "Privacy & Security");
   await button("Review memory").click();
   await heading("Memory").waitFor();
+  await page.getByText("Cross-chat memory is unavailable in this workspace.").waitFor();
   await screenshot("memory-availability");
+  memoryAvailable = true;
+  await button("Check availability").click();
+  await button("Add a memory").click();
+  await page.getByLabel("What should PAIGE remember?").fill("Start pilot updates with the decision.");
+  await page.getByLabel("Use within").selectOption("pilot");
+  await button("Save memory").click();
+  const saved = page.locator(".memory-item");
+  await saved.getByText("Start pilot updates with the decision.").waitFor();
+  await saved.locator("summary").press("Enter");
+  await saved.getByText("You explicitly saved this memory.").waitFor();
+  await saved.getByText("Pilot project · Ask PAIGE").waitFor();
+  assert.ok(await saved.locator("time").getAttribute("datetime"));
+  await screenshot("memory-source");
+  if (width === 1280) {
+    // New, isolated browser storage. Sign in again to distinguish a server
+    // read from browser persistence; a separate customer must see no result.
+    for (const identity of [applicant, alternate]) {
+      const separate = await browser.newContext();
+      try {
+        await separate.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+        const other = await separate.newPage();
+        other.setDefaultTimeout(5500);
+        await other.goto(origin + "/app/");
+        await other.getByLabel("Email").fill(identity);
+        await other.getByLabel("Password").fill("Local fixture only");
+        await other.locator("#submit").click();
+        await other.waitForURL(url => /^\/app\/[a-z0-9]+\/$/.test(url.pathname));
+        const dest = other.url().split("#")[0] + "#workspace/settings/memory";
+        await other.goto(dest);
+        await other.getByRole("button", { name: "Add a memory" }).waitFor();
+        await other.reload();
+        await other.getByRole("button", { name: "Add a memory" }).waitFor();
+        if (identity === applicant) await other.locator(".memory-item").getByText("Start pilot updates with the decision.").waitFor();
+        else assert.equal(await other.locator(".memory-item").count(), 0);
+      } finally { await separate.close(); }
+    }
+  }
+  await saved.getByRole("button", { name: "Correct" }).click();
+  await page.getByLabel("What should PAIGE remember?").fill("Start pilot updates with one question.");
+  await button("Save memory").click();
+  await saved.getByText("Start pilot updates with one question.").waitFor();
+  assert.equal(await saved.getByText("Start pilot updates with the decision.").count(), 0);
+  await saved.getByRole("button", { name: "Forget" }).click();
+  await button("Cancel").click();
+  await saved.getByText("Start pilot updates with one question.").waitFor();
+  await saved.getByRole("button", { name: "Forget" }).click();
+  await button("Confirm forget").click();
+  await page.getByText("Removed from saved memories.").waitFor();
+  assert.equal(await saved.count(), 0);
+  assert.equal(turns.length, 0, "memory actions do not generate conversation turns");
   assert.ok(new URL(page.url()).hash.endsWith("/settings/memory"));
   await page.goBack({waitUntil: "commit"});
   await heading("Privacy and data").waitFor();
@@ -324,6 +382,14 @@ async function exercise(width, baseline = false) {
   await button("Return to conversation").click();
   await heading("Pilot planning").waitFor();
   assert.equal(await composer.inputValue(), "Draft text survives navigation.");
+  await composer.fill("What do you know about me?");
+  await button("Manage saved memories").click();
+  await button("Add a memory").waitFor();
+  assert.equal(await page.locator(".memory-item").count(), 0);
+  await button("Return to conversation").click();
+  assert.equal(await composer.inputValue(), "What do you know about me?");
+  assert.equal(turns.length, 0);
+  await composer.fill("Draft text survives navigation.");
   const transcript = page.locator("#ask-transcript");
   await transcript.hover();
   await transcript.evaluate((element) => {

@@ -2,13 +2,16 @@ name: Ask workspace checks
 
 on:
   pull_request:
-    branches: ['ask-production', 'ask-workspace-recovery']
+    branches: ['ask-production', 'ask-workspace-recovery', 'codex/ask-alijah-v4']
     paths:
       - '.github/workflows/ask-workspace-checks.yml'
       - 'index.html'
       - 'package*.json'
       - 'public/**'
       - 'scripts/test-*.mjs'
+      - 'scripts/fixture-reviewed-memory.mjs'
+      - 'website/owner-auth/**'
+      - 'website/inference/**'
       - 'src/**'
       - 'tsconfig*.json'
       - 'vite.config.ts'
@@ -72,3 +75,4 @@ jobs:
             checks+=(scripts/test-hosted-engineering-work.mjs)
           fi
           node --experimental-eventsource --test "${checks[@]}"
+          node --test website/inference/test-*.mjs website/inference/handler.test.mjs website/owner-auth/test-*.mjs

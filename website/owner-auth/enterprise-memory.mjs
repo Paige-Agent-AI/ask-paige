@@ -1,0 +1,61 @@
+/**
+ * Bind the existing reviewed Memory API to an already authorized project or
+ * personal scope. The host supplies an authenticated, grant-enforcing RPC client
+ * and Knowledge-backed selections. No credentials or selections come from a UI.
+ * Missing original source/catalog capabilities leave management unavailable.
+ */
+export function createEnterpriseMemoryOpener({ resolve, reviewed }) {
+  return async function openMemory(identity) {
+    const binding = await resolve(identity);
+    if (!binding) return null;
+    const { scope, client } = binding;
+    async function current() {
+      return scope.isCurrent() === true && await binding.authorized() === true;
+    }
+    async function selected() {
+      if (!await current()) throw new Error("Scope unavailable");
+      const catalog = await binding.catalog();
+      if (!Array.isArray(catalog.selections) || catalog.selections.length > 100) throw new Error("Incomplete catalog");
+      return catalog;
+    }
+    async function list() {
+      const { scopes, selections } = await selected();
+      const items = [];
+      for (const selection of selections) {
+        if (!await current()) throw new Error("Scope changed");
+        const record = await reviewed.inspectReviewedPaigeMemory(client, scope, selection.intent);
+        if (record.status !== "present" || record.sourceState !== "current" || !record.eligibleForContext) continue;
+        if (record.memoryId !== selection.id || record.updatedAt !== selection.updatedAt ||
+            record.review.source_reference.documentId !== selection.documentId) throw new Error("Changed selection");
+        items.push({ id: record.memoryId, updatedAt: record.updatedAt, content: record.content,
+          scope: selection.scope, application: selection.application, source: selection.source, reason: selection.reason });
+      }
+      if (!await current()) throw new Error("Scope changed");
+      return { scopes, items };
+    }
+    async function apply(command) {
+      const catalog = await selected();
+      const old = catalog.selections.find(s => s.id === command.id && s.updatedAt === command.updatedAt);
+      if (command.action !== "save" && !old) throw new Error("Selection changed");
+      if (command.action === "forget") {
+        const result = await reviewed.forgetReviewedPaigeMemory(client, scope, {
+          memoryId: old.id, updatedAt: old.updatedAt });
+        return { intent: command.intent, id: result.memoryId, verified: result.status === "retired" };
+      }
+      const destination = command.action === "save" ? command.scope : old.scope;
+      if (!catalog.scopes.some(s => s.id === destination)) throw new Error("Scope unavailable");
+      // This original service must durably bind the same intent to its source
+      // and destination. Replays may not create another Knowledge document.
+      const source = await binding.prepareSource({ intent: command.intent, scope: destination,
+        content: command.content, previous: old ? { id: old.id, updatedAt: old.updatedAt } : null });
+      if (!await current() || source.scope !== destination || source.intent !== command.intent ||
+          source.quote !== command.content || source.reference?.tenantId !== scope.tenantId) throw new Error("Source changed");
+      const record = await reviewed.saveReviewedPaigeMemory(client, scope, { intentId: command.intent,
+        memoryType: source.memoryType, content: command.content, sourceReference: source.reference,
+        sourceQuote: source.quote, ...(old ? { supersedes: { memoryId: old.id, updatedAt: old.updatedAt } } : {}) });
+      return { intent: command.intent, id: record.memoryId,
+        verified: record.status === "present" && record.sourceState === "current" && record.eligibleForContext === true };
+    }
+    return { isCurrent: current, list, apply };
+  };
+}

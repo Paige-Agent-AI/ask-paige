@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { manageMemory } from "./memory.mjs";
+import { memoryFixture } from "../../scripts/fixture-reviewed-memory.mjs";
+
+const command = (action, args) => ({ version: 1, action, intent: crypto.randomUUID(), ...args });
+const listing = { version: 1, action: "list" };
+const create = () => command("save", { scope: "pilot", content: "Use decision summaries." });
+const itemOf = response => JSON.parse(response.body).items[0];
+function setup() {
+  const port = memoryFixture();
+  const options = { account: "a", expectedAccount: "a", issuer: "test", subject: "verified-subject",
+    openMemory: async identity => {
+      assert.deepEqual(identity, { issuer: "test", subject: "verified-subject" });
+      return port;
+    } };
+  return { port, run: (input, override) => manageMemory({ ...options, ...override, input }) };
+}
+test("save, refresh, correct and explicitly retire a scoped item with readback", async () => {
+  const { run } = setup();
+  const save = create();
+  const original = itemOf(await run(save));
+  assert.equal(original.content, save.content);
+  assert.deepEqual(itemOf(await run(listing)), original);
+  assert.deepEqual(itemOf(await run(save)), original);
+  const edit = command("correct", { id: original.id, updatedAt: original.updatedAt, content: "Use a question." });
+  const edited = itemOf(await run(edit));
+  assert.equal(edited.content, edit.content);
+  assert.notEqual(edited.updatedAt, original.updatedAt);
+  assert.equal((await run(edit)).statusCode, 409);
+  const retired = await run(command("forget", { id: edited.id, updatedAt: edited.updatedAt }));
+  assert.deepEqual(JSON.parse(retired.body).items, []);
+  assert.deepEqual(JSON.parse((await run(listing)).body).items, []);
+});
+test("separate subjects cannot see or edit an existing memory", async () => {
+  const one = setup(), two = setup();
+  const item = itemOf(await one.run(create()));
+  assert.equal(itemOf(await two.run(listing)), undefined);
+  assert.equal((await two.run(command("forget", { id: item.id, updatedAt: item.updatedAt }))).statusCode, 409);
+  assert.equal(itemOf(await one.run(listing)).id, item.id);
+});
+test("session mismatch, forged identity, unknown scope and disabled service fail closed", async () => {
+  const { run } = setup();
+  assert.equal((await run(listing, { expectedAccount: "b", openMemory: null })).statusCode, 403);
+  assert.equal((await run({ ...create(), subject: "other" })).statusCode, 400);
+  assert.equal((await run({ ...create(), intent: "arbitrary" })).statusCode, 400);
+  assert.equal((await run({ ...create(), scope: "other" })).statusCode, 403);
+  assert.equal((await run(listing, { openMemory: undefined })).statusCode, 503);
+});
+test("revocation during a write withholds the readback", async () => {
+  const { port, run } = setup();
+  const write = port.apply;
+  port.apply = input => { const receipt = write(input); port.revoke(); return receipt; };
+  const result = await run(create());
+  assert.equal(result.statusCode, 403);
+  assert.equal(JSON.parse(result.body).items, undefined);
+});
+test("lost acknowledgement never retries an uncertain write; fresh list reconciles it", async () => {
+  const { port, run } = setup();
+  let calls = 0;
+  const write = port.apply;
+  port.apply = input => { calls++; write(input); throw new Error("Dropped response"); };
+  const result = await run(create());
+  assert.equal(result.statusCode, 503);
+  assert.equal(JSON.parse(result.body).status, "unconfirmed");
+  assert.equal(itemOf(await run(listing)).content, "Use decision summaries.");
+  assert.equal(calls, 1);
+});
+test("unexpected scope in a producer list withholds the entire view", async () => {
+  const { port, run } = setup();
+  await run(create());
+  const list = port.list;
+  port.list = () => ({ ...list(), scopes: [] });
+  assert.equal((await run(listing)).statusCode, 503);
+});
