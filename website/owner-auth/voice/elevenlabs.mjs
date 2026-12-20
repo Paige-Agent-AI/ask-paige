@@ -4,8 +4,11 @@
  * Reuses the published PAIGE pattern (Paige-Agent-AI _shared/elevenlabs.ts) independently;
  * no dependency on the original Supabase deployment.
  */
+import { streamDialogue } from './dialogue.mjs';
+
 export const APPROVED_PAIGE_VOICE_ID = "yTAx29wOgRVdyu9qE2Kt"; // Alijah PAIGE (supersedes Jessica)
-export const APPROVED_MODELS = ["eleven_v3_conversational", "eleven_v3"];
+const turbo = "eleven_v4_turbo";
+export const APPROVED_MODELS = ["eleven_v3_conversational", "eleven_v3", "eleven_v4", turbo];
 // Preserve headroom for other users of the shared subscription before every dispatch.
 const sharedCreditReserve = 30_000;
 
@@ -38,20 +41,21 @@ export async function requireIncludedVoiceCredits({ key, characters, signal, fet
   }
 }
 
-export function createElevenLabsTts({ env = process.env, fetchImpl = fetch, retention = 'zero-retention' } = {}) {
+export function createElevenLabsTts({ env = process.env, fetchImpl = fetch, retention = 'zero-retention', connect } = {}) {
   if (!['zero-retention', 'standard'].includes(retention)) throw new NeedsConfigError('elevenlabs:retention_policy');
   const key = () => {
     const k = env.ELEVENLABS_API_KEY;
     if (!k) throw new NeedsConfigError("elevenlabs");
     return k;
   };
-  return async function speak({ text, voiceId = APPROVED_PAIGE_VOICE_ID, modelId, signal }) {
+  return async function speak({ text, voiceId = APPROVED_PAIGE_VOICE_ID, modelId, signal, notAfter }) {
     if (signal?.aborted) throw new DOMException("Speech cancelled", "AbortError");
     if (voiceId !== APPROVED_PAIGE_VOICE_ID) throw new NeedsConfigError("elevenlabs:approved_voice");
     const model = resolveModel(modelId ?? env.ELEVENLABS_MODEL);
     if (!model) throw new NeedsConfigError("elevenlabs:approved_model");
     if (!String(text ?? "").trim()) throw new Error("mouth_empty_text");
     const logging = retention === 'standard' ? 'true' : 'false';
+    if (model === turbo) return streamDialogue({ voiceId, key: key(), text, logging, signal, notAfter, connect });
     const resp = await fetchImpl(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/stream?enable_logging=${logging}&output_format=mp3_44100_128`, {
       method: "POST",
       redirect: 'error',

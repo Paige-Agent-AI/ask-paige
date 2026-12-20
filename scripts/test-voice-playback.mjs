@@ -281,6 +281,12 @@ async function exercise(width, baseline = false) {
   await button("Pause sample").waitFor();
   await button("Stop sample").click();
   assert.deepEqual(calls, ["Hello, I’m PAIGE. This is how I’ll sound when we talk."]);
+  voiceStatus = 503;
+  await button("Play Alijah sample").click();
+  await button("Pause sample").waitFor();
+  await button("Stop sample").click();
+  assert.equal(calls.length, 1, "sample replay starts from already played audio even when the provider is down");
+  voiceStatus = 200;
   await page.goBack({ waitUntil: "commit" });
   await heading("Appearance").waitFor();
   await button("Go forward").press("Enter");
@@ -339,9 +345,19 @@ async function exercise(width, baseline = false) {
   await screenshot("read-aloud");
   await button("Stop reading").click();
   assert.equal(calls.at(-1), "Start with a small, measurable pilot.");
+  const beforeReplay = calls.length;
+  await button("Read aloud").click();
+  await button("Pause reading").waitFor();
+  await button("Stop reading").click();
+  assert.equal(calls.length, beforeReplay, "the same reply replays without another synthesis");
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  });
   voiceStatus = 503;
   await button("Read aloud").click();
   await page.getByText("Alijah PAIGE isn’t available for playback right now.", { exact: false }).waitFor();
+  assert.equal(calls.length, beforeReplay + 1, "session restoration clears the played audio");
   voiceStatus = 200;
 
   if (width <= 720) await button("Show conversations").click();

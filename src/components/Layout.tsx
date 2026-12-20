@@ -80,6 +80,7 @@ export function Layout({
     const checkSession = async () => {
       const state = await verifyOwnerSession(fetch, ownerRequestSignal());
       if (activeCheck && state === "signed-out") {
+        sharedSpeech.reset();
         clearComposerDrafts(window.sessionStorage);
         window.location.replace("/account.html");
       }
@@ -89,7 +90,7 @@ export function Layout({
       restoreCheck.current += 1;
       shell.current?.setAttribute("data-account-hidden", "");
       shell.current?.setAttribute("inert", "");
-      sharedSpeech.stop();
+      sharedSpeech.reset();
     };
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted) { conceal(); void reopen(); }
@@ -112,7 +113,7 @@ export function Layout({
 
   const handleSignOut = useCallback(async () => {
     if (ownerSigningOut) return;
-    sharedSpeech.stop();
+    sharedSpeech.reset();
     setOwnerSigningOut(true);
     setOwnerStatus("Signing out…");
     const outcome = await signOutOwner(fetch, ownerRequestSignal());

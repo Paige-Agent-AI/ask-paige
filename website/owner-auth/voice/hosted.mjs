@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createElevenLabsTts, requireIncludedVoiceCredits } from './elevenlabs.mjs';
+import { maxAudioBytes } from './dialogue.mjs';
 
 const headers = { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
 const status = (statusCode, value) => ({
@@ -7,11 +8,10 @@ const status = (statusCode, value) => ({
   body: JSON.stringify({ status: value }),
 });
 const preview = "Hello, I’m PAIGE. This is how I’ll sound when we talk.";
-const maxAudioBytes = 4_000_000;
 const exactId = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const digest = (data) => createHash('sha256').update(data).digest('hex');
 
-export function configureHostedVoice({ env = process.env, readKey, reserve, fetchImpl = fetch }) {
+export function configureHostedVoice({ env = process.env, readKey, reserve, fetchImpl = fetch, connect }) {
   const parameter = env.ASK_VOICE_KEY_PARAMETER;
   const subject = env.ASK_VOICE_SUBJECT;
   const retention = env.ASK_VOICE_TEXT_POLICY;
@@ -28,8 +28,8 @@ export function configureHostedVoice({ env = process.env, readKey, reserve, fetc
       if (signal.aborted || Date.now() >= notAfter) throw new Error('Voice allowance expired before dispatch');
       return createElevenLabsTts({
         env: { ELEVENLABS_API_KEY: key, ELEVENLABS_MODEL: env.ELEVENLABS_MODEL },
-        fetchImpl, retention,
-      })({ text, signal });
+        fetchImpl, retention, connect,
+      })({ text, signal, notAfter });
     },
   };
 }
@@ -80,6 +80,7 @@ export async function hostedVoice(event, { origin, session, voice, remainingTime
       headers: { ...headers, 'Content-Type': 'audio/mpeg' },
     };
   } catch (error) {
+    if (error?.status === 413) return status(413, 'voice_too_long');
     return error?.status === 429 ? status(429, 'voice_limit') : status(503, 'voice_unavailable');
   }
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { configureHostedVoice, hostedVoice } from './voice/hosted.mjs';
-import { APPROVED_PAIGE_VOICE_ID } from './voice/elevenlabs.mjs';
+import { APPROVED_PAIGE_VOICE_ID, createElevenLabsTts } from './voice/elevenlabs.mjs';
 import { workspaceReturn } from './workspace-return.mjs';
 
 const origin = 'https://ask.example.test';
@@ -77,6 +77,102 @@ test('the configured seat produces MP3 for the pinned voice and a fixed preview 
   assert.equal(result.headers['Cache-Control'], 'private, no-store');
   assert.equal(result.body, 'AQID');
   assert.equal(calls, 1);
+});
+
+class DialogueSocket extends EventTarget {
+  readyState = 0;
+  sent = [];
+
+  open() {
+    this.readyState = 1;
+    this.dispatchEvent(new Event('open'));
+  }
+
+  send(data) { this.sent.push(JSON.parse(data)); }
+
+  receive(data) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) })); }
+
+  close() {
+    this.readyState = 3;
+    this.dispatchEvent(new Event('close'));
+  }
+}
+
+test('v4 Turbo uses the same voice, reservation, balance and retention before one dialogue generation', async () => {
+  const recorded = [];
+  const socket = new DialogueSocket();
+  const voice = configureHostedVoice({
+    env: { ...enabled, ELEVENLABS_MODEL: 'eleven_v4_turbo' },
+    reserve() { recorded.push('reserve'); return accepted(); },
+    readKey() { return 'fixture-key'; },
+    fetchImpl(url) {
+      assert.equal(new URL(url).pathname, '/v1/user/subscription');
+      recorded.push('balance');
+      return Response.json({ character_limit: 64_488, character_count: 5_266, status: 'active' });
+    },
+    connect(url) {
+      recorded.push('connect');
+      assert.equal(new URL(url).origin, 'wss://api.elevenlabs.io');
+      assert.equal(new URL(url).pathname, '/v1/text-to-dialogue/stream-input');
+      assert.deepEqual(Object.fromEntries(new URL(url).searchParams), {
+        model_id: 'eleven_v4_turbo', output_format: 'mp3_44100_128', enable_logging: 'true',
+      });
+      queueMicrotask(() => {
+        socket.open();
+        socket.receive({ audio: 'AQI=' });
+        socket.receive({ is_final_audio_for_turn: true });
+        socket.receive({ audio: 'Aw==' });
+        socket.receive({ is_final: true });
+      });
+      return socket;
+    },
+  });
+  const result = await mouth({ kind: 'message', text: 'Short line.' }, { voice });
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.body, 'AQID');
+  assert.deepEqual(recorded, ['reserve', 'balance', 'connect']);
+  assert.deepEqual(socket.sent, [
+    { voices: [APPROVED_PAIGE_VOICE_ID], xi_api_key: 'fixture-key' },
+    { inputs: [{ text: 'Short line.', voice_id: APPROVED_PAIGE_VOICE_ID }] },
+    { close_socket: true },
+  ]);
+  assert.equal(socket.readyState, 3);
+});
+
+test('v4 Turbo abandons an expired handshake and rejects partial audio after an uncertain provider result', async (t) => {
+  const open = (socket) => createElevenLabsTts({
+    env: { ELEVENLABS_API_KEY: 'fixture-key', ELEVENLABS_MODEL: 'eleven_v4_turbo' },
+    connect: () => socket,
+  });
+  const expired = new DialogueSocket();
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const expiredAudio = await open(expired)({ text: 'Test.', notAfter: now + 1 });
+  now += 2;
+  expired.open();
+  await assert.rejects(expiredAudio.arrayBuffer(), { name: 'AbortError' });
+  assert.deepEqual(expired.sent, []);
+  assert.equal(expired.readyState, 3);
+
+  const partial = new DialogueSocket();
+  const audio = await open(partial)({ text: 'Test.' });
+  partial.open();
+  partial.receive({ audio: 'AQI=' });
+  partial.close();
+  await assert.rejects(audio.arrayBuffer(), /ElevenLabs/);
+  assert.equal(partial.sent.filter(frame => frame.inputs).length, 1);
+});
+
+test('standard Eleven v4 uses the existing speech stream without changing the approved voice', async () => {
+  const speak = createElevenLabsTts({
+    env: { ELEVENLABS_API_KEY: 'fixture-key', ELEVENLABS_MODEL: 'eleven_v4' },
+    fetchImpl(url, init) {
+      assert.equal(new URL(url).pathname, '/v1/text-to-speech/' + APPROVED_PAIGE_VOICE_ID + '/stream');
+      assert.equal(JSON.parse(init.body).model_id, 'eleven_v4');
+      return new Response('fixture audio', { headers: { 'Content-Type': 'audio/mpeg' } });
+    },
+  });
+  assert.equal(await (await speak({ text: 'Test.' })).text(), 'fixture audio');
 });
 
 test('other origins or signed-in seats and oversize text cannot use the configured voice', async () => {
