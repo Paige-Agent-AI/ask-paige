@@ -23,6 +23,7 @@
  * Durable storage ports come from the Cloud shared-service adapter at composition.
  */
 import { createInferenceHandler } from "./handler.mjs";
+import { createReviewedContextReader } from "./reviewed-context.mjs";
 import { createGenerationWorker } from "./worker.mjs";
 import { sseFrame, cursorFromLastEventId, TERMINAL_STATES } from "./events.mjs";
 
@@ -54,6 +55,7 @@ export function composeAwsInference(store, {
   workerFunctionName = process.env.WORKER_FUNCTION_NAME,
   verifySession = async () => null,
   eventsMaxMs = 120_000,
+  reviewedMemory,
 } = {}) {
   const privacyQualified = () => process.env.INFERENCE_PRIVACY_QUALIFIED === "true";
 
@@ -74,7 +76,8 @@ export function composeAwsInference(store, {
   const handler = createInferenceHandler({ readApiKey, baseUrl, ...store, privacyQualified, startGeneration: invokeWorker });
 
   // Worker role: exactly-once generation for an accepted operation context.
-  const worker = createGenerationWorker({ readApiKey, baseUrl, ...store });
+  const worker = createGenerationWorker({ readApiKey, baseUrl, ...store,
+    readReviewedContext: reviewedMemory ? createReviewedContextReader(reviewedMemory) : undefined });
   const workerHandler = async (context) => worker(context);
 
   // Events role: authenticated SSE replay (wrap with awslambda.streamifyResponse).

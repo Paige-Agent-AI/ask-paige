@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useLayoutEffect, useRef, useSta
 import { readOwnerAccount } from "./ownerSession";
 
 export type Screen = "ask" | "projects" | "library" | "models" | "settings";
-export const settingsSections = ["appearance", "general", "voice", "skills", "trust", "personal", "account", "about"] as const;
+export const settingsSections = ["appearance", "general", "voice", "skills", "trust", "personal", "memory", "account", "about"] as const;
 export type SettingsSection = typeof settingsSections[number];
 export const workbenchSections = ["Plan", "Changes", "Versions", "Files", "Terminal", "Activity"] as const;
 export type WorkbenchSection = typeof workbenchSections[number];

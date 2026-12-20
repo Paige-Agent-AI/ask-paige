@@ -1,4 +1,4 @@
-import { useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { HostAdapterError, invoke } from "../adapter/core";
 import { hostAdapter } from "../adapter";
 import { OwnerContext } from "../components/ownerContext";
@@ -340,7 +340,7 @@ function TeamActivity({ events, running }: { events: ExecutionEvent[]; running: 
   );
 }
 
-export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequestHandled, onNavigate, onToggleTheme,
+export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSkillId, onSkillRequestHandled, onNavigate, onToggleTheme,
   skills, onInstalled, onUseInstalled, onDraftAvailability }: {
   visible: boolean;
   enabledSkills: string[];
@@ -351,6 +351,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
   onSkillRequestHandled: () => void;
   onNavigate: (screen: Screen) => void;
   onToggleTheme: () => void;
+  preferenceDraft: RefObject<((instruction: string) => boolean) | null>;
   onDraftAvailability: (available: boolean) => void;
 }) {
   const hosted = !hostAdapter.isNative;
@@ -1278,6 +1279,17 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     const atMatch = value.match(/@([\w./-]*)$/);
     if (atMatch) { setAtOpen(true); setAtQuery(atMatch[1]); } else { setAtOpen(false); }
   };
+
+  useImperativeHandle(preferenceDraft, () => (instruction: string) => {
+    if (!historyLoaded || !canSubmit || chatPending || ask.busy || archivedChat || savedTask ||
+        chatAction.current || workflowDraft || !recheckActiveWebsiteDraft() ||
+        (hosted && (!getHostedConversationScope() || hasPendingHostedSend(activeChatId)))) return false;
+    const next = input ? input + "\n\n" + instruction : instruction;
+    if (new TextEncoder().encode(next).length > 8192) return false;
+    handleInputChange(next);
+    requestAnimationFrame(() => inputRef.current?.focus());
+    return true;
+  });
 
   const applySlash = (cmd: { cmd: string; prompt: string }) => {
     handleInputChange(cmd.prompt);

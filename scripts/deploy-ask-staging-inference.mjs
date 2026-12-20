@@ -15,7 +15,7 @@ const aws = (args) => {
 const pkg = path.join(build, "ask-inf-pkg");
 rmSync(pkg, { recursive: true, force: true });
 mkdirSync(path.join(pkg, "cloud-adapter"), { recursive: true });
-for (const f of ["aws.mjs", "handler.mjs", "worker.mjs", "service.mjs", "persona.mjs", "events.mjs", "lambda.mjs", "store.mjs"]) {
+for (const f of ["aws.mjs", "handler.mjs", "worker.mjs", "service.mjs", "persona.mjs", "reviewed-context.mjs", "events.mjs", "lambda.mjs", "store.mjs"]) {
   cpSync(path.join(root, "website", "inference", f), path.join(pkg, f));
 }
 for (const f of ["ask-conversation-store.mjs", "ask-conversation-store-aws.mjs"]) {

@@ -189,8 +189,9 @@ const startupChoices: { value: StartupExperience; label: string; detail: string 
   { value: "instant", label: "Instant", detail: "Open straight into the workspace." },
 ];
 
-export function Settings({ appearance, onAppearanceChange, startup, onStartupChange, enabledSkills, onSkillsChange, onUseSkill,
+export function Settings({ addPreferenceToChat, appearance, onAppearanceChange, startup, onStartupChange, enabledSkills, onSkillsChange, onUseSkill,
   skills, skillsError, onInstalled, onUseInstalled }: {
+  addPreferenceToChat: (instruction: string) => boolean;
   appearance: Appearance;
   onAppearanceChange: (appearance: Appearance) => void;
   startup: StartupExperience;
@@ -209,6 +210,8 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
     { name: "Design", entries: skills.filter((skill) => skill.design) },
     { name: "Engineering and research", entries: skills.filter((skill) => !skill.design && !skill.repository) },
   ];
+  const [replyStyle, setReplyStyle] = useState("Keep replies brief and lead with the answer.");
+  const [styleError, setStyleError] = useState("");
   const [version, setVersion] = useState<string | null>(null);
   const history = useWorkspaceHistory();
   const owner = useContext(OwnerContext);
@@ -226,6 +229,7 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
   const categories: { id: SettingsSection; label: string; group: string }[] = [
     ...(owner?.ownerAccount ? [{ id: "account" as const, label: "Account", group: "Personal" }] : []),
     { id: "personal", label: "Personalization", group: "Personal" },
+    { id: "memory", label: "Memory", group: "Personal" },
     { id: "appearance", label: "Appearance", group: "Application" },
     { id: "voice", label: "Voice", group: "Application" },
     { id: "general", label: "General", group: "Application" },
@@ -318,17 +322,42 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
       <section className="settings-section" aria-labelledby="settings-personalization">
         <div className="settings-section-title">
           <h2 id="settings-personalization">Personalization</h2>
-          <p>How Ask PAIGE communicates with you. The personality engine is a separately scoped capability — recorded here, not yet active.</p>
+          <p>Choose how you’d like PAIGE to reply in your current conversation.</p>
         </div>
-        <div className="settings-row"><strong>Communication style</strong><span className="settings-value">Friendly</span></div>
-        <div className="settings-row"><strong>Response detail</strong><span className="settings-value">Balanced</span></div>
-        <div className="settings-row"><strong>Emojis</strong><span className="settings-value">When appropriate</span></div>
-        <div className="settings-row"><strong>Challenge assumptions</strong><span className="settings-value">Yes</span></div>
-        <div className="settings-row">
-          <strong>Future profiles</strong>
-          <span className="settings-value">Executive &amp; Strategic · Professional &amp; Direct · Creative &amp; Exploratory · Friendly &amp; Conversational · Technical &amp; Analytical</span>
+        <div className="settings-scope-body">
+          <label htmlFor="reply-style">Reply style</label>
+          <select id="reply-style" value={replyStyle} onChange={(event) => {
+            setReplyStyle(event.target.value);
+            setStyleError("");
+          }}>
+            <option value="Keep replies brief and lead with the answer.">Brief and direct</option>
+            <option value="Explain your answers step by step, with an example when it helps.">Step by step</option>
+            <option value="Talk through the options with me and challenge my assumptions when useful.">Talk it through</option>
+          </select>
+          <p>{replyStyle}</p>
+          <div><Button size="sm" onClick={() => {
+            if (!addPreferenceToChat(replyStyle)) {
+              setStyleError("Open an editable conversation with room in the draft, then try again.");
+            }
+          }}>Add to chat draft</Button></div>
+          <small>Review the instruction before sending. It stays in this conversation.</small>
+          {styleError && <p role="alert">{styleError}</p>}
         </div>
-        <p className="settings-value">Personality never overrides Trust, permissions or factual integrity. Implementation is authorized for a later stage.</p>
+      </section>)}
+
+      {category === "memory" && (
+      <section className="settings-section" aria-labelledby="settings-memory">
+        <div className="settings-section-title">
+          <h2 id="settings-memory">Memory</h2>
+          <p>Manage what PAIGE can carry into another conversation.</p>
+        </div>
+        <div className="settings-scope-body">
+          <strong>Saved memories</strong>
+          <p>Cross-chat memory is unavailable in this workspace. You can still return to a saved conversation.</p>
+          <strong>Conversation history</strong>
+          <p>Reopen a chat to continue with its messages. Opening it does not generate another reply.</p>
+          <div><Button size="sm" onClick={() => history?.returnToConversation()}>Return to conversation</Button></div>
+        </div>
       </section>)}
 
       {category === "skills" && !native && <p role="status">Skill discovery and attachment are unavailable in this workspace.</p>}
@@ -368,6 +397,13 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
 
       {category === "trust" && (
       <>
+      <section className="settings-section" aria-labelledby="settings-data">
+        <div className="settings-section-title"><h2 id="settings-data">Privacy and data</h2></div>
+        <div className="settings-scope-body">
+          <p>Your chat history lets you reopen a conversation. Saved memories carry information into other conversations when available.</p>
+          <div><Button size="sm" onClick={() => history?.navigate({ screen: "settings", section: "memory" })}>Review memory</Button></div>
+        </div>
+      </section>
       <section className="settings-section" aria-labelledby="settings-workspace">
         <div className="settings-section-title">
           <h2 id="settings-workspace">Workspace access</h2>

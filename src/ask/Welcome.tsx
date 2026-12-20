@@ -48,7 +48,7 @@ export function Welcome({ onSeed, hosted = false, recent = [], onOpen }: {
       <PaigeCommandMark className="ap-welcome-mark" plated={false} label={null} />
       <p className="ap-welcome-greeting">{greeting()}.</p>
       <h2>What shall we <b>work on</b>?</h2>
-      <p className="ap-welcome-sub">I’m PAIGE. Tell me what you’re trying to do — I’ll think it through with you, and remember it for this conversation.</p>
+      <p className="ap-welcome-sub">I’m PAIGE, your personal intelligence. Bring me an idea, a decision, or something you’d like to get done.</p>
       <div className="ap-welcome-sugg">
         {suggestions.map(({ title, hint, seed }) => (
           <button type="button" key={title} onClick={() => onSeed(seed)}>

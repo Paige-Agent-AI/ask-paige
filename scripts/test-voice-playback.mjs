@@ -297,6 +297,33 @@ async function exercise(width, baseline = false) {
   assert.equal(new URL(page.url()).pathname, personal);
   const composer = page.getByRole("textbox", { name: "Message Ask PAIGE" });
   await composer.fill("Draft text survives navigation.");
+  const selectSettingsSection = async (id, label) => {
+    if (width <= 870) await page.getByRole("combobox", { name: "Section" }).selectOption(id);
+    else await button(label).click();
+  };
+  if (width <= 720) await button("Show conversations").click();
+  await button("Settings").click();
+  await selectSettingsSection("personal", "Personalization");
+  await page.getByLabel("Reply style").selectOption({ label: "Step by step" });
+  await screenshot("reply-style");
+  await button("Add to chat draft").press("Enter");
+  await heading("Pilot planning").waitFor();
+  assert.equal(await composer.inputValue(), "Draft text survives navigation.\n\nExplain your answers step by step, with an example when it helps.");
+  assert.equal(turns.length, 0, "choosing a style does not send the draft");
+  await composer.fill("Draft text survives navigation.");
+  if (width <= 720) await button("Show conversations").click();
+  await button("Settings").click();
+  await selectSettingsSection("trust", "Privacy & Security");
+  await button("Review memory").click();
+  await heading("Memory").waitFor();
+  await screenshot("memory-availability");
+  assert.ok(new URL(page.url()).hash.endsWith("/settings/memory"));
+  await page.goBack({waitUntil: "commit"});
+  await heading("Privacy and data").waitFor();
+  await page.goForward({waitUntil: "commit"});
+  await button("Return to conversation").click();
+  await heading("Pilot planning").waitFor();
+  assert.equal(await composer.inputValue(), "Draft text survives navigation.");
   const transcript = page.locator("#ask-transcript");
   await transcript.hover();
   await transcript.evaluate((element) => {
@@ -462,8 +489,8 @@ async function exercise(width, baseline = false) {
 
 try {
   if (process.env.ASK_TEST_BASELINE_DIST) await exercise(1280, true);
-  for (const width of [1280, 390, 320]) await exercise(width);
-  console.log("Chromium sign-in, workspace history, documents and Alijah playback with fixture audio at 1280, 390 and 320 pixels passed.");
+  for (const width of [1280, 820, 390, 320]) await exercise(width);
+  console.log("Chromium sign-in, workspace history, documents and Alijah playback with fixture audio at 1280, 820, 390 and 320 pixels passed.");
 } finally {
   await browser.close();
   server.close();
