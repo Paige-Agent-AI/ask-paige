@@ -242,12 +242,14 @@ export function Settings({ addPreferenceToChat, appearance, onAppearanceChange, 
   return (
     <div className="settings settings-categories">
       <nav className="settings-nav" aria-label="Settings categories">
-        {categories.map(({ id, label, group }, index) => (
-          <div key={id} className="settings-nav-group">
-            {categories.findIndex((c) => c.group === group) === index && <h5>{group}</h5>}
-            <button type="button" className={`settings-nav-item ${category === id ? "on" : ""}`}
-              onClick={() => history?.navigate({ screen: "settings", section: id })}
-              aria-current={category === id ? "true" : undefined}>{label}</button>
+        {[...new Set(categories.map(item => item.group))].map(group => (
+          <div key={group} className="settings-nav-group" role="group" aria-label={group}>
+            <span className="settings-group-label" aria-hidden="true">{group}</span>
+            {categories.filter(item => item.group === group).map(({ id, label }) =>
+              <button key={id} type="button" className={`settings-nav-item ${category === id ? "on" : ""}`}
+                onClick={() => history?.navigate({ screen: "settings", section: id })}
+                aria-current={category === id ? "page" : undefined}>{label}</button>
+            )}
           </div>
         ))}
       </nav>
@@ -346,8 +348,7 @@ export function Settings({ addPreferenceToChat, appearance, onAppearanceChange, 
         </div>
       </section>)}
 
-      {category === "memory" && <MemorySettings key={owner?.ownerAccount ?? "local"} account={owner?.ownerAccount ?? null}
-        returnToChat={() => history?.returnToConversation()} />}
+      {category === "memory" && <MemorySettings key={owner?.ownerAccount ?? "local"} account={owner?.ownerAccount ?? null} />}
 
       {category === "skills" && !native && <p role="status">Skill discovery and attachment are unavailable in this workspace.</p>}
       {category === "skills" && native && (

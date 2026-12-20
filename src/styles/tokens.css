@@ -66,6 +66,7 @@
   --pd-space-10: 2.5rem;
 
   /* Layout */
+  --pd-touch-target: 44px;
   --pd-rail-width: 58px;
   --pd-rail-expanded: 180px;
   --pd-header-height: 48px;

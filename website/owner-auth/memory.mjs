@@ -9,10 +9,18 @@ const opaque = value => typeof value === "string" && /^[a-zA-Z0-9_-]{1,96}$/.tes
 const version = value => typeof value === "string" && value.length <= 80 && Number.isFinite(Date.parse(value));
 const text = (value, limit) => typeof value === "string" && value.trim().length > 0 && value.length <= limit;
 const exact = (value, keys) => Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const operations = ["save","correct","forget"];
+function validReference(input) {
+  if (!operations.includes(input.operation) || !opaque(input.scope)) return false;
+  const fields = ["version","action","operation","intent","scope"];
+  if (input.operation === "save") return exact(input, fields);
+  return exact(input, [...fields,"id","updatedAt"]) && opaque(input.id) && version(input.updatedAt);
+}
 function validCommand(input) {
   if (!input || input.version !== 1) return false;
   if (input.action === "list") return exact(input, ["version","action"]);
   if (typeof input.intent !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(input.intent)) return false;
+  if (input.action === "reconcile") return validReference(input);
   if (input.action === "save") return exact(input, ["version","action","intent","scope","content"]) &&
     opaque(input.scope) && text(input.content, 500);
   if (!opaque(input.id) || !version(input.updatedAt)) return false;
@@ -52,6 +60,19 @@ export async function manageMemory({ input, account, expectedAccount, subject, i
     if (!port || await port.isCurrent() !== true) return json(403, { status: "denied" });
     const before = publicList(await port.list());
     if (await port.isCurrent() !== true) return json(403, { status: "denied" });
+    if (input.action === "reconcile") {
+      if (!before.scopes.some(scope => scope.id === input.scope)) return json(403, { status: "denied" });
+      // A missing item (including an empty list) cannot settle a pending write.
+      const result = await port.inspectOperation?.(input);
+      if (await port.isCurrent() !== true) return json(403, { status: "denied" });
+      const resolved = (result?.state === "completed" || result?.state === "closed_without_effect") && result.verified === true &&
+        result.intent === input.intent && result.scope === input.scope && result.operation === input.operation &&
+        (input.operation === "save" || (result.target === input.id && result.previous === input.updatedAt));
+      if (!resolved) return json(202, { status: "pending" });
+      const refreshed = publicList(await port.list());
+      if (await port.isCurrent() !== true) return json(403, { status: "denied" });
+      return json(200, { ...refreshed, settledIntent: input.intent, resolution: result.state });
+    }
     if (input.action === "list") return json(200, before);
     const item = before.items.find(i => i.id === input.id);
     if (input.action === "save" && !before.scopes.some(s => s.id === input.scope)) return json(403, { status: "denied" });

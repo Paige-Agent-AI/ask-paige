@@ -55,7 +55,7 @@ test("revocation during a write withholds the readback", async () => {
   assert.equal(result.statusCode, 403);
   assert.equal(JSON.parse(result.body).items, undefined);
 });
-test("lost acknowledgement never retries an uncertain write; fresh list reconciles it", async () => {
+test("lost acknowledgement never retries an uncertain write; a list can display its effects", async () => {
   const { port, run } = setup();
   let calls = 0;
   const write = port.apply;
@@ -72,4 +72,33 @@ test("unexpected scope in a producer list withholds the entire view", async () =
   const list = port.list;
   port.list = () => ({ ...list(), scopes: [] });
   assert.equal((await run(listing)).statusCode, 503);
+});
+
+test("an inconclusive list never clears the original pending intent across a scope change", async () => {
+  const { port, run } = setup();
+  const save = create();
+  const original = port.apply;
+  port.apply = () => { throw new Error("Late commit"); };
+  assert.equal((await run(save)).statusCode, 503);
+  const inspect = { version: 1, action: "reconcile", intent: save.intent, operation: "save", scope: save.scope };
+  assert.equal((await run(inspect)).statusCode, 202);
+  original(save);
+  assert.equal((await run({ ...inspect, scope: "personal" })).statusCode, 202);
+  assert.equal((await run({ ...inspect, scope: "other" })).statusCode, 403);
+  assert.equal((await run({ ...inspect, intent: crypto.randomUUID() })).statusCode, 202);
+  const response = await run(inspect);
+  assert.equal(response.statusCode, 200);
+  assert.equal(JSON.parse(response.body).settledIntent, save.intent);
+  assert.equal(JSON.parse(response.body).items.length, 1);
+});
+
+test("only a verified terminal no-effect receipt can unlock a pending operation without a saved item", async () => {
+  const { run, port } = setup();
+  const input = { version: 1, action: "reconcile", intent: crypto.randomUUID(), operation: "save", scope: "pilot" };
+  port.inspectOperation = () => ({ ...input, state: "closed_without_effect", verified: false });
+  assert.equal((await run(input)).statusCode, 202);
+  port.inspectOperation = () => ({ ...input, state: "closed_without_effect", verified: true });
+  const r = await run(input);
+  assert.equal(r.statusCode, 200);
+  assert.equal(JSON.parse(r.body).resolution, "closed_without_effect");
 });

@@ -107,6 +107,12 @@ const openMemory = createEnterpriseMemoryOpener({
         return { id: row.id, updatedAt: row.updated_at, intent, documentId: source.reference.documentId,
           scope: source.scope, source: "Pilot notes", application: "Fixture", reason: "Explicit save" };
       }) }),
+    lookupOperation: async intent => {
+      const source = sourceBindings.get(intent);
+      if (!source) return null;
+      return { intent, scope: source.scope, documentId: source.reference.documentId,
+        action: source.previous ? "correct" : "save", target: source.previous?.id, previous: source.previous?.updatedAt };
+    },
     prepareSource: async input => {
       if (sourceBindings.has(input.intent)) return sourceBindings.get(input.intent);
       const prepared = { ...input, quote: input.content, memoryType: "preference",
@@ -119,10 +125,18 @@ const openMemory = createEnterpriseMemoryOpener({
 });
 const manage = input => manageMemory({ input: { version: 1, ...input }, account: "account-one",
   expectedAccount: "account-one", subject: actor, issuer: "fixture", openMemory });
-const response = await manage({ action: "save", content: "Scope this to Pilot.", scope: "pilot", intent: crypto.randomUUID() });
+const managedIntent = crypto.randomUUID();
+const response = await manage({ action: "save", content: "Scope this to Pilot.", scope: "pilot", intent: managedIntent });
+const reconciliation = await manage({ action: "reconcile", intent: managedIntent, scope: "pilot", operation: "save" });
+assert.equal(reconciliation.statusCode, 200);
+assert.equal(JSON.parse(reconciliation.body).settledIntent, managedIntent);
 assert.equal(response.statusCode, 200);
 const item = JSON.parse(response.body).items[0];
-const correction = await manage({ action: "correct", id: item.id, updatedAt: item.updatedAt, intent: crypto.randomUUID(), content: "Update the pilot." });
+const correctedIntent = crypto.randomUUID();
+const correction = await manage({ action: "correct", id: item.id, updatedAt: item.updatedAt, intent: correctedIntent, content: "Update the pilot." });
+const lookup = { action: "reconcile", intent: correctedIntent, scope: "pilot", operation: "correct", id: item.id, updatedAt: item.updatedAt };
+assert.equal((await manage(lookup)).statusCode, 200);
+assert.equal((await manage({ ...lookup, id: crypto.randomUUID() })).statusCode, 202);
 assert.equal(correction.statusCode, 200);
 const replacement = JSON.parse(correction.body).items[0];
 assert.notEqual(replacement.id, item.id);

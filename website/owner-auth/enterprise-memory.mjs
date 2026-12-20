@@ -33,6 +33,30 @@ export function createEnterpriseMemoryOpener({ resolve, reviewed }) {
       if (!await current()) throw new Error("Scope changed");
       return { scopes, items };
     }
+    async function inspectOperation(command) {
+      if (!await current()) return null;
+      // The catalog must resolve this exact intent under the CURRENT application,
+      // project and subject. Never infer completion from an empty list or a match on text.
+      const operation = await binding.lookupOperation?.(command.intent);
+      if (!operation || operation.scope !== command.scope || operation.action !== command.operation ||
+          operation.intent !== command.intent || (command.operation !== "save" &&
+          (operation.target !== command.id || operation.previous !== command.updatedAt))) return null;
+      if (operation.status === "closed_without_effect" && operation.terminalVerified === true && await current()) {
+        return { state: "closed_without_effect", verified: true, intent: command.intent, scope: command.scope,
+          operation: command.operation, target: operation.target, previous: operation.previous };
+      }
+      const selectionIntent = command.operation === "forget" ? operation.originalIntent : command.intent;
+      const record = await reviewed.inspectReviewedPaigeMemory(client, scope, selectionIntent);
+      const verified = command.operation === "forget"
+        ? operation.retirementVerified === true && record.status === "retired" && record.memoryId === command.id
+        : record.status === "present" && record.sourceState === "current" && record.eligibleForContext &&
+          record.review.source_reference.documentId === operation.documentId &&
+          (command.operation !== "correct" || (record.review.supersedes?.memory_id === command.id &&
+            record.review.supersedes?.updated_at === command.updatedAt));
+      if (!verified || !await current()) return null;
+      return { state: "completed", verified: true, intent: command.intent, scope: command.scope,
+        operation: command.operation, target: operation.target, previous: operation.previous };
+    }
     async function apply(command) {
       const catalog = await selected();
       const old = catalog.selections.find(s => s.id === command.id && s.updatedAt === command.updatedAt);
@@ -56,6 +80,6 @@ export function createEnterpriseMemoryOpener({ resolve, reviewed }) {
       return { intent: command.intent, id: record.memoryId,
         verified: record.status === "present" && record.sourceState === "current" && record.eligibleForContext === true };
     }
-    return { isCurrent: current, list, apply };
+    return { isCurrent: current, list, apply, inspectOperation };
   };
 }

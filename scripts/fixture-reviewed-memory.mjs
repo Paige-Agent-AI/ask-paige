@@ -9,6 +9,13 @@ export function memoryFixture() {
     revoke() { allowed = false; },
     isCurrent() { return allowed; },
     list() { return { scopes, items: [...rows.values()] }; },
+    inspectOperation(input) {
+      const saved = commands.get(input.intent);
+      if (!saved) return null;
+      const original = JSON.parse(saved.body);
+      return { state: "completed", verified: true, intent: original.intent, scope: saved.scope,
+        operation: original.action, target: original.id, previous: original.updatedAt };
+    },
     apply(command) {
       if (!allowed) throw new Error('Revoked');
       const prior = commands.get(command.intent);
@@ -25,7 +32,7 @@ export function memoryFixture() {
         updatedAt: new Date(Date.UTC(2026,0,1) + ++revision).toISOString(),
         source: 'Memory settings', application: 'Ask PAIGE', reason: 'You explicitly saved this memory.' });
       const receipt = { id, intent: command.intent, verified: true };
-      commands.set(command.intent, { body: JSON.stringify(command), receipt });
+      commands.set(command.intent, { body: JSON.stringify(command), scope: command.scope ?? item.scope, receipt });
       return receipt;
     },
   };

@@ -65,3 +65,7 @@
 .pd-button-danger:hover:not(:disabled) {
   background: rgba(239, 68, 68, 0.18);
 }
+
+@media (pointer: coarse) {
+  .pd-button { min-inline-size: var(--pd-touch-target); min-block-size: var(--pd-touch-target); }
+}
