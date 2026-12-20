@@ -172,3 +172,12 @@ Updated: 2026-12-19 (UTC). Authoritative execution record: `ANT-168.md` (same fo
 - Next: commit+push; submit candidate to Coordinator for independent assurance; await assurance + Owner voice-budget/key
   + production approval; then execute production deployment and re-verify with existing + new customer.
 - Queued post-acceptance UI/UX: per-message Copy / Feedback / Read Aloud icons.
+## Enterprise Memory production continuation
+
+The current installation receipt and protected custody references are in [ANT-168](https://linear.app/paigeagentai/issue/ANT-168#comment-8efb97da-4163-44bd-9486-8359d7fe910e). Preserve the accepted application at `7423a566` and diagnostic successor `d10787b`. Check the latest receipt before retrying a migration.
+
+The dedicated database starts with connections disabled. Revoke PUBLIC database privileges and verify the owner-only ACL before opening it for installation. Apply `website/owner-auth/sql/prepare-dedicated-memory.sql` once in one transaction. The restricted role starts without LOGIN, database access or membership in a shared runtime role. The retained CloudFormation credential is generated within AWS. Keep its value in protected custody.
+
+The separately approved connection change is `isolate-memory-connections.sql`. All statements run in one transaction on the dedicated database. The protected preimage records effective CONNECT, TEMP and CREATE for each existing role. Verify a fresh backend connection using both the existing application and installation identities on every affected database. Immediate recovery uses `restore-memory-connections.sql` with the Memory login disabled. Reconcile subsequent grant changes before any later rollback. Preserve data and credential versions.
+
+The account-side lock in `prepare-reviewed-memory-access.sql` covers registration only. Its native fixture checks lock contention and the first read following withdrawal. The helper alone cannot establish the verified session, selected working project, Knowledge source, consent or cross-database commit ordering. The production application stays on its incumbent release until the complete authenticated operation has independent acceptance. Run the existing disposable PostgreSQL suite using `scripts/test-postgres-memory-fixture.py`. Never install its fixture authentication or seed records on the service.

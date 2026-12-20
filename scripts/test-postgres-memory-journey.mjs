@@ -38,6 +38,8 @@ for (const [subject, actor] of [["customer-a",customer],["customer-b",other]]) {
   assert.equal(assigned, actor);
   query("INSERT INTO auth.users(id) VALUES (:'actor'); INSERT INTO public.profiles VALUES (:'actor',:'tenant'); INSERT INTO public.test_members VALUES (:'actor',:'tenant',true); INSERT INTO public.tenant_members(user_id,tenant_id,status,role) VALUES (:'actor',:'tenant','active','member');", {actor,tenant});
 }
+const { verifyMemoryAccountLock } = await import("./test-memory-account-lock.mjs");
+await verifyMemoryAccountLock({ query, args, issuer, customer, other });
 const deployment = {organization:org,project:"workspace",application:"example",environment:"production"};
 const document = randomUUID();
 const sourceText = "We chose a pilot because review time is limited. Start with the decision. Finish the draft on Friday.";
