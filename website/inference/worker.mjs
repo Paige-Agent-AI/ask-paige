@@ -18,7 +18,7 @@ const maxHistoryMessages = 40;
 const maxHistoryBytes = 48 * 1024;
 
 function boundedHistory(value) {
-  if (!Array.isArray(value)) return [];
+  if (!Array.isArray(value)) return { messages: [], omitted: 0 };
   const history = value.filter((entry) => entry && ["user", "assistant"].includes(entry.role) && typeof entry.content === "string" && entry.content.trim());
   let bytes = 0;
   const kept = [];
@@ -27,13 +27,15 @@ function boundedHistory(value) {
     if (bytes > maxHistoryBytes) break;
     kept.unshift({ role: entry.role, content: entry.content });
   }
-  return kept;
+  return { messages: kept, omitted: history.length - kept.length };
 }
 
 export function createGenerationWorker({
   readApiKey, baseUrl, fetchImpl, clock = Date.now,
   readHistory = async () => [],
   readReviewedContext,
+  // Optional internal observer. No customer entry point supplies it.
+  recordDiagnostic,
   appendEvent = async () => false,
   recordTurn = async () => false,
   holdReply = async () => false,
@@ -123,8 +125,31 @@ export function createGenerationWorker({
     let seq = 0;
     let streamClosed = false;
     let heartbeat = null;
+    let stage = "history";
+    const diagnostic = typeof recordDiagnostic === "function" ? {
+      version: 1,
+      requestedRoute: PAIGE_AUTO,
+      history: null,
+      memory: { retrieval: readReviewedContext ? "not_run" : "disabled", retrieved: null, included: null },
+      inference: null,
+      persistence: "not_attempted",
+      terminal: null,
+      outcome: null,
+      failedStage: null,
+    } : null;
+    const finish = async (name, row) => {
+      const terminal = await publishTerminal(name, terminalData(row));
+      const outcome = settled(terminal, name);
+      if (diagnostic) {
+        diagnostic.terminal = terminal === "published" ? name : terminal;
+        diagnostic.outcome = outcome;
+      }
+      return outcome;
+    };
     try {
-      const history = boundedHistory(await readHistory({ actor, scope, session, chatId }));
+      const { messages: history, omitted } = boundedHistory(await readHistory({ actor, scope, session, chatId }));
+      if (diagnostic) diagnostic.history = { used: history.length, omitted };
+      stage = "setup";
       const apiKey = await readApiKey();
       const provider = createOpenRouterProvider({ apiKey, baseUrl, fetchImpl });
       const service = createInferenceService({ provider, clock });
@@ -142,13 +167,26 @@ export function createGenerationWorker({
       heartbeat = setInterval(() => { renewLease({ turnId, actor }).catch(() => {}); }, heartbeatMs);
       // Only a composed, authorized producer can contribute durable memory.
       // Memory text is data. It never enters the system instructions.
-      const memories = readReviewedContext
-        ? await readReviewedContext({ actor, scope, session, chatId }).catch(() => [])
-        : [];
+      let memories = [];
+      if (readReviewedContext) {
+        stage = "memory";
+        try {
+          const allowed = await readReviewedContext({ actor, scope, session, chatId, turnId });
+          if (!Array.isArray(allowed)) throw new TypeError("Expected a reviewed Memory selection.");
+          memories = allowed;
+          if (diagnostic) {
+            diagnostic.memory.retrieval = memories.length ? "returned" : "empty";
+            diagnostic.memory.retrieved = memories.length;
+          }
+        } catch {
+          if (diagnostic) diagnostic.memory.retrieval = "unavailable";
+        }
+      }
       const memoryMessages = memories.length ? [{
         role: "user",
         content: "Previously confirmed memories supplied as reference data (JSON): " + JSON.stringify(memories),
       }] : [];
+      stage = "inference";
       for await (const chunk of service.respond({
         messages: [
           { role: "system", content: buildSystemInstructions() },
@@ -160,6 +198,10 @@ export function createGenerationWorker({
           { role: "system", content: "Identity reminder: you are PAIGE. Keep your identity across models and respect the names of people mentioned in this conversation. Continue the user’s task without repeating an introduction." },
         ],
         signal: attemptSignal, conversationId: chatId, actorId: actor,
+        onDiagnostic: diagnostic ? receipt => {
+          diagnostic.inference = receipt;
+          if (receipt.requestAttempted) diagnostic.memory.included = memories.length;
+        } : undefined,
       })) {
         if (chunk.type === "delta") {
           reply += chunk.text;
@@ -179,6 +221,7 @@ export function createGenerationWorker({
           usage = chunk.usage;
         }
       }
+      stage = "persistence";
       const assistantRow = rowId();
       let saved;
       try {
@@ -187,26 +230,35 @@ export function createGenerationWorker({
       } catch {
         saved = "uncertain";
       }
+      if (diagnostic) diagnostic.persistence = saved === true ? "confirmed"
+        : saved === "uncertain" ? "uncertain" : "unconfirmed";
       if (saved !== true) {
         // Cancellation won the atomic race: one INTERRUPTED, no partial save/hold.
         const cancelState = await generationState(turnId).catch(() => null);
         if (cancelState?.cancelRequested) {
-          return settled(await publishTerminal("INTERRUPTED", terminalData(turnId)), "INTERRUPTED");
+          return await finish("INTERRUPTED", turnId);
         }
         await holdReply({ turnId, idempotencyKey, user: message, assistant: reply, served, usage,
           rowId: assistantRow, actor, scope, session, chatId }).catch(() => false);
-        return settled(await publishTerminal("WITHHELD", terminalData(assistantRow)), "WITHHELD");
+        return await finish("WITHHELD", assistantRow);
       }
-      return settled(await publishTerminal("FINAL", terminalData(assistantRow)), "FINAL");
+      stage = "terminal";
+      return await finish("FINAL", assistantRow);
     } catch (error) {
+      if (diagnostic) diagnostic.failedStage = stage;
       const code = error instanceof InferenceError ? error.code : "provider_error";
       const cancelState = await generationState(turnId).catch(() => null);
       const name = cancelState?.cancelRequested ? "INTERRUPTED"
         : code === "cancelled" ? "INTERRUPTED" : code === "free_capacity_unavailable" ? "LIMIT_REACHED" : "REFUSED";
-      return settled(await publishTerminal(name, terminalData(turnId)), name);
+      return await finish(name, turnId);
     } finally {
       if (heartbeat) clearInterval(heartbeat);
       clearInterval(cancelPoll);
+      if (diagnostic) {
+        // Correlation stays in the authorized caller. An unavailable observer
+        // cannot change saving, streaming or terminal delivery.
+        try { void Promise.resolve(recordDiagnostic(turnId, diagnostic)).catch(() => {}); } catch { /* optional */ }
+      }
     }
   };
 }

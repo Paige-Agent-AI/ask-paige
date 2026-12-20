@@ -14,6 +14,7 @@
  * `openrouter/free` (Free Auto, shown to customers as PAIGE Auto) or another
  * explicitly zero-cost `:free` variant. Anything else fails closed.
  */
+import { failureLabel, finishLabel, mergeTokenUsage, modelLabel, providerLabel, tokenCounts } from "./diagnostics.mjs";
 
 export const PAIGE_AUTO = "openrouter/free";
 export const MAX_MESSAGES = 60;
@@ -56,10 +57,7 @@ function validateMessages(messages) {
     bytes += Buffer.byteLength(content);
     return { role, content };
   });
-  if (bytes > MAX_MESSAGE_BYTES) {
-    throw new InferenceError("invalid_request", "The conversation context exceeds the hosted limit.");
-  }
-  return cleaned;
+  return { cleaned, bytes };
 }
 
 /**
@@ -79,35 +77,95 @@ export function createInferenceService({ provider, model = PAIGE_AUTO, clock = D
 
   return Object.freeze({
     model,
-    async *respond({ messages, signal, conversationId, actorId } = {}) {
-      const context = validateMessages(messages);
-      const startedAt = clock();
+    async *respond({ messages, signal, conversationId, actorId, onDiagnostic } = {}) {
+      const diagnostic = typeof onDiagnostic === "function";
+      let requestAt = null;
+      let firstTextAt = null;
+      let streamEnd = null;
+      let inputBytes = null;
+      let inputMessages = null;
+      let status = "not_started";
+      let failure = null;
       let text = "";
       let served = null;
+      let modelConflict = false;
+      let providerName = null;
+      let providerConflict = false;
+      let finishReason = null;
       let usage = null;
-      for await (const event of provider.stream({ model, messages: context, signal })) {
-        if (event?.model !== undefined) {
-          if (!isFreeModel(event.model)) {
+      try {
+        const { cleaned, bytes } = validateMessages(messages);
+        inputMessages = cleaned.length;
+        inputBytes = bytes;
+        if (bytes > MAX_MESSAGE_BYTES) {
+          throw new InferenceError("invalid_request", "The conversation context exceeds the hosted limit.");
+        }
+        const startedAt = clock();
+        const onRequest = diagnostic ? () => { requestAt = clock(); } : undefined;
+        for await (const event of provider.stream({ model, messages: cleaned, signal, onRequest })) {
+          if (event?.model !== undefined && !isFreeModel(event.model)) {
             throw new InferenceError("free_only_policy", "The provider served a non-free route; the turn was stopped.");
           }
-          served = event.model;
+          const reportedModel = event?.model === model ? null : modelLabel(event?.model);
+          if (reportedModel) {
+            modelConflict ||= served !== null && served !== reportedModel;
+            served = reportedModel;
+          }
+          if (diagnostic) {
+            const reportedProvider = providerLabel(event?.provider);
+            if (reportedProvider) {
+              providerConflict ||= providerName !== null && providerName !== reportedProvider;
+              providerName = reportedProvider;
+            }
+            finishReason = finishLabel(event?.finishReason) ?? finishReason;
+          }
+          if (event?.usage) usage = mergeTokenUsage(usage, event.usage);
+          if (event?.delta) {
+            if (diagnostic && firstTextAt === null) firstTextAt = clock();
+            text += event.delta;
+            yield { type: "delta", text: event.delta };
+          }
         }
-        if (event?.usage) usage = event.usage;
-        if (event?.delta) {
-          text += event.delta;
-          yield { type: "delta", text: event.delta };
+        streamEnd = clock();
+        status = "completed";
+        yield {
+          type: "done",
+          text,
+          model,
+          served: modelConflict ? null : served,
+          usage,
+          conversationId: conversationId ?? null,
+          actorId: actorId ?? null,
+          elapsedMs: streamEnd - startedAt,
+        };
+      } catch (error) {
+        failure = failureLabel(error?.code);
+        status = failure === "invalid_request" ? "context_rejected"
+          : failure === "cancelled" ? "cancelled" : "failed";
+        if (diagnostic && requestAt !== null) streamEnd = clock();
+        throw error;
+      } finally {
+        if (diagnostic) {
+          const sinceRequest = at => requestAt === null || at === null ? null : Math.max(0, at - requestAt);
+          const receipt = {
+            requestedRoute: model,
+            servedModel: modelConflict ? null : served,
+            servedProvider: providerConflict ? null : providerName,
+            modelConflict,
+            providerConflict,
+            tokens: tokenCounts(usage),
+            inputMessages,
+            inputBytes,
+            requestAttempted: requestAt !== null,
+            firstTextMs: sinceRequest(firstTextAt),
+            streamMs: sinceRequest(streamEnd),
+            finishReason,
+            status: status === "not_started" && requestAt !== null ? "consumer_closed" : status,
+            failure,
+          };
+          try { onDiagnostic(receipt); } catch { /* Observing must not change the turn outcome. */ }
         }
       }
-      yield {
-        type: "done",
-        text,
-        model,
-        served,
-        usage,
-        conversationId: conversationId ?? null,
-        actorId: actorId ?? null,
-        elapsedMs: clock() - startedAt,
-      };
     },
   });
 }
@@ -129,7 +187,9 @@ export function parseStreamLine(line) {
   return {
     delta: delta || undefined,
     model: typeof value?.model === "string" ? value.model : undefined,
+    provider: providerLabel(value?.provider) ?? undefined,
     usage: value?.usage && typeof value.usage === "object" ? value.usage : undefined,
+    finishReason: finishLabel(finish) ?? undefined,
     finished: finish === "error" ? "provider_error" : undefined,
     complete: typeof finish === "string" && finish !== "error" ? true : undefined,
   };
@@ -150,7 +210,7 @@ export function createOpenRouterProvider({
 
   return Object.freeze({
     origin: origin.origin,
-    async *stream({ model, messages, signal }) {
+    async *stream({ model, messages, signal, onRequest }) {
       if (model !== PAIGE_AUTO) {
         throw new InferenceError("free_only_policy", "Only the authorized PAIGE Auto route may be used.");
       }
@@ -158,20 +218,22 @@ export function createOpenRouterProvider({
       const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
       let response;
       try {
+        const body = JSON.stringify({
+          model,
+          messages,
+          stream: true,
+          stream_options: { include_usage: true },
+          // Preserve the authorized free route and request parameters.
+          plugins: [],
+        });
+        if (signal?.aborted) throw new InferenceError("cancelled", "The response was cancelled.");
+        onRequest?.();
         response = await fetchImpl(new URL("chat/completions", origin.href.endsWith("/") ? origin.href : origin.href + "/"), {
           method: "POST",
           redirect: "error",
           signal: combined,
           headers: { "content-type": "application/json", authorization: "Bearer " + apiKey },
-          body: JSON.stringify({
-            model,
-            messages,
-            stream: true,
-            stream_options: { include_usage: true },
-            // No paid plugins, no fallback to a different model, no provider
-            // overrides that could route to a paid variant.
-            plugins: [],
-          }),
+          body,
         });
       } catch (error) {
         if (signal?.aborted) throw new InferenceError("cancelled", "The response was cancelled.");
@@ -204,10 +266,14 @@ export function createOpenRouterProvider({
                 ? "Free capacity is used up for now. Your message is kept; try again later."
                 : "The inference provider could not complete the response.", parsed.status);
             }
-            if (parsed.finished) throw new InferenceError("provider_error", "The inference provider ended the response with an error.");
+            if (parsed.finished) {
+              yield { finishReason: parsed.finishReason };
+              throw new InferenceError("provider_error", "The inference provider ended the response with an error.");
+            }
             if (parsed.complete) completed = true;
-            if (parsed.delta || parsed.model || parsed.usage) {
-              yield { delta: parsed.delta, model: parsed.model, usage: parsed.usage };
+            if (parsed.delta || parsed.model || parsed.usage || parsed.provider || parsed.finishReason) {
+              yield { delta: parsed.delta, model: parsed.model, usage: parsed.usage,
+                provider: parsed.provider, finishReason: parsed.finishReason };
             }
           }
         }
