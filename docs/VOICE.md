@@ -1,56 +1,36 @@
-# PAIGE official voice — Alijah PAIGE (architecture, verification, costs)
+# Alijah PAIGE voice
 
-Owner selection 2026-12-19: **ElevenLabs · Alijah PAIGE · voice ID `yTAx29wOgRVdyu9qE2Kt`**
-(supersedes Jessica). Used consistently for Read Aloud, live voice, previews, future spoken PAIGE.
-No silent substitution.
+Alijah PAIGE is the official Ask PAIGE voice on ElevenLabs (voice ID `yTAx29wOgRVdyu9qE2Kt`). The official preview, Read Aloud and voice conversation select it. Device speech requires a separate, explicit action. The conversation model stays on `openrouter/free`.
 
-## Provider-independent architecture (three separate capabilities)
-1. **Intelligence** — existing OpenRouter Free Auto (`openrouter/free`). Unchanged by voice.
-2. **Hearing** — interchangeable browser speech recognition (webkitSpeechRecognition), mic only after explicit consent.
-3. **Speaking** — ElevenLabs Alijah PAIGE via a server-side, fail-closed adapter
-   (`website/voice/elevenlabs.mjs`), reusing the published PAIGE pattern
-   (Paige-Agent-AI `_shared/elevenlabs.ts`, `voiceProfile.ts`) independently — no dependency on the
-   original Supabase deployment or another agent.
+## Hosted behavior
 
-Changing the intelligence provider never changes the voice. The voice profile
-(`src/voice/profile.ts`, revision `paige.voice.alijah.v1`) is public; the provider reference and API
-key are server-resolved. Future PAIGE Model Fabric can swap intelligence without touching voice.
+The existing authenticated account handler owns `POST /api/ask-owner/auth/voice`. It checks the same-site origin, the fresh signed-in identity and the exact authorized voice seat. The request carries the SHA-256 of its exact UTF-8 body. Forward `x-ask-voice-payload-sha256` on the existing owner-auth HTTP API path. This application header is separate from the AWS signing headers. The preview uses a fixed sample. Read Aloud sends the selected reply with Markdown formatting removed. Requests accept up to 2,000 characters and return private, non-cacheable MPEG audio. The workspace CSP permits Blob audio from the same-origin response. The browser never gets the provider credential.
 
-## Client experience (deployed to staging)
-- Per-message **Read Aloud** with play / pause / resume / stop; strips markdown (no raw formatting read).
-- **Voice conversation** overlay: turn-based (half-duplex, clearly labelled), listening / thinking /
-  speaking states, audio-bar visualization, mic consent, mute, end, immediate interruption, persistent
-  transcript (same conversation), seamless typing↔speaking.
-- **Settings → Voice**: official Alijah PAIGE, honest connection state, preview, playback speed,
-  auto-spoken preference, optional clearly-labelled device voices, simulated (silent) mode.
+Playback supports pause, resume, stop and speed. When a browser requires a play gesture, the prepared audio can play without another synthesis request. Automatic playback applies only to a newly sent, verified FINAL reply in the active conversation. Saved history opens silently. Voice conversation uses the same transcript and browser speech recognition, which may use the browser provider’s remote processing. The microphone starts after an explicit action, can be muted or stopped and closes when the voice session ends. Playback stops immediately on interruption. A request already accepted by ElevenLabs can still count against its limit.
 
-## Verification classification
-- **Simulated / device**: current audible path is the optional device voice or silent simulated mode;
-  the speaking state machine, interruption, and UI are verified on staging (screenshots in
-  `evidence/experience-first/after/`). Server adapter fail-closed tests 4/4.
-- **Genuine ElevenLabs**: NOT yet active. Requires (a) the authorized API key provisioned into
-  AskPAIGE server-side custody (Secrets Manager) and (b) Owner voice-budget approval. No paid
-  synthesis occurs until approved. `verifyVoice()` (read-only) will report the voice's availability,
-  compatible models, and the account's included credits once the key is present.
+## Activation
 
-## Credential / security controls
-- Key read at call time from server env/secret only; header `xi-api-key`, never URL, never logged,
-  never in browser/GitHub/Linear. Absent key → `NeedsConfigError` (honest degrade, no fake audio).
-- Only approved voice ID + models (`eleven_v3_conversational`, `eleven_v3`) admitted.
-- No mic activation without consent; no silent recording or unauthorized retention.
+The source defaults closed. Ask’s production server needs the exact recipient subject in `ASK_VOICE_SUBJECT`, an Ask-authorized SecureString reference in `ASK_VOICE_KEY_PARAMETER`, a finite and expiring `ASK_VOICE_ALLOWANCE_ID`, and confirmed `ASK_VOICE_BUDGET_APPROVED` and `ASK_VOICE_CAPPED_KEY_VERIFIED` flags. Set `ASK_VOICE_TEXT_POLICY` to the permitted provider data handling mode. ElevenLabs documents zero retention as enterprise-only. Standard retention is a separate supported mode and requires a permitted handling basis for customer text. The application does not retry with a different retention mode.
 
-## Cost estimates (assumptions stated; no paid consumption yet)
-Assume ~900 spoken characters/minute and 1 credit ≈ 1 character; Creator-tier ≈ $0.22 / 1 000 credits.
-| Duration | ~Characters | Est. cost (Creator overage) |
-|---|---|---|
-| 10 min | 9 000 | ≈ $1.98 |
-| 30 min | 27 000 | ≈ $5.94 |
-| 60 min | 54 000 | ≈ $11.88 |
-Free tier (10 000 credits/mo) ≈ 11 min. Actual included credits + plan will be read read-only from the
-authorized account once the key is provisioned; estimates above are planning figures, not a commitment.
-**Owner decision required:** approve a voice budget before any paid ElevenLabs synthesis.
+The additive `website/owner-auth/sql/019-ask-voice-allowance.sql` migration uses the existing Accounts database and runtime. It starts empty. An eligible allowance checks current production membership and project grant, and atomically reserves characters once per recorded request before the server reads the voice key. Automatic speech uses the original accepted conversation turn as its request ID. Uncertain provider results or client cancellation leave the reservation in place. Keep the provider cap independently enforced.
 
-## Outstanding decisions
-1. Provision the authorized ElevenLabs API key into AskPAIGE server-side custody (Owner).
-2. Approve the voice budget (Owner). Until then: simulated/device verification only.
-3. Coordinator assurance + Owner approval still gate any production deployment.
+Use a separate restricted credential with speech and subscription-read access and its own provider credit cap. Ask reads the provider's included balance before each synthesis and stops at a conservative shared-workspace reserve. The allowance's expiry also bounds the final provider dispatch. Underlying billing settings and the provider's cutoff apply across the entire ElevenLabs workspace, so the app's reserve stays separate from any prepaid or top-up capacity. Paid synthesis requires separate budget approval. The key belongs in server-side credential custody.
+
+Before any activation, verify the exact paired static workspace and existing account handler with voice disabled and confirm that the real edge forwards the body checksum. Retain their predecessor artifacts and the pre-change request policy for rollback. An approved, non-sensitive voice sample can then establish genuine provider playback, delivered voice identity and observed usage. Closing or revoking the allowance stops new dispatch. Keep voice closed when restoring the previous workspace.
+
+- [ElevenLabs stream API](https://elevenlabs.io/docs/api-reference/text-to-speech/stream)
+- [ElevenLabs subscription metadata](https://elevenlabs.io/docs/api-reference/user/subscription/get)
+- [ElevenLabs API key restrictions](https://elevenlabs.io/docs/api-reference/authentication)
+
+## Verification
+
+```sh
+npm run build:hosted
+node --test website/owner-auth/test-hosted-voice.mjs website/owner-auth/test-service.mjs website/owner-auth/test-commercial.mjs
+node website/build.mjs website/production.release.json
+node scripts/test-voice-playback.mjs
+```
+
+The browser check uses Playwright and an installed Chrome. Supply `PLAYWRIGHT_MODULE` if Playwright lives outside the app dependency directory. The test serves the built workspace over loopback through the actual account handler with synthetic identities, saved messages and fixture audio. It can save screenshots to `ASK_TEST_EVIDENCE`. Use `ASK_TEST_BASELINE_DIST` for a prior build whose starting experience should be captured for comparison. The fixture proves browser behavior and the account/voice contract. Genuine ElevenLabs output requires an authorized provider run and the production release decision.
+
+Run `website/owner-auth/test-voice-allowance.sql` with `psql` against a fresh disposable PostgreSQL database named `ask_voice_fixture` on `127.0.0.1` to qualify the allowance without touching production.

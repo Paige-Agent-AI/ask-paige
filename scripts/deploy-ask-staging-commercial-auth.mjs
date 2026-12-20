@@ -15,9 +15,10 @@ const aws = (args) => {
 const pkg = path.join(build, "commercial-auth-pkg");
 rmSync(pkg, { recursive: true, force: true });
 mkdirSync(pkg, { recursive: true });
-for (const f of ["service.mjs", "commercial.mjs", "commercial-aws.mjs", "aws.mjs", "workspace.html"]) {
+for (const f of ["service.mjs", "commercial.mjs", "commercial-aws.mjs", "aws.mjs", "workspace.html", "workspace-return.mjs"]) {
   cpSync(path.join(root, "website", "owner-auth", f), path.join(pkg, f));
 }
+cpSync(path.join(root, "website", "owner-auth", "voice"), path.join(pkg, "voice"), { recursive: true });
 cpSync(path.join(build, "owner-auth-pkg", "node_modules"), path.join(pkg, "node_modules"), { recursive: true });
 for (const scope of ["@aws-sdk", "@smithy"]) {
   const src = path.join(build, "ask-inf-pkg", "node_modules", scope);

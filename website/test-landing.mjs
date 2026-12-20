@@ -18,6 +18,19 @@ const accountRoutes = {
 };
 const authOnlyRoutes = { signInUrl: accountRoutes.signInUrl, signUpUrl: accountRoutes.signUpUrl };
 
+test('the commercial release preserves the standalone production account document', async () => {
+  const read = (name) => readFile(new URL(name, import.meta.url), 'utf8');
+  const release = JSON.parse(await read('production.release.json'));
+  const account = renderSite(templates, release)['account.html'];
+  assert.equal(account, await read('pages/account.html'));
+  assert.equal([...account.matchAll(/<!doctype html>/gi)].length, 1);
+  assert.match(account, /href="account\.css"/);
+  assert.match(account, /src="account\.js"/);
+  assert.match(account, /id="tab-up"[^>]*>Create account/);
+  assert.throws(() => renderSite(templates, { commercialAccount: true }), /same-origin owner-auth and workspace/);
+  assert.throws(() => renderSite(templates, { ...release, ...authOnlyRoutes }), /same-origin owner-auth and workspace/);
+});
+
 test('the account release makes signup and sign-in available without a chat route', () => {
   const pages = renderSite(templates, authOnlyRoutes, { requireAccounts: true });
   for (const name of ['index.html', 'access.html', 'account.html']) {

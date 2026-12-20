@@ -115,10 +115,15 @@ test('the workspace validates the current owner session before serving an accoun
     assert.equal(denied.headers.Location, '/account.html');
     assert.equal(denied.body, undefined);
   }
-  assert.equal((await workspace(token, 'GET', '/app')).headers.Location, '/app/');
+  const canonical = await workspace(token, 'GET', '/app');
+  assert.equal(canonical.statusCode, 308);
+  const ownPath = canonical.headers.Location;
+  assert.match(ownPath, /^\/app\/[a-z0-9]{18}\/$/);
+  assert.equal((await workspace(token)).headers.Location, ownPath);
+  assert.equal((await workspace(token, 'GET', '/app/ap0000000000000000/')).headers.Location, ownPath);
   assert.equal((await workspace(token, 'GET', '/app/new')).statusCode, 404);
   assert.equal((await workspace(token, 'POST')).statusCode, 404);
-  const granted = await workspace(token);
+  const granted = await workspace(token, 'GET', ownPath);
   assert.equal(granted.statusCode, 200);
   assert.equal(granted.headers['Cache-Control'], 'private, no-store');
   assert.equal(granted.headers['X-Robots-Tag'], 'noindex, nofollow');
@@ -131,8 +136,11 @@ test('the workspace validates the current owner session before serving an accoun
   assert.doesNotMatch(granted.body, /<script(?![^>]*\bsrc=)[^>]*>|<style\b|\son\w+=/i);
   assert.doesNotMatch(granted.body, /data-owner-copy|Copy number|Chat is temporarily unavailable|preview/);
   assert.ok(!granted.body.includes(subject) && !granted.body.includes(owner) && !granted.body.includes(token));
-  assert.equal((await workspace(token, 'HEAD')).body, undefined);
-  assert.ok((await workspace(access({ jti: 'another-issued-token' }))).body.includes(number));
+  assert.match(granted.headers['Content-Security-Policy'], /media-src blob:/);
+  assert.equal((await workspace(token, 'HEAD', ownPath)).body, undefined);
+  assert.ok((await workspace(access({ jti: 'another-issued-token' }), 'GET', ownPath)).body.includes(number));
+  assert.equal((await handle(request('session', undefined, [`__Host-ask-owner-session=${token}`])))
+    .headers['X-Ask-Workspace-Account'], number);
   revoked = true;
   assert.equal((await workspace(token)).statusCode, 303);
 });
@@ -160,7 +168,10 @@ test('additional authorized staging identities sign in and derive their own acco
   assert.equal(signed.statusCode, 204);
   const cookies = signed.cookies.map((v) => v.split(';')[0]);
   assert.equal((await handle(request('session', undefined, cookies))).statusCode, 204);
-  const ws = await handle({ rawPath: '/app/', cookies, headers: { origin }, requestContext: { http: { method: 'GET' } } });
+  const requestWorkspace = (rawPath) => handle({ rawPath, cookies, headers: { origin }, requestContext: { http: { method: 'GET' } } });
+  const route = await requestWorkspace('/app/');
+  assert.equal(route.statusCode, 303);
+  const ws = await requestWorkspace(route.headers.Location);
   assert.equal(ws.statusCode, 200);
   assert.ok(!ws.body.includes('{{accountNumber}}'), 'account number derived for the second identity');
   const signedA = await handle(request('sign-in', credentials));

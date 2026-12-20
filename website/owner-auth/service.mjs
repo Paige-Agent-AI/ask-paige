@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { hostedVoice } from './voice/hosted.mjs';
+import { workspaceReturn } from './workspace-return.mjs';
 
 const origin = process.env.ASK_OWNER_ORIGIN || 'https://ask.paigeagent.ai';
 const root = '/api/ask-owner/auth/';
@@ -19,7 +21,7 @@ const privateHeaders = {
   'X-Frame-Options': 'DENY',
   'X-Robots-Tag': 'noindex, nofollow',
   'Referrer-Policy': 'no-referrer',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; connect-src 'self'; media-src blob:; img-src 'self'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'",
 };
 const workspaceUnavailable = `<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -67,7 +69,7 @@ function body(event) {
   } catch { return null; }
 }
 
-export function createOwnerAuth({ owner, subject, client, issuer, provider, additionalOwners = [] }) {
+export function createOwnerAuth({ owner, subject, client, issuer, provider, additionalOwners = [], voice }) {
   if (!owner || !subject || !client || !issuer) throw new Error('The existing PAIGE owner and Cognito client must be bound.');
   // Staging qualification may bind additional authorized identities (same pool/client);
   // production omits them and behaves exactly as the accepted single-owner service.
@@ -96,33 +98,46 @@ export function createOwnerAuth({ owner, subject, client, issuer, provider, addi
     return response(204, null, [setCookie(session, accessToken, windowSeconds), setCookie(refresh, renewal, windowSeconds), ...clear(challenge)]);
   }
 
-  return async (event) => {
+  const slugOf = (who) => accountNumber(issuer, who.subject).replace(/[^0-9A-Za-z]/g, '').toLowerCase();
+  const redirect = (loc) => ({ statusCode: 303, headers: { ...privateHeaders, Location: loc } });
+
+  return async (event, context) => {
     const method = event.requestContext?.http?.method;
     const path = event.rawPath;
-    if ((path === workspacePath || path === '/app') && (method === 'GET' || method === 'HEAD')) {
-      if (path === '/app') return { statusCode: 308, headers: { ...privateHeaders, Location: workspacePath } };
+    const appMatch = path?.match(/^\/app\/([0-9a-z]{12,20})\/?$/);
+    const personalMatch = path?.match(/^\/u\/([0-9a-z]{12,20})\/?$/);
+    if ((path === workspacePath || path === '/app' || appMatch || personalMatch) && (method === 'GET' || method === 'HEAD')) {
       try {
         const who = await current(getCookie(event, session));
-        if (!who) {
-          return { statusCode: 303, headers: { ...privateHeaders, Location: '/account.html' } };
+        if (personalMatch) {
+          if (who && slugOf(who) === personalMatch[1]) return redirect(`/app/${personalMatch[1]}/`);
+          return redirect(`/account.html?u=${personalMatch[1]}`);
         }
+        if (!who) return redirect('/account.html');
+        const own = slugOf(who);
+        if (path === '/app') return { statusCode: 308, headers: { ...privateHeaders, Location: workspaceReturn(own, event.rawQueryString) } };
+        if (path === workspacePath) return redirect(workspaceReturn(own, event.rawQueryString));
+        if (appMatch && appMatch[1] !== own) return redirect(`/app/${own}/`);
         return {
           statusCode: 200,
           headers: privateHeaders,
           ...(method === 'GET' ? { body: workspace.replace('{{accountNumber}}', accountNumber(issuer, who.subject)) } : {}),
         };
       } catch {
-        return {
-          statusCode: 503,
-          headers: privateHeaders,
-          ...(method === 'GET' ? { body: workspaceUnavailable } : {}),
-        };
+        return { statusCode: 503, headers: privateHeaders, ...(method === 'GET' ? { body: workspaceUnavailable } : {}) };
       }
     }
     const endpoint = path?.startsWith(root) ? path.slice(root.length) : '';
+    const verifiedSession = () => current(getCookie(event, session));
+    if (endpoint === 'voice' && method === 'POST') return hostedVoice(event, { origin, session: verifiedSession, voice,
+      remainingTime: context?.getRemainingTimeInMillis ? () => context.getRemainingTimeInMillis() : undefined });
     if (endpoint === 'session' && method === 'GET') {
       try {
-        return await current(getCookie(event, session)) ? response(204) : response(401, 'signed_out');
+        const who = await verifiedSession();
+        if (!who) return response(401, 'signed_out');
+        const result = response(204);
+        result.headers['X-Ask-Workspace-Account'] = accountNumber(issuer, who.subject);
+        return result;
       } catch { return response(503, 'unavailable'); }
     }
     if (method !== 'POST' || !['sign-in', 'verify-code', 'sign-out'].includes(endpoint)) return response(404, 'unavailable');

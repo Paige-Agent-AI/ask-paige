@@ -1,0 +1,454 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { once } from "node:events";
+
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
+let receive;
+const server = createServer((request, response) => void receive(request, response).catch((error) => {
+  response.writeHead(500);
+  response.end(error.message);
+}));
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const origin = "http://127.0.0.1:" + server.address().port;
+process.env.ASK_OWNER_ORIGIN = origin;
+const { createCommercialAuth } = await import("../website/owner-auth/commercial.mjs");
+const dist = process.env.ASK_TEST_DIST || "dist";
+const evidence = process.env.ASK_TEST_EVIDENCE;
+if (evidence) await mkdir(evidence, { recursive: true });
+
+const applicant = "owner@example.test";
+const alternate = "other@example.test";
+const issuer = "https://fixtures.example.test";
+const client = "test-client";
+const subjects = { [applicant]: "fixture-owner-a", [alternate]: "fixture-owner-b" };
+const token = (identity) => "fixture." + Buffer.from(JSON.stringify({
+  iss: issuer, client_id: client, token_use: "access", sub: subjects[identity],
+})).toString("base64url") + ".test";
+const time = "2026-12-19T18:00:00.000Z";
+const ids = "123456789ab".split("").map(n => n.repeat(8) + "-aaaa-4bbb-8ccc-" + n.repeat(12));
+const [threadA, threadB, intent, userRow, assistantRow, foreignThread, acceptedUser, acceptedReply, nextIntent, nextUser, nextReply] = ids;
+const scopeHeader = "X-Paige-Conversation-Scope";
+const scope = "a".repeat(64);
+
+function audioFixture() {
+  // PCM tone fixture. Chromium decodes the container from the actual bytes.
+  const n = 24000 * 3;
+  const wav = Buffer.alloc(44 + n * 2);
+  wav.write("RIFF", 0);
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(24000, 24);
+  wav.writeUInt32LE(48000, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(n * 2, 40);
+  for (let i = 0; i < n; i++) wav.writeInt16LE(Math.round(Math.sin(i * Math.PI * 880 / 24000) * 800), 44 + i * 2);
+  return wav;
+}
+
+const wave = audioFixture();
+const browser = await chromium.launch({
+  channel: process.env.ASK_TEST_CHROME || "chrome", headless: true,
+  args: ["--disable-background-networking", "--disable-component-update"],
+});
+
+async function exercise(width, baseline = false) {
+  const context = await browser.newContext({ viewport: { width, height: 820 }, reducedMotion: "reduce" });
+  const page = await context.newPage();
+  page.setDefaultTimeout(5500);
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const calls = [];
+  const secondReads = [];
+  const seenCommands = [];
+  const claims = new Set();
+  const turns = [];
+  let voiceStatus = 200;
+  const longRows = Array.from({ length: 13 }, (_, index) => ({
+    id: "abcdefab-aaaa-4bbb-8ccc-" + String(index + 1).padStart(12, "0"), seq: index + 1, role: "user",
+    content: "Planning note " + (index + 1) + ". Keep the objective narrow and make the success measure easy to verify.",
+  }));
+  const oldRows = [
+    ...longRows,
+    { id: userRow, role: "user", content: "Which plan should we start with?", seq: 14 },
+    { id: assistantRow, role: "assistant", content: "**Start with a small, measurable pilot.**", seq: 15 },
+  ];
+  const liveRows = () => [
+    ...oldRows,
+    ...turns.filter(turn => turn.finalized).flatMap((turn, i) => [
+      { id: turn.user, role: "user", content: turn.text, seq: 16 + i * 2 },
+      { id: turn.reply, role: "assistant", content: "A fixture reply from the saved turn.", seq: 17 + i * 2,
+        interactive_intent_id: turn.intent, interactive_terminal_state: "FINAL" },
+    ]),
+  ];
+  const auth = createCommercialAuth({
+    client, issuer, provision: async () => {}, deprovision: async () => {},
+    provider: {
+      signIn: async (email, password) => email in subjects && password === "Local fixture only" ?
+        { AuthenticationResult: { AccessToken: token(email), RefreshToken: "fixture-refresh" } } : {},
+      user: async (value) => {
+        const email = Object.keys(subjects).find((person) => token(person) === value);
+        if (!email) throw Object.assign(new Error("fixture denied"), { name: "NotAuthorizedException" });
+        return { email, sub: subjects[email], email_verified: "true" };
+      },
+      revoke: async () => {},
+    },
+    voice: { subject: subjects[applicant], reserve({ requestId }) {
+      if (claims.has(requestId)) return "duplicate";
+      claims.add(requestId);
+      return `accepted:${Date.now() + 60_000}`;
+    }, async synthesize({ text }) {
+      calls.push(text);
+      if (voiceStatus !== 200) throw Object.assign(new Error("fixture voice unavailable"), { status: voiceStatus });
+      return new Response(wave);
+    } },
+  });
+
+  await page.addInitScript(() => {
+    const NativeAudio = window.Audio;
+    window.fixtureAudio = [];
+    window.Audio = class extends NativeAudio {
+      constructor() { super(); window.fixtureAudio.push(this); }
+      play() {
+        if (window.fixtureBlockPlay) {
+          window.fixtureBlockPlay = false;
+          return Promise.reject(new DOMException("Playback requires a gesture", "NotAllowedError"));
+        }
+        return super.play();
+      }
+    };
+    window.fixtureMicStarts = 0;
+    window.SpeechRecognition = class {
+      start() { window.fixtureMicStarts++; window.fixtureMic = this; }
+      abort() {}
+    };
+  });
+
+  await context.route("**/*", (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+  receive = async (request, response) => {
+    const url = new URL(request.url, origin);
+    const parts = [];
+    for await (const part of request) parts.push(part);
+    const payload = Buffer.concat(parts).toString();
+    const path = url.pathname;
+    const fulfill = ({ status = 200, body, json, headers = {}, contentType }) => {
+      const type = contentType ?? (json === undefined ? undefined : "application/json");
+      response.writeHead(status, { ...headers, ...(type ? { "content-type": type } : {}) });
+      response.end(body ?? (json === undefined ? "" : JSON.stringify(json)));
+    };
+    if (path.startsWith("/api/ask-owner/auth/") || path === "/app" || /^\/app\/(?:[a-z0-9]+\/)?$/.test(path)) {
+      const headers = request.headers;
+      if (path.endsWith("/auth/voice")) assert.equal(headers["x-ask-voice-payload-sha256"], createHash("sha256").update(payload).digest("hex"));
+      const cookies = (headers.cookie || "").split(";").map(value => value.trim()).filter(Boolean);
+      const result = await auth({
+        rawPath: path, rawQueryString: url.search.slice(1), headers, cookies,
+        requestContext: { http: { method: request.method } }, body: payload,
+      });
+      if (result.cookies) {
+        response.setHeader("Set-Cookie", result.cookies);
+      }
+      const body = result.isBase64Encoded ? Buffer.from(result.body, "base64") : result.body;
+      return fulfill({ status: result.statusCode, headers: result.headers, body });
+    }
+    if (path === "/api/ask/v1/commands") {
+      const { command, args } = JSON.parse(payload);
+      seenCommands.push(command);
+      const second = (request.headers.cookie ?? "").includes(token(alternate));
+      const json = (body, status = 200) => fulfill({ status, json: body, headers: { [scopeHeader]: second ? "b".repeat(64) : scope } });
+      if (command === "chat_list") return json(second ? [
+        { id: foreignThread, title: "Second fixture account", updated_at: time, is_archived: false, message_count: 0 },
+      ] : [
+        { id: threadA, title: "Pilot planning", updated_at: time, is_archived: false, message_count: liveRows().length },
+        { id: threadB, title: "Project notes", updated_at: time, is_archived: false, message_count: 2 },
+      ]);
+      if (command === "chat_select") {
+        const id = args.id ?? args.chatId;
+        if (second) {
+          secondReads.push(id);
+          return id === foreignThread ? json([]) : json({ error: "fixture_denied" }, 404);
+        }
+        return id === threadA ? json(liveRows()) : json(oldRows.slice(-2).map((row, index) => ({ ...row, seq: index + 1 })));
+      }
+      if (command === "ask_status") return json({
+        gateways: [{ gateway: "paige_cloud", label: "Model fixture", reachable: true, authenticated: true }],
+        catalog: [{ id: "openrouter/free", gateway: "paige_cloud" }],
+      });
+      if (command === "ask_receipts") return json([]);
+      if (command === "ask_send" && turns.length < 2) {
+        const turn = turns.length ? { intent: nextIntent, user: nextUser, reply: nextReply } :
+          { intent, user: acceptedUser, reply: acceptedReply };
+        turns.push({ ...turn, text: args.message, finalized: false });
+        return json({ chat_id: threadA, turn_id: turn.intent }, 202);
+      }
+      if (command === "ask_cancel") return json({ cancelled: true });
+      return json({ error: "fixture_unsupported" }, 400);
+    }
+    if (path === "/api/ask/v1/events" && turns.length) {
+      const turn = turns.at(-1);
+      await new Promise((done) => setTimeout(done, 500));
+      turn.finalized = true;
+      const row = { role: "assistant", turn_id: turn.reply, thread_id: threadA, interactive_intent_id: turn.intent };
+      return fulfill({ contentType: "text/event-stream", body: "id: " + turn.reply +
+        "\nevent: FINAL\ndata: " + JSON.stringify(row) + "\n\n" });
+    }
+    const buildDir = baseline ? process.env.ASK_TEST_BASELINE_DIST : dist;
+    const accountDir = baseline ? "website/pages" : "website/dist";
+    const staticPaths = {
+      "/account.html": [join(accountDir, "account.html"), "text/html"],
+      "/account.js": [join(accountDir, "account.js"), "text/javascript"],
+      "/account.css": [join(accountDir, "account.css"), "text/css"],
+      "/app/assets/index.css": [join(buildDir, "assets/index.css"), "text/css"],
+      "/app/assets/index.mjs": [join(buildDir, "assets/index.mjs"), "text/javascript"],
+      "/app/paige-command-mark.svg": [join(buildDir, "paige-command-mark.svg"), "image/svg+xml"],
+      "/app/favicon.png": [join(buildDir, "favicon.png"), "image/png"],
+    };
+    const file = staticPaths[path];
+    if (file) return fulfill({ body: await readFile(file[0]), contentType: file[1] });
+    return fulfill({ status: 404 });
+  };
+
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  const heading = (name) => page.getByRole("heading", { name, exact: true });
+  async function screenshot(name) {
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false,
+      "no horizontal page overflow on " + name);
+    if (evidence) await page.screenshot({ path: join(evidence, width + "-" + name + ".png"), animations: "disabled" });
+  }
+
+  await page.goto(origin + "/app/");
+  assert.equal(new URL(page.url()).pathname, "/account.html");
+  if (!baseline) await screenshot("sign-in");
+  await button("Create account").first().click();
+  await heading("Create your account").waitFor();
+  await page.locator("#tab-in").click();
+  await page.getByLabel("Email").fill(applicant);
+  await page.getByLabel("Password").fill("Local fixture only");
+  await page.locator("#submit").click();
+  await heading("Pilot planning").waitFor();
+  if (baseline) {
+    await screenshot("before");
+    assert.equal(await button("Go back").count(), 0);
+    await context.close();
+    return;
+  }
+  const personal = new URL(page.url()).pathname;
+  assert.match(personal, /^\/app\/[a-z0-9]{18}\/$/);
+  assert.equal(await button("Go back").isDisabled(), true);
+  assert.equal(await button("Go forward").isDisabled(), true);
+  if (width <= 720) await button("Show conversations").click();
+  await button("Settings").click();
+  if (width <= 870) {
+    await page.getByRole("combobox", { name: "Section" }).selectOption("general");
+    await heading("General").waitFor();
+    await button("Go back").click();
+    await heading("Appearance").waitFor();
+    await page.getByRole("combobox", { name: "Section" }).selectOption("voice");
+  } else {
+    await button("Voice").click();
+  }
+  await heading("Voice").waitFor();
+  await screenshot("voice-settings");
+  if (width === 320) {
+    await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+    await page.keyboard.press("Tab");
+    await button("Go back").focus();
+    assert.equal(await button("Go back").evaluate((element) => getComputedStyle(element).outlineStyle), "solid");
+    await screenshot("voice-settings-forced-colors");
+    await page.emulateMedia({ forcedColors: "none", reducedMotion: "reduce" });
+  }
+  if (width > 720) {
+    await button("Switch theme").click();
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
+    await screenshot("voice-settings-dark");
+    await button("Switch theme").click();
+  }
+  await button("Automatically speak new replies").click();
+  const speed = page.getByRole("slider", { name: "Playback speed" });
+  await speed.fill("1.2");
+  await button("Play Alijah sample").click();
+  await button("Pause sample").waitFor();
+  assert.equal(await page.evaluate(() => window.fixtureAudio.at(-1).playbackRate), 1.2);
+  await button("Pause sample").click();
+  await button("Resume sample").click();
+  await button("Pause sample").waitFor();
+  await button("Stop sample").click();
+  assert.deepEqual(calls, ["Hello, I’m PAIGE. This is how I’ll sound when we talk."]);
+  await page.goBack({ waitUntil: "commit" });
+  await heading("Appearance").waitFor();
+  await button("Go forward").press("Enter");
+  await heading("Voice").waitFor();
+  await page.goBack({ waitUntil: "commit" });
+  await page.goBack({ waitUntil: "commit" });
+  await heading("Pilot planning").waitFor();
+  assert.equal(new URL(page.url()).pathname, personal);
+  const composer = page.getByRole("textbox", { name: "Message Ask PAIGE" });
+  await composer.fill("Draft text survives navigation.");
+  const transcript = page.locator("#ask-transcript");
+  await transcript.hover();
+  await transcript.evaluate((element) => {
+    window.fixtureScrollSettled = false;
+    element.addEventListener("scrollend", () => { window.fixtureScrollSettled = true; }, { once: true });
+  });
+  await page.mouse.wheel(0, -700);
+  await page.waitForFunction(() => {
+    const area = document.querySelector("#ask-transcript");
+    return window.fixtureScrollSettled && area.scrollHeight - area.clientHeight - area.scrollTop > 300;
+  });
+  const trace = () => page.evaluate(() => ({
+    pane: document.querySelector("#ask-transcript")?.dataset.workspaceScroll,
+    position: document.querySelector("#ask-transcript")?.scrollTop,
+    state: history.state?.askWorkspaceNavigation?.position,
+    saved: Object.keys(sessionStorage).filter(key => key.startsWith("ask.workspace.history.v1."))
+      .map(key => JSON.parse(sessionStorage.getItem(key)).scroll),
+  }));
+  if (width <= 720) await button("Show conversations").click();
+  const departed = await trace();
+  assert.ok(departed.position > 0, "fixture transcript is scrollable");
+  await page.getByRole("button", { name: /Project notes/ }).click();
+  await heading("Project notes").waitFor();
+  const beforeBack = await trace();
+  // Capture at navigation time, when focusing the sidebar may finish a running browser scroll.
+  const expectedScroll = beforeBack.saved.find((saved) => saved[departed.state]?.[departed.pane])?.[departed.state]?.[departed.pane];
+  assert.ok(expectedScroll > 0 && Math.abs(expectedScroll - departed.position) < 180,
+    "the departing history entry records the manually scrolled position");
+  await button("Go back").click();
+  await heading("Pilot planning").waitFor();
+  try {
+    await page.waitForFunction((offset) => Math.abs(document.querySelector("#ask-transcript").scrollTop - offset) < 2, expectedScroll);
+  } catch (error) {
+    const actual = await transcript.evaluate((element) => ({ top: element.scrollTop, height: element.scrollHeight, viewport: element.clientHeight }));
+    throw new Error("Conversation scroll expected " + expectedScroll + ", observed " + JSON.stringify({ actual, beforeBack, afterBack: await trace() }), { cause: error });
+  }
+  assert.equal(await composer.inputValue(), "Draft text survives navigation.");
+  if (width <= 720) await button("Show conversations").click();
+  await button("New conversation").click();
+  await heading("New conversation").waitFor();
+  await button("Go back").click();
+  await heading("Pilot planning").waitFor();
+  assert.equal(await composer.inputValue(), "Draft text survives navigation.");
+  await button("Read aloud").click();
+  await button("Pause reading").waitFor();
+  await screenshot("read-aloud");
+  await button("Stop reading").click();
+  assert.equal(calls.at(-1), "Start with a small, measurable pilot.");
+  voiceStatus = 503;
+  await button("Read aloud").click();
+  await page.getByText("Alijah PAIGE isn’t available for playback right now.", { exact: false }).waitFor();
+  voiceStatus = 200;
+
+  if (width <= 720) await button("Show conversations").click();
+  await button("Projects").click();
+  await page.getByText("Cloud project connections are unavailable in this workspace.").waitFor();
+  if (width <= 720) await button("Show sidebar").click();
+  await button("Connections").click();
+  await heading("Connections").first().waitFor();
+  if (width <= 720) await button("Show sidebar").click();
+  await button("Library").click();
+  await heading("Library").first().waitFor();
+  await button("Open Workbench Versions").click();
+  await page.getByRole("tabpanel", { name: "Versions" }).waitFor();
+  await page.getByLabel("Draft version files").setInputFiles([
+    { name: "brief.txt", mimeType: "text/plain", buffer: Buffer.from("Summary A") },
+    { name: "brief-v2.txt", mimeType: "text/plain", buffer: Buffer.from("Summary B") },
+  ]);
+  await page.getByText("Summary B", { exact: true }).waitFor();
+  await page.getByLabel("Preview version").selectOption({ label: "Version 1 · brief.txt" });
+  await page.getByText("Summary A", { exact: true }).waitFor();
+  await button("Go back").click();
+  await page.getByText("Summary B", { exact: true }).waitFor();
+  await screenshot("document-history");
+  await button("Go forward").click();
+  await page.getByText("Summary A", { exact: true }).waitFor();
+  await button("Workbench").click();
+  await composer.waitFor();
+  assert.equal(await composer.inputValue(), "Draft text survives navigation.");
+
+  await button("Open voice conversation").click();
+  const dialog = page.getByRole("dialog", { name: "Voice conversation" });
+  await dialog.waitFor();
+  assert.equal(await page.evaluate(() => window.fixtureMicStarts), 0);
+  await screenshot("voice-conversation");
+  await dialog.getByRole("button", { name: "Enable microphone" }).click();
+  await dialog.getByText("Listening…", { exact: true }).waitFor();
+  if (width > 720) {
+    await page.evaluate(() => window.fixtureMic.onresult({ results: [{ isFinal: true, 0: { transcript: "Continue our planning conversation." } }] }));
+    await dialog.getByText("PAIGE is thinking…", { exact: true }).waitFor();
+    await dialog.getByText("PAIGE is speaking…", { exact: true }).waitFor();
+    await page.evaluate(() => { const audio = window.fixtureAudio.at(-1); audio.currentTime = audio.duration - 0.15; });
+    await dialog.getByText("Listening…", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.fixtureMicStarts), 2);
+    await page.evaluate(() => window.fixtureMic.onresult({ results: [{ isFinal: true, 0: { transcript: "What’s our next step?" } }] }));
+    await dialog.getByText("PAIGE is speaking…", { exact: true }).waitFor();
+    assert.deepEqual(calls.slice(-2), Array(2).fill("A fixture reply from the saved turn."));
+    assert.ok(claims.has(intent) && claims.has(nextIntent));
+    assert.equal(calls.at(-1), "A fixture reply from the saved turn.");
+    await dialog.getByRole("button", { name: "Interrupt" }).click();
+    await dialog.getByText("Microphone off", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.fixtureAudio.at(-1).paused), true);
+    await dialog.getByRole("button", { name: "Speak", exact: true }).click();
+  }
+  await page.evaluate(() => { window.fixtureLateResult = window.fixtureMic.onresult; });
+  await dialog.getByRole("button", { name: "Mute", exact: true }).click();
+  await dialog.getByText("Microphone muted", { exact: true }).waitFor();
+  await page.evaluate(() => window.fixtureLateResult({ results: [{ isFinal: true, 0: { transcript: "Do not send this after mute." } }] }));
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await heading("Pilot planning").waitFor();
+  assert.equal(await composer.inputValue(), "Draft text survives navigation.");
+  assert.equal(new URL(page.url()).pathname, personal);
+  if (width <= 720) {
+    assert.equal(turns.length, 0);
+    await page.evaluate(() => { window.fixtureBlockPlay = true; });
+    await composer.fill("A typed follow-up.");
+    await button("Send message").click();
+    try { await page.getByText("A fixture reply from the saved turn.", { exact: true }).waitFor(); }
+    catch (error) {
+      throw new Error(JSON.stringify({ turns, seenCommands, messages: await transcript.innerText(),
+        alert: await page.getByRole("alert").allTextContents(), url: page.url(), draft: await composer.inputValue() }), { cause: error });
+    }
+    await page.getByText("Select Play to hear this reply.").waitFor();
+    const ready = calls.length;
+    await button("Resume reading").click();
+    await button("Pause reading").waitFor();
+    assert.equal(calls.length, ready);
+    assert.equal(calls.at(-1), "A fixture reply from the saved turn.");
+    const total = calls.length;
+    await page.reload();
+    await page.getByText("A fixture reply from the saved turn.", { exact: true }).waitFor();
+    assert.equal(calls.length, total);
+    await button("Show conversations").click();
+    await page.getByRole("button", { name: /^Account/ }).click();
+    await heading("Account").waitFor();
+    await button("Sign out").click();
+    await heading("Welcome back").waitFor();
+    await page.getByLabel("Email").fill(alternate);
+    await page.getByLabel("Password").fill("Local fixture only");
+    await page.locator("#submit").click();
+    await heading("Second fixture account").waitFor();
+    assert.notEqual(new URL(page.url()).pathname, personal);
+    await page.goto(origin + personal + "#workspace/chat/" + threadA);
+    await heading("Second fixture account").waitFor();
+    assert.equal(await page.getByText("A fixture reply from the saved turn.", { exact: true }).count(), 0);
+    assert.ok(secondReads.every((id) => id === foreignThread));
+    assert.equal(calls.length, total);
+  }
+  assert.deepEqual(errors, []);
+  await context.close();
+}
+
+try {
+  if (process.env.ASK_TEST_BASELINE_DIST) await exercise(1280, true);
+  for (const width of [1280, 390, 320]) await exercise(width);
+  console.log("Chromium sign-in, workspace history, documents and Alijah playback with fixture audio at 1280, 390 and 320 pixels passed.");
+} finally {
+  await browser.close();
+  server.close();
+}

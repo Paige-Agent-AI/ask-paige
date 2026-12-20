@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "./adapter/core";
 import { hostAdapter } from "./adapter";
-import { workSelector } from "./ask/hostedEngineeringWork";
 import { Layout, type Screen } from "./components/Layout";
 import { AskPaige } from "./screens/AskPaige";
 import { HostedWork } from "./screens/HostedWork";
@@ -11,6 +10,7 @@ import { Library } from "./screens/Library";
 import { Settings } from "./screens/Settings";
 import "./styles/global.css";
 import { availableSkills, readEnabledSkills, saveEnabledSkills, type InstalledSkill } from "./skills";
+import { useWorkspaceNavigation, WorkspaceNavigationContext } from "./workspaceNavigation";
 
 export type Appearance = { mode: "light" | "dark"; auto: boolean };
 export type StartupExperience = "cinematic" | "express" | "instant";
@@ -41,9 +41,14 @@ const screenTitles: Record<Screen, { title: string; subtitle?: string }> = {
 };
 
 function App() {
-  const work = hostAdapter.isNative ? null : workSelector(window.location.search);
-  const [screen, setScreen] = useState<Screen>("ask");
-  const [newConversationRequest, setNewConversationRequest] = useState(0);
+  const navigation = useWorkspaceNavigation();
+  const { route, navigate } = navigation;
+  const screen = route.screen;
+  const work = !hostAdapter.isNative && route.screen === "ask" ? route.operation : undefined;
+  const changeScreen = (target: Screen) => {
+    if (target === "ask") navigation.returnToConversation();
+    else navigate({ screen: target });
+  };
   const [canOpenConversation, setCanOpenConversation] = useState(false);
   const [appearance, setAppearance] = useState<Appearance>(savedAppearance);
   const [enabledSkills, setEnabledSkills] = useState(readEnabledSkills);
@@ -63,7 +68,7 @@ function App() {
   useEffect(() => { saveEnabledSkills(enabledSkills); }, [enabledSkills]);
   const useSkillInChat = (id: string) => {
     setRequestedSkillId(id);
-    setScreen("ask");
+    navigation.returnToConversation();
   };
   const registerInstalled = (skill: InstalledSkill) => {
     setInstalledSkills((current) => [...current.filter((item) => item.id !== skill.id), skill]
@@ -92,14 +97,16 @@ function App() {
 
   useEffect(() => {
     const handler = (e: Event) => {
-      const detail = (e as CustomEvent).detail as Screen;
-      if (detail && Object.prototype.hasOwnProperty.call(screenTitles, detail)) setScreen(detail);
+      const detail: unknown = (e as CustomEvent).detail;
+      if (typeof detail === "string" && Object.prototype.hasOwnProperty.call(screenTitles, detail)) {
+        navigate({ screen: detail as Screen });
+      }
     };
     window.addEventListener("paige-navigate", handler);
     return () => window.removeEventListener("paige-navigate", handler);
-  }, []);
+  }, [navigate]);
 
-  const meta = screenTitles[screen];
+  const meta = work === undefined ? screenTitles[screen] : { title: "Saved work" };
 
   // Branded cinematic awakening: the original Ask PAIGE identity reveal — one
   // gold light, the actual Command Mark, the wordmark — presented while the
@@ -131,11 +138,10 @@ function App() {
   });
 
   return (
-    <Layout active={screen} onNavigate={setScreen} title={meta.title} subtitle={meta.subtitle} onToggleTheme={toggleTheme}
-      canOpenConversation={canOpenConversation} onNewConversation={() => {
-        setScreen("ask");
-        setNewConversationRequest((request) => request + 1);
-      }}>
+    <WorkspaceNavigationContext.Provider value={navigation}>
+    <Layout active={screen} showHeader={screen !== "ask" || work !== undefined} onNavigate={changeScreen}
+      title={meta.title} subtitle={meta.subtitle} onToggleTheme={toggleTheme}
+      canOpenConversation={canOpenConversation} onNewConversation={() => navigate({ screen: "ask", chat: null })}>
       {awakening && (
         <div className={`app-awakening mode-${startup}`} role="presentation">
           <div className="awakening-atmosphere" aria-hidden="true">
@@ -154,18 +160,18 @@ function App() {
           </div>
         </div>
       )}
-      {work !== null ? screen === "ask" && <HostedWork key={work} operationId={work} /> :
-        <div className="app-conversation" hidden={screen !== "ask"}>
-          <AskPaige visible={screen === "ask"} enabledSkills={enabledSkills} skills={skills}
+      {work !== undefined && <HostedWork key={work} operationId={work} />}
+        <div className="app-conversation" hidden={screen !== "ask" || work !== undefined}>
+          <AskPaige visible={screen === "ask" && work === undefined} enabledSkills={enabledSkills} skills={skills}
             onInstalled={registerInstalled} onUseInstalled={useInstalledInChat}
-            newConversationRequest={newConversationRequest} onDraftAvailability={setCanOpenConversation}
+            onDraftAvailability={setCanOpenConversation}
             requestedSkillId={requestedSkillId} onSkillRequestHandled={finishSkillRequest}
-            onNavigate={setScreen}
+            onNavigate={changeScreen}
             onToggleTheme={toggleTheme} />
-        </div>}
+        </div>
       {screen !== "ask" && <>
         {screen === "projects" && <Projects />}
-        {screen === "library" && <Library onOpenWorkbench={() => setScreen("ask")} />}
+        {screen === "library" && <Library onOpenWorkbench={() => navigate({ screen: "ask", panel: "Versions" })} />}
         {screen === "models" && <ModelsConnections />}
         {screen === "settings" && <Settings appearance={appearance} onAppearanceChange={setAppearance}
           startup={startup} onStartupChange={setStartup}
@@ -173,6 +179,7 @@ function App() {
           skills={skills} skillsError={skillsError} onInstalled={registerInstalled} onUseInstalled={useInstalledInChat} />}
       </>}
     </Layout>
+    </WorkspaceNavigationContext.Provider>
   );
 }
 

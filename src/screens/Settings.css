@@ -96,5 +96,16 @@
 .settings-nav-item:hover { color: var(--pd-text); background: var(--pd-bg-panel); }
 .settings-nav-item.on { background: var(--pd-bg-panel); color: var(--pd-text); }
 .settings-panels { min-width: 0; }
+.settings-compact-section { display: none; }
 .settings-row strong small.settings-value { display: block; margin-top: 3px; }
-@media (max-width: 870px) { .settings-categories { grid-template-columns: 1fr; } .settings-nav { border-right: 0; padding-right: 0; } }
+@media (max-width: 870px) {
+  .settings-categories { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .settings-nav { display: none; }
+  .settings-compact-section { display: flex; align-items: center; gap: 12px; color: var(--pd-text-muted); }
+  .settings-compact-section select {
+    flex: 1; min-width: 0; min-height: 40px; padding: 6px 12px;
+    border: 1px solid var(--pd-border); border-radius: var(--pd-radius);
+    background: var(--pd-bg-input); color: var(--pd-text); font: inherit;
+  }
+  .settings-compact-section select:focus-visible { outline: 2px solid var(--pd-accent); outline-offset: 2px; }
+}

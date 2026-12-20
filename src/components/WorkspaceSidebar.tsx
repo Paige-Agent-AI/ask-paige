@@ -3,6 +3,7 @@ import { OwnerContext } from "./ownerContext";
 import { PaigeCommandMark } from "./brand/PaigeCommandMark";
 import { BookIcon, CpuIcon, FolderIcon, NewChatIcon, SettingsIcon, SignOutIcon } from "./Icons";
 import type { Screen } from "./Layout";
+import { useWorkspaceHistory } from "../workspaceNavigation";
 
 /**
  * The single consolidated navigation surface for the hosted workspace.
@@ -17,6 +18,7 @@ export function WorkspaceSidebar({ active, onNavigate, canOpenConversation, onNe
   children?: ReactNode;
 }) {
   const owner = useContext(OwnerContext);
+  const history = useWorkspaceHistory();
   const nav: { id: Screen; label: string; icon: ReactNode }[] = [
     { id: "projects", label: "Projects", icon: <FolderIcon aria-hidden /> },
     { id: "library", label: "Library", icon: <BookIcon aria-hidden /> },
@@ -46,10 +48,11 @@ export function WorkspaceSidebar({ active, onNavigate, canOpenConversation, onNe
         {owner?.ownerAccount && (
           <div className="ws-account">
             <span className="ws-avatar" aria-hidden="true">{owner.ownerAccount.slice(3, 5)}</span>
-            <span className="ws-account-meta">
+            <button type="button" className="ws-account-meta ws-account-link"
+              onClick={() => history?.navigate({ screen: "settings", section: "account" })}>
               <span className="ws-account-label">Account</span>
               <code className="ws-account-number">{owner.ownerAccount}</code>
-            </span>
+            </button>
           </div>
         )}
         <div className="ws-footer-actions">

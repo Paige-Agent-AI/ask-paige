@@ -17,12 +17,13 @@ export function readOwnerAccount(
   return value && OWNER_ACCOUNT_PATTERN.test(value) ? value : null;
 }
 
-export type OwnerSessionState = "signed-in" | "signed-out" | "unavailable";
+export type OwnerSessionState = "signed-in" | "signed-out" | "account-changed" | "unavailable";
 
 /** Recheck the existing HttpOnly owner session without reading any cookie. */
 export async function verifyOwnerSession(
   request: typeof fetch = fetch,
   signal?: AbortSignal,
+  expectedAccount?: string,
 ): Promise<OwnerSessionState> {
   try {
     const response = await request(`${OWNER_AUTH_BASE}/session`, {
@@ -31,7 +32,8 @@ export async function verifyOwnerSession(
       ...(signal ? { signal } : {}),
     });
     if (response.redirected) return "unavailable";
-    if (response.status === 204) return "signed-in";
+    if (response.status === 204) return expectedAccount &&
+      response.headers.get("X-Ask-Workspace-Account") !== expectedAccount ? "account-changed" : "signed-in";
     if (response.status === 401) return "signed-out";
     return "unavailable";
   } catch {
