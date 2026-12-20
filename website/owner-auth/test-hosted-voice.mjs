@@ -20,7 +20,7 @@ const enabled = {
 const request = (input, source = origin) => {
   const body = JSON.stringify({ requestId: intent, ...input });
   return { body, headers: { origin: source, 'content-type': 'application/json',
-    'x-amz-content-sha256': createHash('sha256').update(body).digest('hex') } };
+    'x-ask-voice-payload-sha256': createHash('sha256').update(body).digest('hex') } };
 };
 const mouth = (body, props) => hostedVoice(request(body), { origin, session: () => actor, ...props });
 const accepted = () => `accepted:${Date.now() + 60_000}`;
@@ -36,7 +36,7 @@ test('the inactive route authenticates and makes no voice credential or provider
     assert.equal((await mouth({ kind: 'preview' }, { voice })).statusCode, 503);
   }
   const unsigned = request({ kind: 'preview' });
-  delete unsigned.headers['x-amz-content-sha256'];
+  delete unsigned.headers['x-ask-voice-payload-sha256'];
   assert.equal((await hostedVoice(unsigned, { origin, session: () => actor })).statusCode, 400);
   assert.equal((await mouth({ kind: 'preview' }, { session: () => null })).statusCode, 401);
   assert.equal(reads, 0);

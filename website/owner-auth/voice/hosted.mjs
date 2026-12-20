@@ -46,7 +46,7 @@ export async function hostedVoice(event, { origin, session, voice, remainingTime
     let input;
     try {
       const bytes = Buffer.from(event.body, event.isBase64Encoded ? 'base64' : 'utf8');
-      if (event.headers?.['x-amz-content-sha256'] !== digest(bytes)) return status(400, 'invalid_payload');
+      if (event.headers?.['x-ask-voice-payload-sha256'] !== digest(bytes)) return status(400, 'invalid_payload');
       input = JSON.parse(bytes.toString('utf8'));
     } catch { return status(400, 'invalid'); }
     const text = input?.kind === 'preview' ? preview :

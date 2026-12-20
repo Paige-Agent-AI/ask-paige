@@ -146,7 +146,7 @@ async function exercise(width, baseline = false) {
     };
     if (path.startsWith("/api/ask-owner/auth/") || path === "/app" || /^\/app\/(?:[a-z0-9]+\/)?$/.test(path)) {
       const headers = request.headers;
-      if (path.endsWith("/auth/voice")) assert.equal(headers["x-amz-content-sha256"], createHash("sha256").update(payload).digest("hex"));
+      if (path.endsWith("/auth/voice")) assert.equal(headers["x-ask-voice-payload-sha256"], createHash("sha256").update(payload).digest("hex"));
       const cookies = (headers.cookie || "").split(";").map(value => value.trim()).filter(Boolean);
       const result = await auth({
         rawPath: path, rawQueryString: url.search.slice(1), headers, cookies,

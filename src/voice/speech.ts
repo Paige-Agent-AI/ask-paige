@@ -74,7 +74,7 @@ export class SpeechEngine {
         const checksum = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
         const response = await fetch("/api/ask-owner/auth/voice", {
           method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
-          headers: { "Content-Type": "application/json", "x-amz-content-sha256": checksum }, body,
+          headers: { "Content-Type": "application/json", "x-ask-voice-payload-sha256": checksum }, body,
           signal: controller.signal,
         });
         if (response.status === 401) return finish("Sign in again to use Alijah PAIGE.");
