@@ -4,14 +4,15 @@ import { readVoicePrefs, writeVoicePrefs, type VoicePrefs } from "./prefs";
 import { sharedSpeech, SpeechEngine } from "./speech";
 import { Button } from "../components/Button";
 
-/** Voice settings: official Alijah PAIGE (ElevenLabs) is the speaking voice.
- * Until server custody + budget are approved it is honestly shown as not connected;
- * an optional, clearly-labelled device voice or silent simulated mode is offered.
- */
 export function VoiceSettings() {
   const [prefs, setPrefs] = useState<VoicePrefs>(readVoicePrefs);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const [preview, setPreview] = useState("");
+  const [owner] = useState(() => Symbol());
+  const [state, setState] = useState(sharedSpeech.current);
+  useEffect(() => {
+    const off = sharedSpeech.subscribe(setState);
+    return () => { off(); if (sharedSpeech.current.owner === owner) sharedSpeech.stop(); };
+  }, [owner]);
   useEffect(() => {
     if (!SpeechEngine.deviceSupported()) return;
     const load = () => setVoices(window.speechSynthesis.getVoices());
@@ -23,8 +24,7 @@ export function VoiceSettings() {
 
   const doPreview = () => {
     const sample = "Hello, I'm PAIGE. This is how I'll sound when we talk.";
-    setPreview(prefs.backend === "elevenlabs" ? "The official Alijah PAIGE voice isn’t connected yet. Preview uses the selected fallback." : "");
-    sharedSpeech.speak(sample, { backend: prefs.backend === "elevenlabs" ? "simulated" : prefs.backend, rate: prefs.rate, voiceURI: prefs.voiceURI ?? undefined });
+    sharedSpeech.speak(sample, { ...prefs, owner });
   };
 
   return (
@@ -38,15 +38,14 @@ export function VoiceSettings() {
         <span className="settings-row-value">{PAIGE_VOICE.name} · {PAIGE_VOICE.revision}</span>
       </div>
       <div className="settings-row">
-        <span className="settings-row-label">Connection</span>
-        <span className="settings-row-value">Not connected yet — awaiting secure credential + voice budget approval. No paid synthesis occurs until approved.</span>
+        <span className="settings-row-label">Playback</span>
+        <span className="settings-row-value">Play a sample to check playback. Alijah PAIGE sends selected text to ElevenLabs for speech.</span>
       </div>
       <div className="settings-row">
         <span className="settings-row-label">Playback backend</span>
         <span className="settings-row-controls">
           <Button size="sm" variant={prefs.backend === "elevenlabs" ? "primary" : "ghost"} aria-pressed={prefs.backend === "elevenlabs"} onClick={() => update({ backend: "elevenlabs" })}>Alijah PAIGE</Button>
           <Button size="sm" variant={prefs.backend === "device" ? "primary" : "ghost"} aria-pressed={prefs.backend === "device"} onClick={() => update({ backend: "device" })}>Device voice (optional)</Button>
-          <Button size="sm" variant={prefs.backend === "simulated" ? "primary" : "ghost"} aria-pressed={prefs.backend === "simulated"} onClick={() => update({ backend: "simulated" })}>Simulated (silent)</Button>
         </span>
       </div>
       {prefs.backend === "device" && (
@@ -72,7 +71,7 @@ export function VoiceSettings() {
         <Button size="sm" variant="secondary" onClick={doPreview}>Play sample</Button>
         <Button size="sm" variant="ghost" onClick={() => sharedSpeech.stop()}>Stop</Button>
       </div>
-      {preview && <p className="settings-note" role="status">{preview}</p>}
+      {state.owner === owner && <p className="settings-note" role="status">{state.error ?? (state.status === "loading" ? "Preparing audio…" : "Playing sample")}</p>}
       <p className="settings-note">Microphone is only activated after you explicitly enable it in a voice conversation. No audio is recorded or retained without consent.</p>
     </section>
   );

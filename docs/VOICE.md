@@ -16,22 +16,21 @@ Changing the intelligence provider never changes the voice. The voice profile
 (`src/voice/profile.ts`, revision `paige.voice.alijah.v1`) is public; the provider reference and API
 key are server-resolved. Future PAIGE Model Fabric can swap intelligence without touching voice.
 
-## Client experience (deployed to staging)
+## Playback candidate · requires release review
 - Per-message **Read Aloud** with play / pause / resume / stop; strips markdown (no raw formatting read).
 - **Voice conversation** overlay: turn-based (half-duplex, clearly labelled), listening / thinking /
   speaking states, audio-bar visualization, mic consent, mute, end, immediate interruption, persistent
   transcript (same conversation), seamless typing↔speaking.
 - **Settings → Voice**: official Alijah PAIGE, honest connection state, preview, playback speed,
-  auto-spoken preference, optional clearly-labelled device voices, simulated (silent) mode.
+  auto-spoken preference, optional device voices. A one-time device choice leaves the saved preference unchanged.
 
-## Verification classification
-- **Simulated / device**: current audible path is the optional device voice or silent simulated mode;
-  the speaking state machine, interruption, and UI are verified on staging (screenshots in
-  `evidence/experience-first/after/`). Server adapter fail-closed tests 4/4.
-- **Genuine ElevenLabs**: NOT yet active. Requires (a) the authorized API key provisioned into
-  AskPAIGE server-side custody (Secrets Manager) and (b) Owner voice-budget approval. No paid
-  synthesis occurs until approved. `verifyVoice()` (read-only) will report the voice's availability,
-  compatible models, and the account's included credits once the key is present.
+## Hosted playback
+
+The browser requests POST /api/ask-owner/auth/voice on the current origin. The commercial handler checks origin and session and accepts up to 2,000 plain text characters. The response is buffered MP3 with no-store headers, capped at 4 MB. The hosted page permits blob media. Stop aborts local loading and playback. Already submitted synthesis may still consume credits.
+
+Package the owner-auth voice/ directory alongside commercial-aws.mjs. Keep synthesis disabled pending independent review and Owner approval. Use a dedicated provider-enforced capped TTS key, stored as an SSM SecureString. Limit the function to that parameter and its necessary decryption permission. ASK_VOICE_KEY_PARAMETER names it. Set ASK_VOICE_CAPPED_KEY_VERIFIED=true only after verifying the provider cap, then ASK_VOICE_BUDGET_APPROVED=true only for an approved budget. These flags do not enforce a dollar limit. Verify customer eligibility, throttling and disclosure before enabling general access. Remove approval to disable synthesis. No key belongs in the browser, logs, tickets or build.
+
+Test the official voice with the supported model and logging disabled before claiming genuine playback. The browser regression uses a generated tone. Check that rejected requests offer an explicit device option. For rollback restore the prior matched auth package and hosted assets.
 
 ## Credential / security controls
 - Key read at call time from server env/secret only; header `xi-api-key`, never URL, never logged,
@@ -52,5 +51,5 @@ authorized account once the key is provisioned; estimates above are planning fig
 
 ## Outstanding decisions
 1. Provision the authorized ElevenLabs API key into AskPAIGE server-side custody (Owner).
-2. Approve the voice budget (Owner). Until then: simulated/device verification only.
+2. Approve the voice budget (Owner). Until then: fixture and device verification only.
 3. Coordinator assurance + Owner approval still gate any production deployment.

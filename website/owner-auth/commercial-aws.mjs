@@ -64,4 +64,18 @@ const provision = ({ issuer: iss, subject, email }) => sql(
 const deprovision = ({ issuer: iss, subject }) => sql('SELECT cloud_accounts.revoke_ask_customer(cloud_accounts.find_verified_identity(:issuer, :subject), CAST(:org AS uuid))',
   [ { name: 'issuer', value: { stringValue: iss } }, { name: 'subject', value: { stringValue: subject } }, { name: 'org', value: { stringValue: org } } ]);
 
-export const handler = createCommercialAuth({ client, issuer, provider, provision, deprovision });
+// Keep voice optional so a disabled provider never blocks account operations.
+async function synthesize(input) {
+  const { createElevenLabsTts } = await import('./voice/elevenlabs.mjs');
+  const { Parameter } = await parameters.send(new GetParameterCommand({
+    Name: process.env.ASK_VOICE_KEY_PARAMETER, WithDecryption: true,
+  }), { abortSignal: input.signal });
+  if (Parameter?.Type !== 'SecureString' || !Parameter.Value) throw new Error('Voice unavailable');
+  return createElevenLabsTts({ env: { ELEVENLABS_API_KEY: Parameter.Value, ELEVENLABS_MODEL: process.env.ELEVENLABS_MODEL } })(input);
+}
+
+export const handler = createCommercialAuth({ client, issuer, provider, provision, deprovision,
+  synthesize: process.env.ASK_VOICE_BUDGET_APPROVED === 'true' &&
+    process.env.ASK_VOICE_CAPPED_KEY_VERIFIED === 'true' && process.env.ASK_VOICE_KEY_PARAMETER
+    ? synthesize : undefined,
+});

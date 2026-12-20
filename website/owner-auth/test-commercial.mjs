@@ -10,7 +10,7 @@ const token = (sub) => `${b64({ alg: "RS256" })}.${b64({ iss: ISS, client_id: CL
 const ev = (endpoint, data, cookies = []) => ({ requestContext: { http: { method: "POST" } }, rawPath: `/api/ask-owner/auth/${endpoint}`, headers: { origin: "https://ask.test", "content-type": "application/json" }, cookies, body: JSON.stringify(data) });
 const cookieOf = (res, name) => (res.cookies ?? []).find((c) => c.startsWith(name + "="));
 
-function fixture({ verified = true } = {}) {
+function fixture({ verified = true, synthesize } = {}) {
   const calls = { provision: [], deprovision: [], signUp: [], confirm: [], forgot: [], reset: [], deleteUser: [] };
   const provider = {
     signUp: async (e, p) => { calls.signUp.push([e, p]); return { UserConfirmed: false }; },
@@ -24,7 +24,7 @@ function fixture({ verified = true } = {}) {
     revoke: async () => {},
     deleteUser: async (t) => { calls.deleteUser.push(t); },
   };
-  const auth = createCommercialAuth({ client: CLIENT, issuer: ISS, provider, provision: async (i) => { calls.provision.push(i); }, deprovision: async (i) => { calls.deprovision.push(i); } });
+  const auth = createCommercialAuth({ synthesize, client: CLIENT, issuer: ISS, provider, provision: async (i) => { calls.provision.push(i); }, deprovision: async (i) => { calls.deprovision.push(i); } });
   return { auth, calls };
 }
 
@@ -74,4 +74,26 @@ test("weak password and bad email are rejected at sign-up", async () => {
   const { auth } = fixture();
   assert.equal((await auth(ev("sign-up", { email: "bad", password: "Str0ng!pass" }))).statusCode, 400);
   assert.equal((await auth(ev("sign-up", { email: "a@b.test", password: "short" }))).statusCode, 400);
+});
+test('voice requires a verified session, same origin and enabled synthesis', async () => {
+  const cookies = ['__Host-ask-owner-session=' + token('sub-test@example.com')];
+  const request = ev('voice', { text: 'Hello' }, cookies);
+  let calls = 0;
+  const synthesize = async ({ text }) => {
+    calls++;
+    assert.equal(text, 'Hello');
+    return new Response(Uint8Array.of(255, 251, 0, 1));
+  };
+  const { auth } = fixture({ synthesize });
+  assert.equal((await fixture().auth(request)).statusCode, 503);
+  assert.equal((await auth({ ...request, cookies: [] })).statusCode, 401);
+  assert.equal((await auth({ ...request, headers: {} })).statusCode, 403);
+  assert.equal((await auth(ev('voice', { text: 'x'.repeat(2001) }, cookies))).statusCode, 400);
+  assert.equal(calls, 0);
+  const result = await auth(request);
+  assert.equal(calls, 1);
+  assert.equal(result.headers['Content-Type'], 'audio/mpeg');
+  assert.match(result.headers['Cache-Control'], /no-store/);
+  assert.equal(result.isBase64Encoded, true);
+  assert.deepEqual([...Buffer.from(result.body,'base64')], [255,251,0,1]);
 });

@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
-import { sharedSpeech } from "./speech";
+import { sharedSpeech, SpeechEngine } from "./speech";
 import { readVoicePrefs } from "./prefs";
-import { stripMarkdown } from "./profile";
 import { SpeakerIcon, SpeakerOffIcon } from "../components/Icons";
 
 /** Per-message Read Aloud with play / pause / resume / stop. Official backend is
@@ -10,19 +9,18 @@ import { SpeakerIcon, SpeakerOffIcon } from "../components/Icons";
  */
 export function ReadAloud({ text }: { text: string }) {
   const [state, setState] = useState(sharedSpeech.current);
-  const [note, setNote] = useState("");
-  useEffect(() => sharedSpeech.subscribe(setState), []);
-  const clean = stripMarkdown(text);
-  const active = state.text === clean && state.status !== "idle";
+  const [owner] = useState(() => Symbol());
+  useEffect(() => {
+    const unsubscribe = sharedSpeech.subscribe(setState);
+    return () => {
+      unsubscribe();
+      if (sharedSpeech.current.owner === owner) sharedSpeech.stop();
+    };
+  }, [owner]);
+  const active = state.owner === owner && state.status !== "idle";
+  const note = state.owner === owner ? state.error : undefined;
 
-  const play = () => {
-    const prefs = readVoicePrefs();
-    setNote("");
-    sharedSpeech.speak(text, { backend: prefs.backend, rate: prefs.rate, voiceURI: prefs.voiceURI ?? undefined });
-    if (prefs.backend === "elevenlabs" && sharedSpeech.current.status === "idle") {
-      setNote("The official Alijah PAIGE voice isn’t connected yet. Choose a device voice in Settings to listen now.");
-    }
-  };
+  const play = () => sharedSpeech.speak(text, { ...readVoicePrefs(), owner });
 
   return (
     <span className="ask-readaloud">
@@ -46,8 +44,12 @@ export function ReadAloud({ text }: { text: string }) {
           <span className="ask-stop-glyph" aria-hidden="true" />
         </button>
       )}
-      {active && <span className="ask-readaloud-backend">{state.backend === "device" ? "device voice" : state.backend === "simulated" ? "simulated" : "Alijah PAIGE"}</span>}
-      {note && <span className="ask-reply-feedback" role="status">{note}</span>}
+      {active && <span className="ask-readaloud-backend">{state.status === "loading" ? "Preparing audio…" : state.backend === "device" ? "Device voice" : "Alijah PAIGE"}</span>}
+      {note && <span className="ask-reply-feedback" role="status">{note}
+        {state.backend === "elevenlabs" && SpeechEngine.deviceSupported() && (
+          <button type="button" className="ask-action ask-device-once" onClick={() => sharedSpeech.speak(text, { ...readVoicePrefs(), backend: "device", owner })}>Use device voice once</button>
+        )}
+      </span>}
     </span>
   );
 }

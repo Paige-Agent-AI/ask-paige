@@ -284,7 +284,8 @@
 .settings-row input[type="range"] { accent-color: var(--pd-action); }
 
 /* --- Read aloud + voice conversation -------------------------------------- */
-.ask-readaloud { display: inline-flex; align-items: center; gap: 2px; }
+.ask-readaloud .ask-device-once { width: auto; height: auto; min-height: 32px; padding: 0 var(--pd-space-2); color: var(--pd-accent); text-decoration: underline; }
+.ask-readaloud { display: inline-flex; flex-wrap: wrap; min-width: 0; max-width: 100%; align-items: center; gap: 2px; }
 .ask-readaloud-backend { font-size: var(--pd-text-xs); color: var(--pd-text-dim); margin-left: 4px; }
 .ask-stop-glyph { width: 9px; height: 9px; border-radius: 2px; background: currentColor; display: inline-block; }
 .voice-overlay { position: fixed; inset: 0; z-index: 120; display: grid; place-items: center; background: color-mix(in srgb, var(--pd-bg) 70%, transparent); backdrop-filter: blur(10px); }

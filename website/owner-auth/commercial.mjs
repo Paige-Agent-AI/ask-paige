@@ -15,7 +15,7 @@ const privateHeaders = {
   'Cache-Control': 'private, no-store', 'Content-Type': 'text/html; charset=utf-8',
   'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'X-Robots-Tag': 'noindex, nofollow',
   'Referrer-Policy': 'no-referrer',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; connect-src 'self'; media-src blob:; img-src 'self'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'",
 };
 
 function accountNumber(issuer, subject) {
@@ -47,7 +47,7 @@ const passwordOk = (p) => typeof p === 'string' && p.length >= 8 && p.length <= 
 /** Commercial customer lifecycle. No email allowlists: any verified Cognito user in
  * the pool may sign in; registration auto-provisions a private workspace (member).
  */
-export function createCommercialAuth({ client, issuer, provider, provision, deprovision }) {
+export function createCommercialAuth({ client, issuer, provider, provision, deprovision, synthesize }) {
   async function current(token) {
     if (!credential.test(token)) return false;
     try {
@@ -89,6 +89,30 @@ export function createCommercialAuth({ client, issuer, provider, provision, depr
     if (endpoint === 'session' && method === 'GET') {
       try { return await current(getCookie(event, session)) ? response(204) : response(401, 'signed_out'); }
       catch { return response(503, 'unavailable'); }
+    }
+    if (endpoint === 'voice' && method === 'POST') {
+      if (event.headers?.origin !== origin) return response(403, 'denied');
+      const data = body(event);
+      if (typeof data?.text !== 'string' || !data.text.trim() || data.text.length > 2000) return response(400, 'invalid');
+      try {
+        const who = await current(getCookie(event, session));
+        if (!who) return response(401, 'signed_out');
+        if (!synthesize) return response(503, 'voice_unavailable');
+        const audio = await synthesize({ text: data.text, signal: AbortSignal.timeout(13500) });
+        // Lambda proxy responses include base64 overhead within the 6 MB limit.
+        const parts = [];
+        let size = 0;
+        for await (const part of audio.body) {
+          size += part.byteLength;
+          if (size > 4_000_000) return response(413, 'voice_too_long');
+          parts.push(part);
+        }
+        if (!size) return response(502, 'voice_empty');
+        return { statusCode: 200, isBase64Encoded: true, body: Buffer.concat(parts).toString('base64'),
+          headers: { 'Content-Type': 'audio/mpeg', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' } };
+      } catch (err) {
+        return err?.status === 429 ? response(429, 'voice_limit') : response(503, 'voice_unavailable');
+      }
     }
     const post = ['sign-in', 'verify-code', 'sign-out', 'sign-up', 'confirm', 'resend', 'forgot', 'reset', 'delete'];
     if (method !== 'POST' || !post.includes(endpoint)) return response(404, 'unavailable');

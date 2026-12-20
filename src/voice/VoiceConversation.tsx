@@ -25,7 +25,9 @@ export function VoiceConversation({ open, onClose, busy, lastAssistant, onSend, 
   const [phase, setPhase] = useState<Phase>("idle");
   const [heard, setHeard] = useState("");
   const recRef = useRef<{ stop: () => void } | null>(null);
-  const spokenRef = useRef<string | null>(null);
+  const spokenRef = useRef<string | null>(lastAssistant);
+  const [error, setError] = useState("");
+  const [owner] = useState(() => Symbol());
 
   type RecResult = { isFinal: boolean; 0: { transcript: string } };
   type RecCtor = new () => {
@@ -42,23 +44,25 @@ export function VoiceConversation({ open, onClose, busy, lastAssistant, onSend, 
 
   // Thinking while the model works; speak the completed reply.
   useEffect(() => {
-    if (!open) return;
+    if (!open) { spokenRef.current = lastAssistant; return; }
     if (busy) { setPhase("thinking"); return; }
     if (lastAssistant && lastAssistant !== spokenRef.current) {
       spokenRef.current = lastAssistant;
       const prefs = readVoicePrefs();
-      sharedSpeech.speak(lastAssistant, { backend: prefs.backend === "elevenlabs" ? "simulated" : prefs.backend, rate: prefs.rate, voiceURI: prefs.voiceURI ?? undefined });
-      setPhase(sharedSpeech.current.status === "idle" ? "idle" : "speaking");
+      sharedSpeech.speak(lastAssistant, { ...prefs, owner });
+
     } else if (!busy) {
       setPhase((p) => (p === "thinking" ? "idle" : p));
     }
-  }, [busy, lastAssistant, open]);
+  }, [busy, lastAssistant, open, owner]);
 
   useEffect(() => sharedSpeech.subscribe((s) => {
     if (!open) return;
+    setError(s.owner === owner ? s.error ?? "" : "");
+    if (s.status === "loading") setPhase("thinking");
     if (s.status === "speaking") setPhase("speaking");
-    else if (s.status === "idle") setPhase((p) => (p === "speaking" ? "idle" : p));
-  }), [open]);
+    else if (s.status === "idle") setPhase((p) => (p === "speaking" || p === "thinking" ? "idle" : p));
+  }), [open, owner]);
 
   const listen = () => {
     if (!Recognition || muted) return;
@@ -88,7 +92,7 @@ export function VoiceConversation({ open, onClose, busy, lastAssistant, onSend, 
       <div className="voice-card">
         <div className="voice-head">
           <span className="voice-title">Voice conversation</span>
-          <span className="voice-mode">turn-based · {PAIGE_VOICE.name}</span>
+          <span className="voice-mode">turn-based · {readVoicePrefs().backend === "device" ? "Device voice" : PAIGE_VOICE.name}</span>
           <button type="button" className="ask-action" onClick={onClose} aria-label="End voice conversation" title="End conversation"><XIcon width={16} height={16} aria-hidden /></button>
         </div>
         <div className={`voice-orb voice-${phase}`} aria-hidden="true">
@@ -97,6 +101,7 @@ export function VoiceConversation({ open, onClose, busy, lastAssistant, onSend, 
         <p className="voice-state" role="status">
           {phase === "listening" ? "Listening…" : phase === "thinking" ? "PAIGE is thinking…" : phase === "speaking" ? "PAIGE is speaking…" : consent ? "Tap the microphone to speak" : "Microphone is off"}
         </p>
+        {error && <p role="status">{error}</p>}
         {heard && <p className="voice-heard">“{heard}”</p>}
         <div className="voice-controls">
           {!consent ? (
