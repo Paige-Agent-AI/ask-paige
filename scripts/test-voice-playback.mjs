@@ -94,8 +94,17 @@ async function exercise(width, baseline = false) {
   let deferAction = null;
   let commitLater;
   const delayedAttempts = [];
-  const originalApply = memoryPorts.get(subjects[applicant]).apply;
-  memoryPorts.get(subjects[applicant]).apply = input => {
+  const applicantMemory = memoryPorts.get(subjects[applicant]);
+  let granted = true, revokeAfterApply = false, appliedChanges = 0;
+  applicantMemory.isCurrent = () => granted;
+  const originalApply = input => {
+    appliedChanges++;
+    const result = fixtureApply(input);
+    if (revokeAfterApply) { granted = false; revokeAfterApply = false; }
+    return result;
+  };
+  const fixtureApply = applicantMemory.apply;
+  applicantMemory.apply = input => {
     if (input.action !== deferAction) return originalApply(input);
     deferAction = null;
     delayedAttempts.push(input);
@@ -410,6 +419,32 @@ async function exercise(width, baseline = false) {
     const press = name => pendingTab.getByRole("button", { name, exact: true }).click();
     try {
       await pendingTab.goto(url);
+      await press("Add a memory");
+      await pendingTab.getByLabel("What should PAIGE remember?").fill("A change rejected before saving.");
+      const countBeforeDenial = appliedChanges;
+      granted = false;
+      await press("Save memory");
+      await pendingTab.getByText("This change did not take effect. Check availability to edit again.").waitFor();
+      assert.equal(appliedChanges, countBeforeDenial);
+      if (evidence) await pendingTab.screenshot({ path: join(evidence, "390-memory-rejected.png") });
+      granted = true;
+      await press("Check availability");
+      await press("Add a memory");
+      await pendingTab.getByLabel("What should PAIGE remember?").fill("A change applied before access expired.");
+      revokeAfterApply = true;
+      await press("Save memory");
+      await press("Check last change");
+      await pendingTab.getByText("Saved memories are unavailable for this session.").waitFor();
+      assert.equal(await pendingTab.locator(".memory-item").count(), 0);
+      assert.equal(appliedChanges, countBeforeDenial + 1);
+      granted = true;
+      await pendingTab.reload();
+      await pendingTab.getByText("Your last change was confirmed.").waitFor();
+      assert.equal(await pendingTab.locator(".memory-item").count(), 1);
+      assert.equal(appliedChanges, countBeforeDenial + 1);
+      await press("Forget");
+      await press("Confirm forget");
+      await pendingTab.getByText("Removed from saved memories.").waitFor();
       await press("Add a memory");
       await pendingTab.getByLabel("What should PAIGE remember?").fill("Begin pilot notes with a decision.");
       await pendingTab.getByLabel("Use within").selectOption("pilot");

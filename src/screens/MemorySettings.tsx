@@ -42,7 +42,13 @@ async function readView(account: string, action: Record<string, unknown>, signal
     cache: "no-store", redirect: "error", headers: { "Content-Type": "application/json", "X-Ask-Workspace-Account": account,
       "x-amz-content-sha256": Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2,"0")).join("") }, body, signal });
   if (response.status === 202) throw new Error("pending");
-  if (response.status === 409 && response.headers.get("X-Ask-Workspace-Account") === account) throw new Error("changed");
+  if (!response.ok && response.headers.get("X-Ask-Workspace-Account") === account && typeof action.intent === "string") {
+    const rejection = await response.clone().json().catch(() => ({}));
+    const receipt = rejection?.receipt;
+    if (receipt?.state === "closed_without_effect" && receipt.intent === action.intent &&
+        receipt.operation === action.action && receipt.scope === action.scope &&
+        receipt.id === action.id && receipt.updatedAt === action.updatedAt) throw new Error("not-applied");
+  }
   if (response.status === 401 || response.status === 403) throw new Error("denied");
   if (!response.ok || response.headers.get("X-Ask-Workspace-Account") !== account) throw new Error("unavailable");
   const result = await response.json();
@@ -115,8 +121,8 @@ export function MemorySettings({ account }: { account: string | null }) {
     if (!account || !form || busy || submitting.current || !view || !active.current || active.current.signal.aborted) return;
     submitting.current = true;
     const action = form.action;
-    const command = { action, intent: crypto.randomUUID(),
-      ...(form.item ? { id: form.item.id, updatedAt: form.item.updatedAt } : { scope: form.scope }),
+    const command = { action, scope: form.scope, intent: crypto.randomUUID(),
+      ...(form.item ? { id: form.item.id, updatedAt: form.item.updatedAt } : {}),
       ...(action === "forget" ? {} : { content: form.content.trim() }) };
     active.current.abort();
     const controller = new AbortController();
@@ -141,9 +147,9 @@ export function MemorySettings({ account }: { account: string | null }) {
       if (controller.signal.aborted) return;
       setView(null); setForm(null);
       const code = error instanceof Error ? error.message : "";
-      if (code === "changed") {
+      if (code === "not-applied") {
         await clearChange(account, command.intent);
-        setPendingCheck(false); setStatus("This memory changed. Reload it before editing.");
+        setPendingCheck(false); setStatus("This change did not take effect. Check availability to edit again.");
       } else if (code === "reference-unavailable") {
         setStatus("Your browser couldn’t keep a recovery reference. This change was not sent.");
       } else {

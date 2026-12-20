@@ -97,6 +97,8 @@ console.log("Pinned enterprise + product consumer passed save, source inspection
 const { createEnterpriseMemoryOpener } = await import("../website/owner-auth/enterprise-memory.mjs");
 const { manageMemory } = await import("../website/owner-auth/memory.mjs");
 const sourceBindings = new Map();
+const retirementBindings = new Map();
+let onReservation;
 const openMemory = createEnterpriseMemoryOpener({
   reviewed: { inspectReviewedPaigeMemory: inspect, saveReviewedPaigeMemory: save, forgetReviewedPaigeMemory: forget },
   resolve: async ({ issuer, subject }) => issuer !== "fixture" || subject !== actor ? null : {
@@ -107,7 +109,23 @@ const openMemory = createEnterpriseMemoryOpener({
         return { id: row.id, updatedAt: row.updated_at, intent, documentId: source.reference.documentId,
           scope: source.scope, source: "Pilot notes", application: "Fixture", reason: "Explicit save" };
       }) }),
+    async reserveRetirement(reference) {
+      const existing = retirementBindings.get(reference.intent);
+      if (existing) {
+        for (const [key, value] of Object.entries(reference)) assert.equal(existing[key], value);
+        return "existing";
+      }
+      const selected = rows.get(reference.target);
+      assert.ok(selected.is_active);
+      assert.equal(selected.updated_at, reference.previous);
+      assert.equal(selected.metadata.reviewed_save.intent_id, reference.originalIntent);
+      assert.equal(sourceBindings.get(reference.originalIntent).scope, reference.scope);
+      retirementBindings.set(reference.intent, { ...reference, selectionVerified: true });
+      if (onReservation) await onReservation();
+      return "fresh";
+    },
     lookupOperation: async intent => {
+      if (retirementBindings.has(intent)) return retirementBindings.get(intent);
       const source = sourceBindings.get(intent);
       if (!source) return null;
       return { intent, scope: source.scope, documentId: source.reference.documentId,
@@ -141,7 +159,26 @@ assert.equal(correction.statusCode, 200);
 const replacement = JSON.parse(correction.body).items[0];
 assert.notEqual(replacement.id, item.id);
 assert.equal(replacement.content, "Update the pilot.");
-const forgotten = await manage({ action: "forget", id: replacement.id, updatedAt: replacement.updatedAt, intent: crypto.randomUUID() });
-assert.equal(forgotten.statusCode, 200);
-assert.deepEqual(JSON.parse(forgotten.body).items, []);
+const retirement = { action: "forget", id: replacement.id, updatedAt: replacement.updatedAt,
+  intent: crypto.randomUUID(), scope: "pilot" };
+const recover = { ...retirement, action: "reconcile", operation: "forget" };
+const retirements = () => calls.filter(name => name === "forget_paige_memory").length;
+const countBefore = retirements();
+onReservation = async () => {
+  assert.equal((await manage(recover)).statusCode, 202);
+  assert.equal(retirements(), countBefore);
+};
+await manage(retirement); // Original response never reaches the customer.
+for (let attempt = 0; attempt < 2; attempt++) {
+  const recovered = await manage(recover);
+  assert.equal(recovered.statusCode, 200);
+  assert.equal(JSON.parse(recovered.body).settledIntent, retirement.intent);
+  assert.deepEqual(JSON.parse(recovered.body).items, []);
+}
+assert.equal((await manage({ ...recover, id: item.id })).statusCode, 202);
+assert.equal((await manage({ ...recover, updatedAt: item.updatedAt })).statusCode, 202);
+assert.equal((await manage({ ...recover, intent: crypto.randomUUID() })).statusCode, 202);
+assert.equal((await manage({ ...recover, scope: "other" })).statusCode, 403);
+assert.equal(retirements(), countBefore + 1);
+assert.equal(sourceBindings.get(correctedIntent).quote, "Update the pilot.");
 console.log("Authenticated management contract joined to original enterprise source for save, supersession, and retire with readback.");

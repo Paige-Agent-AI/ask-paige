@@ -25,6 +25,10 @@ function validCommand(input) {
     opaque(input.scope) && text(input.content, 500);
   if (!opaque(input.id) || !version(input.updatedAt)) return false;
   const common = ["version","action","intent","id","updatedAt"];
+  if (Object.hasOwn(input, "scope")) {
+    if (!opaque(input.scope)) return false;
+    common.push("scope");
+  }
   if (input.action === "forget") return exact(input, common);
   return input.action === "correct" && exact(input, [...common,"content"]) && text(input.content, 500);
 }
@@ -53,13 +57,22 @@ export async function manageMemory({ input, account, expectedAccount, subject, i
   });
   if (expectedAccount !== account) return json(403, { status: "denied" });
   if (!validCommand(input)) return json(400, { status: "invalid" });
-  if (!openMemory) return json(503, { status: "unavailable" });
+  // Only the verified account's original HTTP attempt can attest a pre-dispatch
+  // rejection. Once apply is entered, all failures retain uncertainty.
+  function beforeDispatch(statusCode, status) {
+    const receipt = operations.includes(input.action) && opaque(input.scope) ? {
+      operation: input.action, intent: input.intent, scope: input.scope, state: "closed_without_effect",
+      ...(input.action === "save" ? {} : { id: input.id, updatedAt: input.updatedAt }),
+    } : undefined;
+    return json(statusCode, { status, receipt });
+  }
+  if (!openMemory) return beforeDispatch(503, "unavailable");
   let writing = false;
   try {
     const port = await openMemory({ issuer, subject });
-    if (!port || await port.isCurrent() !== true) return json(403, { status: "denied" });
+    if (!port || await port.isCurrent() !== true) return beforeDispatch(403, "denied");
     const before = publicList(await port.list());
-    if (await port.isCurrent() !== true) return json(403, { status: "denied" });
+    if (await port.isCurrent() !== true) return beforeDispatch(403, "denied");
     if (input.action === "reconcile") {
       if (!before.scopes.some(scope => scope.id === input.scope)) return json(403, { status: "denied" });
       // A missing item (including an empty list) cannot settle a pending write.
@@ -75,8 +88,9 @@ export async function manageMemory({ input, account, expectedAccount, subject, i
     }
     if (input.action === "list") return json(200, before);
     const item = before.items.find(i => i.id === input.id);
-    if (input.action === "save" && !before.scopes.some(s => s.id === input.scope)) return json(403, { status: "denied" });
-    if (input.action !== "save" && (!item || item.updatedAt !== input.updatedAt)) return json(409, { status: "changed" });
+    if (input.scope && !before.scopes.some(s => s.id === input.scope)) return beforeDispatch(403, "denied");
+    if (input.action !== "save" && (!item || item.updatedAt !== input.updatedAt || (input.scope && item.scope !== input.scope)))
+      return beforeDispatch(409, "changed");
     writing = true;
     const receipt = await port.apply(input);
     if (await port.isCurrent() !== true) return json(403, { status: "denied" });
@@ -92,6 +106,6 @@ export async function manageMemory({ input, account, expectedAccount, subject, i
         (input.action === "correct" && updated.updatedAt === input.updatedAt)) throw new Error("Readback mismatch");
     return json(200, after);
   } catch {
-    return json(503, { status: writing ? "unconfirmed" : "unavailable" });
+    return writing ? json(503, { status: "unconfirmed" }) : beforeDispatch(503, "unavailable");
   }
 }

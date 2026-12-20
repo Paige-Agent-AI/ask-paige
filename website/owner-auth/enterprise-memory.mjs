@@ -48,7 +48,7 @@ export function createEnterpriseMemoryOpener({ resolve, reviewed }) {
       const selectionIntent = command.operation === "forget" ? operation.originalIntent : command.intent;
       const record = await reviewed.inspectReviewedPaigeMemory(client, scope, selectionIntent);
       const verified = command.operation === "forget"
-        ? operation.retirementVerified === true && record.status === "retired" && record.memoryId === command.id
+        ? operation.selectionVerified === true && record.status === "retired" && record.memoryId === command.id
         : record.status === "present" && record.sourceState === "current" && record.eligibleForContext &&
           record.review.source_reference.documentId === operation.documentId &&
           (command.operation !== "correct" || (record.review.supersedes?.memory_id === command.id &&
@@ -62,6 +62,20 @@ export function createEnterpriseMemoryOpener({ resolve, reviewed }) {
       const old = catalog.selections.find(s => s.id === command.id && s.updatedAt === command.updatedAt);
       if (command.action !== "save" && !old) throw new Error("Selection changed");
       if (command.action === "forget") {
+        // Reserve the selected original intent/version in the existing scoped
+        // operation service BEFORE the writer. A replay only inspects the target.
+        const reference = { action: "forget", intent: command.intent, scope: old.scope,
+          target: old.id, previous: old.updatedAt, originalIntent: old.intent };
+        const claim = await binding.reserveRetirement(reference);
+        const original = await binding.lookupOperation(command.intent);
+        if (!original || original.selectionVerified !== true ||
+            !Object.entries(reference).every(([key, value]) => original[key] === value) ||
+            !await current()) throw new Error("Retirement selection unconfirmed");
+        if (claim !== "fresh") {
+          const settled = await inspectOperation({ operation: "forget", intent: command.intent,
+            scope: old.scope, id: old.id, updatedAt: old.updatedAt });
+          return { intent: command.intent, id: old.id, verified: settled?.state === "completed" };
+        }
         const result = await reviewed.forgetReviewedPaigeMemory(client, scope, {
           memoryId: old.id, updatedAt: old.updatedAt });
         return { intent: command.intent, id: result.memoryId, verified: result.status === "retired" };

@@ -66,6 +66,33 @@ test("lost acknowledgement never retries an uncertain write; a list can display 
   assert.equal(itemOf(await run(listing)).content, "Use decision summaries.");
   assert.equal(calls, 1);
 });
+test("a verified pre-dispatch rejection unlocks editing; an ambiguous post-apply denial stays pending", async () => {
+  const { run, port } = setup();
+  let granted = false, writes = 0;
+  port.isCurrent = () => granted;
+  const originalApply = port.apply;
+  port.apply = input => { writes++; const receipt = originalApply(input); granted = false; return receipt; };
+  const input = create();
+  const denied = await run(input);
+  assert.equal(writes, 0);
+  assert.equal(denied.statusCode, 403);
+  assert.deepEqual(JSON.parse(denied.body).receipt, { operation: "save", scope: input.scope,
+    intent: input.intent, state: "closed_without_effect" });
+  assert.equal(denied.headers["X-Ask-Workspace-Account"], "a");
+  const wrongAccount = await run(input, { expectedAccount: "b" });
+  assert.equal(JSON.parse(wrongAccount.body).receipt, undefined);
+  granted = true;
+  const next = create();
+  const after = await run(next);
+  assert.equal(writes, 1);
+  assert.equal(after.statusCode, 403);
+  assert.deepEqual(JSON.parse(after.body), { status: "denied" });
+  const reconcile = { version: 1, action: "reconcile", operation: "save", intent: next.intent, scope: next.scope };
+  assert.equal((await run(reconcile)).statusCode, 403);
+  granted = true;
+  assert.equal(JSON.parse((await run(reconcile)).body).settledIntent, next.intent);
+  assert.equal(writes, 1);
+});
 test("unexpected scope in a producer list withholds the entire view", async () => {
   const { port, run } = setup();
   await run(create());
