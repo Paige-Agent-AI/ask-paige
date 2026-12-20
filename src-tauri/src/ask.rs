@@ -292,6 +292,8 @@ fn tier_from_id(id: &str) -> u8 {
 fn build_catalog(gateway: &GatewayId, catalog_ids: &[String], use_known: bool, free_router_context: Option<u64>) -> Vec<ModelCandidate> {
     let mut out: Vec<ModelCandidate> = catalog_ids
         .iter()
+        // Free-only policy: paid routes never enter the selectable catalog.
+        .filter(|id| crate::gateway::free_only_route(gateway.key(), id))
         .map(|id| ModelCandidate {
             id: id.clone(),
             gateway: gateway.key().to_string(),
@@ -309,6 +311,9 @@ fn build_catalog(gateway: &GatewayId, catalog_ids: &[String], use_known: bool, f
     }
     if use_known {
         for c in known_catalog(gateway) {
+            if !crate::gateway::free_only_route(gateway.key(), &c.id) {
+                continue;
+            }
             if !out.iter().any(|x| x.id == c.id) {
                 out.push(c);
             } else {
@@ -564,6 +569,10 @@ fn stream_chat(
     started: std::time::Instant,
     evidence: &mut crate::route_evidence::RoundEvidence,
 ) -> Result<StreamOutcome, String> {
+    // Free-only policy: fail closed before any request leaves the app.
+    if !gateway.is_test_only() && !crate::gateway::free_only_route(gateway.key(), model) {
+        return Err("Free-only policy: this model is not a qualified zero-cost route. Choose a free model or PAIGE Auto.".into());
+    }
     let url = format!("{}/chat/completions", gateway.base_url());
     let mut body = serde_json::json!({
         "model": model,

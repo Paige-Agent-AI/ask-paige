@@ -1,0 +1,96 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Ask PAIGE</title>
+<style>
+:root{--bg:#faf7fb;--surface:#ffffff;--ink:#261b2a;--muted:#625466;--dim:#8a7a90;--line:#e7dcea;--accent:#702d51;--accent-h:#58223f;--rose:#a86983;--orb:#714693;--gold:#8a6510;--ring:0 0 0 3px rgba(140,53,95,.18);--r:14px;--ease:cubic-bezier(.23,1,.32,1)}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;font:15px/1.55 "Inter","Segoe UI",system-ui,-apple-system,sans-serif;background:
+  radial-gradient(120% 90% at 50% -10%, #f3e8f1 0%, var(--bg) 55%);color:var(--ink);
+  display:grid;place-items:center;padding:24px;-webkit-font-smoothing:antialiased}
+.shell{width:100%;max-width:400px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:20px;
+  box-shadow:0 1px 2px rgba(38,27,42,.05),0 16px 40px rgba(38,27,42,.10);
+  padding:36px 32px 28px;animation:rise .5s var(--ease) both}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.brand{display:flex;justify-content:center;margin-bottom:14px}
+.mark{width:44px;height:44px;overflow:visible}
+.mark .slash{fill:var(--rose);transform-origin:center;animation:slash .7s var(--ease) .1s both}
+.mark .orb{fill:var(--orb);transform-origin:center;animation:orb .6s var(--ease) .45s both}
+@keyframes slash{from{opacity:0;transform:translateX(-10px) skewX(-6deg)}to{opacity:1;transform:none}}
+@keyframes orb{from{opacity:0;transform:scale(.3)}to{opacity:1;transform:scale(1)}}
+.wordmark{text-align:center;font-size:13px;letter-spacing:.02em;color:var(--muted);margin:0 0 18px}
+.wordmark b{color:var(--accent);font-weight:650}
+h1{font-size:21px;font-weight:650;letter-spacing:-.01em;text-align:center;margin:0 0 4px}
+.sub{color:var(--muted);text-align:center;font-size:13px;margin:0 0 20px}
+.tabs{display:flex;gap:4px;background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:4px;margin-bottom:20px}
+.tabs button{flex:1;border:0;background:transparent;border-radius:9px;padding:8px 6px;font:600 13px inherit;color:var(--muted);cursor:pointer;transition:background .15s,color .15s}
+.tabs button.on{background:var(--accent);color:#fff}
+label{display:block;font:600 12px inherit;color:var(--ink);margin:12px 0 5px}
+input{width:100%;border:1px solid var(--line);border-radius:var(--r);padding:11px 12px;font:14px inherit;background:var(--bg);color:var(--ink);transition:border-color .15s,box-shadow .15s}
+input:focus{outline:none;border-color:var(--accent);box-shadow:var(--ring);background:#fff}
+.submit{width:100%;margin-top:20px;border:0;border-radius:var(--r);background:var(--accent);color:#fff;font:600 14px inherit;padding:12px;cursor:pointer;transition:background .15s,transform .1s}
+.submit:hover{background:var(--accent-h)}
+.submit:active{transform:scale(.99)}
+.submit:disabled{opacity:.55}
+.link{display:block;width:100%;text-align:center;margin-top:12px;color:var(--accent);font:600 13px inherit;background:none;border:0;cursor:pointer;padding:4px}
+.link:hover{text-decoration:underline}
+.note{margin:16px 0 0;font-size:12px;color:var(--dim);text-align:center}
+.err{margin:12px 0 0;font-size:13px;color:#a72847;text-align:center}
+.ok{margin:12px 0 0;font-size:13px;color:#147044;text-align:center}
+[hidden]{display:none}
+@media (max-width:440px){body{padding:16px}.card{padding:28px 22px 22px;border-radius:18px}}
+@media (prefers-reduced-motion:reduce){.card,.mark .slash,.mark .orb{animation:none}}
+</style></head><body>
+<main class="shell"><div class="card">
+  <div class="brand"><svg class="mark" viewBox="0 0 48 48" fill="none" aria-hidden="true"><polygon class="slash" points="21,13.6 30.5,13.6 21,34.4 11.5,34.4"/><circle class="orb" cx="34.5" cy="30.5" r="5.5"/></svg></div>
+  <p class="wordmark">Ask <b>PAIGE</b></p>
+  <h1 id="title">Welcome back</h1>
+  <p class="sub" id="sub">Sign in to your workspace.</p>
+  <div class="tabs" role="tablist"><button id="tab-in" class="on" type="button">Sign in</button><button id="tab-up" type="button">Create account</button></div>
+  <form id="form">
+    <div id="email-row"><label for="email">Email</label><input id="email" type="email" autocomplete="email" required></div>
+    <div id="pass-row"><label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required></div>
+    <div id="code-row" hidden><label for="code">Verification code</label><input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code"></div>
+    <button class="submit" id="submit" type="submit">Sign in</button>
+    <p class="err" id="err" role="alert" hidden></p>
+    <p class="ok" id="ok" role="status" hidden></p>
+  </form>
+  <button class="link" id="forgot" type="button">Forgot password?</button>
+  <button class="link" id="resend" type="button" hidden>Resend code</button>
+  <button class="link" id="back" type="button" hidden>Back to sign in</button>
+  <p class="note">Your conversations are private to your account.</p>
+</div></main>
+<script>
+const $=id=>document.getElementById(id);
+const root="/api/ask-owner/auth/";
+let mode="in",stage="main";
+const show=(id,on)=>$(id).hidden=!on;
+function setMode(m){mode=m;stage="main";
+  $("tab-in").classList.toggle("on",m==="in");$("tab-up").classList.toggle("on",m==="up");
+  $("title").textContent=m==="in"?"Welcome back":"Create your account";
+  $("sub").textContent=m==="in"?"Sign in to your workspace.":"Start working with PAIGE in minutes.";
+  $("submit").textContent=m==="in"?"Sign in":"Create account";
+  $("password").autocomplete=m==="in"?"current-password":"new-password";
+  show("code-row",false);show("forgot",m==="in");show("resend",false);show("back",false);msg("");}
+function msg(t,ok){$("err").hidden=!t||ok;$("ok").hidden=!t||!ok;(ok?$("ok"):$("err")).textContent=t;}
+async function call(ep,data){const r=await fetch(root+ep,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(data)});let j=null;try{j=await r.json()}catch{}return{status:r.status,j};}
+$("tab-in").onclick=()=>setMode("in");$("tab-up").onclick=()=>setMode("up");
+$("forgot").onclick=()=>{stage="forgot";$("title").textContent="Reset password";$("sub").textContent="We'll email you a code.";show("pass-row",false);show("code-row",false);show("forgot",false);show("back",true);$("submit").textContent="Send code";msg("");};
+$("back").onclick=()=>setMode(mode);
+$("resend").onclick=async()=>{const {status}=await call("resend",{email:$("email").value.trim()});msg(status===202?"Code sent.":"Couldn't resend.",status===202);};
+$("form").onsubmit=async e=>{e.preventDefault();msg("");const email=$("email").value.trim(),password=$("password").value,code=$("code").value.trim();$("submit").disabled=true;
+ try{
+  if(stage==="forgot"){const {status}=await call("forgot",{email});if(status===202){stage="reset";show("code-row",true);show("pass-row",true);$("password").value="";$("submit").textContent="Set new password";show("resend",true);msg("Code sent. Enter it with a new password.",true);}else msg("Couldn't send code.");return;}
+  if(stage==="reset"){const {status}=await call("reset",{email,code,password});if(status===204){location.href="/app/";}else msg("Invalid code or password.");return;}
+  if(mode==="up"&&stage==="main"){const {status,j}=await call("sign-up",{email,password});if(status===202){stage="confirm";show("code-row",true);show("resend",true);$("submit").textContent="Verify & continue";msg(j&&j.status==="sign_in"?"Account ready — sign in.":"Enter the code we emailed you.",true);}else if(status===409)msg("That email already has an account. Sign in instead.");else if(status===400)msg("Use a valid email and a stronger password (8+ chars).");else msg("Couldn't create account.");return;}
+  if(mode==="up"&&stage==="confirm"){const {status}=await call("confirm",{email,code,password});if(status===204){location.href="/app/";}else msg("Invalid code.");return;}
+  const {status}=await call("sign-in",{email,password});
+  if(status===204){location.href="/app/";}
+  else if(status===202){stage="mfa";show("code-row",true);$("submit").textContent="Verify";msg("Enter your verification code.",true);}
+  else if(status===401)msg("Incorrect email or password.");
+  else if(status===429)msg("Too many attempts. Try again shortly.");
+  else msg("Sign-in unavailable. Try again.");
+ }catch{msg("Network error. Try again.");}finally{$("submit").disabled=false;}};
+</script>
+</body></html>

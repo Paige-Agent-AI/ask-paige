@@ -1,25 +1,42 @@
 :root {
-  color-scheme: dark;
-  /* Palette */
-  --pd-bg: #0d0d0f;
-  --pd-bg-elevated: #131316;
-  --pd-bg-panel: #18181c;
-  --pd-bg-input: #1e1e23;
-  --pd-border: rgba(255, 255, 255, 0.08);
-  --pd-border-strong: rgba(255, 255, 255, 0.14);
-  --pd-text: #f0f0f5;
-  --pd-text-muted: #9ca3af;
-  --pd-text-dim: #92929e;
-  --pd-accent: #b09aff;
-  --pd-action: #6743cf;
-  --pd-action-hover: #7352d5;
-  --pd-accent-dim: rgba(124, 92, 255, 0.14);
-  --pd-danger: #fda0a4;
-  --pd-success: #46ce8b;
-  --pd-warning: #f59e0b;
-  --pd-gold: #d4a643;
-  --pd-gold-bright: #e9a83a;
-  --pd-focus: #b09aff;
+  color-scheme: light;
+  /* Brand core — aligned to the public Ask PAIGE website (Pearl + Mulberry).
+     These exact values are guarded by the palette-parity test; do not drift. */
+  --pd-bg: #faf7fb;
+  --pd-bg-elevated: #f5eef5;
+  --pd-bg-panel: #f1e4ee;
+  --pd-bg-input: #ffffff;
+  --pd-border: #dbced9;
+  --pd-border-strong: #8c7686;
+  --pd-text: #261b2a;
+  --pd-text-muted: #625466;
+  --pd-text-dim: #6d5c72;
+  --pd-accent: #702d51;
+  --pd-action: #702d51;
+  --pd-action-hover: #58223f;
+  --pd-accent-dim: #f3e2ea;
+  --pd-danger: #a72847;
+  --pd-success: #147044;
+  --pd-warning: #805111;
+  --pd-gold: #8a6510;
+  --pd-gold-bright: #c99a2a;
+  --pd-focus: #8c355f;
+  --pd-mark-slash: #a86983;
+  --pd-mark-orb: #714693;
+
+  /* Premium surface layer (new tokens; brand core above stays authoritative). */
+  --pd-surface: #ffffff;
+  --pd-surface-2: #fbf8fc;
+  --pd-sidebar: #f7f2f8;
+  --pd-sidebar-border: #e7dcea;
+  --pd-user-bubble: #f3e2ea;
+  --pd-user-bubble-border: #e5cdd9;
+  --pd-code-bg: #2b2135;
+  --pd-code-text: #f2ecf7;
+  --pd-shadow-1: 0 1px 2px rgba(38, 27, 42, 0.06), 0 1px 1px rgba(38, 27, 42, 0.04);
+  --pd-shadow-2: 0 2px 8px rgba(38, 27, 42, 0.08), 0 1px 2px rgba(38, 27, 42, 0.05);
+  --pd-shadow-3: 0 12px 32px rgba(38, 27, 42, 0.14), 0 2px 8px rgba(38, 27, 42, 0.08);
+  --pd-ring: 0 0 0 3px rgba(140, 53, 95, 0.22);
 
   /* Motion (Animate standard: strong curves, sub-300ms UI) */
   --pd-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
@@ -29,12 +46,14 @@
   /* Typography */
   --pd-font-sans: "Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   --pd-font-mono: "SF Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
-  --pd-text-xs: 0.7rem;
-  --pd-text-sm: 0.8rem;
-  --pd-text-base: 0.9rem;
-  --pd-text-lg: 1.05rem;
-  --pd-text-xl: 1.25rem;
-  --pd-text-2xl: 1.6rem;
+  --pd-text-xs: 0.72rem;
+  --pd-text-sm: 0.82rem;
+  --pd-text-base: 0.95rem;
+  --pd-text-lg: 1.08rem;
+  --pd-text-xl: 1.3rem;
+  --pd-text-2xl: 1.7rem;
+  --pd-read-size: 0.98rem;
+  --pd-read-lh: 1.65;
 
   /* Spacing */
   --pd-space-1: 0.25rem;
@@ -47,39 +66,59 @@
   --pd-space-10: 2.5rem;
 
   /* Layout */
-  --pd-rail-width: 64px;
+  --pd-rail-width: 58px;
   --pd-rail-expanded: 180px;
   --pd-header-height: 48px;
+  --pd-sidebar-width: 288px;
+  --pd-topbar-height: 56px;
+  --pd-read-width: 768px;
   --pd-radius-sm: 6px;
   --pd-radius: 8px;
   --pd-radius-lg: 12px;
+  --pd-radius-xl: 16px;
+  --pd-radius-2xl: 20px;
 
   /* Motion */
   --pd-transition-fast: 120ms ease;
   --pd-transition: 180ms ease;
 }
 
-:root[data-theme="light"] {
-  color-scheme: light;
-  --pd-bg: #faf9fd;
-  --pd-bg-elevated: #eeedf5;
-  --pd-bg-panel: #ffffff;
-  --pd-bg-input: #f3f1f9;
-  --pd-border: #e0dce9;
-  --pd-border-strong: #c7c1d4;
-  --pd-text: #222031;
-  --pd-text-muted: #565166;
-  --pd-text-dim: #656076;
-  --pd-accent: #5836b0;
-  --pd-action: #5734af;
-  --pd-action-hover: #492a9a;
-  --pd-accent-dim: #ebe4fa;
-  --pd-danger: #a3253a;
-  --pd-success: #147044;
-  --pd-warning: #805111;
-  --pd-gold: #a97f14;
-  --pd-gold-bright: #c99a2a;
-  --pd-focus: #5836b0;
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --pd-bg: #171221;
+  --pd-bg-elevated: #201a2c;
+  --pd-bg-panel: #251e33;
+  --pd-bg-input: #2b2338;
+  --pd-border: #3a2f4a;
+  --pd-border-strong: #8f7ba0;
+  --pd-text: #f4eefb;
+  --pd-text-muted: #c9b9d6;
+  --pd-text-dim: #a893b8;
+  --pd-accent: #e6c9f2;
+  --pd-action: #9a5fc0;
+  --pd-action-hover: #a86fd0;
+  --pd-accent-dim: #3a2b47;
+  --pd-danger: #ff9d9d;
+  --pd-success: #7fd6a8;
+  --pd-warning: #f2c069;
+  --pd-gold: #e9c078;
+  --pd-gold-bright: #f6d795;
+  --pd-focus: #e6c9f2;
+  --pd-mark-slash: #f2a9be;
+  --pd-mark-orb: #e5ccf7;
+
+  --pd-surface: #201a2c;
+  --pd-surface-2: #241d31;
+  --pd-sidebar: #1b1526;
+  --pd-sidebar-border: #2e2540;
+  --pd-user-bubble: #3a2b47;
+  --pd-user-bubble-border: #4a3759;
+  --pd-code-bg: #120d1b;
+  --pd-code-text: #ece6f4;
+  --pd-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --pd-shadow-2: 0 2px 10px rgba(0, 0, 0, 0.45);
+  --pd-shadow-3: 0 16px 40px rgba(0, 0, 0, 0.55);
+  --pd-ring: 0 0 0 3px rgba(230, 201, 242, 0.25);
 }
 
 @media (prefers-reduced-motion: reduce) {

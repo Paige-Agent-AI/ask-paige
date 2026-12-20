@@ -210,6 +210,23 @@ pub fn select_model(
 
 pub(crate) const FREE_HANDOFF_ROUTER: &str = "openrouter/free";
 
+/// Free-only inference policy (Owner directive 2026-12-18): until PAIGE's own
+/// serving is qualified, every production inference route must be an
+/// explicitly zero-cost free route. Anything else fails closed.
+pub fn is_free_route(id: &str) -> bool {
+    id == FREE_HANDOFF_ROUTER || id.ends_with(":free")
+}
+
+/// Free eligibility per production gateway. OmniRoute may only be asked for
+/// its documented free route; OpenRouter for the free router or :free models.
+pub fn free_only_route(gateway_key: &str, id: &str) -> bool {
+    match gateway_key {
+        "openrouter-direct" => is_free_route(id),
+        "omniroute" => id == "auto/best-free" || id.ends_with(":free"),
+        _ => true,
+    }
+}
+
 pub(crate) fn select_free_handoff_model(
     task: &AskTask, catalog: &[ModelCandidate], health: &[GatewayHealth],
 ) -> Option<ModelSelection> {
@@ -555,5 +572,21 @@ mod tests {
     #[test]
     fn estimate_tokens_sane() {
         assert_eq!(estimate_tokens(400), 100);
+    }
+
+    #[test]
+    fn free_only_policy_excludes_every_paid_route() {
+        for free in ["openrouter/free", "z-ai/glm-5.3:free", "meta-llama/llama-4:free"] {
+            assert!(is_free_route(free), "{free} should be free");
+        }
+        for paid in ["openai/gpt-5.4", "openrouter/auto", "anthropic/claude-sonnet-4.6", "openrouter/free-pro"] {
+            assert!(!is_free_route(paid), "{paid} must not be treated as free");
+        }
+        assert!(free_only_route("openrouter-direct", "openrouter/free"));
+        assert!(!free_only_route("openrouter-direct", "openai/gpt-5.4"));
+        assert!(free_only_route("omniroute", "auto/best-free"));
+        assert!(!free_only_route("omniroute", "openrouter/openai/gpt-5.4"));
+        assert!(free_only_route("test-harness", "harness/alpha-coder"),
+            "the local harness is not a production inference route");
     }
 }

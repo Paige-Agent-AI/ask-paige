@@ -138,7 +138,6 @@ section[id] { scroll-margin-block-start: 24px; }
 .owner-workspace-account code { font-size: .95rem; font-weight: 650; overflow-wrap: anywhere; }
 .owner-workspace .button { min-block-size: 44px; }
 .owner-workspace-status:not(:empty) { margin-block: 0 10px; color: var(--muted); }
-.owner-workspace-account .owner-workspace-status:not(:empty) { margin-block: 10px 0; }
 @media (max-width: 42rem) {
   .owner-workspace-layout { grid-template-columns: minmax(0, 1fr); }
   .owner-workspace-layout > * { padding: 18px; }

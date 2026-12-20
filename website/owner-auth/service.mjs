@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { hostedVoice } from './voice/hosted.mjs';
+import { workspaceReturn } from './workspace-return.mjs';
 
-const origin = 'https://ask.paigeagent.ai';
+const origin = process.env.ASK_OWNER_ORIGIN || 'https://ask.paigeagent.ai';
 const root = '/api/ask-owner/auth/';
 const workspacePath = '/app/';
 const session = '__Host-ask-owner-session';
@@ -19,7 +21,7 @@ const privateHeaders = {
   'X-Frame-Options': 'DENY',
   'X-Robots-Tag': 'noindex, nofollow',
   'Referrer-Policy': 'no-referrer',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; connect-src 'self'; media-src blob:; img-src 'self'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'",
 };
 const workspaceUnavailable = `<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -67,17 +69,22 @@ function body(event) {
   } catch { return null; }
 }
 
-export function createOwnerAuth({ owner, subject, client, issuer, provider }) {
+export function createOwnerAuth({ owner, subject, client, issuer, provider, additionalOwners = [], voice }) {
   if (!owner || !subject || !client || !issuer) throw new Error('The existing PAIGE owner and Cognito client must be bound.');
+  // Staging qualification may bind additional authorized identities (same pool/client);
+  // production omits them and behaves exactly as the accepted single-owner service.
+  const identities = [{ email: owner, subject }, ...additionalOwners.filter((i) => i && typeof i.email === 'string' && typeof i.subject === 'string')];
 
   async function current(token) {
     if (!credential.test(token)) return false;
     try {
       // Unverified claims can reject a request early. Only Cognito can accept the token.
       const claims = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'));
-      if (claims?.iss !== issuer || claims.client_id !== client || claims.token_use !== 'access' || claims.sub !== subject) return false;
+      if (claims?.iss !== issuer || claims.client_id !== client || claims.token_use !== 'access'
+          || !identities.some((i) => i.subject === claims.sub)) return false;
       const identity = await provider.user(token);
-      return identity.sub === subject && identity.email?.toLowerCase() === owner && identity.email_verified === 'true';
+      return identities.find((i) => identity.sub === i.subject && identity.email?.toLowerCase() === i.email
+        && identity.email_verified === 'true') ?? false;
     } catch (error) {
       if (error?.name === 'NotAuthorizedException' || error?.name === 'UserNotFoundException' || error instanceof SyntaxError) return false;
       throw error;
@@ -91,32 +98,46 @@ export function createOwnerAuth({ owner, subject, client, issuer, provider }) {
     return response(204, null, [setCookie(session, accessToken, windowSeconds), setCookie(refresh, renewal, windowSeconds), ...clear(challenge)]);
   }
 
-  return async (event) => {
+  const slugOf = (who) => accountNumber(issuer, who.subject).replace(/[^0-9A-Za-z]/g, '').toLowerCase();
+  const redirect = (loc) => ({ statusCode: 303, headers: { ...privateHeaders, Location: loc } });
+
+  return async (event, context) => {
     const method = event.requestContext?.http?.method;
     const path = event.rawPath;
-    if ((path === workspacePath || path === '/app') && (method === 'GET' || method === 'HEAD')) {
-      if (path === '/app') return { statusCode: 308, headers: { ...privateHeaders, Location: workspacePath } };
+    const appMatch = path?.match(/^\/app\/([0-9a-z]{12,20})\/?$/);
+    const personalMatch = path?.match(/^\/u\/([0-9a-z]{12,20})\/?$/);
+    if ((path === workspacePath || path === '/app' || appMatch || personalMatch) && (method === 'GET' || method === 'HEAD')) {
       try {
-        if (!await current(getCookie(event, session))) {
-          return { statusCode: 303, headers: { ...privateHeaders, Location: '/account.html' } };
+        const who = await current(getCookie(event, session));
+        if (personalMatch) {
+          if (who && slugOf(who) === personalMatch[1]) return redirect(`/app/${personalMatch[1]}/`);
+          return redirect(`/account.html?u=${personalMatch[1]}`);
         }
+        if (!who) return redirect('/account.html');
+        const own = slugOf(who);
+        if (path === '/app') return { statusCode: 308, headers: { ...privateHeaders, Location: workspaceReturn(own, event.rawQueryString) } };
+        if (path === workspacePath) return redirect(workspaceReturn(own, event.rawQueryString));
+        if (appMatch && appMatch[1] !== own) return redirect(`/app/${own}/`);
         return {
           statusCode: 200,
           headers: privateHeaders,
-          ...(method === 'GET' ? { body: workspace.replace('{{accountNumber}}', accountNumber(issuer, subject)) } : {}),
+          ...(method === 'GET' ? { body: workspace.replace('{{accountNumber}}', accountNumber(issuer, who.subject)) } : {}),
         };
       } catch {
-        return {
-          statusCode: 503,
-          headers: privateHeaders,
-          ...(method === 'GET' ? { body: workspaceUnavailable } : {}),
-        };
+        return { statusCode: 503, headers: privateHeaders, ...(method === 'GET' ? { body: workspaceUnavailable } : {}) };
       }
     }
     const endpoint = path?.startsWith(root) ? path.slice(root.length) : '';
+    const verifiedSession = () => current(getCookie(event, session));
+    if (endpoint === 'voice' && method === 'POST') return hostedVoice(event, { origin, session: verifiedSession, voice,
+      remainingTime: context?.getRemainingTimeInMillis ? () => context.getRemainingTimeInMillis() : undefined });
     if (endpoint === 'session' && method === 'GET') {
       try {
-        return await current(getCookie(event, session)) ? response(204) : response(401, 'signed_out');
+        const who = await verifiedSession();
+        if (!who) return response(401, 'signed_out');
+        const result = response(204);
+        result.headers['X-Ask-Workspace-Account'] = accountNumber(issuer, who.subject);
+        return result;
       } catch { return response(503, 'unavailable'); }
     }
     if (method !== 'POST' || !['sign-in', 'verify-code', 'sign-out'].includes(endpoint)) return response(404, 'unavailable');
@@ -143,17 +164,21 @@ export function createOwnerAuth({ owner, subject, client, issuer, provider }) {
         const stored = getCookie(event, challenge);
         const split = stored.indexOf(':');
         const mode = stored.slice(0, split);
-        const upstream = split > 0 ? stored.slice(split + 1) : '';
+        const rest = split > 0 ? stored.slice(split + 1) : '';
+        const second = rest.indexOf(':');
+        const email = second > 0 ? rest.slice(0, second) : owner;
+        const upstream = second > 0 ? rest.slice(second + 1) : rest;
         if (!Object.hasOwn(challengeNames, mode) || !credential.test(upstream) || !/^\d{6}$/.test(data.code ?? '')) {
           return response(400, 'invalid_code');
         }
-        return await completed(await provider.verify(owner, mode, data.code, upstream));
+        return await completed(await provider.verify(email, mode, data.code, upstream));
       }
-      if (typeof data.email !== 'string' || data.email.trim().toLowerCase() !== owner || typeof data.password !== 'string'
+      const email = typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
+      if (!identities.some((i) => i.email === email) || typeof data.password !== 'string'
           || !data.password || data.password.length > 256) return response(401, 'invalid');
-      const result = await provider.signIn(owner, data.password);
+      const result = await provider.signIn(email, data.password);
       if (Object.hasOwn(challengeNames, result?.ChallengeName) && credential.test(result.Session ?? '')) {
-        return response(202, challengeNames[result.ChallengeName], [setCookie(challenge, `${result.ChallengeName}:${result.Session}`, 180)]);
+        return response(202, challengeNames[result.ChallengeName], [setCookie(challenge, `${result.ChallengeName}:${email}:${result.Session}`, 180)]);
       }
       return await completed(result);
     } catch (error) {

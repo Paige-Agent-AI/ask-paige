@@ -1,0 +1,74 @@
+name: Ask workspace checks
+
+on:
+  pull_request:
+    branches: ['ask-production', 'ask-workspace-recovery']
+    paths:
+      - '.github/workflows/ask-workspace-checks.yml'
+      - 'index.html'
+      - 'package*.json'
+      - 'public/**'
+      - 'scripts/test-*.mjs'
+      - 'src/**'
+      - 'tsconfig*.json'
+      - 'vite.config.ts'
+
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    name: Ask workspace checks
+    if: github.repository_id == '1474828190'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the exact public workspace source
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init --quiet
+          git remote add origin https://github.com/Paige-Agent-AI/ask-paige.git
+          git fetch --no-tags --no-recurse-submodules --depth=1 origin "$SOURCE_SHA"
+          git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+
+      - name: Use the qualified Node.js version
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.18.0'
+          package-manager-cache: false
+
+      - name: Restore the locked web dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Build the app for its hosted path
+        run: |
+          set -euo pipefail
+          npm run build:hosted
+          grep -Fq 'src="/app/assets/index.mjs"' dist/index.html
+          grep -Fq 'href="/app/assets/index.css"' dist/index.html
+          git diff --exit-code HEAD
+
+      - name: Test the hosted workspace
+        run: |
+          set -euo pipefail
+          checks=(
+            scripts/test-ask-status.mjs
+            scripts/test-cloud-envelope.mjs
+            scripts/test-composer-draft.mjs
+            scripts/test-hosted-event-reconnect.mjs
+            scripts/test-hosted-reply.mjs
+            scripts/test-hosted-shell.mjs
+            scripts/test-owner-session.mjs
+            scripts/test-website-draft.mjs
+          )
+          if [[ -f src/screens/WorkbenchVersions.tsx ]]; then
+            checks+=(scripts/test-workbench-versions.mjs)
+          fi
+          if [[ -f src/screens/HostedWork.tsx ]]; then
+            checks+=(scripts/test-hosted-engineering-work.mjs)
+          fi
+          node --experimental-eventsource --test "${checks[@]}"

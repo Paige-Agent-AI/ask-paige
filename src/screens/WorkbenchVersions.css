@@ -1,0 +1,80 @@
+.draft-review {
+  display: grid;
+  gap: var(--pd-space-3);
+  justify-items: start;
+  min-inline-size: 0;
+}
+
+.draft-review-help, .draft-review-status, .draft-review-error { margin: 0; }
+.draft-review-help, .draft-review-status { color: var(--pd-text-muted); }
+.draft-review-status:empty { display: none; }
+.draft-review-error { color: var(--pd-danger); }
+.draft-review-actions { display: flex; flex-wrap: wrap; gap: var(--pd-space-2); }
+
+.draft-review-picker {
+  display: grid;
+  inline-size: 100%;
+  gap: var(--pd-space-1);
+  min-inline-size: 0;
+}
+
+.draft-review-picker label { color: var(--pd-text-muted); }
+.draft-review-picker select {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  min-block-size: 2.75rem;
+  padding-inline: var(--pd-space-2);
+  border: 1px solid var(--pd-border-strong);
+  border-radius: var(--pd-radius);
+  background: var(--pd-bg-input);
+  color: var(--pd-text);
+  font: inherit;
+}
+
+.draft-review-previews {
+  display: grid;
+  inline-size: 100%;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: var(--pd-space-3);
+}
+
+.draft-review-previews figure { min-inline-size: 0; margin: 0; }
+.draft-review-previews figcaption {
+  margin-block-end: var(--pd-space-1);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.draft-document-preview, .draft-website-preview {
+  display: block;
+  inline-size: 100%;
+  min-inline-size: 0;
+  border: 1px solid var(--pd-border);
+  border-radius: var(--pd-radius);
+}
+
+.draft-document-preview {
+  max-block-size: 22rem;
+  padding: var(--pd-space-3);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  background: var(--pd-bg-elevated);
+}
+
+.draft-document-preview > :first-child { margin-block-start: 0; }
+.draft-document-preview > :last-child { margin-block-end: 0; }
+.draft-document-preview h1 { font-size: var(--pd-text-xl); }
+.draft-document-preview h2 { font-size: var(--pd-text-lg); }
+.draft-document-preview pre { white-space: pre-wrap; }
+
+.draft-website-preview { block-size: 22rem; background: white; }
+
+@media (min-width: 1200px) {
+  .ask-layout:has(.ask-right:not([hidden]) #workbench-tab-Versions[aria-selected="true"]) {
+    --ask-inspector-width: min(42vw, 36rem);
+  }
+}
+
+@media (pointer: coarse) {
+  .draft-review .pd-button { min-block-size: 2.75rem; }
+}

@@ -48,11 +48,16 @@
   width: 100%; min-height: 56px; resize: none; border: 0; outline: none;
   background: transparent; color: var(--pd-text); font-size: 15px; line-height: 1.55;
   padding: 12px 2px 4px;
+  /* Expand with the draft up to a readable bound; older engines keep two rows. */
+  field-sizing: content;
+  max-height: 12rem;
+  overflow-y: auto;
 }
 .ap-inputrow textarea::placeholder { color: var(--pd-text-dim); }
 
 /* Compact controls */
 .ap-controls { display: flex; gap: 8px; align-items: center; margin-top: 4px; flex-wrap: wrap; }
+.ap-controls-status { gap: 6px; margin-top: 0; }
 .ap-btn {
   display: inline-flex; gap: 6px; align-items: center; justify-content: center;
   border: 1px solid var(--pd-border); border-radius: 9px; padding: 5px 10px;
@@ -63,15 +68,18 @@
 .ap-btn:active:not(:disabled) { transform: scale(0.97); }
 .ap-btn:focus-visible { outline: 2px solid var(--pd-focus); outline-offset: 2px; }
 .ap-btn.icon { padding: 5px 9px; font-size: 13px; }
-.ap-btn.on { color: var(--pd-gold); border-color: var(--pd-gold); }
+.ap-btn.on { color: var(--pd-accent); border-color: var(--pd-accent); }
+.ap-btn[aria-disabled="true"] { color: var(--pd-text-dim); cursor: not-allowed; }
+.ap-attachment-button, .ap-mic, .ap-phone { inline-size: 34px; block-size: 34px; padding: 0; }
 
 .ap-send {
   margin-left: auto; display: inline-flex; align-items: center; justify-content: center;
   width: 34px; height: 34px; border-radius: 10px; cursor: pointer;
-  background: var(--pd-gold); color: #171204; border: 0;
+  background: var(--pd-action); color: #ffffff; border: 0;
   transition: transform var(--pd-transition-fast), opacity var(--pd-transition-fast);
 }
 .ap-send:active:not(:disabled) { transform: scale(0.96); }
+.ap-send:hover:not(:disabled) { background: var(--pd-action-hover); }
 .ap-send:disabled { opacity: 0.45; cursor: not-allowed; }
 .ap-send:focus-visible { outline: 2px solid var(--pd-focus); outline-offset: 2px; }
 

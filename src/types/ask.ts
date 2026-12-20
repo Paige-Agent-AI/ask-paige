@@ -31,6 +31,15 @@ export interface AskStatus {
   openrouter_connected: boolean;
 }
 
+export function hasRenderableModelStatus(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const { gateways, catalog } = value as Partial<AskStatus>;
+  return Array.isArray(gateways)
+    && gateways.every((gateway) => typeof gateway?.gateway === "string" && typeof gateway.label === "string")
+    && Array.isArray(catalog)
+    && catalog.every((model) => typeof model?.id === "string" && typeof model.gateway === "string");
+}
+
 export interface AskReceipt {
   timestamp: number;
   turn_id: string;
@@ -56,7 +65,7 @@ export interface ToolResultEvent {
 export interface AskTurnStarted {
   turn_id: string;
   chat_id: string | null;
-  selection: ModelSelection;
+  selection?: ModelSelection | null;
 }
 
 export type ChatRole = "user" | "assistant" | "system";
