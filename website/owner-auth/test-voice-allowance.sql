@@ -42,7 +42,7 @@ BEGIN
   IF cloud_accounts.reserve_ask_voice(allowance, 'fixture-issuer', 'foreign-owner', org, first_request, 7, repeat('a', 64)) <> 'denied' OR
      cloud_accounts.reserve_ask_voice('dddddddd-dddd-4ddd-8ddd-dddddddddddd', 'fixture-issuer', 'fixture-owner', org, first_request, 7, repeat('a', 64)) <> 'denied' OR
      cloud_accounts.reserve_ask_voice(allowance, 'fixture-issuer', 'fixture-owner', org, first_request, 7, 'no-digest') <> 'denied' OR
-     cloud_accounts.reserve_ask_voice(allowance, 'fixture-issuer', 'fixture-owner', org, first_request, 7, repeat('a', 64)) <> 'accepted' OR
+     cloud_accounts.reserve_ask_voice(allowance, 'fixture-issuer', 'fixture-owner', org, first_request, 7, repeat('a', 64)) NOT LIKE 'accepted:%' OR
      cloud_accounts.reserve_ask_voice(allowance, 'fixture-issuer', 'fixture-owner', org, first_request, 7, repeat('a', 64)) <> 'duplicate' OR
      cloud_accounts.reserve_ask_voice(allowance, 'fixture-issuer', 'fixture-owner', org, first_request, 2, repeat('b', 64)) <> 'duplicate' OR
      cloud_accounts.reserve_ask_voice(allowance, 'fixture-issuer', 'fixture-owner', org, next_request, 4, repeat('b', 64)) <> 'limit' THEN

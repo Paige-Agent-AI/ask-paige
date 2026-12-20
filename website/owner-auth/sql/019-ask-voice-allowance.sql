@@ -61,7 +61,7 @@ BEGIN
   VALUES (seat.id, request_id, characters, digest);
   UPDATE cloud_accounts.ask_voice_allowances AS a SET reserved_characters = a.reserved_characters + characters
   WHERE a.id = seat.id;
-  RETURN 'accepted';
+  RETURN 'accepted:' || floor(extract(epoch FROM seat.expires_at) * 1000)::bigint::text;
 END;
 $$;
 

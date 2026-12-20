@@ -23,10 +23,11 @@ const request = (input, source = origin) => {
     'x-amz-content-sha256': createHash('sha256').update(body).digest('hex') } };
 };
 const mouth = (body, props) => hostedVoice(request(body), { origin, session: () => actor, ...props });
+const accepted = () => `accepted:${Date.now() + 60_000}`;
 
 test('the inactive route authenticates and makes no voice credential or provider request', async () => {
   let reads = 0;
-  const configure = (env) => configureHostedVoice({ env, reserve: () => 'accepted', readKey: () => { reads++; } });
+  const configure = (env) => configureHostedVoice({ env, reserve: accepted, readKey: () => { reads++; } });
   assert.equal(configureHostedVoice({ env: enabled, readKey: () => { reads++; } }), undefined);
   for (const flag of ['ASK_VOICE_KEY_PARAMETER', 'ASK_VOICE_SUBJECT', 'ASK_VOICE_BUDGET_APPROVED',
     'ASK_VOICE_CAPPED_KEY_VERIFIED', 'ASK_VOICE_TEXT_POLICY', 'ASK_VOICE_ALLOWANCE_ID']) {
@@ -51,10 +52,14 @@ test('the configured seat produces MP3 for the pinned voice and a fixed preview 
       assert.equal(requestId, intent);
       assert.ok(characters > 0);
       assert.match(digest, /^[a-f0-9]{64}$/);
-      return 'accepted';
+      return accepted();
     },
     readKey(name) { assert.equal(name, enabled.ASK_VOICE_KEY_PARAMETER); return 'fixture-key'; },
     fetchImpl(url, init) {
+      if (new URL(url).pathname === '/v1/user/subscription') {
+        assert.equal(init.cache, 'no-store');
+        return Response.json({ character_limit: 64_488, character_count: 5_266, status: 'active' });
+      }
       calls++;
       assert.equal(new URL(url).pathname, '/v1/text-to-speech/' + APPROVED_PAIGE_VOICE_ID + '/stream');
       assert.equal(new URL(url).searchParams.get('enable_logging'), 'true');
@@ -76,7 +81,7 @@ test('the configured seat produces MP3 for the pinned voice and a fixed preview 
 
 test('other origins or signed-in seats and oversize text cannot use the configured voice', async () => {
   let calls = 0;
-  const voice = { subject: actor.subject, reserve: () => 'accepted', synthesize: () => { calls++; } };
+  const voice = { subject: actor.subject, reserve: accepted, synthesize: () => { calls++; } };
   assert.equal((await hostedVoice(request({ kind: 'preview' }, 'https://unrelated.example.test'),
     { origin, voice, session: () => actor })).statusCode, 403);
   assert.equal((await mouth({ kind: 'preview' }, { voice, session: () => ({ subject: 'person-b' }) })).statusCode, 403);
@@ -89,7 +94,7 @@ test('other origins or signed-in seats and oversize text cannot use the configur
 
 test('limits and an empty response are surfaced without retries', async () => {
   let calls = 0;
-  const voice = { subject: actor.subject, reserve: () => 'accepted', synthesize: () => {
+  const voice = { subject: actor.subject, reserve: accepted, synthesize: () => {
     calls++;
     throw Object.assign(new Error('fixture usage limit'), { status: 429 });
   } };
@@ -107,7 +112,7 @@ test('an unknown provider result burns one reservation and the same intent canno
     reserve({ requestId }) {
       if (reservations.has(requestId)) return 'duplicate';
       reservations.add(requestId);
-      return 'accepted';
+      return accepted();
     },
     synthesize() {
       calls++;
@@ -128,11 +133,34 @@ test('an exhausted runtime deadline prevents a provider call even after reservat
   let remaining = 4500;
   let reserves = 0;
   let calls = 0;
-  const voice = { subject: actor.subject, reserve() { reserves++; remaining = 1500; return 'accepted'; }, synthesize() { calls++; } };
+  const voice = { subject: actor.subject, reserve() { reserves++; remaining = 1500; return accepted(); }, synthesize() { calls++; } };
   assert.equal((await mouth({ kind: 'preview' }, { voice, remainingTime: () => remaining })).statusCode, 503);
   assert.equal((await mouth({ kind: 'preview' }, { voice, remainingTime: () => remaining })).statusCode, 503);
   assert.equal(reserves, 1);
   assert.equal(calls, 0);
+});
+
+test('a finished allowance or low included balance keeps the voice provider idle', async () => {
+  let balanceReads = 0;
+  let speechCalls = 0;
+  const config = {
+    env: enabled,
+    readKey: () => 'fixture-key',
+    fetchImpl(url) {
+      if (new URL(url).pathname === '/v1/user/subscription') {
+        balanceReads++;
+        return Response.json({ character_limit: 64_488, character_count: 60_000, status: 'active', max_character_limit: 100_000 });
+      }
+      speechCalls++;
+      return new Response();
+    },
+  };
+  const elapsed = configureHostedVoice({ ...config, reserve: () => `accepted:${Date.now() - 1}` });
+  const lowBalance = configureHostedVoice({ ...config, reserve: accepted });
+  assert.equal((await mouth({ kind: 'preview' }, { voice: elapsed })).statusCode, 503);
+  assert.equal((await mouth({ kind: 'preview' }, { voice: lowBalance })).statusCode, 429);
+  assert.equal(balanceReads, 1);
+  assert.equal(speechCalls, 0);
 });
 
 test('canonical return carries genuine app selectors only', () => {

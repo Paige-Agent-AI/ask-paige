@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createElevenLabsTts } from './elevenlabs.mjs';
+import { createElevenLabsTts, requireIncludedVoiceCredits } from './elevenlabs.mjs';
 
 const headers = { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
 const status = (statusCode, value) => ({
@@ -22,8 +22,10 @@ export function configureHostedVoice({ env = process.env, readKey, reserve, fetc
   return {
     subject,
     reserve: (request) => reserve({ ...request, allowance }),
-    async synthesize({ text, signal }) {
+    async synthesize({ text, signal, notAfter }) {
       const key = await readKey(parameter, signal);
+      await requireIncludedVoiceCredits({ key, characters: text.length, signal, fetchImpl });
+      if (signal.aborted || Date.now() >= notAfter) throw new Error('Voice allowance expired before dispatch');
       return createElevenLabsTts({
         env: { ELEVENLABS_API_KEY: key, ELEVENLABS_MODEL: env.ELEVENLABS_MODEL },
         fetchImpl, retention,
@@ -57,12 +59,14 @@ export async function hostedVoice(event, { origin, session, voice, remainingTime
     const permit = await voice.reserve({ subject: who.subject, requestId: input.requestId, characters: text.length, digest: digest(text) });
     if (permit === 'duplicate') return status(409, 'voice_request_already_reserved');
     if (permit === 'limit') return status(429, 'voice_limit');
-    if (permit !== 'accepted') return status(403, 'voice_not_enabled');
+    const admitted = typeof permit === 'string' ? /^accepted:(\d{13})$/.exec(permit) : null;
+    if (!admitted) return status(403, 'voice_not_enabled');
+    const notAfter = Number(admitted[1]);
 
     // A committed reservation stays debited on timeout or disconnect. Replaying it never submits to the provider again.
-    const timeout = providerTime();
+    const timeout = Math.min(providerTime(), notAfter - Date.now());
     if (timeout < 1000) return status(503, 'voice_unavailable');
-    const audio = await voice.synthesize({ text, signal: AbortSignal.timeout(timeout) });
+    const audio = await voice.synthesize({ text, signal: AbortSignal.timeout(timeout), notAfter });
     const parts = [];
     let size = 0;
     for await (const part of audio.body) {

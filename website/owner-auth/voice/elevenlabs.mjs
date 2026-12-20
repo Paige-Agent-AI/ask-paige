@@ -6,6 +6,8 @@
  */
 export const APPROVED_PAIGE_VOICE_ID = "yTAx29wOgRVdyu9qE2Kt"; // Alijah PAIGE (supersedes Jessica)
 export const APPROVED_MODELS = ["eleven_v3_conversational", "eleven_v3"];
+// Preserve headroom for other users of the shared subscription before every dispatch.
+const sharedCreditReserve = 30_000;
 
 export class NeedsConfigError extends Error {
   constructor(code) { super(`needs_config:${code}`); this.code = code; }
@@ -14,6 +16,26 @@ export class NeedsConfigError extends Error {
 export function resolveModel(configured) {
   const m = (configured ?? "").trim() || "eleven_v3";
   return APPROVED_MODELS.includes(m) ? m : null;
+}
+
+export async function requireIncludedVoiceCredits({ key, characters, signal, fetchImpl = fetch }) {
+  if (!key) throw new NeedsConfigError("elevenlabs");
+  const response = await fetchImpl("https://api.elevenlabs.io/v1/user/subscription", {
+    headers: { "xi-api-key": key, accept: "application/json" },
+    redirect: "error",
+    cache: "no-store",
+    signal,
+  });
+  if (!response.ok) throw new NeedsConfigError("elevenlabs:subscription_unavailable");
+  const plan = await response.json();
+  // The included limit is separate from the provider's maximum or prepaid balance.
+  const { character_limit: included, character_count: used } = plan;
+  if (plan.status !== "active" || !Number.isSafeInteger(included) || !Number.isSafeInteger(used) || used < 0) {
+    throw new NeedsConfigError("elevenlabs:subscription_unavailable");
+  }
+  if (included - used < sharedCreditReserve + characters) {
+    throw Object.assign(new Error("Included voice credit floor reached"), { status: 429 });
+  }
 }
 
 export function createElevenLabsTts({ env = process.env, fetchImpl = fetch, retention = 'zero-retention' } = {}) {

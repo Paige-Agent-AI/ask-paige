@@ -104,7 +104,7 @@ async function exercise(width, baseline = false) {
     voice: { subject: subjects[applicant], reserve({ requestId }) {
       if (claims.has(requestId)) return "duplicate";
       claims.add(requestId);
-      return "accepted";
+      return `accepted:${Date.now() + 60_000}`;
     }, async synthesize({ text }) {
       calls.push(text);
       if (voiceStatus !== 200) throw Object.assign(new Error("fixture voice unavailable"), { status: voiceStatus });
