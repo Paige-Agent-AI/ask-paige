@@ -1,118 +1,174 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { sharedSpeech } from "./speech";
-import { readVoicePrefs } from "./prefs";
-import { PAIGE_VOICE } from "./profile";
 import { MicIcon, XIcon } from "../components/Icons";
 
-type Phase = "idle" | "listening" | "thinking" | "speaking";
+type RecognitionResult = { isFinal: boolean; 0: { transcript: string } };
+type Recognizer = {
+  lang: string; interimResults: boolean; continuous: boolean;
+  onresult: ((event: { results: ArrayLike<RecognitionResult> }) => void) | null;
+  onend: (() => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  start: () => void; abort: () => void;
+};
+type RecognitionConstructor = new () => Recognizer;
 
-/** Dedicated voice conversation overlay. Turn-based (half-duplex): PAIGE listens,
- * thinks, then speaks; the user can interrupt at any time. Clearly distinguished
- * from simultaneous full-duplex. Hearing = interchangeable browser speech recognition;
- * speaking = the shared voice seam (Alijah PAIGE once provisioned); intelligence = the
- * existing OpenRouter Free Auto conversation. Transcript persists in the conversation.
- */
-export function VoiceConversation({ open, onClose, busy, lastAssistant, onSend, onCancel }: {
+export function VoiceConversation({ open, onClose, busy, owner, unavailable, onSend, onCancel }: {
   open: boolean;
   onClose: () => void;
   busy: boolean;
-  lastAssistant: string | null;
+  owner: symbol;
+  unavailable?: string;
   onSend: (text: string) => void;
   onCancel: () => void;
 }) {
-  const [consent, setConsent] = useState(false);
+  const [enabled, setEnabled] = useState(false);
   const [muted, setMuted] = useState(false);
-  const [phase, setPhase] = useState<Phase>("idle");
+  const [listening, setListening] = useState(false);
   const [heard, setHeard] = useState("");
-  const recRef = useRef<{ stop: () => void } | null>(null);
-  const spokenRef = useRef<string | null>(null);
+  const [error, setError] = useState("");
+  const [playback, setPlayback] = useState(sharedSpeech.current);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const mic = useRef<Recognizer | null>(null);
+  const continueListening = useRef(false);
+  const browser = window as Window & { SpeechRecognition?: RecognitionConstructor; webkitSpeechRecognition?: RecognitionConstructor };
+  const Recognition = browser.SpeechRecognition ?? browser.webkitSpeechRecognition;
+  const ownPlayback = playback.owner === owner;
+  const speaking = ownPlayback && playback.status === "speaking";
+  const audioReady = ownPlayback && playback.status === "paused";
+  const preparing = ownPlayback && playback.status === "loading";
 
-  type RecResult = { isFinal: boolean; 0: { transcript: string } };
-  type RecCtor = new () => {
-    lang: string; interimResults: boolean; continuous: boolean;
-    onresult: ((e: { results: ArrayLike<RecResult> }) => void) | null;
-    onend: (() => void) | null; onerror: (() => void) | null; start: () => void; stop: () => void;
-  };
-  const w = window as unknown as { SpeechRecognition?: RecCtor; webkitSpeechRecognition?: RecCtor };
-  const Recognition = w.SpeechRecognition ?? w.webkitSpeechRecognition;
-
-  useEffect(() => {
-    if (!open) { recRef.current?.stop(); sharedSpeech.stop(); setPhase("idle"); setConsent(false); }
-  }, [open]);
-
-  // Thinking while the model works; speak the completed reply.
-  useEffect(() => {
-    if (!open) return;
-    if (busy) { setPhase("thinking"); return; }
-    if (lastAssistant && lastAssistant !== spokenRef.current) {
-      spokenRef.current = lastAssistant;
-      const prefs = readVoicePrefs();
-      sharedSpeech.speak(lastAssistant, { backend: prefs.backend === "elevenlabs" ? "simulated" : prefs.backend, rate: prefs.rate, voiceURI: prefs.voiceURI ?? undefined });
-      setPhase(sharedSpeech.current.status === "idle" ? "idle" : "speaking");
-    } else if (!busy) {
-      setPhase((p) => (p === "thinking" ? "idle" : p));
+  const releaseMic = () => {
+    if (mic.current) {
+      mic.current.onresult = mic.current.onend = mic.current.onerror = null;
+      try { mic.current.abort(); } catch { /* Browser may have ended the session. */ }
+      mic.current = null;
     }
-  }, [busy, lastAssistant, open]);
+    setListening(false);
+    setHeard("");
+  };
+  const stopPlayback = () => {
+    if (sharedSpeech.current.owner === owner) sharedSpeech.stop();
+  };
 
-  useEffect(() => sharedSpeech.subscribe((s) => {
-    if (!open) return;
-    if (s.status === "speaking") setPhase("speaking");
-    else if (s.status === "idle") setPhase((p) => (p === "speaking" ? "idle" : p));
-  }), [open]);
-
-  const listen = () => {
-    if (!Recognition || muted) return;
-    sharedSpeech.stop();
+  function startListening() {
+    if (!Recognition || mic.current || busy || muted || unavailable) return;
     const rec = new Recognition();
+    mic.current = rec;
     rec.lang = navigator.language || "en-US";
     rec.interimResults = true;
     rec.continuous = false;
-    rec.onresult = (e) => {
-      let interim = "", final = "";
-      for (const r of Array.from(e.results)) { if (r.isFinal) final += r[0].transcript; else interim += r[0]?.transcript ?? ""; }
-      setHeard(final || interim);
-      if (final.trim()) { rec.stop(); onSend(final.trim()); setHeard(""); }
+    rec.onresult = (event) => {
+      if (mic.current !== rec) return;
+      const results = Array.from(event.results);
+      const final = results.filter((result) => result.isFinal).map((result) => result[0].transcript).join(" ").trim();
+      setHeard(final || results.map((result) => result[0].transcript).join(" ").trim());
+      if (final) {
+        releaseMic();
+        onSend(final);
+      }
     };
-    rec.onend = () => setPhase((p) => (p === "listening" ? "idle" : p));
-    rec.onerror = () => setPhase((p) => (p === "listening" ? "idle" : p));
-    recRef.current = rec;
-    setPhase("listening");
-    rec.start();
+    rec.onend = () => { if (mic.current === rec) releaseMic(); };
+    rec.onerror = (event) => {
+      if (mic.current !== rec) return;
+      continueListening.current = false;
+      releaseMic();
+      setError(event.error === "not-allowed" || event.error === "service-not-allowed"
+        ? "Allow microphone access in your browser and try again, or continue in chat."
+        : event.error === "no-speech"
+          ? "I didn’t hear anything. Select Speak to try again."
+          : "Speech recognition stopped. Try again or continue in chat.");
+    };
+    try { rec.start(); setError(""); setListening(true); }
+    catch { releaseMic(); setError("Microphone access is unavailable. Check your browser and try again."); }
+  }
+
+  const followPlayback = useEffectEvent((state: typeof playback) => {
+    setPlayback(state);
+    if (state.completed && state.owner === owner && continueListening.current && enabled && !muted && !busy) startListening();
+  });
+
+  useEffect(() => {
+    const element = dialog.current;
+    if (!open || !element) return;
+    element.showModal();
+    const off = sharedSpeech.subscribe(followPlayback);
+    const suspend = () => {
+      if (!document.hidden) return;
+      continueListening.current = false;
+      releaseMic();
+      stopPlayback();
+    };
+    document.addEventListener("visibilitychange", suspend);
+    return () => {
+      off();
+      document.removeEventListener("visibilitychange", suspend);
+      continueListening.current = false;
+      releaseMic();
+      stopPlayback();
+      element.close();
+    };
+  }, [open, owner]);
+
+  const end = () => {
+    continueListening.current = false;
+    releaseMic();
+    stopPlayback();
+    setEnabled(false);
+    setMuted(false);
+    setError("");
+    onClose();
+  };
+  const interrupt = () => {
+    continueListening.current = false;
+    releaseMic();
+    stopPlayback();
+    if (busy) onCancel();
+  };
+  const micAction = () => {
+    if (listening) {
+      continueListening.current = false;
+      releaseMic();
+      return;
+    }
+    setEnabled(true);
+    continueListening.current = false;
+    stopPlayback();
+    continueListening.current = true;
+    startListening();
   };
 
-  const interrupt = () => { sharedSpeech.stop(); onCancel(); setPhase("idle"); };
-
-  if (!open) return null;
+  const phase = listening ? "listening" : speaking ? "speaking" : busy || preparing ? "thinking" : "idle";
+  const status = listening ? "Listening…" : speaking ? "PAIGE is speaking…" : busy ? "PAIGE is thinking…" :
+    preparing ? "Preparing audio…" : audioReady ? "Playback is ready." : muted ? "Microphone muted" : "Microphone off";
   return (
-    <div className="voice-overlay" role="dialog" aria-label="Voice conversation with PAIGE">
+    <dialog ref={dialog} className="voice-dialog" aria-labelledby="ask-voice-title"
+      onCancel={(event) => { event.preventDefault(); end(); }}>
       <div className="voice-card">
-        <div className="voice-head">
-          <span className="voice-title">Voice conversation</span>
-          <span className="voice-mode">turn-based · {PAIGE_VOICE.name}</span>
-          <button type="button" className="ask-action" onClick={onClose} aria-label="End voice conversation" title="End conversation"><XIcon width={16} height={16} aria-hidden /></button>
-        </div>
-        <div className={`voice-orb voice-${phase}`} aria-hidden="true">
-          <span /><span /><span /><span /><span />
-        </div>
-        <p className="voice-state" role="status">
-          {phase === "listening" ? "Listening…" : phase === "thinking" ? "PAIGE is thinking…" : phase === "speaking" ? "PAIGE is speaking…" : consent ? "Tap the microphone to speak" : "Microphone is off"}
-        </p>
-        {heard && <p className="voice-heard">“{heard}”</p>}
+        <header className="voice-head">
+          <h2 className="voice-title" id="ask-voice-title">Voice conversation</h2>
+          <button type="button" className="ask-action" onClick={end} aria-label="End voice conversation" title="End voice conversation"><XIcon width={16} height={16} aria-hidden /></button>
+        </header>
+        <div className={"voice-orb voice-" + phase} aria-hidden="true"><span /><span /><span /><span /><span /></div>
+        <p className="voice-state" role="status">{status}</p>
+        {(error || (ownPlayback && playback.error)) && <p className="voice-note" role="status">{error || playback.error}</p>}
+        {heard && <p className="voice-heard">{heard}</p>}
         <div className="voice-controls">
-          {!consent ? (
-            <button type="button" className="voice-primary" onClick={() => setConsent(true)}>Enable microphone</button>
-          ) : (
-            <>
-              <button type="button" className={`voice-primary${phase === "listening" ? " on" : ""}`} onClick={listen} disabled={muted || busy} aria-label="Speak to PAIGE">
-                <MicIcon width={16} height={16} aria-hidden /> {phase === "listening" ? "Listening…" : "Speak"}
-              </button>
-              <button type="button" className="voice-secondary" onClick={() => setMuted((m) => !m)} aria-pressed={muted}>{muted ? "Unmute" : "Mute"}</button>
-              <button type="button" className="voice-secondary" onClick={interrupt}>Interrupt</button>
-            </>
-          )}
+          <button type="button" className="voice-primary" onClick={micAction} disabled={!Recognition || muted || busy || !!unavailable}>
+            <MicIcon width={16} height={16} aria-hidden /> {listening ? "Stop listening" : enabled ? "Speak" : "Enable microphone"}
+          </button>
+          {enabled && <button type="button" className="voice-secondary" aria-pressed={muted} onClick={() => {
+            continueListening.current = false;
+            if (!muted) releaseMic();
+            setMuted(!muted);
+          }}>{muted ? "Unmute" : "Mute"}</button>}
+          {(busy || speaking || preparing || audioReady) && <button type="button" className="voice-secondary" onClick={interrupt}>Interrupt</button>}
+          {audioReady && <button type="button" className="voice-secondary" onClick={() => sharedSpeech.resume()}>Play reply</button>}
         </div>
-        <p className="voice-note">Voice uses your browser’s speech recognition and the selected voice. Typed messages stay in the same conversation.</p>
+        <p className="voice-note">{unavailable ?? (Recognition
+          ? "Your browser may send microphone audio to its speech service. ElevenLabs receives reply text to speak as Alijah PAIGE. You can keep typing in this chat."
+          : "This browser doesn’t support speech recognition. You can keep typing in chat.")}</p>
+        <button type="button" className="voice-secondary" onClick={end}>Continue in chat</button>
       </div>
-    </div>
+    </dialog>
   );
 }

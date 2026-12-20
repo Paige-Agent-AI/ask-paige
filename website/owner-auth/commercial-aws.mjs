@@ -7,6 +7,7 @@ import {
 import { GetParameterCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { RDSDataClient, ExecuteStatementCommand } from '@aws-sdk/client-rds-data';
 import { createCommercialAuth } from './commercial.mjs';
+import { configureHostedVoice } from './voice/hosted.mjs';
 
 const { COGNITO_CLIENT_ID: client, COGNITO_SECRET_PARAMETER: parameter, COGNITO_USER_POOL: pool, AWS_REGION: region,
   ASK_SCOPE_ORG: org, CLOUD_DB_CLUSTER_ARN: cluster, CLOUD_DB_RUNTIME_SECRET_ARN: dbSecret, CLOUD_DB_NAME: dbName } = process.env;
@@ -67,4 +68,19 @@ const provision = ({ issuer: iss, subject, email }) => sql(
 const deprovision = ({ issuer: iss, subject }) => sql('SELECT cloud_accounts.revoke_ask_customer(cloud_accounts.find_verified_identity(:issuer, :subject), CAST(:org AS uuid))',
   [ { name: 'issuer', value: { stringValue: iss } }, { name: 'subject', value: { stringValue: subject } }, { name: 'org', value: { stringValue: org } } ]);
 
-export const handler = createCommercialAuth({ client, issuer, provider, provision, deprovision });
+const reserveVoice = async ({ allowance, subject, requestId, characters, digest }) => {
+  const result = await sql(
+    'SELECT cloud_accounts.reserve_ask_voice(CAST(:allowance AS uuid), :issuer, :subject, CAST(:org AS uuid), CAST(:request AS uuid), CAST(:characters AS integer), :digest)',
+    [ { name: 'allowance', value: { stringValue: allowance } }, { name: 'issuer', value: { stringValue: issuer } },
+      { name: 'subject', value: { stringValue: subject } }, { name: 'org', value: { stringValue: org } },
+      { name: 'request', value: { stringValue: requestId } }, { name: 'characters', value: { longValue: characters } },
+      { name: 'digest', value: { stringValue: digest } } ]);
+  return result.records?.[0]?.[0]?.stringValue;
+};
+const voice = configureHostedVoice({ reserve: env === 'production' && project === 'ask-paige' && app === 'ask-paige' ? reserveVoice : undefined,
+  readKey: async (Name, abortSignal) => {
+    const { Parameter } = await parameters.send(new GetParameterCommand({ Name, WithDecryption: true }), { abortSignal });
+    return Parameter?.Type === 'SecureString' ? Parameter.Value : undefined;
+  },
+});
+export const handler = createCommercialAuth({ client, issuer, provider, provision, deprovision, voice });

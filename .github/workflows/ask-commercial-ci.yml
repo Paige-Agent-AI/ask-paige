@@ -68,7 +68,7 @@ jobs:
           git diff --exit-code HEAD
 
       - name: Test the public website
-        run: node --test website/test-landing.mjs website/waitlist/test-service.mjs website/owner-auth/test-service.mjs
+        run: node --test website/test-landing.mjs website/waitlist/test-service.mjs website/owner-auth/test-service.mjs website/owner-auth/test-commercial.mjs website/owner-auth/test-hosted-voice.mjs
 
       - name: Test workspace draft recovery and sign-out
         run: node --test scripts/test-composer-draft.mjs scripts/test-owner-session.mjs
@@ -84,9 +84,17 @@ jobs:
             test ! -e "website/dist/$file"
           done
           if node -e 'process.exit(require("./website/production.release.json").ownerAuthUrl ? 0 : 1)'; then
-            test -f website/dist/account-session.mjs
-            test -f website/dist/owner-sign-in.mjs
-            grep -Fq 'data-owner-password' website/dist/account.html
+            if node -e 'process.exit(require("./website/production.release.json").commercialAccount ? 0 : 1)'; then
+              for file in account.html account.css account.js; do
+                cmp "website/pages/$file" "website/dist/$file"
+              done
+              test ! -e website/dist/account-session.mjs
+              test ! -e website/dist/owner-sign-in.mjs
+            else
+              test -f website/dist/account-session.mjs
+              test -f website/dist/owner-sign-in.mjs
+              grep -Fq 'data-owner-password' website/dist/account.html
+            fi
             test -f website/dist/app/assets/index.mjs
             test -f website/dist/app/assets/index.css
             test -f website/dist/app/favicon.png

@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
+import { OwnerContext } from "../components/ownerContext";
+import { useWorkspaceHistory, type SettingsSection } from "../workspaceNavigation";
 import { getVersion } from "@tauri-apps/api/app";
 import { hostAdapter } from "../adapter";
 import { invoke } from "../adapter/core";
@@ -208,7 +210,9 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
     { name: "Engineering and research", entries: skills.filter((skill) => !skill.design && !skill.repository) },
   ];
   const [version, setVersion] = useState<string | null>(null);
-  const [category, setCategory] = useState<"appearance" | "general" | "voice" | "skills" | "trust" | "personal" | "about">("appearance");
+  const history = useWorkspaceHistory();
+  const owner = useContext(OwnerContext);
+  const category = history?.route.screen === "settings" ? history.route.section ?? "appearance" : "appearance";
   useEffect(() => {
     let mounted = true;
     if (native) {
@@ -219,7 +223,8 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
     return () => { mounted = false; };
   }, [native]);
 
-  const categories: { id: typeof category; label: string; group: string }[] = [
+  const categories: { id: SettingsSection; label: string; group: string }[] = [
+    ...(owner?.ownerAccount ? [{ id: "account" as const, label: "Account", group: "Personal" }] : []),
     { id: "personal", label: "Personalization", group: "Personal" },
     { id: "appearance", label: "Appearance", group: "Application" },
     { id: "voice", label: "Voice", group: "Application" },
@@ -235,13 +240,35 @@ export function Settings({ appearance, onAppearanceChange, startup, onStartupCha
         {categories.map(({ id, label, group }, index) => (
           <div key={id} className="settings-nav-group">
             {categories.findIndex((c) => c.group === group) === index && <h5>{group}</h5>}
-            <button className={`settings-nav-item ${category === id ? "on" : ""}`} onClick={() => setCategory(id)}
+            <button type="button" className={`settings-nav-item ${category === id ? "on" : ""}`}
+              onClick={() => history?.navigate({ screen: "settings", section: id })}
               aria-current={category === id ? "true" : undefined}>{label}</button>
           </div>
         ))}
       </nav>
+      <label className="settings-compact-section">
+        <span>Section</span>
+        <select value={categories.some(({ id }) => id === category) ? category : "appearance"}
+          onChange={(event) => {
+            const section = categories.find(({ id }) => id === event.currentTarget.value)?.id;
+            if (section) history?.navigate({ screen: "settings", section });
+          }}>
+          {categories.map(({ id, label }) => <option value={id} key={id}>{label}</option>)}
+        </select>
+      </label>
       <div className="settings-panels">
       {category === "voice" && <VoiceSettings />}
+      {category === "account" && <section className="settings-section" aria-labelledby="settings-account">
+        <div className="settings-section-title"><h2 id="settings-account">Account</h2></div>
+        {owner?.ownerAccount ? <>
+          <div className="settings-row"><span className="settings-row-label">Account number</span><code>{owner.ownerAccount}</code></div>
+          <div className="settings-row"><span className="settings-row-label">Current session</span>
+            <Button type="button" size="sm" variant="secondary" disabled={owner.ownerSigningOut}
+              onClick={() => owner.onOwnerSignOut()}>{owner.ownerSigningOut ? "Signing out…" : "Sign out"}</Button>
+          </div>
+          {owner.ownerStatus && <p role="status">{owner.ownerStatus}</p>}
+        </> : <p role="status">This workspace has no signed-in web account.</p>}
+      </section>}
       {category === "appearance" && (
       <>
       <section className="settings-section" aria-labelledby="settings-appearance">

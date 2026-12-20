@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import { CognitoIdentityProviderClient, GetUserCommand, InitiateAuthCommand, RespondToAuthChallengeCommand, RevokeTokenCommand } from '@aws-sdk/client-cognito-identity-provider';
 import { GetParameterCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { createOwnerAuth } from './service.mjs';
+import { configureHostedVoice } from './voice/hosted.mjs';
 
 const { ASK_OWNER_EMAIL: owner, ASK_OWNER_SUB: subject, COGNITO_CLIENT_ID: client,
   COGNITO_SECRET_PARAMETER: parameter, COGNITO_USER_POOL: pool, AWS_REGION: region,
@@ -41,4 +42,8 @@ const provider = {
   revoke: async (token) => send(new RevokeTokenCommand({ Token: token, ClientId: client, ClientSecret: await readSecret() })),
 };
 
-export const handler = createOwnerAuth({ owner, subject, client, issuer, provider, additionalOwners });
+const voice = configureHostedVoice({ readKey: async (Name, abortSignal) => {
+  const { Parameter } = await parameters.send(new GetParameterCommand({ Name, WithDecryption: true }), { abortSignal });
+  return Parameter?.Type === 'SecureString' ? Parameter.Value : undefined;
+} });
+export const handler = createOwnerAuth({ owner, subject, client, issuer, provider, additionalOwners, voice });

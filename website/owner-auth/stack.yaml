@@ -104,7 +104,7 @@ Resources:
           CookieBehavior: whitelist
           Cookies: [__Host-ask-owner-session, __Host-ask-owner-renewal, __Host-ask-owner-challenge]
         QueryStringsConfig: {QueryStringBehavior: none}
-        HeadersConfig: {HeaderBehavior: whitelist, Headers: [Origin, Content-Type]}
+        HeadersConfig: {HeaderBehavior: whitelist, Headers: [Origin, Content-Type, x-amz-content-sha256]}
   AuthPageHeaders:
     Type: AWS::CloudFront::ResponseHeadersPolicy
     Properties:

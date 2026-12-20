@@ -76,6 +76,7 @@ const releaseDestinations = {
   },
 };
 const assets = ['landing.css', 'start-chat.mjs', 'account-session.mjs', 'paige-command-mark.svg', 'favicon.png', 'instrument-sans.woff2', 'instrument-sans-OFL.txt'];
+const commercialAccountAssets = ['account.css', 'account.js'];
 const enrollmentPages = [
   { file: 'signup.html', view: 'signup', title: 'Create your account' },
   { file: 'verify-email.html', view: 'verify', title: 'Verify your email' },
@@ -101,8 +102,8 @@ function releaseUrl(value, field) {
 
 function releaseContent(release, { requireChat, requireAccounts }) {
   if (!release || typeof release !== 'object' || Array.isArray(release)
-    || Object.keys(release).some((key) => !fields.has(key))) {
-    throw new Error(`Release configuration supports these fields: ${[...fields].join(', ')}.`);
+    || Object.keys(release).some((key) => key !== 'commercialAccount' && !fields.has(key))) {
+    throw new Error(`Release configuration supports these fields: ${[...fields, 'commercialAccount'].join(', ')}.`);
   }
   const urls = Object.fromEntries([...fields].map((field) => [field, releaseUrl(release[field], field)]));
   const {
@@ -111,6 +112,12 @@ function releaseContent(release, { requireChat, requireAccounts }) {
     ownerAuthUrl, ownerWorkspaceUrl,
   } = urls;
   if (ownerWorkspaceUrl && !ownerAuthUrl) throw new Error('The owner workspace requires owner sign-in.');
+  if (release.commercialAccount !== undefined && release.commercialAccount !== true) {
+    throw new Error('commercialAccount must be true when configured.');
+  }
+  if (release.commercialAccount && (!ownerAuthUrl || !ownerWorkspaceUrl || signInUrl || signUpUrl)) {
+    throw new Error('The commercial account page requires its same-origin owner-auth and workspace routes.');
+  }
   if ((requireChat || startChatUrl) && (!startChatUrl || !signInUrl || !signUpUrl)) {
     throw new Error('The public chat entry needs startChatUrl and distinct signInUrl and signUpUrl destinations.');
   }
@@ -279,15 +286,17 @@ const websiteIdentity = JSON.stringify({
 export async function readSiteTemplates() {
   const read = (name) => readFile(new URL(name, source), 'utf8');
   const pages = [...sitePages, ...enrollmentPages];
-  const [layout, enrollmentLayout, ...bodies] = await Promise.all(
-    [read('index.html'), read('enrollment.html'), ...pages.map((page) => read(`pages/${page.file}`))],
+  const [layout, enrollmentLayout, commercialAccount, ...bodies] = await Promise.all(
+    [read('index.html'), read('enrollment.html'), read('pages/account.html'),
+      ...pages.map(({ file }) => read(`pages/${file === 'account.html' ? 'account-entry.html' : file}`))],
   );
-  return { layout, enrollmentLayout, bodies: Object.fromEntries(pages.map((page, index) => [page.file, bodies[index]])) };
+  return { layout, enrollmentLayout, commercialAccount, bodies: Object.fromEntries(pages.map((page, index) => [page.file, bodies[index]])) };
 }
 
-export function renderSite({ layout, enrollmentLayout, bodies }, release = {}, { requireChat = false, requireAccounts = false } = {}) {
+export function renderSite({ layout, enrollmentLayout, commercialAccount, bodies }, release = {}, { requireChat = false, requireAccounts = false } = {}) {
   const content = releaseContent(release, { requireChat, requireAccounts });
   const pages = Object.fromEntries(sitePages.map((page) => {
+    if (page.file === 'account.html' && release.commercialAccount) return [page.file, commercialAccount];
     const navigation = sitePages.filter((item) => item.nav).map((item) => {
       const active = item.file === page.file ? ' aria-current="page"' : '';
       const label = item.file === 'access.html' ? content.availabilityLabel : item.label;
@@ -381,7 +390,8 @@ async function build(configPath, options) {
   await mkdir(dist, { recursive: true });
   await rm(new URL('app/', dist), { recursive: true, force: true });
   const includesAccounts = Object.hasOwn(generated, 'signup.html');
-  const includesSession = includesAccounts || Boolean(config.ownerAuthUrl);
+  const includesLegacyOwnerForm = Boolean(config.ownerAuthUrl && !config.commercialAccount);
+  const includesSession = includesAccounts || includesLegacyOwnerForm;
   const files = [...Object.keys(generated), ...assets.filter((asset) => includesSession || asset !== 'account-session.mjs'), ...hostedByPath.keys()];
   if (includesAccounts) {
     files.push(enrollmentScript);
@@ -390,8 +400,10 @@ async function build(configPath, options) {
     await Promise.all(previousAccountFiles.map((file) => rm(new URL(file, dist), { force: true })));
   }
   if (!includesSession) await rm(new URL('account-session.mjs', dist), { force: true });
-  if (config.ownerAuthUrl) files.push('owner-sign-in.mjs');
+  if (includesLegacyOwnerForm) files.push('owner-sign-in.mjs');
   else await rm(new URL('owner-sign-in.mjs', dist), { force: true });
+  if (config.commercialAccount) files.push(...commercialAccountAssets);
+  else await Promise.all(commercialAccountAssets.map((file) => rm(new URL(file, dist), { force: true })));
   const waitlistScript = 'beta-waitlist.mjs';
   if (config.waitlistUrl) {
     files.push(waitlistScript);
@@ -400,8 +412,9 @@ async function build(configPath, options) {
   }
   const members = [];
   for (const path of files) {
+    const sourcePath = commercialAccountAssets.includes(path) ? `pages/${path}` : path;
     const bytes = Object.hasOwn(generated, path) ? Buffer.from(generated[path])
-      : await readFile(hostedByPath.get(path) ?? new URL(path, source));
+      : await readFile(hostedByPath.get(path) ?? new URL(sourcePath, source));
     const asset = new URL(path, dist);
     await mkdir(new URL('.', asset), { recursive: true });
     await writeFile(asset, bytes);

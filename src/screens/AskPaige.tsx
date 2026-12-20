@@ -16,6 +16,11 @@ import { Card } from "../components/Card";
 import { ActivityIcon, ArrowUpIcon, BookIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, CpuIcon, FileTextIcon, FolderIcon, MoonIcon, NewChatIcon, SettingsIcon, SidebarIcon, SignOutIcon, SunIcon, ThumbsDownIcon, ThumbsUpIcon } from "../components/Icons";
 import { ReadAloud } from "../voice/ReadAloud";
 import { VoiceConversation } from "../voice/VoiceConversation";
+import { readVoicePrefs } from "../voice/prefs";
+import { sharedSpeech } from "../voice/speech";
+import { useWorkspaceHistory } from "../workspaceNavigation";
+import { WorkspaceHistoryButtons } from "../components/WorkspaceHistoryButtons";
+import type { DraftVersion } from "../ask/draftVersions";
 import type { Screen } from "../components/Layout";
 import { PaigeCommandMark } from "../components/brand/PaigeCommandMark";
 import { requestsVisualProposal, resolveChatIntent } from "../conversationIntent";
@@ -269,7 +274,9 @@ function CodePre({ children }: { children?: ReactNode }) {
   );
 }
 
-function ReplyActions({ text, onActivity }: { text: string; onActivity?: (trigger: HTMLButtonElement | null) => void }) {
+function ReplyActions({ text, onActivity, playbackOwner }: {
+  text: string; onActivity?: (trigger: HTMLButtonElement | null) => void; playbackOwner?: symbol;
+}) {
   const [note, setNote] = useState("");
   const [vote, setVote] = useState<"up" | "down" | null>(null);
   const activityRef = useRef<HTMLButtonElement>(null);
@@ -279,19 +286,10 @@ function ReplyActions({ text, onActivity }: { text: string; onActivity?: (trigge
     catch { setNote("Couldn’t copy — select the text manually."); }
   };
 
-  // Honest local feedback: recorded on this device only, never represented as
-  // a submitted rating until a feedback service exists.
   const rate = (value: "up" | "down") => {
     const next = vote === value ? null : value;
     setVote(next);
-    try {
-      const key = "paige.replyFeedback.v1";
-      const map = JSON.parse(localStorage.getItem(key) ?? "{}") as Record<string, string>;
-      const id = text.slice(0, 80);
-      if (next) map[id] = next; else delete map[id];
-      localStorage.setItem(key, JSON.stringify(map));
-    } catch { /* local-only; ignore storage failure */ }
-    setNote(next ? "Noted on this device. Thank you — sharing feedback with PAIGE arrives with the feedback service." : "Feedback removed on this device.");
+    setNote(next ? "Feedback marked in this tab." : "Feedback cleared.");
   };
 
   return (
@@ -307,7 +305,7 @@ function ReplyActions({ text, onActivity }: { text: string; onActivity?: (trigge
         title="Needs improvement" aria-label="Needs improvement" aria-pressed={vote === "down"}>
         <ThumbsDownIcon width={15} height={15} aria-hidden />
       </button>
-      <ReadAloud text={text} />
+      <ReadAloud text={text} playbackOwner={playbackOwner} />
       {onActivity && <button type="button" className="ask-action ask-action-activity" ref={activityRef}
         onClick={() => onActivity(activityRef.current)} title="View activity" aria-label="View activity">
         <ActivityIcon width={15} height={15} aria-hidden />
@@ -343,7 +341,7 @@ function TeamActivity({ events, running }: { events: ExecutionEvent[]; running: 
 }
 
 export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequestHandled, onNavigate, onToggleTheme,
-  skills, onInstalled, onUseInstalled, newConversationRequest, onDraftAvailability }: {
+  skills, onInstalled, onUseInstalled, onDraftAvailability }: {
   visible: boolean;
   enabledSkills: string[];
   skills: SkillInfo[];
@@ -353,10 +351,11 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
   onSkillRequestHandled: () => void;
   onNavigate: (screen: Screen) => void;
   onToggleTheme: () => void;
-  newConversationRequest: number;
   onDraftAvailability: (available: boolean) => void;
 }) {
   const hosted = !hostAdapter.isNative;
+  const navigation = useWorkspaceHistory();
+  const askRoute = navigation?.route.screen === "ask" ? navigation.route : undefined;
   const owner = useContext(OwnerContext);
   const workbenchTabs: readonly WorkbenchTab[] = hosted ? hostedWorkbenchTabs : nativeWorkbenchTabs;
   const ask = useAsk();
@@ -375,6 +374,13 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
   const [mode, setMode] = useState<AskMode>("plan");
   const [leftOpen, setLeftOpen] = useState(() => !window.matchMedia("(max-width: 720px)").matches);
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceOwner] = useState(() => Symbol());
+  const [autoVoiceOwner] = useState(() => Symbol());
+  const [autoVoiceTurn, setAutoVoiceTurn] = useState<string | null>(null);
+  const submittedVoice = useRef<{ turn: string; chat: string; voiceSession: number | null } | null>(null);
+  const voiceSession = useRef(0);
+  const interruptedSend = useRef(false);
+  const versionCache = useRef(new Map<string, DraftVersion[]>());
   const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 1020px)").matches);
   const [compactHistory, setCompactHistory] = useState(() => window.matchMedia("(max-width: 720px)").matches);
   const [rightOpen, setRightOpen] = useState(false);
@@ -415,6 +421,9 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
   const [inspectTurn, setInspectTurn] = useState<string | null>(null);
   const [chats, setChats] = useState<Chat[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const requestedChat = askRoute?.chat;
+  const currentChatRequest = useRef(requestedChat);
+  currentChatRequest.current = requestedChat;
   const historyRead = useRef(0);
   const missingHostedReply = useRef<HostedReply | null>(null);
   // A pending project belongs only to a not-yet-sent draft: once a real
@@ -509,10 +518,35 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     [chats, activeChatId],
   );
   const messages = activeChat?.messages;
-  const lastAssistant = useMemo(() => {
-    const m = [...(messages ?? [])].reverse().find((x) => x.role === "assistant");
-    return m?.text ?? null;
-  }, [messages]);
+  useEffect(() => {
+    const sent = submittedVoice.current;
+    if (!sent || ask.settledTurn !== sent.turn || sent.chat !== activeChatId) return;
+    const receipt = ask.hostedReply;
+    if (hosted && (receipt?.turn_id !== sent.turn || receipt.chat_id !== sent.chat)) return;
+    if (hosted && receipt?.state !== "FINAL") {
+      submittedVoice.current = null;
+      return;
+    }
+    const row = receipt?.rowId ?? sent.turn;
+    const reply = messages?.find((message) => message.role === "assistant" && message.turn_id === row);
+    if (!reply) return;
+    submittedVoice.current = null;
+    if (!visible || !hosted) return;
+    const prefs = readVoicePrefs();
+    if (sent.voiceSession !== null) {
+      if (voiceOpen && sent.voiceSession === voiceSession.current) sharedSpeech.speak(reply.text, { ...prefs, owner: voiceOwner, intent: sent.turn });
+    } else if (prefs.autoSpeak && !voiceOpen) {
+      setAutoVoiceTurn(row);
+      sharedSpeech.speak(reply.text, { ...prefs, owner: autoVoiceOwner, intent: sent.turn });
+    }
+  }, [activeChatId, ask.hostedReply, ask.settledTurn, autoVoiceOwner, hosted, messages, visible, voiceOpen, voiceOwner]);
+  useEffect(() => {
+    if (!visible) {
+      voiceSession.current += 1;
+      setVoiceOpen(false);
+      sharedSpeech.stop();
+    }
+  }, [visible]);
   const team = activeChat?.team;
   const specialists = [...(activeChat?.specialists ?? []), ...(team?.members ?? [])];
   const pinnedWorkspace = activeChat?.project_roots[0];
@@ -615,7 +649,8 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     const fromWebsite = hosted && isWebsiteDraftEntry(window.location.search);
     (async () => {
       try {
-        const preferredId = hosted && !fromWebsite ? readHostedChatSelection() : null;
+        const initial = currentChatRequest.current;
+        const preferredId = hosted && !fromWebsite ? initial ?? readHostedChatSelection() : null;
         const res = await readChatList(preferredId, undefined, fromWebsite);
         if (!mounted) return;
         setChats(res.chats);
@@ -630,7 +665,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
         const fallback = res.chats.find((c) => !c.archived);
         startupRecovery.current = byId?.resume?.restart_ready ? byId.id : null;
         const recoveringDraft = hosted && preferredId === null && hasPendingHostedSend(null);
-        const id = recoveringDraft ? null : byId?.id ?? fallback?.id ?? null;
+        const id = recoveringDraft || initial === null ? null : byId?.id ?? fallback?.id ?? null;
         setActiveChatId(id);
         const pending = hosted && id ? pendingHostedReply(id) : null;
         if (pending && ask.observeHostedReply(pending)) setRunningChatId(pending.chat_id);
@@ -763,6 +798,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
   useLayoutEffect(() => {
     const transcript = transcriptRef.current;
     if (!transcript) return;
+    if (navigation?.pendingScroll("thread-" + (activeChatId ?? "new")) && !ask.busy) return;
     // An empty welcome reads from the top; active conversations follow the tail.
     if (!messages?.length && !showLiveReply && !runVisible) transcript.scrollTop = 0;
     else if (followLatest.current) transcript.scrollTop = transcript.scrollHeight;
@@ -1011,11 +1047,21 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     setApprovalPreview(null);
     setOpeningApproval(null);
     setApprovalError(null);
+    const initiatingVoice = voiceOpen ? voiceSession.current : null;
+    interruptedSend.current = false;
+    sharedSpeech.stop();
     const started = await ask.send(text, composer, activeChat?.id ?? null, expectedHostedScope);
     if (started?.chat_id) {
-      clearComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), activeChat?.id ?? null));
+      const keepTypedDraft = override !== undefined && !!input.trim() && input.trim() !== text;
+      if (!keepTypedDraft || activeChat?.id !== started.chat_id) {
+        clearComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), activeChat?.id ?? null));
+      }
+      if (keepTypedDraft) writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), started.chat_id), input);
       finishActiveWebsiteDraft();
       const startedId = started.chat_id;
+      if (interruptedSend.current) void ask.cancel();
+      else submittedVoice.current = { turn: started.turn_id, chat: startedId, voiceSession: initiatingVoice };
+      if (activeChatId !== startedId) navigation?.navigate({ screen: "ask", chat: startedId, panel: askRoute?.panel }, true);
       // A project chosen before this first message is pinned when the turn
       // ends — chat_pin_workspace needs the turn lock that the running turn
       // already holds, so an immediate pin would block the send flow.
@@ -1045,7 +1091,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
         setContextRefs((paths) => paths.filter((path) => !isVisualInput(path)));
       }
       setSkipIntentText(null);
-      setInput("");
+      if (!keepTypedDraft) setInput("");
       setSkillId(null);
       setShowArchived(false);
       setChatQuery("");
@@ -1199,6 +1245,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
 
   const closeWorkbench = () => {
     setRightOpen(false);
+    navigation?.navigate({ screen: "ask", chat: activeChatId });
     const approvalTrigger = approvalPreview && pendingApproval?.outcome === "awaiting_review"
       ? document.getElementById("ask-approval-review") : null;
     const origin = workbenchOrigin.current;
@@ -1267,14 +1314,14 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
   // --- Conversations (left panel) ------------------------------------------
 
   const rememberDraft = () => {
-    if (activeChatId) drafts.current.set(activeChatId, {
+    drafts.current.set(activeChatId ?? "", {
       input, mode, skillId, attachments, contextRefs, workflowDraft, workflowIntentText,
       workflowChoices, skipIntentText, visualProposalOnly, restartBeforeTests, workflowFile, beforePng, captureWindow,
     });
   };
 
   const restoreDraft = (id: string | null) => {
-    const draft = id ? drafts.current.get(id) : undefined;
+    const draft = drafts.current.get(id ?? "");
     setInput(draft?.input ?? readComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), id)));
     setMode(draft?.mode ?? "plan");
     setSkillId(draft?.skillId ?? null);
@@ -1320,8 +1367,15 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     setExportMsg(null);
   };
 
-  const newChat = (initialText = "", websiteEntry: WebsiteDraft | null = null) => {
+  const newChat = (initialText = "", websiteEntry: WebsiteDraft | null = null, fromHistory = false) => {
     if (!historyLoaded || websiteDraftRecovery !== null || chatAction.current || ask.busy) return false;
+    if (!activeChatId && !initialText && !websiteEntry) {
+      if (!fromHistory) navigation?.navigate({ screen: "ask", chat: null });
+      if (compactHistory) setLeftOpen(false);
+      requestAnimationFrame(() => inputRef.current?.focus());
+      return true;
+    }
+    sharedSpeech.stop();
     if (!activeChatId) staged.clear();
     setDraftGeneration((previous) => previous + 1);
     rememberDraft();
@@ -1342,6 +1396,8 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     setChatQuery("");
     clearComposer(initialText);
     setMode("plan");
+    if (!initialText && !websiteEntry) restoreDraft(null);
+    if (!fromHistory) navigation?.navigate({ screen: "ask", chat: null });
     // An independent conversation opens immediately: no project palette, no
     // inherited project, and no persistent record until the first message is
     // actually sent (ask.send creates the conversation record).
@@ -1349,16 +1405,13 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     return true;
   };
   const canOpenDraft = historyLoaded && websiteDraftRecovery === null && !chatPending && !ask.busy && !teamPicker;
-  const lastDraftRequest = useRef(newConversationRequest);
   const openRequestedDraft = useEffectEvent(newChat);
   useEffect(() => {
-    if (hosted) onDraftAvailability(canOpenDraft);
-  }, [hosted, canOpenDraft, onDraftAvailability]);
+    onDraftAvailability(canOpenDraft);
+  }, [canOpenDraft, onDraftAvailability]);
   useEffect(() => {
-    if (!visible || !canOpenDraft || newConversationRequest === lastDraftRequest.current) return;
-    lastDraftRequest.current = newConversationRequest;
-    openRequestedDraft();
-  }, [visible, canOpenDraft, newConversationRequest]);
+    if (visible && canOpenDraft && requestedChat === null && activeChatId) openRequestedDraft("", null, true);
+  }, [visible, canOpenDraft, requestedChat, activeChatId]);
   useEffect(() => {
     if (!hosted || !visible || !canOpenDraft || !websiteDraft) return;
     const current = readWebsiteDraft();
@@ -1429,7 +1482,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     requestAnimationFrame(() => inputRef.current?.focus());
   };
 
-  const selectChat = (id: string) => void withChatAction(async () => {
+  const openSelectedChat = useEffectEvent((id: string) => void withChatAction(async () => {
     if (activeChatId === id) {
       if (compactHistory) setLeftOpen(false);
       if (compact) setRightOpen(false);
@@ -1442,17 +1495,60 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
     } else {
       await invoke("chat_select", { id });
     }
+    if (currentChatRequest.current !== id) return;
+    sharedSpeech.stop();
     rememberDraft();
     finishActiveWebsiteDraft();
     setActiveChatId(id);
     setInspectTurn(null);
     clearComposer();
     restoreDraft(id);
-    if (compact) setRightOpen(false);
+    if (compact && !askRoute?.panel) setRightOpen(false);
     if (compactHistory) setLeftOpen(false);
     if (!hosted) await broker.refreshStatus();
     requestAnimationFrame(() => transcriptRef.current?.focus({ preventScroll: true }));
-  });
+  }));
+  const selectChat = (id: string) => {
+    if (activeChatId === id) {
+      if (compactHistory) setLeftOpen(false);
+      requestAnimationFrame(() => transcriptRef.current?.focus({ preventScroll: true }));
+      return;
+    }
+    navigation?.navigate({ screen: "ask", chat: id });
+  };
+  const attemptedHistory = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!visible || !canOpenDraft || !requestedChat || activeChatId === requestedChat) return;
+    if (!chats.some((chat) => chat.id === requestedChat)) {
+      // The current session's list is the authority for which history can open.
+      if (!chatError) navigation?.navigate({ ...askRoute, screen: "ask", chat: activeChatId }, true);
+      return;
+    }
+    if (attemptedHistory.current === requestedChat && chatError) return;
+    attemptedHistory.current = requestedChat;
+    openSelectedChat(requestedChat);
+  }, [activeChatId, askRoute, canOpenDraft, chatError, chats, navigation, requestedChat, visible]);
+  useEffect(() => {
+    if (visible && historyLoaded && askRoute && requestedChat === undefined) {
+      navigation?.navigate({ ...askRoute, chat: activeChatId }, true);
+    }
+  }, [activeChatId, askRoute, historyLoaded, navigation, requestedChat, visible]);
+
+  const chooseWorkbench = (panel: WorkbenchTab, document?: string) => {
+    setWorkbenchTab(panel);
+    setRightOpen(true);
+    navigation?.navigate({ screen: "ask", chat: activeChatId, panel, document });
+  };
+  const panel = askRoute?.panel;
+  const versionsKey = activeChatId ?? "draft-" + draftGeneration;
+  useEffect(() => {
+    if (!visible) return;
+    if (panel && workbenchTabs.includes(panel)) {
+      setWorkbenchTab(panel);
+      setRightOpen(true);
+      if (compactHistory) setLeftOpen(false);
+    } else setRightOpen(false);
+  }, [visible, panel, workbenchTabs, compactHistory]);
 
   const chooseWorkflow = (template: WorkflowTemplate, fromChat = false) => {
     setWorkflowChoices([]);
@@ -1601,7 +1697,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
         <div className="ask-brand"><PaigeCommandMark plated={false} label={null} /><strong>PAIGE</strong> <span>Desktop</span></div>
         <Button size="sm" variant="ghost" onClick={onToggleTheme}>Switch theme</Button>
       </header>}
-      <div className="ask-topbar">
+      <header className="ask-topbar">
         <button
           id="ask-left-toggle"
           ref={historyToggle}
@@ -1622,6 +1718,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
             Conversations
           </>}
         </button>
+        <WorkspaceHistoryButtons />
         <div className="ask-topbar-conversation">
           {!hosted && <span className="ask-scope-chip" title={`Computer Access: ${scopeLabel} ${scopeNote}`}
             data-mode={scopeMode ?? ""}>{scopeLabel}</span>}
@@ -1642,7 +1739,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
             if (rightOpen) closeWorkbench();
             else {
               if (compactHistory) setLeftOpen(false);
-              setRightOpen(true);
+              chooseWorkbench(workbenchTab);
               requestAnimationFrame(() => document.getElementById("workbench-tab-" + workbenchTab)?.focus());
             }
           }}
@@ -1654,9 +1751,16 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
           title="Switch light / dark theme" aria-label="Switch light or dark theme">
           {document.documentElement.dataset.theme === "dark" ? <SunIcon width={16} height={16} aria-hidden /> : <MoonIcon width={16} height={16} aria-hidden />}
         </button>}
-      </div>
-      <VoiceConversation open={voiceOpen} onClose={() => setVoiceOpen(false)} busy={ask.busy}
-        lastAssistant={lastAssistant} onSend={(t) => send(t)} onCancel={() => void ask.cancel()} />
+      </header>
+      {visible && voiceOpen && <VoiceConversation open owner={voiceOwner}
+        onClose={() => { voiceSession.current += 1; setVoiceOpen(false); }} busy={ask.busy || chatPending}
+        unavailable={!canSubmit || !historyLoaded || activeChat?.archived ? "Chat is unavailable here. Return to chat for recovery options."
+          : staged.pending || staged.entries.length > 0 ? "Clear the staged attachments to send a voice message." : undefined}
+        onSend={(text) => send(text)} onCancel={() => {
+          interruptedSend.current = true;
+          submittedVoice.current = null;
+          void ask.cancel();
+        }} />}
 
       <div className="ask-layout">
         {/* LEFT — Conversations */}
@@ -1687,7 +1791,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
           </aside>
         )}
         {leftOpen && (
-          <aside className="ask-left" id="ask-left-panel" aria-label="Projects and conversations">
+          <aside className="ask-left" id="ask-left-panel" aria-label="Projects and conversations" data-workspace-scroll="conversations">
             {hosted && <div className="ask-left-brand">
               <PaigeCommandMark className="ask-left-brand-mark" plated={false} label={null} />
               <span className="ask-left-brand-name">Ask <b>PAIGE</b></span>
@@ -1795,10 +1899,14 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
               <div className="ask-left-footer">
                 {owner?.ownerAccount && <div className="ask-left-account">
                   <span className="ask-left-avatar" aria-hidden="true">{owner.ownerAccount.slice(3, 5)}</span>
-                  <span className="ask-left-account-meta">
+                  <button type="button" className="ask-left-account-meta ws-account-link" aria-label="Account"
+                    onClick={() => {
+                      if (compactHistory) setLeftOpen(false);
+                      navigation?.navigate({ screen: "settings", section: "account" });
+                    }}>
                     <span className="ask-left-account-label">Account</span>
                     <code className="ask-left-account-number">{owner.ownerAccount}</code>
-                  </span>
+                  </button>
                 </div>}
                 {owner?.ownerAccount && <button type="button" className="ask-left-signout" disabled={owner.ownerSigningOut} onClick={() => owner.onOwnerSignOut()}>
                   <SignOutIcon width={15} height={15} aria-hidden /> {owner.ownerSigningOut ? "Signing out…" : "Sign out"}
@@ -1810,7 +1918,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
         )}
 
         {/* CENTER — Ask PAIGE */}
-        <main className="ask-main" inert={(compact && rightOpen && !teamPicker) || (compactHistory && leftOpen)}>
+        <section className="ask-main" aria-label="Conversation" inert={(compact && rightOpen && !teamPicker) || (compactHistory && leftOpen)}>
           {skillHandoffError && <div className="ask-error-banner" role="alert">
             {skillHandoffError}
             <Button variant="ghost" size="sm" onClick={() => setSkillHandoffError(null)}>Dismiss</Button>
@@ -1833,6 +1941,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
 
           <div className="ask-transcript-shell">
           <div className="ask-transcript" id="ask-transcript" ref={transcriptRef}
+            data-workspace-scroll={"thread-" + (activeChatId ?? "new")}
             role="region" aria-label="Conversation messages" tabIndex={0} onScroll={onTranscriptScroll}>
             {!hosted && activeChat && <header className="ask-conversation-heading">
               <h2>{activeChat.title}</h2>
@@ -1921,7 +2030,8 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
                   !activeChat?.recorded_turn_ids.includes(m.turn_id) && (
                   <div className="ask-msg-model">Turn interrupted. Check the recorded activity before retrying.</div>
                 )}
-                {m.role === "assistant" && <ReplyActions text={m.text} onActivity={m.turn_id && evidenceOf(m).some((event) => event.kind === "tool" || event.kind === "handoff")
+                {m.role === "assistant" && <ReplyActions text={m.text} playbackOwner={autoVoiceTurn && m.turn_id === autoVoiceTurn ? autoVoiceOwner : undefined}
+                  onActivity={m.turn_id && evidenceOf(m).some((event) => event.kind === "tool" || event.kind === "handoff")
                   ? (trigger) => showEvidence(m.turn_id ?? null, "Activity", trigger) : undefined} />}
               </div>
               {connectorReceipt && (
@@ -2310,7 +2420,7 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
                   : selectedSkill && !savedTask ? "ask-active-skill" : undefined}
                 inputDisabled={websiteDraftRecovery !== null || projectPicker || ask.busy || chatPending || !!activeChat?.archived}
                 onInputChange={handleInputChange}
-                onSend={send}
+                onSend={() => send()}
                 busy={ask.busy}
                 onCancel={ask.cancel}
                 cancelLabel={mode === "build" ? "Pause" : "Cancel"}
@@ -2357,12 +2467,12 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
 
           </div>
           </>}
-        </main>
+        </section>
 
         {/* RIGHT — Project tools and receipts */}
           {compact && rightOpen && !teamPicker && <button className="ask-workbench-scrim" type="button" tabIndex={-1}
             aria-label="Dismiss Workbench" onClick={closeWorkbench} />}
-          <aside className="ask-right" id="ask-right-panel" aria-label="Workbench" hidden={!rightOpen || teamPicker}>
+          <aside className="ask-right" id="ask-right-panel" aria-label="Workbench" hidden={!rightOpen || teamPicker} data-workspace-scroll="workbench">
             <div className="ask-workbench-header">
               <h2><ActivityIcon width={16} height={16} aria-hidden /> Workbench</h2>
               <button type="button" aria-label="Close Workbench" onClick={closeWorkbench}>×</button>
@@ -2375,20 +2485,22 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
                   : event.key === "Home" ? workbenchTabs[0] : event.key === "End" ? workbenchTabs[workbenchTabs.length - 1] : null;
                 if (next) {
                   event.preventDefault();
-                  setWorkbenchTab(next);
+                  chooseWorkbench(next);
                   document.getElementById("workbench-tab-" + next)?.focus();
                 }
               }}>
               {workbenchTabs.map((tab) => <button type="button" key={tab} id={"workbench-tab-" + tab}
                 role="tab" aria-selected={workbenchTab === tab} aria-controls={"workbench-view-" + tab}
-                tabIndex={workbenchTab === tab ? 0 : -1} onClick={() => setWorkbenchTab(tab)}>{tab}</button>)}
+                tabIndex={workbenchTab === tab ? 0 : -1} onClick={() => chooseWorkbench(tab)}>{tab}</button>)}
             </div>
             <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Plan" aria-labelledby="workbench-tab-Plan" hidden={workbenchTab !== "Plan"}>
               <WorkbenchPlan events={evidence} preparing={runVisible && ask.busy} />
             </div>
             <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Versions"
               aria-labelledby="workbench-tab-Versions" hidden={workbenchTab !== "Versions"}>
-              <WorkbenchVersions key={activeChatId ?? `draft-${draftGeneration}`} />
+              <WorkbenchVersions key={versionsKey} versionsCache={versionCache.current} conversationKey={versionsKey}
+                selectedDocument={workbenchTab === "Versions" ? askRoute?.document : undefined}
+                onSelectDocument={(id) => chooseWorkbench("Versions", id)} />
             </div>
             <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Files" aria-labelledby="workbench-tab-Files" hidden={workbenchTab !== "Files"}>
               {grantedWorkspace && rightOpen && workbenchTab === "Files"

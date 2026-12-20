@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { hostedVoice } from './voice/hosted.mjs';
+import { workspaceReturn } from './workspace-return.mjs';
 
 const origin = process.env.ASK_OWNER_ORIGIN || 'https://ask.paigeagent.ai';
 const root = '/api/ask-owner/auth/';
@@ -15,7 +17,7 @@ const privateHeaders = {
   'Cache-Control': 'private, no-store', 'Content-Type': 'text/html; charset=utf-8',
   'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'X-Robots-Tag': 'noindex, nofollow',
   'Referrer-Policy': 'no-referrer',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; connect-src 'self'; media-src blob:; img-src 'self'; style-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'",
 };
 
 function accountNumber(issuer, subject) {
@@ -47,7 +49,7 @@ const passwordOk = (p) => typeof p === 'string' && p.length >= 8 && p.length <= 
 /** Commercial customer lifecycle. No email allowlists: any verified Cognito user in
  * the pool may sign in; registration auto-provisions a private workspace (member).
  */
-export function createCommercialAuth({ client, issuer, provider, provision, deprovision }) {
+export function createCommercialAuth({ client, issuer, provider, provision, deprovision, voice }) {
   async function current(token) {
     if (!credential.test(token)) return false;
     try {
@@ -77,7 +79,7 @@ export function createCommercialAuth({ client, issuer, provider, provision, depr
   const slugOf = (who) => accountNumber(issuer, who.subject).replace(/[^0-9A-Za-z]/g, '').toLowerCase();
   const redirect = (loc) => ({ statusCode: 303, headers: { ...privateHeaders, Location: loc } });
 
-  return async (event) => {
+  return async (event, context) => {
     const method = event.requestContext?.http?.method;
     const path = event.rawPath;
     // Per-account URLs: every account has a distinct, private workspace link derived
@@ -94,15 +96,24 @@ export function createCommercialAuth({ client, issuer, provider, provision, depr
         }
         if (!who) return redirect('/account.html');
         const own = slugOf(who);
-        if (path === '/app') return { statusCode: 308, headers: { ...privateHeaders, Location: `/app/${own}/` } };
-        if (path === workspacePath) return redirect(`/app/${own}/`);
+        if (path === '/app') return { statusCode: 308, headers: { ...privateHeaders, Location: workspaceReturn(own, event.rawQueryString) } };
+        if (path === workspacePath) return redirect(workspaceReturn(own, event.rawQueryString));
         if (appMatch && appMatch[1] !== own) return redirect(`/app/${own}/`);
         return { statusCode: 200, headers: privateHeaders, ...(method === 'GET' ? { body: workspace.replace('{{accountNumber}}', accountNumber(issuer, who.subject)) } : {}) };
       } catch { return { statusCode: 503, headers: privateHeaders }; }
     }
     const endpoint = path?.startsWith(root) ? path.slice(root.length) : '';
+    const verifiedSession = () => current(getCookie(event, session));
+    if (endpoint === 'voice' && method === 'POST') return hostedVoice(event, { origin, session: verifiedSession, voice,
+      remainingTime: context?.getRemainingTimeInMillis ? () => context.getRemainingTimeInMillis() : undefined });
     if (endpoint === 'session' && method === 'GET') {
-      try { return await current(getCookie(event, session)) ? response(204) : response(401, 'signed_out'); }
+      try {
+        const who = await verifiedSession();
+        if (!who) return response(401, 'signed_out');
+        const result = response(204);
+        result.headers['X-Ask-Workspace-Account'] = accountNumber(issuer, who.subject);
+        return result;
+      }
       catch { return response(503, 'unavailable'); }
     }
     const post = ['sign-in', 'verify-code', 'sign-out', 'sign-up', 'confirm', 'resend', 'forgot', 'reset', 'delete'];

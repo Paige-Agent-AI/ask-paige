@@ -25,8 +25,13 @@ function DraftPreview({ version }: { version: DraftVersion }) {
   );
 }
 
-export function WorkbenchVersions() {
-  const [versions, setVersions] = useState<DraftVersion[]>([]);
+export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocument, onSelectDocument }: {
+  versionsCache?: Map<string, DraftVersion[]>;
+  conversationKey?: string;
+  selectedDocument?: string;
+  onSelectDocument?: (id?: string) => void;
+} = {}) {
+  const [versions, setVersions] = useState<DraftVersion[]>(() => conversationKey ? versionsCache?.get(conversationKey) ?? [] : []);
   const [selectedId, setSelectedId] = useState("");
   const [comparisonId, setComparisonId] = useState("");
   const [comparing, setComparing] = useState(false);
@@ -36,8 +41,9 @@ export function WorkbenchVersions() {
   const input = useRef<HTMLInputElement>(null);
   const readRequest = useRef(0);
   const id = useId();
-  const selected = versions.find((version) => version.id === selectedId);
-  const alternatives = versions.filter((version) => version.id !== selectedId);
+  const displayedId = selectedDocument ?? selectedId;
+  const selected = versions.find((version) => version.id === displayedId);
+  const alternatives = versions.filter((version) => version.id !== displayedId);
   const comparison = alternatives.find((version) => version.id === comparisonId) ?? alternatives[alternatives.length - 1];
 
   useEffect(() => () => { readRequest.current += 1; }, []);
@@ -53,7 +59,10 @@ export function WorkbenchVersions() {
       const added = history.length - versions.length;
       if (added) {
         setVersions(history);
-        setSelectedId(history[history.length - 1].id);
+        if (conversationKey) versionsCache?.set(conversationKey, history);
+        const id = history[history.length - 1].id;
+        setSelectedId(id);
+        onSelectDocument?.(id);
       }
       setMessage(added ? `${history.length} ${history.length === 1 ? "version" : "versions"} open` : "These versions are already open.");
     } catch (failure) {
@@ -67,6 +76,8 @@ export function WorkbenchVersions() {
 
   function clearVersions() {
     setVersions([]);
+    if (conversationKey) versionsCache?.delete(conversationKey);
+    onSelectDocument?.();
     setSelectedId("");
     setComparisonId("");
     setComparing(false);
@@ -91,7 +102,7 @@ export function WorkbenchVersions() {
 
   return (
     <section className="draft-review" aria-label="Draft versions">
-      <p className="draft-review-help">Open Markdown, text, or standalone HTML drafts for this conversation. The review lasts until you leave the conversation or reload.</p>
+      <p className="draft-review-help">Open Markdown, text, or standalone HTML drafts for this conversation. Draft previews stay in this tab until you reload or sign out.</p>
       <div className="draft-review-actions">
         <input ref={input} type="file" multiple accept=".md,.markdown,.txt,.html,.htm" hidden
           aria-label="Draft version files" onChange={(event) => {
@@ -106,10 +117,24 @@ export function WorkbenchVersions() {
       </div>
       <p className="draft-review-status" role="status">{reading ? "Opening drafts…" : message}</p>
       {error && <p className="draft-review-error" role="alert">{error}</p>}
+      {selectedDocument && !selected && <p role="status">Reopen the original file to restore this preview.</p>}
+      {versions.length > 0 && !selected && <div className="draft-review-picker">
+        <label htmlFor={id + "-version"}>Preview version</label>
+        <select id={id + "-version"} value="" onChange={(event) => {
+          setSelectedId(event.currentTarget.value);
+          onSelectDocument?.(event.currentTarget.value);
+        }}>
+          <option value="" disabled>Choose a version</option>
+          {versionOptions()}
+        </select>
+      </div>}
       {selected && <>
         <div className="draft-review-picker">
           <label htmlFor={id + "-version"}>Preview version</label>
-          <select id={id + "-version"} value={selectedId} onChange={(event) => setSelectedId(event.currentTarget.value)}>
+          <select id={id + "-version"} value={displayedId} onChange={(event) => {
+            setSelectedId(event.currentTarget.value);
+            onSelectDocument?.(event.currentTarget.value);
+          }}>
             {versionOptions()}
           </select>
         </div>
@@ -124,7 +149,7 @@ export function WorkbenchVersions() {
           <label htmlFor={id + "-comparison"}>Compare with</label>
           <select id={id + "-comparison"} value={comparison.id}
             onChange={(event) => setComparisonId(event.currentTarget.value)}>
-            {versionOptions(selectedId)}
+              {versionOptions(displayedId)}
           </select>
         </div>}
         {selected.format === "website" && <p className="draft-review-help">Scripts and external assets are inactive in the preview. Downloads keep the original HTML.</p>}

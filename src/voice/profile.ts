@@ -11,7 +11,7 @@ export const PAIGE_VOICE = Object.freeze({
   supersedes: "Jessica",
 });
 
-export type SpeechBackend = "elevenlabs" | "device" | "simulated";
+export type SpeechBackend = "elevenlabs" | "device";
 
 export function stripMarkdown(text: string): string {
   return text
