@@ -133,7 +133,7 @@ const openMemory = createEnterpriseMemoryOpener({
     },
     prepareSource: async input => {
       if (sourceBindings.has(input.intent)) return sourceBindings.get(input.intent);
-      const prepared = { ...input, quote: input.content, memoryType: "preference",
+      const prepared = { ...input, quote: input.content, memoryType: input.kind ?? "preference",
         reference: { contractVersion: 1, tenantId: tenant, documentId: crypto.randomUUID(), revision: 1,
           contentSha256: createHash("sha256").update(input.content).digest("hex") } };
       sourceBindings.set(input.intent, prepared);

@@ -10,6 +10,7 @@ const version = value => typeof value === "string" && value.length <= 80 && Numb
 const text = (value, limit) => typeof value === "string" && value.trim().length > 0 && value.length <= limit;
 const exact = (value, keys) => Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const operations = ["save","correct","forget"];
+const memoryKinds = new Set(["preference", "decision", "commitment", "open_loop", "known_context"]);
 function validReference(input) {
   if (!operations.includes(input.operation) || !opaque(input.scope)) return false;
   const fields = ["version","action","operation","intent","scope"];
@@ -21,7 +22,9 @@ function validCommand(input) {
   if (input.action === "list") return exact(input, ["version","action"]);
   if (typeof input.intent !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(input.intent)) return false;
   if (input.action === "reconcile") return validReference(input);
-  if (input.action === "save") return exact(input, ["version","action","intent","scope","content"]) &&
+  const kindKeys = Object.hasOwn(input, "kind") ? ["kind"] : [];
+  if (kindKeys.length && !memoryKinds.has(input.kind)) return false;
+  if (input.action === "save") return exact(input, ["version","action","intent","scope","content", ...kindKeys]) &&
     opaque(input.scope) && text(input.content, 500);
   if (!opaque(input.id) || !version(input.updatedAt)) return false;
   const common = ["version","action","intent","id","updatedAt"];
@@ -30,7 +33,7 @@ function validCommand(input) {
     common.push("scope");
   }
   if (input.action === "forget") return exact(input, common);
-  return input.action === "correct" && exact(input, [...common,"content"]) && text(input.content, 500);
+  return input.action === "correct" && exact(input, [...common,"content",...kindKeys]) && text(input.content, 500);
 }
 function publicList(result) {
   if (!result || !Array.isArray(result.scopes) || !Array.isArray(result.items) ||
@@ -45,7 +48,7 @@ function publicList(result) {
     if (!opaque(i.id) || !ids.has(i.scope) || !version(i.updatedAt) || !text(i.content, 500) ||
         !text(i.source, 200) || !text(i.application, 120) || !text(i.reason, 240)) throw new Error("Incomplete source");
     return { id: i.id, scope: i.scope, updatedAt: i.updatedAt, content: i.content,
-      source: i.source, application: i.application, reason: i.reason };
+      source: i.source, application: i.application, reason: i.reason, ...(memoryKinds.has(i.kind) ? { kind: i.kind } : {}) };
   });
   if (new Set(items.map(i => i.id)).size !== items.length) throw new Error("Conflicting memories");
   return { version: 1, scopes, items };
@@ -102,7 +105,7 @@ export async function manageMemory({ input, account, expectedAccount, subject, i
     const superseded = input.action === "correct" && receipt.id !== input.id &&
       after.items.some(i => i.id === input.id);
     if (input.action === "forget" ? updated : superseded || !updated ||
-        updated.scope !== (input.scope ?? item.scope) || updated.content !== input.content ||
+        updated.scope !== (input.scope ?? item.scope) || updated.content !== input.content || (input.kind && updated.kind !== input.kind) ||
         (input.action === "correct" && updated.updatedAt === input.updatedAt)) throw new Error("Readback mismatch");
     return json(200, after);
   } catch {

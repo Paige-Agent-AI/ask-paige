@@ -52,3 +52,47 @@ test("duplicate grants do not repeat a read or a fact", async () => {
   assert.equal((await createReviewedContextReader(f.ports)(turn)).length,1);
   assert.equal(f.reads(),1);
 });
+
+test("external-only and hybrid recall honor selected connections, source revisions and account scope", async () => {
+  const f = fixture();
+  let externalReads = 0;
+  const external = { ...f.selection, intent: memoryId, memoryId: intent, connection: "my-source", sourceId: "note", revision: "r2", sourceLabel: "Customer notes" };
+  f.grant.readConnections = ["my-source"];
+  f.grant.modelConnections = ["my-source"];
+  f.grant.selections.push(external);
+  const record = { ...f.memory, memoryId: intent, connection: "my-source", sourceId: "note", revision: "r2",
+    permission: "current", memoryType: "decision", review: { ...f.memory.review, intent_id: memoryId } };
+  f.ports.inspectExternal = async () => { externalReads++; return record; };
+  const read = createReviewedContextReader(f.ports);
+  f.grant.memoryMode = "external";
+  assert.deepEqual(await read(turn), [{ content:record.content, updatedAt:stamp, kind:"decision", source:"Customer notes" }]);
+  assert.equal(f.reads(), 0);
+  for (const [key, value] of [["revision","r1"],["permission","withdrawn"],["connection","other"],["sourceId","other"]]) {
+    const previous=record[key]; record[key]=value;
+    assert.deepEqual(await read(turn), []); record[key]=previous;
+  }
+  f.grant.modelConnections=[];
+  const count=externalReads;
+  assert.deepEqual(await read(turn),[]);
+  assert.equal(externalReads,count);
+  f.grant.modelConnections=["my-source"];
+  f.grant.memoryMode="hybrid";
+  assert.equal((await read(turn)).length,2);
+  // Customer stores can use the same UUID as a native selection.
+  external.memoryId = record.memoryId = f.memory.memoryId;
+  assert.equal((await read(turn)).length, 2);
+  const unavailable = createReviewedContextReader({ ...f.ports, inspectExternal: async () => { throw Error("Unavailable"); } });
+  assert.deepEqual(await unavailable(turn), [{ content: f.memory.content, updatedAt: stamp }]);
+  f.grant.memoryMode = "external";
+  assert.deepEqual(await unavailable(turn), []);
+  f.grant.memoryMode = "hybrid";
+  f.grant.readConnections=[];
+  assert.equal((await read(turn)).length,1);
+  const before=externalReads;
+  f.grant.readConnections=["my-source"];
+  external.actor=tenant;
+  assert.equal((await read(turn)).length,1);
+  assert.equal(externalReads,before);
+  f.grant.memoryMode="unknown";
+  assert.deepEqual(await read(turn),[]);
+});

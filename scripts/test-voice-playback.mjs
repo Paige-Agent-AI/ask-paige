@@ -355,14 +355,16 @@ async function exercise(width, baseline = false) {
     assert.equal(await page.getByLabel("What should PAIGE remember?").count(), 0);
     await button("Add a memory").click();
   }
-  await page.getByLabel("What should PAIGE remember?").fill("Start pilot updates with the decision.");
+  await page.getByLabel("Remember as").selectOption("decision");
+  await screenshot("memory-decision-form");
+  await page.getByPlaceholder("What did you decide, and why?").fill("Start pilot updates with the decision.");
   await page.getByLabel("Use within").selectOption("pilot");
   await button("Save memory").click();
   const saved = page.locator(".memory-item");
   await saved.getByText("Start pilot updates with the decision.").waitFor();
   await saved.locator("summary").press("Enter");
   await saved.getByText("You explicitly saved this memory.").waitFor();
-  await saved.getByText("Pilot project · Ask PAIGE").waitFor();
+  await saved.getByText("Decision · Pilot project · Ask PAIGE").waitFor();
   assert.ok(await saved.locator("time").getAttribute("datetime"));
   if (width <= 870) {
     for (const element of await saved.locator("summary, button").all()) {

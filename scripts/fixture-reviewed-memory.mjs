@@ -30,7 +30,7 @@ export function memoryFixture() {
       if (command.action === 'forget') rows.delete(id);
       else rows.set(id, { id, scope: command.scope ?? item.scope, content: command.content,
         updatedAt: new Date(Date.UTC(2026,0,1) + ++revision).toISOString(),
-        source: 'Memory settings', application: 'Ask PAIGE', reason: 'You explicitly saved this memory.' });
+        kind: command.kind ?? item?.kind, source: 'Memory settings', application: 'Ask PAIGE', reason: 'You explicitly saved this memory.' });
       const receipt = { id, intent: command.intent, verified: true };
       commands.set(command.intent, { body: JSON.stringify(command), scope: command.scope ?? item.scope, receipt });
       return receipt;

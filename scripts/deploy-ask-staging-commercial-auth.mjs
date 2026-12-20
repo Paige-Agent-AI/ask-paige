@@ -15,7 +15,7 @@ const aws = (args) => {
 const pkg = path.join(build, "commercial-auth-pkg");
 rmSync(pkg, { recursive: true, force: true });
 mkdirSync(pkg, { recursive: true });
-for (const f of ["service.mjs", "commercial.mjs", "memory.mjs", "enterprise-memory.mjs", "commercial-aws.mjs", "aws.mjs", "workspace.html", "workspace-return.mjs"]) {
+for (const f of ["service.mjs", "commercial.mjs", "memory.mjs", "enterprise-memory.mjs", "reviewed-postgres.mjs", "reviewed-data-api.mjs", "commercial-aws.mjs", "aws.mjs", "workspace.html", "workspace-return.mjs"]) {
   cpSync(path.join(root, "website", "owner-auth", f), path.join(pkg, f));
 }
 cpSync(path.join(root, "website", "owner-auth", "voice"), path.join(pkg, "voice"), { recursive: true });

@@ -5,7 +5,10 @@ import { PERSONA_REVISION, buildSystemInstructions } from "./persona.mjs";
 test("the persona is versioned and deterministic", () => {
   const first = buildSystemInstructions();
   assert.equal(first, buildSystemInstructions());
-  assert.equal(PERSONA_REVISION, "paige.persona.v4");
+  assert.equal(PERSONA_REVISION, "paige.persona.v5");
+  assert.match(first, /confirmed communication preferences across text and spoken replies/);
+  assert.match(first, /source or reason is unknown/);
+  assert.doesNotMatch(buildSystemInstructions({ revision: "paige.persona.v4" }), /source or reason is unknown/);
   assert.match(first, /PAIGE — Your Personal Intelligence/);
   assert.match(first, /Answer a task directly/);
   assert.match(first, /after its service confirms the result/);

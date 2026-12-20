@@ -4,17 +4,24 @@
  * and Knowledge-backed selections. No credentials or selections come from a UI.
  * Missing original source/catalog capabilities leave management unavailable.
  */
+import { createReviewedDataApiClient } from "./reviewed-data-api.mjs";
+
 export function createEnterpriseMemoryOpener({ resolve, reviewed }) {
   return async function openMemory(identity) {
     const binding = await resolve(identity);
     if (!binding) return null;
-    const { scope, client } = binding;
+    const { scope } = binding;
+    const client = binding.client ?? createReviewedDataApiClient({ ...binding.dataApi, identity,
+      deployment: binding.deployment, tenant: scope.tenantId });
     async function current() {
       return scope.isCurrent() === true && await binding.authorized() === true;
     }
     async function selected() {
       if (!await current()) throw new Error("Scope unavailable");
       const catalog = await binding.catalog();
+      // Explicit external-only storage cannot silently write into native Memory.
+      if (catalog.destination !== undefined && catalog.destination !== "paige")
+        throw new Error("Customer-selected destination unavailable");
       if (!Array.isArray(catalog.selections) || catalog.selections.length > 100) throw new Error("Incomplete catalog");
       return catalog;
     }
@@ -28,7 +35,7 @@ export function createEnterpriseMemoryOpener({ resolve, reviewed }) {
         if (record.memoryId !== selection.id || record.updatedAt !== selection.updatedAt ||
             record.review.source_reference.documentId !== selection.documentId) throw new Error("Changed selection");
         items.push({ id: record.memoryId, updatedAt: record.updatedAt, content: record.content,
-          scope: selection.scope, application: selection.application, source: selection.source, reason: selection.reason });
+          kind: record.memoryType, scope: selection.scope, application: selection.application, source: selection.source, reason: selection.reason });
       }
       if (!await current()) throw new Error("Scope changed");
       return { scopes, items };
@@ -85,9 +92,9 @@ export function createEnterpriseMemoryOpener({ resolve, reviewed }) {
       // This original service must durably bind the same intent to its source
       // and destination. Replays may not create another Knowledge document.
       const source = await binding.prepareSource({ intent: command.intent, scope: destination,
-        content: command.content, previous: old ? { id: old.id, updatedAt: old.updatedAt } : null });
+        content: command.content, ...(command.kind ? { kind: command.kind } : {}), previous: old ? { id: old.id, updatedAt: old.updatedAt } : null });
       if (!await current() || source.scope !== destination || source.intent !== command.intent ||
-          source.quote !== command.content || source.reference?.tenantId !== scope.tenantId) throw new Error("Source changed");
+          (command.kind && source.memoryType !== command.kind) || source.quote !== command.content || source.reference?.tenantId !== scope.tenantId) throw new Error("Source changed");
       const record = await reviewed.saveReviewedPaigeMemory(client, scope, { intentId: command.intent,
         memoryType: source.memoryType, content: command.content, sourceReference: source.reference,
         sourceQuote: source.quote, ...(old ? { supersedes: { memoryId: old.id, updatedAt: old.updatedAt } } : {}) });
