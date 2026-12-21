@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { ArrowUpIcon } from "../components/Icons";
+import { ArrowUpIcon, MicIcon, PaperclipIcon, PhoneIcon } from "../components/Icons";
 import "./composer.css";
 
 /**
@@ -19,6 +19,7 @@ import "./composer.css";
  * local references until the owner sends.
  */
 export function Composer({
+  hosted,
   topNode,
   paletteNode,
   chipsNode,
@@ -44,10 +45,13 @@ export function Composer({
   workspaceLabel,
   onWorkspaceOpen,
   projectPickerOpen,
+  onOpenVoice,
+  onPickFiles,
   accessLabel,
   accessFull,
   accessTitle,
 }: {
+  hosted: boolean;
   topNode?: ReactNode;
   paletteNode?: ReactNode;
   chipsNode?: ReactNode;
@@ -73,12 +77,45 @@ export function Composer({
   workspaceLabel: string;
   onWorkspaceOpen: () => void;
   projectPickerOpen: boolean;
+  onOpenVoice?: () => void;
+  onPickFiles?: () => void;
   accessLabel: string;
   accessFull: boolean;
   accessTitle: string;
 }) {
   const [styleOpen, setStyleOpen] = useState(false);
   const styleRef = useRef<HTMLDivElement>(null);
+  const [listening, setListening] = useState(false);
+  const recRef = useRef<{ stop: () => void } | null>(null);
+
+  type RecognitionCtor = new () => {
+    lang: string; interimResults: boolean; continuous: boolean;
+    onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+    onend: (() => void) | null; onerror: (() => void) | null;
+    start: () => void; stop: () => void;
+  };
+  const w = window as unknown as { SpeechRecognition?: RecognitionCtor; webkitSpeechRecognition?: RecognitionCtor };
+  const Recognition = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+  const dictationSupported = !!Recognition;
+
+  const toggleDictation = () => {
+    if (!Recognition) return;
+    if (listening) { recRef.current?.stop(); setListening(false); return; }
+    const rec = new Recognition();
+    rec.lang = navigator.language || "en-US";
+    rec.interimResults = false;
+    rec.continuous = false;
+    rec.onresult = (e) => {
+      const text = Array.from(e.results).map((r) => r[0]?.transcript ?? "").join(" ").trim();
+      if (text) onInputChange(input ? `${input.trimEnd()} ${text}` : text);
+    };
+    rec.onend = () => setListening(false);
+    rec.onerror = () => setListening(false);
+    recRef.current = rec;
+    setListening(true);
+    rec.start();
+  };
+  useEffect(() => () => { recRef.current?.stop(); }, []);
 
   useEffect(() => {
     if (!styleOpen) return;
@@ -99,7 +136,7 @@ export function Composer({
   return (
     <div className="ap-composer">
       {topNode}
-      <div className="ap-ctxline">
+      {!hosted && <div className="ap-ctxline">
         <button type="button" className="ap-ctx" onClick={onWorkspaceOpen}
           title="Execution environment and project for this conversation"
           aria-haspopup="dialog" aria-expanded={projectPickerOpen}>
@@ -107,7 +144,7 @@ export function Composer({
         </button>
         <span className={`ap-access ${accessFull ? "gold" : ""}`} title={accessTitle}>{accessLabel}</span>
         <span className="ap-note">files stay on this computer until you send</span>
-      </div>
+      </div>}
       {paletteNode}
       {chipsNode}
       {menuNode}
@@ -119,14 +156,36 @@ export function Composer({
           placeholder={inputPlaceholder}
           value={input}
           onChange={(e) => onInputChange(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); onSend(); } }}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+            e.preventDefault();
+            if (!sendDisabled && !busy) onSend();
+          }}
           disabled={inputDisabled}
           rows={2}
         />
       </div>
       <div className="ap-controls">
         {menuTriggerNode}
-        <div className="ap-menu-anchor" ref={styleRef}>
+        {hosted && <>
+          <button type="button" className="ap-btn ap-attachment-button" aria-disabled={!onPickFiles} aria-label={onPickFiles ? "Attach files" : "File uploads unavailable"} title={onPickFiles ? "Attach files (bulk selection allowed)" : "File uploads arrive with the attachments service"}
+            onClick={onPickFiles}>
+            <PaperclipIcon width={16} height={16} aria-hidden />
+          </button>
+          <button type="button" className={`ap-btn ap-mic${listening ? " on" : ""}`} onClick={toggleDictation}
+            aria-disabled={!dictationSupported} aria-pressed={listening}
+            aria-label={dictationSupported ? (listening ? "Stop dictation" : "Dictate message") : "Dictation unavailable in this browser"}
+            title={dictationSupported ? (listening ? "Stop dictation" : "Dictate message") : "Dictation unavailable in this browser"}>
+            <MicIcon width={16} height={16} aria-hidden />
+          </button>
+          {hosted && onOpenVoice && (
+            <button type="button" className="ap-btn ap-phone" aria-label="Open voice conversation" title="Voice conversation"
+              onClick={onOpenVoice}>
+              <PhoneIcon width={16} height={16} aria-hidden />
+            </button>
+          )}
+        </>}
+        {!hosted && <div className="ap-menu-anchor" ref={styleRef}>
           <button type="button" className="ap-btn icon" title="Working style — how Ask PAIGE executes"
             aria-label="Working style" aria-haspopup="menu" aria-expanded={styleOpen}
             onClick={() => setStyleOpen((open) => !open)}>⚙</button>
@@ -144,22 +203,22 @@ export function Composer({
               </button>
             </div>
           )}
-        </div>
+        </div>}
         {modelNode}
         {healthNode}
         {busy ? (
           <button type="button" className="ap-btn" onClick={onCancel}>{cancelLabel}</button>
         ) : (
-          <button type="button" className="ap-send" aria-label="Send message" title="Send message (Enter)"
-            onClick={onSend} disabled={sendDisabled}>
+          <button type="button" className="ap-send" aria-label="Send message" aria-keyshortcuts="Enter"
+            title="Send message (Enter; Shift+Enter for a new line)" onClick={onSend} disabled={sendDisabled}>
             <ArrowUpIcon width={18} height={18} aria-hidden />
           </button>
         )}
       </div>
-      <span className="ap-controls" style={{ gap: 6, marginTop: 0 }}>
-        <span className="ap-status-line" style={{ display: modeLocked ? "inline" : "none" }}>
+      <span className="ap-controls ap-controls-status">
+        {modeLocked && <span className="ap-status-line">
           Working style: {styleLabel} · a workflow locks this for the run
-        </span>
+        </span>}
       </span>
       {routeLine}
     </div>

@@ -34,7 +34,7 @@ jobs:
           git init --quiet
           git remote add origin https://github.com/Paige-Agent-AI/ask-paige.git
           git fetch --no-tags --no-recurse-submodules --depth=1 origin "$SOURCE_SHA"
-          git sparse-checkout set --cone website
+          git sparse-checkout set --cone website src public scripts
           git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
 
       - name: Verify the public website source
@@ -56,8 +56,22 @@ jobs:
           node-version: '24.18.0'
           package-manager-cache: false
 
+      - name: Restore the locked web dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Build the hosted owner workspace
+        run: |
+          set -euo pipefail
+          npm run build:hosted
+          grep -Fq 'src="/app/assets/index.mjs"' dist/index.html
+          grep -Fq 'href="/app/assets/index.css"' dist/index.html
+          git diff --exit-code HEAD
+
       - name: Test the public website
-        run: node --test website/test-landing.mjs website/waitlist/test-service.mjs website/owner-auth/test-service.mjs
+        run: node --test website/test-landing.mjs website/waitlist/test-service.mjs website/owner-auth/test-service.mjs website/owner-auth/test-commercial.mjs website/owner-auth/test-hosted-voice.mjs
+
+      - name: Test workspace draft recovery and sign-out
+        run: node --test scripts/test-composer-draft.mjs scripts/test-owner-session.mjs
 
       - name: Build and verify the public website package
         run: |
@@ -70,12 +84,25 @@ jobs:
             test ! -e "website/dist/$file"
           done
           if node -e 'process.exit(require("./website/production.release.json").ownerAuthUrl ? 0 : 1)'; then
-            test -f website/dist/account-session.mjs
-            test -f website/dist/owner-sign-in.mjs
-            grep -Fq 'data-owner-password' website/dist/account.html
+            if node -e 'process.exit(require("./website/production.release.json").commercialAccount ? 0 : 1)'; then
+              for file in account.html account.css account.js; do
+                cmp "website/pages/$file" "website/dist/$file"
+              done
+              test ! -e website/dist/account-session.mjs
+              test ! -e website/dist/owner-sign-in.mjs
+            else
+              test -f website/dist/account-session.mjs
+              test -f website/dist/owner-sign-in.mjs
+              grep -Fq 'data-owner-password' website/dist/account.html
+            fi
+            test -f website/dist/app/assets/index.mjs
+            test -f website/dist/app/assets/index.css
+            test -f website/dist/app/favicon.png
+            test -f website/dist/app/paige-command-mark.svg
           else
             test ! -e website/dist/account-session.mjs
             test ! -e website/dist/owner-sign-in.mjs
+            test ! -e website/dist/app
           fi
           site_package="$RUNNER_TEMP/ask-commercial-site"
           mkdir "$site_package"

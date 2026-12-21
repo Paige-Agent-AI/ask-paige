@@ -115,19 +115,32 @@ test('the workspace validates the current owner session before serving an accoun
     assert.equal(denied.headers.Location, '/account.html');
     assert.equal(denied.body, undefined);
   }
-  assert.equal((await workspace(token, 'GET', '/app')).headers.Location, '/app/');
+  const canonical = await workspace(token, 'GET', '/app');
+  assert.equal(canonical.statusCode, 308);
+  const ownPath = canonical.headers.Location;
+  assert.match(ownPath, /^\/app\/[a-z0-9]{18}\/$/);
+  assert.equal((await workspace(token)).headers.Location, ownPath);
+  assert.equal((await workspace(token, 'GET', '/app/ap0000000000000000/')).headers.Location, ownPath);
   assert.equal((await workspace(token, 'GET', '/app/new')).statusCode, 404);
   assert.equal((await workspace(token, 'POST')).statusCode, 404);
-  const granted = await workspace(token);
+  const granted = await workspace(token, 'GET', ownPath);
   assert.equal(granted.statusCode, 200);
   assert.equal(granted.headers['Cache-Control'], 'private, no-store');
   assert.equal(granted.headers['X-Robots-Tag'], 'noindex, nofollow');
   assert.match(granted.headers['Content-Security-Policy'], /frame-ancestors 'none'/);
-  const number = granted.body.match(/data-owner-account-number>(AP-(?:[0-9A-HJKMNP-TV-Z]{4}-){3}[0-9A-HJKMNP-TV-Z]{4})</)?.[1];
+  assert.doesNotMatch(granted.body, /\{\{\w+\}\}/);
+  const number = granted.body.match(/<meta name="ask-owner-account" content="(AP-(?:[0-9A-HJKMNP-TV-Z]{4}-){3}[0-9A-HJKMNP-TV-Z]{4})">/)?.[1];
   assert.ok(number);
+  assert.match(granted.body, /<link rel="stylesheet" href="\/app\/assets\/index\.css">/);
+  assert.match(granted.body, /<script type="module" src="\/app\/assets\/index\.mjs"><\/script>/);
+  assert.doesNotMatch(granted.body, /<script(?![^>]*\bsrc=)[^>]*>|<style\b|\son\w+=/i);
+  assert.doesNotMatch(granted.body, /data-owner-copy|Copy number|Chat is temporarily unavailable|preview/);
   assert.ok(!granted.body.includes(subject) && !granted.body.includes(owner) && !granted.body.includes(token));
-  assert.equal((await workspace(token, 'HEAD')).body, undefined);
-  assert.ok((await workspace(access({ jti: 'another-issued-token' }))).body.includes(number));
+  assert.match(granted.headers['Content-Security-Policy'], /media-src blob:/);
+  assert.equal((await workspace(token, 'HEAD', ownPath)).body, undefined);
+  assert.ok((await workspace(access({ jti: 'another-issued-token' }), 'GET', ownPath)).body.includes(number));
+  assert.equal((await handle(request('session', undefined, [`__Host-ask-owner-session=${token}`])))
+    .headers['X-Ask-Workspace-Account'], number);
   revoked = true;
   assert.equal((await workspace(token)).statusCode, 303);
 });
@@ -138,4 +151,30 @@ test('workspace verification outages show a retry without account details', asyn
   assert.equal(result.statusCode, 503);
   assert.match(result.body, /<a href="\/app\/">Try again<\/a>/);
   assert.doesNotMatch(result.body, /data-owner-account-number/);
+});
+
+test('additional authorized staging identities sign in and derive their own account number', async () => {
+  const subB = '00000000-0000-4000-8000-000000000002';
+  const emailB = 'second@example.test';
+  const tokenB = access({ sub: subB });
+  const provider = {
+    signIn: (name) => ({ AuthenticationResult: { AccessToken: name === emailB ? tokenB : token, RefreshToken: 'renewal.fixture' } }),
+    verify: () => signedIn,
+    user: (t) => (t === tokenB ? { sub: subB, email: emailB, email_verified: 'true' } : expected),
+    revoke: () => {},
+  };
+  const handle = createOwnerAuth({ owner, subject, client, issuer, provider, additionalOwners: [{ email: emailB, subject: subB }] });
+  const signed = await handle(request('sign-in', { email: emailB, password: 'fixture-password' }));
+  assert.equal(signed.statusCode, 204);
+  const cookies = signed.cookies.map((v) => v.split(';')[0]);
+  assert.equal((await handle(request('session', undefined, cookies))).statusCode, 204);
+  const requestWorkspace = (rawPath) => handle({ rawPath, cookies, headers: { origin }, requestContext: { http: { method: 'GET' } } });
+  const route = await requestWorkspace('/app/');
+  assert.equal(route.statusCode, 303);
+  const ws = await requestWorkspace(route.headers.Location);
+  assert.equal(ws.statusCode, 200);
+  assert.ok(!ws.body.includes('{{accountNumber}}'), 'account number derived for the second identity');
+  const signedA = await handle(request('sign-in', credentials));
+  assert.equal(signedA.statusCode, 204, 'primary owner unaffected');
+  assert.equal((await handle(request('sign-in', { email: 'stranger@else.test', password: 'x' }))).statusCode, 401, 'unrelated emails remain closed');
 });

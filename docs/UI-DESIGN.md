@@ -12,4 +12,6 @@ Choose one task-specific skill based on the main problem.
 
 Prototype a new or substantially changed user journey before implementing it, using the existing Flow Prototype and owner review process. Preserve the Windows interaction patterns and PAIGE identity. Check relevant empty, loading, failure, and recovery states. Verify keyboard focus, light and dark themes, window sizes, and Windows scaling where applicable. Use screenshots and receipts from the running build to substantiate claims.
 
+For the final design review, run Unslop on the affected source and inspect the finished journey at desktop and compact widths. Check relevant touch, keyboard, theme, empty, denied and recovery states. Address verified findings, rerun the affected checks and record the evidence with the reviewed revision.
+
 These are design methods within the current project, tools, mode, and approvals. Use existing components and APIs. If a required capability or visual proof is unavailable, state what can be demonstrated and what remains unverified.

@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { hostAdapter } from "../adapter";
 import { invoke } from "../adapter/core";
 import { Button } from "../components/Button";
 import { Card } from "../components/Card";
@@ -7,11 +8,35 @@ import { FolderIcon } from "../components/Icons";
 import { useBroker } from "../hooks/useBroker";
 import type { BrokerStatus } from "../types/broker";
 import { folderName, LAB_ROOT, rememberFolder, savedFolders } from "../projectFolders";
+import { useWorkspaceHistory } from "../workspaceNavigation";
 import "./Projects.css";
 
 export function Projects() {
+  return hostAdapter.isNative ? <NativeProjects /> : (
+    <div className="projects">
+      <p role="status">Cloud project connections are unavailable in this workspace.</p>
+      <p>You can open a conversation without choosing a project.</p>
+    </div>
+  );
+}
+
+function NativeProjects() {
   const broker = useBroker();
+  const history = useWorkspaceHistory();
+  const project = history?.route.screen === "projects" ? history.route.project : undefined;
   const [folders, setFolders] = useState(savedFolders);
+  const available = JSON.stringify([...new Set([LAB_ROOT, ...folders, ...(broker.status?.remembered_roots ?? [])])]);
+  const [keys, setKeys] = useState<Record<string, string>>({});
+  useEffect(() => {
+    let current = true;
+    const entries: string[] = JSON.parse(available);
+    void Promise.all(entries.map(async (folder) => {
+      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(folder.toLowerCase()));
+      const id = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      return [folder, id] as const;
+    })).then((resolved) => { if (current) setKeys(Object.fromEntries(resolved)); }).catch(() => {});
+    return () => { current = false; };
+  }, [available]);
   const [adding, setAdding] = useState(false);
   const [path, setPath] = useState("");
   const [opening, setOpening] = useState(false);
@@ -60,10 +85,11 @@ export function Projects() {
   return (
     <div className="projects">
       <div className="projects-toolbar">
+        {project ? <Button type="button" variant="secondary" onClick={() => history?.navigate({ screen: "projects" })}>All projects</Button> :
         <Button variant="primary" disabled={busy} aria-expanded={adding} aria-controls="add-project"
           onClick={() => { setAdding((value) => !value); setError(null); setNotice(null); }}>
           Add local project
-        </Button>
+        </Button>}
       </div>
       {adding && <Card className="project-form">
         <form id="add-project" onSubmit={(event) => {
@@ -84,9 +110,10 @@ export function Projects() {
         </form>
       </Card>}
       <div role="status"><Feedback error={error ?? broker.lastError} notice={notice ?? broker.lastNotice} /></div>
+      {project && !Object.values(keys).includes(project) && <p role="status">This project is unavailable in this workspace.</p>}
 
       <div className="projects-grid">
-        {[...new Set([LAB_ROOT, ...folders, ...(broker.status?.remembered_roots ?? [])])].map((folder) => {
+        {(JSON.parse(available) as string[]).filter((folder) => !project || keys[folder] === project).map((folder) => {
           const active = broker.status?.root?.toLowerCase() === folder.toLowerCase() && broker.status?.read;
           const remembered = broker.status?.remembered_roots.includes(folder) ?? false;
           return (
@@ -94,7 +121,7 @@ export function Projects() {
               <div className="project-card-header">
                 <FolderIcon aria-hidden />
                 <div>
-                  <h3 className="project-card-name">{folder === LAB_ROOT ? "Ask PAIGE Lab" : folderName(folder)}</h3>
+                  <h2 className="project-card-name">{folder === LAB_ROOT ? "Ask PAIGE Lab" : folderName(folder)}</h2>
                   <p className="project-card-path">{folder}</p>
                 </div>
               </div>
@@ -103,6 +130,8 @@ export function Projects() {
                   {remembered ? active ? "Active · Remembered access" : "Remembered access" : active ? "Active workspace" : "Saved"}
                 </span>
                 <div className="project-form-actions">
+                  {!project && keys[folder] && <Button variant="ghost" size="sm"
+                    onClick={() => history?.navigate({ screen: "projects", project: keys[folder] })}>Project details</Button>}
                   {!active && (
                     <Button variant="secondary" size="sm" disabled={broker.busy || busy} onClick={() => void open(folder, false)}>
                       Use project
