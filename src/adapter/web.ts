@@ -101,12 +101,13 @@ export const originalId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a
  * Map a desktop (Tauri) invoke payload to the hosted receiver args.
  * Pure and exported for verification:
  *  - ask_send: unwrap the nested `{ request: {...} }` envelope and admit
- *    only { chatId, message } (chat_id -> chatId; null chatId = new chat).
- *    Richer desktop fields (mode, attachments, context_refs, model_choice,
- *    workflow, skill_id, specialist_handle) are not admitted by the
- *    recovered receiver and must not be forwarded — the receiver rejects
- *    unknown arg fields before dispatch. They await a receiver contract
- *    extension; desktop/Tauri is unaffected.
+ *    only { chatId, message, mode? } (chat_id -> chatId; null chatId = new chat).
+ *    `mode` is the hosted Temporary selection only: it is forwarded as the
+ *    exact literal "temporary" when the request carries the explicit
+ *    `temporary: true` flag, and is never derived from the desktop
+ *    plan/build `mode`. Other desktop fields (attachments, context_refs,
+ *    model_choice, workflow, skill_id, specialist_handle) are not admitted
+ *    by the recovered receiver and must not be forwarded.
  *  - ask_resume: { chatId } only (chat_id accepted as input alias).
  *  - ask_cancel: { turnId } (turn_id accepted as input alias).
  *  - chat_select: { id } when present.
@@ -125,6 +126,8 @@ export function toHostedArgs(cmd: string, args: unknown): Record<string, unknown
     if ("message" in req) out.message = req.message;
     if ("chatId" in req) out.chatId = req.chatId;
     else if ("chat_id" in req) out.chatId = req.chat_id;
+    // Hosted Temporary is an explicit selection, never the plan/build mode.
+    if (req.temporary === true) out.mode = "temporary";
     return out;
   }
   if (cmd === "ask_resume") {
@@ -170,11 +173,37 @@ interface PendingHostedSend {
 }
 
 const conversationScopeHeader = "X-Paige-Conversation-Scope";
+const conversationModeHeader = "x-ask-conversation-mode";
 const conversationScopePattern = /^[0-9a-f]{64}$/;
 const pendingSendStorage = "paige.hosted.pending-sends.v2";
 const pendingSends = new Map<string, PendingHostedSend[]>();
 let verifiedSendScope: string | null = null;
 let historyReadVersion = 0;
+let verifiedScopeVersion = 0;
+
+/**
+ * Server-resolved mode of conversations opened in this tab. The mode is read
+ * from the authenticated chat_select response header, never inferred from what
+ * the client sent, and holds no message text. It is cleared with the verified
+ * account scope.
+ */
+const hostedChatModes = new Map<string, "standard" | "temporary">();
+
+export function getHostedChatMode(chatId: string | null | undefined): "standard" | "temporary" | null {
+  return chatId ? hostedChatModes.get(chatId) ?? null : null;
+}
+
+function rememberHostedChatMode(chatId: unknown, header: string | null): void {
+  if (typeof chatId !== "string" || !originalId.test(chatId)) return;
+  if (header === "temporary") hostedChatModes.set(chatId, "temporary");
+  else if (header === null) hostedChatModes.set(chatId, "standard");
+  // An unrecognized mode is not guessed: the last server fact stays.
+}
+
+function forgetVerifiedScope(): void {
+  verifiedSendScope = null;
+  hostedChatModes.clear();
+}
 
 function readPendingSends(scope: string): PendingHostedSend[] {
   const cached = pendingSends.get(scope);
@@ -374,6 +403,8 @@ export const webHostAdapter: HostAdapter = {
     const body = JSON.stringify({ command: cmd, args: hostedArgs });
     const chatId = hostedArgs.chatId ?? null;
     const sendScope = cmd === "ask_send" ? verifiedSendScope : null;
+    const selectionScope = cmd === "chat_select" ? verifiedSendScope : null;
+    const selectionScopeVersion = verifiedScopeVersion;
     if (cmd === "ask_send" && !sendScope) {
       throw new HostAdapterError("UNAUTHORIZED", "Reload conversations to verify this workspace before sending.", cmd);
     }
@@ -392,7 +423,12 @@ export const webHostAdapter: HostAdapter = {
     if (sendScope) headers[conversationScopeHeader] = sendScope;
     const historyRead = cmd === "chat_list" ? ++historyReadVersion : null;
     const rememberHistoryScope = (scope: string | null = null) => {
-      if (historyRead === historyReadVersion) verifiedSendScope = scope && conversationScopePattern.test(scope) ? scope : null;
+      if (historyRead !== historyReadVersion) return;
+      const next = scope && conversationScopePattern.test(scope) ? scope : null;
+      // A different account scope makes earlier conversation modes stale.
+      if (next !== verifiedSendScope) hostedChatModes.clear();
+      verifiedSendScope = next;
+      if (next) verifiedScopeVersion++;
     };
     let response: Response;
     try {
@@ -410,9 +446,15 @@ export const webHostAdapter: HostAdapter = {
     if (!response.ok) {
       rememberHistoryScope();
       const unauthorized = response.status === 401 || response.status === 403;
-      if (unauthorized && sendScope && verifiedSendScope === sendScope) {
-        verifiedSendScope = null;
-        historyReadVersion++;
+      // A denied reopen invalidates its cached modes too. A late denial must
+      // not discard a scope verified by a completed newer history read.
+      if (unauthorized && ((sendScope && verifiedSendScope === sendScope)
+        || (selectionScope && verifiedSendScope === selectionScope
+          && selectionScopeVersion === verifiedScopeVersion))) {
+        forgetVerifiedScope();
+        // Preserve the send fence. A reopen denial allows a pending history
+        // response to verify scope again without restoring the rejected mode.
+        if (sendScope) historyReadVersion++;
       }
       let detail = `PAIGE Cloud returned HTTP ${response.status} for "${cmd}".`;
       let refusal = "";
@@ -453,15 +495,24 @@ export const webHostAdapter: HostAdapter = {
     }
     if (historyRead !== null) rememberHistoryScope(response.status === 200 && Array.isArray(payload)
       ? response.headers.get(conversationScopeHeader) : null);
+    if (cmd === "chat_select" && response.status === 200) {
+      rememberHostedChatMode(hostedArgs.id, response.headers.get(conversationModeHeader));
+    }
     if (cmd === "ask_send" || cmd === "ask_resume") {
-      const receipt = payload as Partial<AcceptedTurn & { turnId: unknown; error: unknown }> | null | undefined;
+      const receipt = payload as Partial<AcceptedTurn & { turnId: unknown; error: unknown; mode: unknown }> | null | undefined;
+      const requestedMode = cmd === "ask_send" && hostedArgs.mode === "temporary" ? "temporary" : undefined;
+      const receiptMode = cmd === "ask_send" ? receipt?.mode : undefined;
       if (response.status !== 202 || receipt?.error != null
         || typeof receipt?.turn_id !== "string" || !originalId.test(receipt.turn_id)
         || typeof receipt.chat_id !== "string" || !originalId.test(receipt.chat_id)
         || (receipt.turnId !== undefined && receipt.turnId !== receipt.turn_id)
+        || (receiptMode !== undefined && receiptMode !== "temporary")
+        || (requestedMode === "temporary" && receiptMode !== "temporary")
+        || (requestedMode === undefined && receiptMode !== undefined)
         || (typeof hostedArgs.chatId === "string" && receipt.chat_id !== hostedArgs.chatId)) {
         throw new HostAdapterError("FAILED", hostedErrorDetail(payload, "PAIGE Cloud did not confirm that this turn started."), cmd);
       }
+      if (requestedMode === "temporary") hostedChatModes.set(receipt.chat_id, "temporary");
       if (sendScope) writePendingSends(sendScope, readPendingSends(sendScope).filter((send) => send.key !== key));
       followAcceptedTurn({ turn_id: receipt.turn_id, chat_id: receipt.chat_id });
     }

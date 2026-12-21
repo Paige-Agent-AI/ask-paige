@@ -51,14 +51,23 @@ const passwordOk = (p) => typeof p === 'string' && p.length >= 8 && p.length <= 
 /** Commercial customer lifecycle. No email allowlists: any verified Cognito user in
  * the pool may sign in; registration auto-provisions a private workspace (member).
  */
-export function createCommercialAuth({ client, issuer, provider, provision, deprovision, voice, enterpriseMemory, openMemory = enterpriseMemory && createEnterpriseMemoryOpener(enterpriseMemory) }) {
-  async function current(token) {
+export function createCommercialAuth({ client, issuer, provider, provision, deprovision, voice, accountWithdrawal, enterpriseMemory, openMemory = enterpriseMemory && createEnterpriseMemoryOpener(enterpriseMemory) }) {
+  if (enterpriseMemory && !accountWithdrawal) throw new Error('Enterprise Memory requires Ask account withdrawal');
+  if (accountWithdrawal && (typeof accountWithdrawal.isWithdrawn !== 'function' || typeof accountWithdrawal.begin !== 'function')) {
+    throw new Error('Incomplete Ask account withdrawal configuration');
+  }
+  async function current(token, { readWithdrawal = true } = {}) {
     if (!credential.test(token)) return false;
     try {
       const claims = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8'));
       if (claims?.iss !== issuer || claims.client_id !== client || claims.token_use !== 'access') return false;
       const identity = await provider.user(token);
       if (identity.sub !== claims.sub || identity.email_verified !== 'true' || !emailOk(identity.email)) return false;
+      if (accountWithdrawal && readWithdrawal) {
+        const denied = await accountWithdrawal.isWithdrawn({ issuer, subject: identity.sub });
+        if (denied === true) return false;
+        if (denied !== false) throw new Error('Ask account access unconfirmed');
+      }
       return { email: identity.email.toLowerCase(), subject: identity.sub };
     } catch (error) {
       if (error?.name === 'NotAuthorizedException' || error?.name === 'UserNotFoundException' || error instanceof SyntaxError) return false;
@@ -114,7 +123,8 @@ export function createCommercialAuth({ client, issuer, provider, provision, depr
         const who = await verifiedSession();
         if (!who) return response(401, 'signed_out');
         return await manageMemory({ input: body(event), account: accountNumber(issuer, who.subject),
-          expectedAccount: event.headers?.['x-ask-workspace-account'], subject: who.subject, issuer, openMemory });
+          expectedAccount: event.headers?.['x-ask-workspace-account'], subject: who.subject, issuer, openMemory,
+          consentStore:enterpriseMemory?.consentStore });
       } catch { return response(503, 'unavailable'); }
     }
     if (endpoint === 'session' && method === 'GET') {
@@ -140,13 +150,26 @@ export function createCommercialAuth({ client, issuer, provider, provision, depr
     }
     if (endpoint === 'delete') {
       const token = getCookie(event, session);
-      const who = await current(token);
       const cookies = clear(session, refresh, challenge);
-      if (!who) return response(401, 'signed_out', cookies);
       try {
-        await deprovision({ issuer, subject: who.subject }).catch(() => {});
+        const who = await current(token, { readWithdrawal: false });
+        if (!who) return response(401, 'signed_out', cookies);
+        if (accountWithdrawal) {
+          const identity = { issuer, subject: who.subject };
+          // A lost write acknowledgement is reconciled by the independent read.
+          try { await accountWithdrawal.begin(identity); } catch {}
+          if (await accountWithdrawal.isWithdrawn(identity) !== true) throw new Error('Withdrawal unconfirmed');
+          // The protected worker can resume from the durable withdrawal after
+          // the browser has lost its session. Record only dispatch uncertainty.
+          try { await accountWithdrawal.enqueue?.(identity); }
+          catch {
+            console.warn(JSON.stringify({ event: 'ask_memory_cleanup_dispatch_unconfirmed', requestId: context?.awsRequestId }));
+          }
+          return response(202, 'account_closed_cleanup_pending', cookies);
+        }
+        const deprovisioned = await deprovision({ issuer, subject: who.subject }).then(() => true, () => false);
         await provider.deleteUser(token);
-        return response(204, null, cookies);
+        return deprovisioned ? response(204, null, cookies) : response(503, 'deletion_unconfirmed', cookies);
       } catch { return response(503, 'deletion_unconfirmed', cookies); }
     }
 

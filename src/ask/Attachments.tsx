@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "../adapter/core";
-import { getCurrentWebview } from "../adapter/web";
+import { hostAdapter } from "../adapter";
 import { FileTextIcon, FolderIcon } from "../components/Icons";
 import { formatBytes } from "./attachmentBytes";
 
@@ -14,7 +14,12 @@ type Inspection = {
   thumbnail?: string;
   detail?: string;
 };
-type Entry = Omit<Inspection, "state"> & { path: string; state: Inspection["state"] | "processing" };
+type Entry = Omit<Inspection, "state"> & {
+  path: string;
+  state: Inspection["state"] | "processing";
+  displayName?: string;
+  selectionKey?: string;
+};
 const nameOf = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 
 export function useAttachments({ chatId, project, generation, enabled }: {
@@ -30,12 +35,34 @@ export function useAttachments({ chatId, project, generation, enabled }: {
   const [pending, setPending] = useState(false);
   const epoch = useRef(0);
   const working = useRef<number | null>(null);
+  const webPicker = useRef<HTMLInputElement | null>(null);
+  const webPreviews = useRef(new Set<string>());
   const entries = drafts[key] ?? [];
   useLayoutEffect(() => {
     epoch.current++;
     setDragging(false);
-    return () => { epoch.current++; };
+    return () => {
+      epoch.current++;
+      webPicker.current?.remove();
+      webPicker.current = null;
+    };
   }, [key, enabled]);
+  useEffect(() => {
+    const retained = new Set(Object.values(drafts).flatMap(entries => entries.map(entry => entry.thumbnail)));
+    for (const preview of webPreviews.current) {
+      if (!retained.has(preview)) {
+        URL.revokeObjectURL(preview);
+        webPreviews.current.delete(preview);
+      }
+    }
+  }, [drafts]);
+  useEffect(() => {
+    const previews = webPreviews.current;
+    return () => {
+      for (const preview of previews) URL.revokeObjectURL(preview);
+      previews.clear();
+    };
+  }, []);
 
   const setEntries = (update: (previous: Entry[]) => Entry[]) => {
     setDrafts((previous) => ({ ...previous, [key]: update(previous[key] ?? []) }));
@@ -96,7 +123,7 @@ export function useAttachments({ chatId, project, generation, enabled }: {
   useEffect(() => {
     if (!enabled || !isTauri()) return;
     let cancelled = false;
-    const stop = getCurrentWebview().onDragDropEvent((e: { payload: any }) => {
+    const stop = hostAdapter.getCurrentWebview().onDragDropEvent((e) => {
       if (cancelled || !latest.current.enabled) return;
       if (e.payload.type === "leave") { setDragging(false); return; }
       const { x, y } = e.payload.position;
@@ -110,40 +137,50 @@ export function useAttachments({ chatId, project, generation, enabled }: {
 
   const stageWebFiles = (files: File[]) => {
     if (!enabled || working.current !== null) return;
-    const started = epoch.current;
-    const seen = new Set(entries.map((entry) => entry.path.toLowerCase()));
-    const fresh: File[] = [];
+    const seen = new Set(entries.map((entry) => entry.selectionKey));
+    let available = MAX_BYTES - entries.reduce((sum, entry) => sum + entry.bytes, 0);
+    let capacity = MAX_ITEMS - entries.length;
+    let overLimit = false;
+    const newEntries: Entry[] = [];
     for (const file of files) {
-      const key = file.name.toLowerCase();
+      const key = JSON.stringify([file.name, file.size, file.lastModified, file.type]);
       if (seen.has(key)) continue;
       seen.add(key);
-      fresh.push(file);
-    }
-    let capacity = MAX_ITEMS - entries.length;
-    const candidates = fresh.filter(() => capacity-- > 0);
-    if (fresh.length > candidates.length) show(`Up to ${MAX_ITEMS} attachments per draft. Remove one to add more.`);
-    if (!candidates.length) return;
-    const newEntries: Entry[] = candidates.map((file, index) => {
+      if (available < file.size || capacity === 0) {
+        overLimit = true;
+        continue;
+      }
+      available -= file.size;
+      capacity--;
       const kind: Inspection["kind"] = file.type.startsWith("image/") ? "image"
         : (file.type.startsWith("text/") ? "text" : "file");
-      const entry: Entry = { path: `web-${Date.now()}-${index}`, state: "ready", kind, bytes: file.size };
-      if (kind === "image") (entry as { thumbnail?: string }).thumbnail = URL.createObjectURL(file);
-      return entry;
-    });
-    if (epoch.current !== started) return;
-    setEntries((previous) => [...previous, ...newEntries]);
+      const thumbnail = kind === "image" ? URL.createObjectURL(file) : undefined;
+      if (thumbnail) webPreviews.current.add(thumbnail);
+      newEntries.push({ path: crypto.randomUUID(), displayName: file.name, selectionKey: key,
+        state: "ready", kind, bytes: file.size, thumbnail });
+    }
+    show(overLimit ? "Some files exceed the draft limit of 16 files or 8 MB." : "");
+    if (newEntries.length) setEntries((previous) => [...previous, ...newEntries]);
   };
   const pickWeb = () => {
     if (!enabled || working.current !== null) return;
+    const started = epoch.current;
+    webPicker.current?.remove();
     const input = document.createElement("input");
+    webPicker.current = input;
+    const close = () => {
+      if (webPicker.current === input) webPicker.current = null;
+      input.remove();
+    };
     input.type = "file";
     input.multiple = true;
     input.style.display = "none";
     input.addEventListener("change", () => {
       const files = Array.from(input.files ?? []);
-      input.remove();
-      if (files.length) stageWebFiles(files);
-    });
+      close();
+      if (epoch.current === started && files.length) stageWebFiles(files);
+    }, { once: true });
+    input.addEventListener("cancel", close, { once: true });
     document.body.appendChild(input);
     input.click();
   };
@@ -166,9 +203,10 @@ export function AttachmentTray({ items, hint, pending, onRetry, onRemove }: {
     {hint && <p className="ap-attachment-note" role="status">{hint}</p>}
     <ul className="ap-attachment-list" aria-label="Staged files">
       {items.map((item) => {
-        const name = nameOf(item.path);
-        const type = item.kind === "text" ? "Text" : item.kind === "image" ? "PNG" : item.kind === "folder" ? "Folder" : "File";
-        const state = item.state === "processing" ? "Checking…" : item.state === "ready" ? "Ready on this device" : item.state === "unsupported" ? "Unsupported" : "Could not read";
+        const name = item.displayName ?? nameOf(item.path);
+        const type = item.kind === "text" ? "Text" : item.kind === "image" ? "Image" : item.kind === "folder" ? "Folder" : "File";
+        const state = item.state === "processing" ? "Checking…" : item.state === "ready" ? item.selectionKey ? "Selected" : "Ready on this device"
+          : item.state === "unsupported" ? "Unsupported" : "Could not read";
         return <li className="ap-attachment" key={item.path} data-state={item.state}>
           {item.thumbnail ? <img src={item.thumbnail} alt="" /> : item.kind === "folder"
             ? <FolderIcon width={20} height={20} aria-hidden /> : <FileTextIcon width={20} height={20} aria-hidden />}

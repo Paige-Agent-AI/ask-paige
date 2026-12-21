@@ -127,10 +127,21 @@
 .memory-management h3:not(:first-child) { margin-top: 12px; }
 .memory-management form, .memory-item { display: grid; gap: 8px; min-width: 0; }
 .memory-management textarea { resize: vertical; min-height: 5em; }
+.memory-management :is(select, textarea) { padding: var(--pd-space-2) var(--pd-space-3); }
+.memory-consent { padding-block-end: var(--pd-space-4); border-block-end: 1px solid var(--pd-border); }
+.memory-consent :where(label, select, p) { max-inline-size: 100%; min-inline-size: 0; }
+.memory-consent-field { font-weight: 600; }
+.memory-consent-check {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--pd-space-3);
+  padding-block: var(--pd-space-2); border-block-end: 1px solid var(--pd-border); min-block-size: 36px;
+}
+.memory-consent-check input { flex: none; inline-size: 1.1rem; block-size: 1.1rem; margin: 0; accent-color: var(--pd-accent); }
+.memory-consent .settings-scope-actions { margin-block-start: var(--pd-space-2); }
 .memory-item { border-block-start: 1px solid var(--pd-border); padding-block: 12px; overflow-wrap: anywhere; }
 .memory-item summary { cursor: pointer; color: var(--pd-text); }
 
 @media (pointer: coarse) {
+  .memory-consent-check { min-block-size: var(--pd-touch-target); }
   .settings-compact-section select, #reply-style, .memory-management select, .memory-item summary { min-block-size: var(--pd-touch-target); }
   .memory-item summary { align-content: center; }
 }

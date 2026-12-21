@@ -27,21 +27,24 @@
 
 /* Draft attachment rail: keep the editor reachable with a full batch. */
 .ap-attachments { min-width: 0; padding-top: 8px; }
-.ap-attachment-note { margin: 0 0 5px; color: var(--pd-text-muted); font-size: 12px; }
+.ap-attachment-note { margin: 0 0 var(--pd-space-1); color: var(--pd-text-muted); font-size: var(--pd-text-base); }
 .ap-attachment-list {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
   max-height: min(26vh, 168px); overflow: auto; gap: 6px; padding: 4px; margin: 0; list-style: none;
 }
 .ap-attachment {
-  display: flex; align-items: center; min-width: 0; gap: 7px; padding: 6px 8px;
+  display: flex; align-items: center; min-width: 0; gap: var(--pd-space-2); padding: var(--pd-space-2);
   border: 1px solid var(--pd-border); border-radius: 10px; background: var(--pd-bg-panel);
 }
 .ap-attachment > img { flex: 0 0 38px; width: 38px; height: 32px; object-fit: contain; }
 .ap-attachment > svg, .ap-attachment > button { flex: none; }
 .ap-attachment-info { display: grid; flex: 1; min-width: 0; line-height: 1.45; }
-.ap-attachment-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-.ap-attachment-info span, .ap-attachment-info small { font-size: 11px; color: var(--pd-text-muted); overflow-wrap: anywhere; }
+.ap-attachment-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--pd-text-base); }
+.ap-attachment-info span, .ap-attachment-info small { font-size: var(--pd-text-sm); color: var(--pd-text-muted); overflow-wrap: anywhere; }
 .ap-attachment button { min-height: 28px; }
+@media (pointer: coarse) {
+  .ap-attachment button { min-block-size: var(--pd-touch-target); min-inline-size: var(--pd-touch-target); }
+}
 
 /* Input */
 .ap-inputrow textarea {

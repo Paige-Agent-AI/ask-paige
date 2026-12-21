@@ -24,6 +24,7 @@
  */
 import { createInferenceHandler } from "./handler.mjs";
 import { createReviewedContextReader } from "./reviewed-context.mjs";
+import { createConsentBoundRecall } from "./consented-context.mjs";
 import { createGenerationWorker } from "./worker.mjs";
 import { sseFrame, cursorFromLastEventId, TERMINAL_STATES } from "./events.mjs";
 
@@ -56,6 +57,9 @@ export function composeAwsInference(store, {
   verifySession = async () => null,
   eventsMaxMs = 120_000,
   reviewedMemory,
+  consentedMemory,
+  memoryTurn,
+  accountAllowed,
 } = {}) {
   const privacyQualified = () => process.env.INFERENCE_PRIVACY_QUALIFIED === "true";
 
@@ -73,11 +77,14 @@ export function composeAwsInference(store, {
     })();
     return { ack, done: undefined };
   };
-  const handler = createInferenceHandler({ readApiKey, baseUrl, ...store, privacyQualified, startGeneration: invokeWorker });
+  const handler = createInferenceHandler({ readApiKey, baseUrl, ...store, privacyQualified, startGeneration: invokeWorker, accountAllowed,
+    ...(memoryTurn ? { acceptTurn: memoryTurn.acceptTurn, memoryEligible: true } : {}) });
 
   // Worker role: exactly-once generation for an accepted operation context.
-  const worker = createGenerationWorker({ readApiKey, baseUrl, ...store,
-    readReviewedContext: reviewedMemory ? createReviewedContextReader(reviewedMemory) : undefined });
+  if (consentedMemory && reviewedMemory) throw new Error("Ambiguous Memory recall configuration");
+  const readReviewedContext = consentedMemory ? createConsentBoundRecall(consentedMemory) :
+    reviewedMemory ? createReviewedContextReader(reviewedMemory) : undefined;
+  const worker = createGenerationWorker({ readApiKey, baseUrl, ...store, readReviewedContext, accountAllowed });
   const workerHandler = async (context) => worker(context);
 
   // Events role: authenticated SSE replay (wrap with awslambda.streamifyResponse).

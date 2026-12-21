@@ -1801,3 +1801,6 @@
   outline-offset: 2px;
   border-radius: var(--pd-radius-sm);
 }
+/* Temporary conversations: one compact section and one factual status line. */
+.ask-left-rail .ask-left-head { flex-direction: column; gap: 6px; }
+.ask-temporary-status { padding: 2px var(--pd-space-2) 0; }

@@ -2,18 +2,18 @@ import { useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEf
 import { HostAdapterError, invoke } from "../adapter/core";
 import { hostAdapter } from "../adapter";
 import { OwnerContext } from "../components/ownerContext";
-import { getHostedConversationScope, hasPendingHostedSend, hasVerifiedHostedSendScope, startNewHostedDraft, type HostedReply } from "../adapter/web";
+import { getHostedChatMode, getHostedConversationScope, hasPendingHostedSend, hasVerifiedHostedSendScope, startNewHostedDraft, type HostedReply } from "../adapter/web";
 import { downloadBlob } from "../browserDownload";
 import Markdown from "react-markdown";
 import { Composer } from "../ask/Composer";
-import { clearComposerDraft, composerDraftKey, readComposerDraft, writeComposerDraft } from "../ask/composerDraft";
+import { clearComposerDraft, composerDraftKey, readComposerDraft, readTemporaryDraft, temporaryDraftKey, writeComposerDraft, writeTemporaryDraft } from "../ask/composerDraft";
 import { AttachmentTray, useAttachments } from "../ask/Attachments";
 import { decodeHostedMessages, pendingHostedReply, readHostedChatList, readHostedChatSelection, rememberHostedChatSelection } from "../ask/hostedHistory";
 import { finishWebsiteDraft, isWebsiteDraftEntry, readWebsiteDraft, retainWebsiteDraft, type WebsiteDraft } from "../ask/websiteDraft";
 import { Welcome } from "../ask/Welcome";
 import { Button } from "../components/Button";
 import { Card } from "../components/Card";
-import { ActivityIcon, ArrowUpIcon, BookIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, CpuIcon, FileTextIcon, FolderIcon, MoonIcon, NewChatIcon, SettingsIcon, SidebarIcon, SignOutIcon, SunIcon, ThumbsDownIcon, ThumbsUpIcon } from "../components/Icons";
+import { ActivityIcon, ArrowUpIcon, BookIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, CopyIcon, CpuIcon, FileTextIcon, FolderIcon, MoonIcon, NewChatIcon, SettingsIcon, SidebarIcon, SignOutIcon, SunIcon, ThumbsDownIcon, ThumbsUpIcon } from "../components/Icons";
 import { ReadAloud } from "../voice/ReadAloud";
 import { VoiceConversation } from "../voice/VoiceConversation";
 import { readVoicePrefs } from "../voice/prefs";
@@ -147,6 +147,7 @@ type ComposerMenu = "options" | "skills" | "workflows";
 type ChatDraft = {
   input: string;
   mode: AskMode;
+  temporary: boolean;
   skillId: string | null;
   attachments: string[];
   contextRefs: string[];
@@ -369,6 +370,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   // It is pinned to the conversation record when the first message is sent —
   // never before, so picking a project never creates an empty record.
   const [pendingWorkspace, setPendingWorkspace] = useState<string | null>(null);
+  // A hosted Temporary intent for a brand-new draft. Once a conversation
+  // exists its server-reported mode governs; this flag only covers the
+  // pre-send draft.
+  const [temporaryDraft, setTemporaryDraft] = useState(false);
   // Pin a draft-chosen project once the first turn has finished: the turn lock
   // is released then, so chat_pin_workspace never blocks the send flow.
   const pendingPinRef = useRef<{ chatId: string; root: string } | null>(null);
@@ -429,7 +434,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const missingHostedReply = useRef<HostedReply | null>(null);
   // A pending project belongs only to a not-yet-sent draft: once a real
   // conversation is active, the draft context is discarded.
-  useEffect(() => { if (activeChatId) setPendingWorkspace(null); }, [activeChatId]);
+  useEffect(() => { if (activeChatId) { setPendingWorkspace(null); setTemporaryDraft(false); } }, [activeChatId]);
   const [chatQuery, setChatQuery] = useState("");
   const [showArchived, setShowArchived] = useState(false);
   const [teamPicker, setTeamPicker] = useState(false);
@@ -518,6 +523,12 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     () => chats.find((c) => c.id === activeChatId) ?? null,
     [chats, activeChatId],
   );
+  // Server-reported Temporary mode wins. The draft flag only covers a new
+  // conversation before its first accepted turn; the adapter's per-chat mode
+  // covers a just-opened conversation whose summary is still loading.
+  const temporaryChat = hosted && (activeChat?.temporary === true
+    || (activeChatId !== null && getHostedChatMode(activeChatId) === "temporary")
+    || (activeChatId === null && temporaryDraft));
   const messages = activeChat?.messages;
   useEffect(() => {
     const sent = submittedVoice.current;
@@ -608,9 +619,11 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         c.messages.some((m) => m.text.toLowerCase().includes(q))),
     );
   }, [chats, chatQuery, showArchived]);
+  const temporaryChats = useMemo(() => filteredChats.filter((c) => c.temporary), [filteredChats]);
+  const standardChats = useMemo(() => filteredChats.filter((c) => !c.temporary), [filteredChats]);
   const projectChats = useMemo(() => {
     const groups = new Map<string, { root: string | null; chats: Chat[] }>();
-    for (const chat of filteredChats) {
+    for (const chat of standardChats) {
       const root = chat.project_roots[0] ?? null;
       const key = root ? rootKeyOf(root) : "";
       const existing = groups.get(key);
@@ -618,7 +631,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
       else groups.set(key, { root, chats: [chat] });
     }
     return [...groups.entries()];
-  }, [filteredChats]);
+  }, [standardChats]);
   const independentChats = projectChats.find(([key]) => key === "")?.[1].chats ?? [];
   const projectGroups = useMemo(() => {
     type ProjectGroup = { root: string; chats: Chat[]; name?: string };
@@ -721,6 +734,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     if (input) return;
     const saved = readComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), activeChatId));
     if (saved) setInput(saved);
+    if (activeChatId === null) {
+      setTemporaryDraft(readTemporaryDraft(sessionStorage, temporaryDraftKey(getHostedConversationScope(), null)));
+    }
   }, [visible, historyLoaded, chatError, activeChatId]);
 
   useEffect(() => {
@@ -1028,8 +1044,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     const isVisualInput = (path: string) => visual && [before, css].some((selected) =>
       path.replace(/\\/g, "/").toLowerCase() === selected.replace(/\\/g, "/").toLowerCase());
     const composer: ComposerState = savedTask
-      ? { mode: "plan", attachments: [], contextRefs: [], modelChoice: chatModelOverride }
+      ? { mode: "plan", temporary: temporaryChat, attachments: [], contextRefs: [], modelChoice: chatModelOverride }
       : { mode: template ? "build" : composerMode,
+          temporary: temporaryChat,
           attachments: attachments.filter((path) => !isVisualInput(path)),
           contextRefs: contextRefs.filter((path) => !isVisualInput(path)),
           modelChoice: chatModelOverride, skillId: selectedSkill?.id ?? (intent?.kind === "skill" ? intent.id : undefined),
@@ -1056,6 +1073,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
       const keepTypedDraft = override !== undefined && !!input.trim() && input.trim() !== text;
       if (!keepTypedDraft || activeChat?.id !== started.chat_id) {
         clearComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), activeChat?.id ?? null));
+        if (activeChatId === null) {
+          writeTemporaryDraft(sessionStorage, temporaryDraftKey(getHostedConversationScope(), null), false);
+        }
       }
       if (keepTypedDraft) writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), started.chat_id), input);
       finishActiveWebsiteDraft();
@@ -1275,6 +1295,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     }
     setInput(value);
     writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), activeChatId), value);
+    if (activeChatId === null) {
+      writeTemporaryDraft(sessionStorage, temporaryDraftKey(getHostedConversationScope(), null), temporaryChat);
+    }
     setSlashOpen(value.startsWith("/") && !value.includes(" "));
     const atMatch = value.match(/@([\w./-]*)$/);
     if (atMatch) { setAtOpen(true); setAtQuery(atMatch[1]); } else { setAtOpen(false); }
@@ -1327,7 +1350,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
   const rememberDraft = () => {
     drafts.current.set(activeChatId ?? "", {
-      input, mode, skillId, attachments, contextRefs, workflowDraft, workflowIntentText,
+      input, mode, temporary: temporaryDraft, skillId, attachments, contextRefs, workflowDraft, workflowIntentText,
       workflowChoices, skipIntentText, visualProposalOnly, restartBeforeTests, workflowFile, beforePng, captureWindow,
     });
   };
@@ -1336,6 +1359,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     const draft = drafts.current.get(id ?? "");
     setInput(draft?.input ?? readComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), id)));
     setMode(draft?.mode ?? "plan");
+    setTemporaryDraft(draft ? draft.temporary
+      : id === null && readTemporaryDraft(sessionStorage, temporaryDraftKey(getHostedConversationScope(), null)));
     setSkillId(draft?.skillId ?? null);
     if (!draft) return;
     setAttachments(draft.attachments);
@@ -1379,8 +1404,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     setExportMsg(null);
   };
 
-  const newChat = (initialText = "", websiteEntry: WebsiteDraft | null = null, fromHistory = false) => {
+  const newChat = (initialText = "", websiteEntry: WebsiteDraft | null = null, fromHistory = false, temporary = false) => {
     if (!historyLoaded || websiteDraftRecovery !== null || chatAction.current || ask.busy) return false;
+    setTemporaryDraft(hosted && temporary);
     if (!activeChatId && !initialText && !websiteEntry) {
       if (!fromHistory) navigation?.navigate({ screen: "ask", chat: null });
       if (compactHistory) setLeftOpen(false);
@@ -1409,12 +1435,20 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     clearComposer(initialText);
     setMode("plan");
     if (!initialText && !websiteEntry) restoreDraft(null);
+    // The explicit action wins over a restored draft intent.
+    setTemporaryDraft(hosted && temporary);
+    writeTemporaryDraft(sessionStorage, temporaryDraftKey(getHostedConversationScope(), null), hosted && temporary);
     if (!fromHistory) navigation?.navigate({ screen: "ask", chat: null });
     // An independent conversation opens immediately: no project palette, no
     // inherited project, and no persistent record until the first message is
     // actually sent (ask.send creates the conversation record).
     requestAnimationFrame(() => inputRef.current?.focus());
     return true;
+  };
+  // One explicit Temporary action: it reuses the ordinary new-conversation
+  // path and only marks the draft intent. The server decides the mode.
+  const newTemporaryChat = () => {
+    if (hosted) newChat("", null, false, true);
   };
   const canOpenDraft = historyLoaded && websiteDraftRecovery === null && !chatPending && !ask.busy && !teamPicker;
   const openRequestedDraft = useEffectEvent(newChat);
@@ -1675,10 +1709,12 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         aria-current={c.id === activeChatId ? "true" : undefined}
         disabled={chatPending || teamPicker}
       >
-        {c.archived ? <FolderIcon className="ask-chat-item-icon" width={14} height={14} aria-hidden /> : <FileTextIcon className="ask-chat-item-icon" width={14} height={14} aria-hidden />}
+        {c.temporary ? <ClockIcon className="ask-chat-item-icon" width={14} height={14} aria-hidden />
+          : c.archived ? <FolderIcon className="ask-chat-item-icon" width={14} height={14} aria-hidden />
+          : <FileTextIcon className="ask-chat-item-icon" width={14} height={14} aria-hidden />}
         <span className="ask-chat-item-text">
           <span className="ask-chat-item-title">{c.title}</span>
-          <span className="ask-chat-item-meta">{c.team ? `Team · ${c.team.members.length} specialists` : `${c.message_count ?? c.messages.length} messages · ${fmtTs(c.updated_at)}`}</span>
+          <span className="ask-chat-item-meta">{c.temporary ? "Temporary · " : ""}{c.team ? `Team · ${c.team.members.length} specialists` : `${c.message_count ?? c.messages.length} messages · ${fmtTs(c.updated_at)}`}</span>
         </span>
         {c.id === activeChatId && pendingApproval && <span className="ask-project-approval" aria-label="Approval required" />}
       </button>
@@ -1787,6 +1823,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               <button type="button" className="ask-new-chat ask-rail-btn" onClick={() => newChat()} disabled={!canOpenDraft} title="New conversation" aria-label="New conversation">
                 <NewChatIcon width={18} height={18} aria-hidden />
               </button>
+              <button type="button" className="ask-new-chat ask-rail-btn" onClick={newTemporaryChat} disabled={!canOpenDraft} title="New temporary chat" aria-label="New temporary chat">
+                <ClockIcon width={18} height={18} aria-hidden />
+              </button>
             </div>
             <div className="ask-rail-spacer" aria-hidden="true" />
             <nav className="ask-left-nav-hosted ask-rail-nav" aria-label="App navigation">
@@ -1813,6 +1852,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 <NewChatIcon width={16} height={16} aria-hidden />
                 {hosted ? "New conversation" : "New chat"}
               </button>
+              {hosted && <button type="button" className="ask-new-chat ask-new-temporary" onClick={newTemporaryChat} disabled={!canOpenDraft}>
+                <ClockIcon width={16} height={16} aria-hidden />
+                New temporary chat
+              </button>}
               {!hosted && <button type="button" className="ask-add-project" onClick={addProject} disabled={chatPending || ask.busy || teamPicker}>
                 <FolderIcon width={16} height={16} aria-hidden />
                 Add project
@@ -1841,6 +1884,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               )}
               {independentChats.length > 0 && <div className="ask-project-label">{hosted ? "Recent conversations" : "Chats"}</div>}
               {renderChatRows(independentChats)}
+              {temporaryChats.length > 0 && <>
+                <div className="ask-project-label">Temporary</div>
+                {renderChatRows(temporaryChats)}
+              </>}
               {projectGroups.length > 0 && <>
                 <div className="ask-project-label">Projects</div>
                 {projectGroups.map(([key, group]) => (
@@ -2434,6 +2481,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   : savedTask ? "Check workspace access or look up a Linear issue while this task is paused"
                   : hosted ? "Message Ask PAIGE…" : "Message Ask PAIGE, or @mention a specialist..."}
                 inputAriaDescribedBy={hosted && !canSubmit ? "ask-hosted-status"
+                  : temporaryChat ? "ask-temporary-status"
                   : selectedSkill && !savedTask ? "ask-active-skill" : undefined}
                 inputDisabled={websiteDraftRecovery !== null || projectPicker || ask.busy || chatPending || !!activeChat?.archived}
                 onInputChange={handleInputChange}
@@ -2476,9 +2524,14 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   <span className={`ask-dot ask-dot-second ${openrouterHealth?.authenticated ? "on" : "off"}`} />
                   OpenRouter
                 </div>}
-                routeLine={ask.busy && ask.selection?.selected ? <div className="ask-selected-line">
-                  Route: {ask.selection.selected.id} · {ask.selection.selected.gateway}
-                </div> : null}
+                routeLine={<>
+                  {temporaryChat && <div className="ap-status-line ask-temporary-status" id="ask-temporary-status" role="status">
+                    Temporary conversation · Memory is skipped for this chat.
+                  </div>}
+                  {ask.busy && ask.selection?.selected && <div className="ask-selected-line">
+                    Route: {ask.selection.selected.id} · {ask.selection.selected.gateway}
+                  </div>}
+                </>}
               />
             </div>
 

@@ -54,6 +54,8 @@ export interface Chat {
   updated_at: number;
   archived: boolean;
   message_count?: number; // Hosted summaries keep their count before the conversation is opened.
+  /** Server-reported Temporary mode for a hosted conversation row. */
+  temporary?: boolean;
   team?: ChatTeam;
   specialists?: TeamMember[];
   project_roots: string[];

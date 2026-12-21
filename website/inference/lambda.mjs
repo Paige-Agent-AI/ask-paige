@@ -17,7 +17,7 @@
  *      WORKER_FUNCTION_NAME (accept role), INFERENCE_SECRET_ARN,
  *      INFERENCE_BASE_URL, INFERENCE_PRIVACY_QUALIFIED.
  */
-import { composeAwsInference, readApiKey } from "./aws.mjs";
+import { composeAwsInference } from "./aws.mjs";
 import { createAskConversationStore } from "./cloud-adapter/ask-conversation-store.mjs";
 import { createDataApiExecutor } from "./cloud-adapter/ask-conversation-store-aws.mjs";
 
@@ -29,10 +29,28 @@ const store = createAskConversationStore({
   }),
 });
 
+const memoryEnabled = process.env.ASK_HOSTED_MEMORY_ENABLED === "true";
+const memory = memoryEnabled || process.env.ASK_MEMORY_ACCOUNT_GUARD === "true" ?
+  await (await import("../owner-auth/memory-aws.mjs")).loadHostedMemory({ acceptWithoutMemory: store.acceptTurn }) : null;
 const { handler, workerHandler } = composeAwsInference(store, {
   baseUrl: process.env.INFERENCE_BASE_URL || "https://openrouter.ai/api/v1",
   workerFunctionName: process.env.WORKER_FUNCTION_NAME,
+  ...(memoryEnabled ? { memoryTurn: memory.turn, consentedMemory: memory.consentedMemory } : {}),
+  accountAllowed: memory?.accountAllowed,
 });
 
 export const accept = handler;
-export const worker = workerHandler;
+export async function worker(input, execution) {
+  if (input?.kind !== "ask-memory-withdrawal") return workerHandler(input);
+  if (!memory) throw new Error("Ask Memory recovery is unavailable");
+  let after = null;
+  let settled = 0;
+  do {
+    if (execution?.getRemainingTimeInMillis?.() < 9_000) throw new Error("Ask Memory cleanup is pending");
+    const progress = await memory.reconcileWithdrawal(input.identity, { after, limit: 4 });
+    if (progress.pending) throw new Error("Ask Memory cleanup is pending");
+    settled += progress.settled;
+    after = progress.next;
+  } while (after !== null);
+  return { status: "withdrawal_reconciled", settled };
+}

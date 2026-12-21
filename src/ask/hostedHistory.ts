@@ -70,10 +70,12 @@ export async function readHostedChatList(
   const chats: Chat[] = summaries.map((item) => {
     const row = item as {
       id?: string; title?: string | null; updated_at?: string; is_archived?: boolean; message_count?: number;
+      temporary?: boolean;
     } | null;
     if (typeof row?.id !== "string" || !originalId.test(row.id) || seen.has(row.id)
       || (row.title !== null && typeof row.title !== "string") || typeof row.is_archived !== "boolean"
       || typeof row.updated_at !== "string" || !Number.isFinite(Date.parse(row.updated_at))
+      || (row.temporary !== undefined && typeof row.temporary !== "boolean")
       || typeof row.message_count !== "number" || !Number.isSafeInteger(row.message_count) || row.message_count < 0) {
       throw new Error("Saved conversations are unavailable.");
     }
@@ -81,6 +83,7 @@ export async function readHostedChatList(
     return {
       id: row.id, title: row.title || "Conversation", updated_at: Date.parse(row.updated_at),
       archived: row.is_archived, message_count: row.message_count,
+      ...(row.temporary === true ? { temporary: true } : {}),
       project_roots: [], messages: [], execution: [], recorded_turn_ids: [],
     };
   });

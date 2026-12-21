@@ -16,6 +16,34 @@ export function composerDraftKey(scope: string | null, chatId: string | null): s
   return `${prefix}.${scope ?? "local"}.${chatId ?? "new"}`;
 }
 
+/**
+ * Companion key for the hosted Temporary intent of an unsent draft. It shares
+ * the draft prefix (so ending the session removes it) and stores one boolean,
+ * never message text. A reload before the first send can then restore the
+ * Temporary affordance honestly instead of silently turning it into a
+ * standard draft.
+ */
+export function temporaryDraftKey(scope: string | null, chatId: string | null): string {
+  return `${prefix}.temporary.${scope ?? "local"}.${chatId ?? "new"}`;
+}
+
+export function readTemporaryDraft(storage: DraftStorage, key: string): boolean {
+  try {
+    return storage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeTemporaryDraft(storage: DraftStorage, key: string, value: boolean): void {
+  try {
+    if (value) storage.setItem(key, "1");
+    else storage.removeItem(key);
+  } catch {
+    // The in-memory draft intent still applies when storage is unavailable.
+  }
+}
+
 export function readComposerDraft(storage: DraftStorage, key: string): string {
   try {
     const value = storage.getItem(key);

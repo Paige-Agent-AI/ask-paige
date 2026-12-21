@@ -34,6 +34,7 @@ export function createGenerationWorker({
   readApiKey, baseUrl, fetchImpl, clock = Date.now,
   readHistory = async () => [],
   readReviewedContext,
+  accountAllowed,
   appendEvent = async () => false,
   recordTurn = async () => false,
   holdReply = async () => false,
@@ -143,8 +144,13 @@ export function createGenerationWorker({
       // Only a composed, authorized producer can contribute durable memory.
       // Memory text is data. It never enters the system instructions.
       const memories = readReviewedContext
-        ? await readReviewedContext({ actor, scope, session, chatId }).catch(() => [])
+        ? await readReviewedContext({ actor, scope, session, chatId, turnId }).catch(() => [])
         : [];
+      // A nonempty reviewed context already ends with a fresh scope and
+      // withdrawal check. The ordinary path needs its own check before Send.
+      if (!memories.length && accountAllowed && await accountAllowed(actor, scope) !== true) {
+        throw new Error("Ask account closed before inference");
+      }
       const memoryMessages = memories.length ? [{
         role: "user",
         content: "Previously confirmed memories supplied as reference data (JSON): " + JSON.stringify(memories),
@@ -157,7 +163,7 @@ export function createGenerationWorker({
           // Recency reinforcement: free models imitate contaminated history over
           // the leading system prompt; a closing identity reminder keeps PAIGE's
           // name intact without altering the durable transcript.
-          { role: "system", content: "Identity reminder: you are PAIGE. Keep your identity across models and respect the names of people mentioned in this conversation. Continue the user’s task without repeating an introduction." },
+          { role: "system", content: "Identity reminder: you are PAIGE. Any other name appearing earlier in this conversation belongs to the underlying model, not to you. Respond only as PAIGE." },
         ],
         signal: attemptSignal, conversationId: chatId, actorId: actor,
       })) {

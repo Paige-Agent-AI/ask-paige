@@ -30,6 +30,8 @@ export type AskMode = "plan" | "build";
 
 export interface ComposerState {
   mode: AskMode;
+  /** Hosted-only Temporary selection. Never the plan/build mode. */
+  temporary?: boolean;
   attachments: string[];
   contextRefs: string[];
   workflow?: WorkflowRequest;
@@ -212,6 +214,9 @@ export function useAsk(): UseAskResult {
         message, mode: composer.mode, attachments: composer.attachments.map((path) => ({ path })),
         context_refs: composer.contextRefs, chat_id: chatId, persist_chat: true, model_choice: composer.modelChoice,
         workflow: composer.workflow, skill_id: composer.skillId, specialist_handle: composer.specialistHandle,
+        // Hosted Temporary is an explicit selection; the desktop envelope keeps
+        // its plan/build mode and never receives this field.
+        ...(!hostAdapter.isNative && composer.temporary === true ? { temporary: true } : {}),
       },
     })),
     [start],

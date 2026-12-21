@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../components/Button";
+import { MemoryConsent } from "./MemoryConsent";
+import { memoryRequest } from "./memoryRequest";
 
 const kinds = { preference: "Preference", decision: "Decision", commitment: "Commitment", open_loop: "Unfinished work", known_context: "Project note" } as const;
 type Kind = keyof typeof kinds;
-type Item = { kind?: Kind; id: string; scope: string; content: string; updatedAt: string; source: string; application: string; reason: string };
-type Inventory = { version: 1; resolution?: "completed" | "closed_without_effect"; items: Item[]; scopes: { id: string; label: string }[] };
+type Item = { kind?: Kind; id: string; intent?: string; scope: string; content: string; updatedAt: string; source: string; application: string; reason: string };
+type Inventory = { version: 1; resolution?: "completed" | "closed_without_effect"; nextCursor?: string;
+  items: Item[]; scopes: { id: string; label: string; writable?: boolean }[] };
 type Form = { kind?: Kind; action: "save" | "correct" | "forget"; scope: string; content: string; item?: Item };
 
 type Pending = { operation: Form["action"]; scope: string; intent: string; id?: string; updatedAt?: string };
@@ -38,11 +41,7 @@ async function clearChange(account: string, intent: string) {
 }
 
 async function readView(account: string, action: Record<string, unknown>, signal: AbortSignal): Promise<Inventory> {
-  const body = JSON.stringify({ version: 1, ...action });
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
-  const response = await fetch("/api/ask-owner/auth/memory", { method: "POST", credentials: "same-origin",
-    cache: "no-store", redirect: "error", headers: { "Content-Type": "application/json", "X-Ask-Workspace-Account": account,
-      "x-amz-content-sha256": Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2,"0")).join("") }, body, signal });
+  const response = await memoryRequest(account, action, signal);
   if (response.status === 202) throw new Error("pending");
   if (!response.ok && response.headers.get("X-Ask-Workspace-Account") === account && typeof action.intent === "string") {
     const rejection = await response.clone().json().catch(() => ({}));
@@ -54,7 +53,8 @@ async function readView(account: string, action: Record<string, unknown>, signal
   if (response.status === 401 || response.status === 403) throw new Error("denied");
   if (!response.ok || response.headers.get("X-Ask-Workspace-Account") !== account) throw new Error("unavailable");
   const result = await response.json();
-  if (result.version !== 1 || !Array.isArray(result.items) || !Array.isArray(result.scopes)) throw new Error("unavailable");
+  if (result.version !== 1 || !Array.isArray(result.items) || !Array.isArray(result.scopes) ||
+      (result.nextCursor !== undefined && typeof result.nextCursor !== "string")) throw new Error("unavailable");
   if (action.action === "reconcile" && result.settledIntent !== action.intent) throw new Error("pending");
   return result;
 }
@@ -71,6 +71,7 @@ export function MemorySettings({ account }: { account: string | null }) {
   editing.current = form !== null;
   const submitting = useRef(false);
   const active = useRef<AbortController | null>(null);
+  const firstLoaded = useRef<string | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const cancel = useRef<HTMLDivElement>(null);
@@ -78,6 +79,11 @@ export function MemorySettings({ account }: { account: string | null }) {
     if (form?.action === "forget") cancel.current?.querySelector("button")?.focus();
     else if (form) input.current?.focus();
   }, [form?.action, form?.item?.id]);
+  useEffect(() => {
+    if (!firstLoaded.current) return;
+    document.getElementById("saved-memory-" + firstLoaded.current)?.focus();
+    firstLoaded.current = null;
+  }, [view]);
   useEffect(() => {
     let alive = true;
     const load = async () => {
@@ -120,12 +126,42 @@ export function MemorySettings({ account }: { account: string | null }) {
     };
   }, [account, reload]);
   function openForm(next: Form) { setStatus(""); setForm(next); }
+  const loadMore = async () => {
+    if (!account || !view?.nextCursor || form || busy) return;
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    setBusy(true); setStatus("");
+    try {
+      const page = await readView(account, { action: "list", cursor: view.nextCursor }, controller.signal);
+      if (controller.signal.aborted) return;
+      if (JSON.stringify(page.scopes) !== JSON.stringify(view.scopes)) {
+        setReload(current => current + 1);
+        return;
+      }
+      const items = new Map(view.items.map(item => [item.id, item]));
+      firstLoaded.current = page.items.find(item => !items.has(item.id))?.id ?? null;
+      for (const item of page.items) items.set(item.id, item);
+      setView({ ...page, items: Array.from(items.values()) });
+      setStatus(page.nextCursor ? "More saved memories loaded." : "All saved memories loaded.");
+      if (!page.nextCursor && !firstLoaded.current) heading.current?.focus();
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error instanceof Error && error.message === "denied") {
+        setView(null);
+        setStatus("Saved memories are unavailable for this session.");
+      } else setStatus("Couldn’t load more saved memories. Try again.");
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  };
   const submit = async () => {
     if (!account || !form || busy || submitting.current || !view || !active.current || active.current.signal.aborted) return;
     submitting.current = true;
     const action = form.action;
     const command = { action, scope: form.scope, intent: crypto.randomUUID(),
       ...(form.item ? { id: form.item.id, updatedAt: form.item.updatedAt } : {}),
+      ...(form.item?.intent ? { itemIntent: form.item.intent } : {}),
       ...(action === "forget" ? {} : { content: form.content.trim(), ...(form.kind ? { kind: form.kind } : {}) }) };
     active.current.abort();
     const controller = new AbortController();
@@ -163,18 +199,20 @@ export function MemorySettings({ account }: { account: string | null }) {
       if (!controller.signal.aborted) { submitting.current = false; setBusy(false); }
     }
   };
+  const writableScopes = view?.scopes.filter(scope => scope.writable !== false) ?? [];
   return <section className="settings-section" aria-labelledby="settings-memory">
     <div className="settings-section-title">
       <h2 id="settings-memory" ref={heading} tabIndex={-1}>Memory</h2>
       <p>Choose what PAIGE may use in future conversations.</p>
     </div>
     <div className="settings-scope-body memory-management">
+      {account && <MemoryConsent account={account} onSaved={() => setReload(n => n + 1)} />}
       <h3>Saved memories</h3>
       <p role="status">{status || (busy ? "Checking saved memories…" : !account ? "Saved memories are unavailable on this device." :
-        !form && view?.items.length === 0 ? "You haven’t saved any memories here." : "")}</p>
+        !form && view?.items.length === 0 && !view.nextCursor ? "You haven’t saved any memories here." : "")}</p>
       {account && !busy && !view && <div><Button size="sm" onClick={() => setReload(n => n + 1)}>{pendingCheck ? "Check last change" : "Check availability"}</Button></div>}
       {view && !form && <>
-        {view.items.map(item => <article className="memory-item" key={item.id}>
+        {view.items.map(item => <article className="memory-item" key={item.id} id={"saved-memory-" + item.id} tabIndex={-1}>
           <p>{item.content}</p>
           <small>{item.kind && kinds[item.kind] ? kinds[item.kind] + " · " : ""}{view.scopes.find(s => s.id === item.scope)?.label} · {item.application}</small>
           <details><summary>Why does PAIGE remember this?</summary>
@@ -182,12 +220,14 @@ export function MemorySettings({ account }: { account: string | null }) {
             <p>Updated <time dateTime={item.updatedAt}>{new Date(item.updatedAt).toLocaleString()}</time></p>
           </details>
           <div className="settings-scope-actions">
-            <Button size="sm" onClick={() => openForm({ action: "correct", item, kind: item.kind, content: item.content, scope: item.scope })}>Correct</Button>
-            <Button size="sm" onClick={() => openForm({ action: "forget", item, content: item.content, scope: item.scope })}>Forget</Button>
+            {writableScopes.some(scope => scope.id === item.scope) &&
+              <Button size="sm" disabled={busy} onClick={() => openForm({ action: "correct", item, kind: item.kind, content: item.content, scope: item.scope })}>Correct</Button>}
+            <Button size="sm" disabled={busy} onClick={() => openForm({ action: "forget", item, content: item.content, scope: item.scope })}>Forget</Button>
           </div>
         </article>)}
-        {view.scopes.length > 0 && <div><Button size="sm" onClick={() => openForm({
-          action: "save", kind: "preference", scope: view.scopes[0].id, content: "" })}>Add a memory</Button></div>}
+        {view.nextCursor && <div><Button size="sm" disabled={busy} onClick={() => void loadMore()}>Load more saved memories</Button></div>}
+        {writableScopes.length > 0 && <div><Button size="sm" disabled={busy} onClick={() => openForm({
+          action: "save", kind: "preference", scope: writableScopes[0].id, content: "" })}>Add a memory</Button></div>}
       </>}
       {form && view && <form onSubmit={e => { e.preventDefault(); void submit(); }}>
         {form.action === "forget" ? <><h3>Forget this memory?</h3><p>{form.content}</p>
@@ -201,7 +241,7 @@ export function MemorySettings({ account }: { account: string | null }) {
               disabled={busy} onChange={e => setForm({ ...form, content: e.target.value })}/>
             {form.action === "save" ? <><label htmlFor="memory-scope">Use within</label>
               <select id="memory-scope" value={form.scope} disabled={busy} onChange={e => setForm({ ...form, scope: e.target.value })}>
-                {view.scopes.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
+                {writableScopes.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
               </select></> : <p>Use within {view.scopes.find(s => s.id === form.scope)?.label}.</p>}
           </>}
         <div className="settings-scope-actions" ref={cancel}>
