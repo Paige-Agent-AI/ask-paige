@@ -92,8 +92,11 @@ async function exercise(width, baseline = false) {
   ];
   const memoryPorts = new Map(Object.values(subjects).map(subject => [subject, memoryFixture()]));
   let deferAction = null;
+  let loseAckAfterApply = null;
+  let dropMemoryResponse = null;
   let commitLater;
   const delayedAttempts = [];
+  const memoryRequests = [];
   const applicantMemory = memoryPorts.get(subjects[applicant]);
   let granted = true, revokeAfterApply = false, appliedChanges = 0;
   applicantMemory.isCurrent = () => granted;
@@ -105,6 +108,11 @@ async function exercise(width, baseline = false) {
   };
   const fixtureApply = applicantMemory.apply;
   applicantMemory.apply = input => {
+    if (input.action === loseAckAfterApply) {
+      loseAckAfterApply = null;
+      originalApply(input);
+      throw new Error("Fixture acknowledgement lost after commit");
+    }
     if (input.action !== deferAction) return originalApply(input);
     deferAction = null;
     delayedAttempts.push(input);
@@ -173,12 +181,18 @@ async function exercise(width, baseline = false) {
     };
     if (path.startsWith("/api/ask-owner/auth/") || path === "/app" || /^\/app\/(?:[a-z0-9]+\/)?$/.test(path)) {
       const headers = request.headers;
+      const memoryInput = path.endsWith("/auth/memory") && payload ? JSON.parse(payload) : null;
+      if (memoryInput) memoryRequests.push(memoryInput);
       if (path.endsWith("/auth/voice")) assert.equal(headers["x-ask-voice-payload-sha256"], createHash("sha256").update(payload).digest("hex"));
       const cookies = (headers.cookie || "").split(";").map(value => value.trim()).filter(Boolean);
       const result = await auth({
         rawPath: path, rawQueryString: url.search.slice(1), headers, cookies,
         requestContext: { http: { method: request.method } }, body: payload,
       });
+      if (memoryInput && memoryInput.action === dropMemoryResponse && result.statusCode === 200) {
+        dropMemoryResponse = null;
+        return fulfill({ status: 504, body: "Fixture proxy dropped a completed response" });
+      }
       if (result.cookies) {
         response.setHeader("Set-Cookie", result.cookies);
       }
@@ -404,15 +418,32 @@ async function exercise(width, baseline = false) {
   }
   await saved.getByRole("button", { name: "Correct" }).click();
   await page.getByLabel("What should PAIGE remember?").fill("Start pilot updates with one question.");
+  const beforeCorrection = memoryRequests.length;
+  const writesBeforeCorrection = appliedChanges;
+  loseAckAfterApply = "correct";
   await button("Save memory").click();
   await saved.getByText("Start pilot updates with one question.").waitFor();
+  function verifiedOriginalCheck(before, action) {
+    const [mutation, check, extra] = memoryRequests.slice(before);
+    assert.equal(mutation.action, action);
+    assert.deepEqual(check, { version: 1, action: "reconcile", operation: action, scope: mutation.scope,
+      intent: mutation.intent, id: mutation.id, updatedAt: mutation.updatedAt, observeOnly: true });
+    assert.equal(extra, undefined);
+  }
+  verifiedOriginalCheck(beforeCorrection, "correct");
+  assert.equal(appliedChanges, writesBeforeCorrection + 1);
   assert.equal(await saved.getByText("Start pilot updates with the decision.").count(), 0);
   await saved.getByRole("button", { name: "Forget" }).click();
   await button("Cancel").click();
   await saved.getByText("Start pilot updates with one question.").waitFor();
   await saved.getByRole("button", { name: "Forget" }).click();
+  const beforeForget = memoryRequests.length;
+  const writesBeforeForget = appliedChanges;
+  dropMemoryResponse = "forget";
   await button("Confirm forget").click();
   await page.getByText("Removed from saved memories.").waitFor();
+  verifiedOriginalCheck(beforeForget, "forget");
+  assert.equal(appliedChanges, writesBeforeForget + 1);
   assert.equal(await saved.count(), 0);
   if (width === 390) {
     const pendingTab = await context.newPage();
@@ -496,12 +527,18 @@ async function exercise(width, baseline = false) {
   await button("Back to chat").click();
   await heading("Pilot planning").waitFor();
   assert.equal(await composer.inputValue(), "Draft text survives navigation.");
-  await composer.fill("What do you know about me?");
-  await button("Manage saved memories").click();
+  const preferenceInChat = "Remember this for my reports. Lead with the decision.";
+  await composer.fill(preferenceInChat);
+  assert.equal(await button("Manage saved memories").count(), 0);
+  assert.equal(await button("Save preference").count(), 0);
+  await screenshot("chat-memory-request");
+  if (width <= 720) await button("Show conversations").click();
+  await button("Settings").click();
+  await selectSettingsSection("memory", "Memory");
   await button("Add a memory").waitFor();
   assert.equal(await page.locator(".memory-item").count(), 0);
   await button("Back to chat").click();
-  assert.equal(await composer.inputValue(), "What do you know about me?");
+  assert.equal(await composer.inputValue(), preferenceInChat);
   assert.equal(turns.length, 0);
   await composer.fill("Draft text survives navigation.");
   const transcript = page.locator("#ask-transcript");
@@ -630,13 +667,17 @@ async function exercise(width, baseline = false) {
   if (width <= 720) {
     assert.equal(turns.length, 0);
     await page.evaluate(() => { window.fixtureBlockPlay = true; });
-    await composer.fill("A typed follow-up.");
+    const priorMemoryWrites = appliedChanges;
+    await composer.fill(preferenceInChat);
     await button("Send message").click();
     try { await page.getByText("A fixture reply from the saved turn.", { exact: true }).waitFor(); }
     catch (error) {
       throw new Error(JSON.stringify({ turns, seenCommands, messages: await transcript.innerText(),
         alert: await page.getByRole("alert").allTextContents(), url: page.url(), draft: await composer.inputValue() }), { cause: error });
     }
+    assert.equal(turns[0]?.text, preferenceInChat);
+    assert.equal(appliedChanges, priorMemoryWrites);
+    assert.equal(await button("Save preference").count(), 0);
     await page.getByText("Select Play to hear this reply.").waitFor();
     const ready = calls.length;
     await button("Resume reading").click();

@@ -83,4 +83,20 @@ const voice = configureHostedVoice({ reserve: env === 'production' && project ==
     return Parameter?.Type === 'SecureString' ? Parameter.Value : undefined;
   },
 });
-export const handler = createCommercialAuth({ client, issuer, provider, provision, deprovision, voice });
+const memoryEnabled = process.env.ASK_HOSTED_MEMORY_ENABLED === 'true';
+const memory = memoryEnabled || process.env.ASK_MEMORY_ACCOUNT_GUARD === 'true'
+  ? await (await import('./memory-aws.mjs')).loadHostedMemory() : null;
+const cleanupWorker = process.env.ASK_MEMORY_CLEANUP_WORKER;
+if (memory && !/^arn:aws:lambda:us-east-2:[0-9]{12}:function:ask-paige-prod-worker(?::[1-9][0-9]*)?$/.test(cleanupWorker ?? '')) {
+  throw new Error('Ask Memory requires its existing cleanup worker');
+}
+const accountWithdrawal = memory && { ...memory.accountWithdrawal, async enqueue(identity) {
+  const { LambdaClient, InvokeCommand } = await import('@aws-sdk/client-lambda');
+  const lambda = new LambdaClient({ maxAttempts: 1 });
+  const result = await lambda.send(new InvokeCommand({ FunctionName: cleanupWorker, InvocationType: 'Event',
+    Payload: Buffer.from(JSON.stringify({ kind: 'ask-memory-withdrawal', identity })) }),
+  { abortSignal: AbortSignal.timeout(3500) });
+  if (result.StatusCode !== 202) throw new Error('Ask cleanup dispatch unconfirmed');
+} };
+export const handler = createCommercialAuth({ client, issuer, provider, provision, deprovision, voice,
+  ...(memoryEnabled ? { enterpriseMemory: memory.enterpriseMemory } : {}), accountWithdrawal });

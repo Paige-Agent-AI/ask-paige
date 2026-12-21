@@ -129,3 +129,26 @@ test("only a verified terminal no-effect receipt can unlock a pending operation 
   assert.equal(r.statusCode, 200);
   assert.equal(JSON.parse(r.body).resolution, "closed_without_effect");
 });
+
+test("automatic status checks preserve the original intent and get only a scoped result", async () => {
+  const { run, port } = setup();
+  const input = { version: 1, action: "reconcile", intent: crypto.randomUUID(), operation: "save", scope: "pilot",
+    observeOnly: true };
+  let checks = 0;
+  port.apply = () => assert.fail("A status check must never submit a change");
+  port.inspectOperation = (reference, options) => {
+    checks++;
+    assert.equal(reference.intent, input.intent);
+    assert.equal(reference.scope, input.scope);
+    assert.deepEqual(options, { observeOnly: true });
+    return checks === 1 ? null : { ...input, state: "closed_without_effect", verified: true };
+  };
+  assert.equal((await run({ ...input, observeOnly: "true" })).statusCode, 400);
+  assert.equal((await run({ ...input, scope: "unavailable" })).statusCode, 403);
+  assert.equal((await run(input)).statusCode, 202);
+  const settled = await run(input);
+  assert.equal(settled.statusCode, 200);
+  assert.equal(JSON.parse(settled.body).settledIntent, input.intent);
+  assert.equal(JSON.parse(settled.body).resolution, "closed_without_effect");
+  assert.equal(checks, 2);
+});

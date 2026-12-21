@@ -65,6 +65,7 @@ jobs:
             scripts/test-hosted-event-reconnect.mjs
             scripts/test-hosted-reply.mjs
             scripts/test-hosted-shell.mjs
+            scripts/test-memory-change-recovery.mjs
             scripts/test-owner-session.mjs
             scripts/test-website-draft.mjs
           )

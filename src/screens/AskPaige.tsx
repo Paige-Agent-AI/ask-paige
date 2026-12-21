@@ -2419,11 +2419,6 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 </button>
               ))}
             </div>}
-            {hosted && owner?.ownerAccount && /^(?:remember this|forget that|don['’]t remember that|what do you (?:know|remember) about me|why did you remember that|that['’]s no longer correct|keep this within this project)\b/i.test(input.trim()) && (
-              <div><Button size="sm" variant="secondary" onClick={() => navigation?.navigate({ screen: "settings", section: "memory" })}>
-                Manage saved memories
-              </Button></div>
-            )}
             <div className="ap-inputrow">
               <Composer
                 hosted={hosted}

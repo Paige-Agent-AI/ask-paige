@@ -19,7 +19,13 @@ function fixture(state) {
       if (state==="wrong-subject") bound.identity.subject="other";
       if (state==="wrong-operation") bound.operation="other";
       let checks=0;
-      return {bound,authorized:state!=="denied",current:async()=>++checks===1 || state!=="revoked"};
+      return {bound,authorized:state!=="denied",current:async()=>++checks===1 || state!=="revoked",
+        confirmDisclosure:async original=>{
+          seen.push(["confirm"]);
+          if (state==="unreachable") throw new Error("Source unavailable");
+          if (state==="replaced") original.argumentsDigest="different";
+          return {bound:original,disclosureAllowed:state!=="withdrawn",state:state==="pending"?"pending":"committed"};
+        }};
     },
     transport:{
       begin:async()=>{seen.push(["begin"]);return {transactionId:tx};},
@@ -33,7 +39,7 @@ function fixture(state) {
 test("selected Data API operation uses one transaction and bound parameters",async()=>{
   const f=fixture();
   assert.deepEqual(await f.client.getScope(),{actorId:actor,tenantId:tenant});
-  assert.deepEqual(f.names(),["begin","authorize","execute","commit"]);
+  assert.deepEqual(f.names(),["begin","authorize","execute","commit","confirm"]);
   const query=f.seen[2][1];
   assert.equal(query.transactionId,f.seen[1][1].transactionId);
   assert.ok(query.parameters.some(p=>p.name==="subject" && p.value.stringValue==="ordinary-user"));
@@ -50,6 +56,11 @@ test("unknown RPC or caller override is refused before opening any transaction",
   for (const name of ["toString","legacy_save","get_paige_memory"])
     await assert.rejects(f.client.rpc(name,{p_user_id:actor,p_review:{expected_actor:actor,expected_tenant:tenant}}));
   assert.deepEqual(f.names(),[]);
+});
+for (const state of ["pending","replaced","withdrawn","unreachable"]) test("completed database call withholds disclosure: "+state,async()=>{
+  const f=fixture(state);
+  await assert.rejects(f.client.getScope());
+  assert.deepEqual(f.names(),["begin","authorize","execute","commit","confirm"]);
 });
 
 test("switching workspaces during an authorization read withholds the old catalog", async () => {
