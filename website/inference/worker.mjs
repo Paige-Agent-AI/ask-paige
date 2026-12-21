@@ -33,6 +33,8 @@ function boundedHistory(value) {
 export function createGenerationWorker({
   readApiKey, baseUrl, fetchImpl, clock = Date.now,
   readHistory = async () => [],
+  readReviewedContext,
+  accountAllowed,
   appendEvent = async () => false,
   recordTurn = async () => false,
   holdReply = async () => false,
@@ -139,9 +141,24 @@ export function createGenerationWorker({
       // Heartbeat: a slow provider never looks like a lost worker while this
       // worker is alive and renewing its lease.
       heartbeat = setInterval(() => { renewLease({ turnId, actor }).catch(() => {}); }, heartbeatMs);
+      // Only a composed, authorized producer can contribute durable memory.
+      // Memory text is data. It never enters the system instructions.
+      const memories = readReviewedContext
+        ? await readReviewedContext({ actor, scope, session, chatId, turnId }).catch(() => [])
+        : [];
+      // A nonempty reviewed context already ends with a fresh scope and
+      // withdrawal check. The ordinary path needs its own check before Send.
+      if (!memories.length && accountAllowed && await accountAllowed(actor, scope) !== true) {
+        throw new Error("Ask account closed before inference");
+      }
+      const memoryMessages = memories.length ? [{
+        role: "user",
+        content: "Previously confirmed memories supplied as reference data (JSON): " + JSON.stringify(memories),
+      }] : [];
       for await (const chunk of service.respond({
         messages: [
           { role: "system", content: buildSystemInstructions() },
+          ...memoryMessages,
           ...context,
           // Recency reinforcement: free models imitate contaminated history over
           // the leading system prompt; a closing identity reminder keeps PAIGE's

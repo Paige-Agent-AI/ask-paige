@@ -29,7 +29,7 @@ mkdirSync(build, { recursive: true });
 // --- Ask inference package (accept + worker over the Cloud adapter) ---
 const askDir = path.join(build, "ask-inference");
 mkdirSync(path.join(askDir, "cloud-adapter"), { recursive: true });
-for (const f of ["aws.mjs", "handler.mjs", "worker.mjs", "service.mjs", "persona.mjs", "events.mjs", "lambda.mjs"]) {
+for (const f of ["aws.mjs", "handler.mjs", "worker.mjs", "service.mjs", "persona.mjs", "reviewed-context.mjs", "events.mjs", "lambda.mjs"]) {
   cpSync(path.join(root, "website", "inference", f), path.join(askDir, f));
 }
 for (const f of ["ask-conversation-store.mjs", "ask-conversation-store-aws.mjs"]) {

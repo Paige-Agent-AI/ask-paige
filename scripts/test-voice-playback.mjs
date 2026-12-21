@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { memoryFixture } from "./fixture-reviewed-memory.mjs";
 import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -61,7 +62,7 @@ const browser = await chromium.launch({
 });
 
 async function exercise(width, baseline = false) {
-  const context = await browser.newContext({ viewport: { width, height: 820 }, reducedMotion: "reduce" });
+  const context = await browser.newContext({ viewport: { width, height: 820 }, hasTouch: width <= 870, reducedMotion: "reduce" });
   const page = await context.newPage();
   page.setDefaultTimeout(5500);
   const errors = [];
@@ -89,7 +90,41 @@ async function exercise(width, baseline = false) {
         interactive_intent_id: turn.intent, interactive_terminal_state: "FINAL" },
     ]),
   ];
+  const memoryPorts = new Map(Object.values(subjects).map(subject => [subject, memoryFixture()]));
+  let deferAction = null;
+  let loseAckAfterApply = null;
+  let dropMemoryResponse = null;
+  let commitLater;
+  const delayedAttempts = [];
+  const memoryRequests = [];
+  const applicantMemory = memoryPorts.get(subjects[applicant]);
+  let granted = true, revokeAfterApply = false, appliedChanges = 0;
+  applicantMemory.isCurrent = () => granted;
+  const originalApply = input => {
+    appliedChanges++;
+    const result = fixtureApply(input);
+    if (revokeAfterApply) { granted = false; revokeAfterApply = false; }
+    return result;
+  };
+  const fixtureApply = applicantMemory.apply;
+  applicantMemory.apply = input => {
+    if (input.action === loseAckAfterApply) {
+      loseAckAfterApply = null;
+      originalApply(input);
+      throw new Error("Fixture acknowledgement lost after commit");
+    }
+    if (input.action !== deferAction) return originalApply(input);
+    deferAction = null;
+    delayedAttempts.push(input);
+    commitLater = () => originalApply(input);
+    throw new Error("Fixture acknowledgement lost before delayed commit");
+  };
+  let memoryAvailable = false;
   const auth = createCommercialAuth({
+    openMemory({ issuer: actualIssuer, subject }) {
+      if (!memoryAvailable) throw new Error("Fixture service unavailable");
+      return actualIssuer === issuer ? memoryPorts.get(subject) : null;
+    },
     client, issuer, provision: async () => {}, deprovision: async () => {},
     provider: {
       signIn: async (email, password) => email in subjects && password === "Local fixture only" ?
@@ -146,12 +181,18 @@ async function exercise(width, baseline = false) {
     };
     if (path.startsWith("/api/ask-owner/auth/") || path === "/app" || /^\/app\/(?:[a-z0-9]+\/)?$/.test(path)) {
       const headers = request.headers;
+      const memoryInput = path.endsWith("/auth/memory") && payload ? JSON.parse(payload) : null;
+      if (memoryInput) memoryRequests.push(memoryInput);
       if (path.endsWith("/auth/voice")) assert.equal(headers["x-ask-voice-payload-sha256"], createHash("sha256").update(payload).digest("hex"));
       const cookies = (headers.cookie || "").split(";").map(value => value.trim()).filter(Boolean);
       const result = await auth({
         rawPath: path, rawQueryString: url.search.slice(1), headers, cookies,
         requestContext: { http: { method: request.method } }, body: payload,
       });
+      if (memoryInput && memoryInput.action === dropMemoryResponse && result.statusCode === 200) {
+        dropMemoryResponse = null;
+        return fulfill({ status: 504, body: "Fixture proxy dropped a completed response" });
+      }
       if (result.cookies) {
         response.setHeader("Set-Cookie", result.cookies);
       }
@@ -297,6 +338,209 @@ async function exercise(width, baseline = false) {
   assert.equal(new URL(page.url()).pathname, personal);
   const composer = page.getByRole("textbox", { name: "Message Ask PAIGE" });
   await composer.fill("Draft text survives navigation.");
+  const selectSettingsSection = async (id, label) => {
+    if (width <= 870) await page.getByRole("combobox", { name: "Section" }).selectOption(id);
+    else await button(label).click();
+  };
+  if (width <= 720) await button("Show conversations").click();
+  await button("Settings").click();
+  await selectSettingsSection("personal", "Personalization");
+  await page.getByLabel("Reply style").selectOption({ label: "Step by step" });
+  await screenshot("reply-style");
+  await button("Add to chat draft").press("Enter");
+  await heading("Pilot planning").waitFor();
+  assert.equal(await composer.inputValue(), "Draft text survives navigation.\n\nExplain your answers step by step, with an example when it helps.");
+  assert.equal(turns.length, 0, "choosing a style does not send the draft");
+  await composer.fill("Draft text survives navigation.");
+  if (width <= 720) await button("Show conversations").click();
+  await button("Settings").click();
+  await selectSettingsSection("trust", "Privacy & Security");
+  await button("Review memory").click();
+  await heading("Memory").waitFor();
+  await page.getByText("Cross-chat memory is unavailable in this workspace.").waitFor();
+  await screenshot("memory-availability");
+  memoryAvailable = true;
+  await button("Check availability").click();
+  await button("Add a memory").click();
+  if (width === 390) {
+    await page.getByLabel("What should PAIGE remember?").fill("An unsaved draft for a visibility check.");
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await page.getByText("Your unsaved edit was cleared when the workspace rechecked access.").waitFor();
+    assert.equal(await page.getByLabel("What should PAIGE remember?").count(), 0);
+    await button("Add a memory").click();
+  }
+  await page.getByLabel("Remember as").selectOption("decision");
+  await screenshot("memory-decision-form");
+  await page.getByPlaceholder("What did you decide, and why?").fill("Start pilot updates with the decision.");
+  await page.getByLabel("Use within").selectOption("pilot");
+  await button("Save memory").click();
+  const saved = page.locator(".memory-item");
+  await saved.getByText("Start pilot updates with the decision.").waitFor();
+  await saved.locator("summary").press("Enter");
+  await saved.getByText("You explicitly saved this memory.").waitFor();
+  await saved.getByText("Decision · Pilot project · Ask PAIGE").waitFor();
+  assert.ok(await saved.locator("time").getAttribute("datetime"));
+  if (width <= 870) {
+    for (const element of await saved.locator("summary, button").all()) {
+      const rect = await element.boundingBox();
+      assert.ok(rect && rect.height >= 44 && rect.width >= 44, "Memory touch target is at least 44 by 44");
+    }
+  }
+  await screenshot("memory-source");
+  if (width === 1280) {
+    await button("Switch theme").click();
+    await screenshot("memory-source-dark");
+    await button("Switch theme").click();
+  }
+  if (width === 1280) {
+    // New, isolated browser storage. Sign in again to distinguish a server
+    // read from browser persistence; a separate customer must see no result.
+    for (const identity of [applicant, alternate]) {
+      const separate = await browser.newContext();
+      try {
+        await separate.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+        const other = await separate.newPage();
+        other.setDefaultTimeout(5500);
+        await other.goto(origin + "/app/");
+        await other.getByLabel("Email").fill(identity);
+        await other.getByLabel("Password").fill("Local fixture only");
+        await other.locator("#submit").click();
+        await other.waitForURL(url => /^\/app\/[a-z0-9]+\/$/.test(url.pathname));
+        const dest = other.url().split("#")[0] + "#workspace/settings/memory";
+        await other.goto(dest);
+        await other.getByRole("button", { name: "Add a memory" }).waitFor();
+        await other.reload();
+        await other.getByRole("button", { name: "Add a memory" }).waitFor();
+        if (identity === applicant) await other.locator(".memory-item").getByText("Start pilot updates with the decision.").waitFor();
+        else assert.equal(await other.locator(".memory-item").count(), 0);
+      } finally { await separate.close(); }
+    }
+  }
+  await saved.getByRole("button", { name: "Correct" }).click();
+  await page.getByLabel("What should PAIGE remember?").fill("Start pilot updates with one question.");
+  const beforeCorrection = memoryRequests.length;
+  const writesBeforeCorrection = appliedChanges;
+  loseAckAfterApply = "correct";
+  await button("Save memory").click();
+  await saved.getByText("Start pilot updates with one question.").waitFor();
+  function verifiedOriginalCheck(before, action) {
+    const [mutation, check, extra] = memoryRequests.slice(before);
+    assert.equal(mutation.action, action);
+    assert.deepEqual(check, { version: 1, action: "reconcile", operation: action, scope: mutation.scope,
+      intent: mutation.intent, id: mutation.id, updatedAt: mutation.updatedAt, observeOnly: true });
+    assert.equal(extra, undefined);
+  }
+  verifiedOriginalCheck(beforeCorrection, "correct");
+  assert.equal(appliedChanges, writesBeforeCorrection + 1);
+  assert.equal(await saved.getByText("Start pilot updates with the decision.").count(), 0);
+  await saved.getByRole("button", { name: "Forget" }).click();
+  await button("Cancel").click();
+  await saved.getByText("Start pilot updates with one question.").waitFor();
+  await saved.getByRole("button", { name: "Forget" }).click();
+  const beforeForget = memoryRequests.length;
+  const writesBeforeForget = appliedChanges;
+  dropMemoryResponse = "forget";
+  await button("Confirm forget").click();
+  await page.getByText("Removed from saved memories.").waitFor();
+  verifiedOriginalCheck(beforeForget, "forget");
+  assert.equal(appliedChanges, writesBeforeForget + 1);
+  assert.equal(await saved.count(), 0);
+  if (width === 390) {
+    const pendingTab = await context.newPage();
+    pendingTab.setDefaultTimeout(5500);
+    const url = origin + personal + "#workspace/settings/memory";
+    const press = name => pendingTab.getByRole("button", { name, exact: true }).click();
+    try {
+      await pendingTab.goto(url);
+      await press("Add a memory");
+      await pendingTab.getByLabel("What should PAIGE remember?").fill("A change rejected before saving.");
+      const countBeforeDenial = appliedChanges;
+      granted = false;
+      await press("Save memory");
+      await pendingTab.getByText("This change did not take effect. Check availability to edit again.").waitFor();
+      assert.equal(appliedChanges, countBeforeDenial);
+      if (evidence) await pendingTab.screenshot({ path: join(evidence, "390-memory-rejected.png") });
+      granted = true;
+      await press("Check availability");
+      await press("Add a memory");
+      await pendingTab.getByLabel("What should PAIGE remember?").fill("A change applied before access expired.");
+      revokeAfterApply = true;
+      await press("Save memory");
+      await press("Check last change");
+      await pendingTab.getByText("Saved memories are unavailable for this session.").waitFor();
+      assert.equal(await pendingTab.locator(".memory-item").count(), 0);
+      assert.equal(appliedChanges, countBeforeDenial + 1);
+      granted = true;
+      await pendingTab.reload();
+      await pendingTab.getByText("Your last change was confirmed.").waitFor();
+      assert.equal(await pendingTab.locator(".memory-item").count(), 1);
+      assert.equal(appliedChanges, countBeforeDenial + 1);
+      await press("Forget");
+      await press("Confirm forget");
+      await pendingTab.getByText("Removed from saved memories.").waitFor();
+      await press("Add a memory");
+      await pendingTab.getByLabel("What should PAIGE remember?").fill("Begin pilot notes with a decision.");
+      await pendingTab.getByLabel("Use within").selectOption("pilot");
+      deferAction = "save";
+      await press("Save memory");
+      await press("Check last change");
+      await pendingTab.getByText("Your last change is still unconfirmed.", { exact: false }).waitFor();
+      assert.equal(await pendingTab.getByRole("button", { name: "Add a memory" }).count(), 0);
+      const reference = await pendingTab.evaluate(() => {
+        const key = Object.keys(localStorage).find(k => k.startsWith("ask.memory.pending.v1."));
+        return JSON.parse(localStorage.getItem(key));
+      });
+      assert.equal(reference.scope, "pilot");
+      assert.equal(reference.content, undefined);
+      await press("Back to chat");
+      await pendingTab.goto(url);
+      await pendingTab.reload();
+      await press("Check last change");
+      assert.equal(await pendingTab.getByRole("button", { name: "Add a memory" }).count(), 0);
+      await pendingTab.screenshot(evidence ? { path: join(evidence, "390-memory-pending.png") } : {});
+      assert.equal(delayedAttempts.length, 1);
+      commitLater();
+      await press("Check last change");
+      await pendingTab.getByText("Your last change was confirmed.").waitFor();
+      assert.equal(await pendingTab.locator(".memory-item").count(), 1);
+      await press("Correct");
+      await pendingTab.getByLabel("What should PAIGE remember?").fill("Begin with a revised decision.");
+      deferAction = "correct";
+      await press("Save memory");
+      await pendingTab.reload();
+      await pendingTab.getByText("Your last change is still unconfirmed.", { exact: false }).waitFor();
+      assert.equal(await pendingTab.getByRole("button", { name: "Correct" }).count(), 0);
+      commitLater();
+      await press("Check last change");
+      await pendingTab.getByText("Begin with a revised decision.", { exact: true }).waitFor();
+      assert.equal(await pendingTab.locator(".memory-item").count(), 1);
+      assert.deepEqual(delayedAttempts.map(c => c.action), ["save","correct"]);
+      await press("Forget"); await press("Confirm forget");
+      await pendingTab.getByText("Removed from saved memories.").waitFor();
+    } finally { await pendingTab.close(); }
+  }
+  assert.equal(turns.length, 0, "memory actions do not generate conversation turns");
+  assert.ok(new URL(page.url()).hash.endsWith("/settings/memory"));
+  await page.goBack({waitUntil: "commit"});
+  await heading("Privacy and data").waitFor();
+  await page.goForward({waitUntil: "commit"});
+  await button("Back to chat").click();
+  await heading("Pilot planning").waitFor();
+  assert.equal(await composer.inputValue(), "Draft text survives navigation.");
+  const preferenceInChat = "Remember this for my reports. Lead with the decision.";
+  await composer.fill(preferenceInChat);
+  assert.equal(await button("Manage saved memories").count(), 0);
+  assert.equal(await button("Save preference").count(), 0);
+  await screenshot("chat-memory-request");
+  if (width <= 720) await button("Show conversations").click();
+  await button("Settings").click();
+  await selectSettingsSection("memory", "Memory");
+  await button("Add a memory").waitFor();
+  assert.equal(await page.locator(".memory-item").count(), 0);
+  await button("Back to chat").click();
+  assert.equal(await composer.inputValue(), preferenceInChat);
+  assert.equal(turns.length, 0);
+  await composer.fill("Draft text survives navigation.");
   const transcript = page.locator("#ask-transcript");
   await transcript.hover();
   await transcript.evaluate((element) => {
@@ -423,13 +667,17 @@ async function exercise(width, baseline = false) {
   if (width <= 720) {
     assert.equal(turns.length, 0);
     await page.evaluate(() => { window.fixtureBlockPlay = true; });
-    await composer.fill("A typed follow-up.");
+    const priorMemoryWrites = appliedChanges;
+    await composer.fill(preferenceInChat);
     await button("Send message").click();
     try { await page.getByText("A fixture reply from the saved turn.", { exact: true }).waitFor(); }
     catch (error) {
       throw new Error(JSON.stringify({ turns, seenCommands, messages: await transcript.innerText(),
         alert: await page.getByRole("alert").allTextContents(), url: page.url(), draft: await composer.inputValue() }), { cause: error });
     }
+    assert.equal(turns[0]?.text, preferenceInChat);
+    assert.equal(appliedChanges, priorMemoryWrites);
+    assert.equal(await button("Save preference").count(), 0);
     await page.getByText("Select Play to hear this reply.").waitFor();
     const ready = calls.length;
     await button("Resume reading").click();
@@ -462,8 +710,8 @@ async function exercise(width, baseline = false) {
 
 try {
   if (process.env.ASK_TEST_BASELINE_DIST) await exercise(1280, true);
-  for (const width of [1280, 390, 320]) await exercise(width);
-  console.log("Chromium sign-in, workspace history, documents and Alijah playback with fixture audio at 1280, 390 and 320 pixels passed.");
+  for (const width of [1280, 820, 390, 320]) await exercise(width);
+  console.log("Chromium sign-in, workspace history, documents and Alijah playback with fixture audio at 1280, 820, 390 and 320 pixels passed.");
 } finally {
   await browser.close();
   server.close();

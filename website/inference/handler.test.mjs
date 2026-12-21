@@ -196,3 +196,25 @@ test("credential failure is reported without leaking custody details", async () 
     assert.ok(!JSON.stringify(events).includes("arn:aws"), "provider internals never reach the event log");
   } finally { await server.close(); }
 });
+
+test("reviewed memory reaches only reference data and a saved turn replays without another read", async () => {
+  const server = await provider();
+  try {
+    let reads = 0;
+    const { handle, turns } = harness(server, { readReviewedContext: async (turn) => {
+      assert.equal(turn.actor, actor);
+      assert.equal(turn.session, authority.productionSession);
+      reads++;
+      return [{ content: "Use pilot questions.", updatedAt: "2026-12-01T00:00:00Z" }];
+    } });
+    const response = await handle(event());
+    await response.generation;
+    const messages = server.requests[0].body.messages;
+    assert.equal(messages.filter(m => m.content.includes("Use pilot questions.")).length, 1);
+    assert.ok(messages.some(m => m.role === "user" && m.content.includes("Use pilot questions.")));
+    assert.equal(turns[0].user, "Hello PAIGE");
+    assert.equal((await handle(event())).statusCode, 202);
+    assert.equal(reads, 1);
+    assert.equal(server.requests.length, 1);
+  } finally { await server.close(); }
+});

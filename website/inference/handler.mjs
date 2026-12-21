@@ -16,6 +16,7 @@
  */
 import { InferenceError, PAIGE_AUTO } from "./service.mjs";
 import { createGenerationWorker } from "./worker.mjs";
+import { verifiedSessionExpiry } from "./memory-turn.mjs";
 
 const commandsPath = "/api/ask/v1/commands";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -37,6 +38,8 @@ export function createInferenceHandler({
   readApiKey, baseUrl, fetchImpl, clock = Date.now,
   claimOperation = async () => "unavailable",
   acceptTurn = async () => false,
+  memoryEligible = false,
+  accountAllowed,
   claimGeneration = async () => "unavailable",
   generationState = async () => null,
   requestCancel = async () => false,
@@ -47,6 +50,7 @@ export function createInferenceHandler({
   terminalRetries = 3,
   holdReply = async () => false,
   readHistory = async () => [],
+  readReviewedContext,
   appendEvent = async () => false,
   recordTurn = async () => false,
   privacyQualified = () => false,
@@ -63,7 +67,7 @@ export function createInferenceHandler({
   // durably queued; `done` resolves when generation finishes. Production
   // overrides this with an async Lambda invocation whose ack is the durable
   // Invoke-Event acknowledgment. The accept handler awaits ack, never done.
-  const worker = createGenerationWorker({ readApiKey, baseUrl, fetchImpl, clock, readHistory,
+  const worker = createGenerationWorker({ readApiKey, baseUrl, fetchImpl, clock, readHistory, readReviewedContext, accountAllowed,
     appendEvent, recordTurn, holdReply, rowId, signal, claimGeneration, generationState,
     beginAttempt, renewLease, heartbeatMs, watchMs, terminalRetries });
   const dispatch = startGeneration ?? ((context) => ({ ack: Promise.resolve(), done: worker(context) }));
@@ -77,6 +81,14 @@ export function createInferenceHandler({
         typeof authority?.productionScope !== "string" || !uuid.test(authority.productionActor ?? "") ||
         !digest.test(authority.productionSession ?? "")) {
       return json(404, { error: "not_found" });
+    }
+    if (accountAllowed) {
+      try {
+        if (await accountAllowed(authority.productionActor, authority.productionScope) !== true)
+          return json(403, { error: "conversation_access_denied" });
+      } catch {
+        return json(503, { error: "conversation_service_unavailable" });
+      }
     }
 
     let command;
@@ -147,8 +159,11 @@ export function createInferenceHandler({
 
     // Durably accept the operation and the user's message BEFORE acknowledging.
     const current = turnId();
+    // An extended or temporary chat contract must explicitly qualify this path.
+    const ordinarySaved = Object.keys(args).every(key => key === "chatId" || key === "message");
+    const sessionUntil = memoryEligible && ordinarySaved ? verifiedSessionExpiry(event, identity.session, clock()) : null;
     const acceptedTurn = await acceptTurn({ turnId: current, idempotencyKey, user: args.message,
-      state: "generating", ...identity }).catch(() => false);
+      state: "generating", ...identity, ...(sessionUntil ? {sessionUntil} : {}) }).catch(() => false);
     if (acceptedTurn !== true) {
       return json(503, { error: "operation_state_unavailable",
         message: "PAIGE could not accept this message yet. Your draft is kept." });

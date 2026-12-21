@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "./adapter/core";
 import { hostAdapter } from "./adapter";
 import { Layout, type Screen } from "./components/Layout";
@@ -49,6 +49,7 @@ function App() {
     if (target === "ask") navigation.returnToConversation();
     else navigate({ screen: target });
   };
+  const preferenceDraft = useRef<((instruction: string) => boolean) | null>(null);
   const [canOpenConversation, setCanOpenConversation] = useState(false);
   const [appearance, setAppearance] = useState<Appearance>(savedAppearance);
   const [enabledSkills, setEnabledSkills] = useState(readEnabledSkills);
@@ -162,7 +163,7 @@ function App() {
       )}
       {work !== undefined && <HostedWork key={work} operationId={work} />}
         <div className="app-conversation" hidden={screen !== "ask" || work !== undefined}>
-          <AskPaige visible={screen === "ask" && work === undefined} enabledSkills={enabledSkills} skills={skills}
+          <AskPaige preferenceDraft={preferenceDraft} visible={screen === "ask" && work === undefined} enabledSkills={enabledSkills} skills={skills}
             onInstalled={registerInstalled} onUseInstalled={useInstalledInChat}
             onDraftAvailability={setCanOpenConversation}
             requestedSkillId={requestedSkillId} onSkillRequestHandled={finishSkillRequest}
@@ -173,7 +174,11 @@ function App() {
         {screen === "projects" && <Projects />}
         {screen === "library" && <Library onOpenWorkbench={() => navigate({ screen: "ask", panel: "Versions" })} />}
         {screen === "models" && <ModelsConnections />}
-        {screen === "settings" && <Settings appearance={appearance} onAppearanceChange={setAppearance}
+        {screen === "settings" && <Settings addPreferenceToChat={(instruction) => {
+          if (!preferenceDraft.current?.(instruction)) return false;
+          navigation.returnToConversation();
+          return true;
+        }} appearance={appearance} onAppearanceChange={setAppearance}
           startup={startup} onStartupChange={setStartup}
           enabledSkills={enabledSkills} onSkillsChange={changeSkills} onUseSkill={useSkillInChat}
           skills={skills} skillsError={skillsError} onInstalled={registerInstalled} onUseInstalled={useInstalledInChat} />}

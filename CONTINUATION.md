@@ -1,5 +1,27 @@
 # Ask PAIGE continuation record
 
+## Memory, personality and continuity candidate · 20 December 2026 UTC
+
+Ask Product owns the candidate on `codex/ask-memory-continuity`. Compare draft PR #24 to `codex/ask-alijah-v4` at `492fa611`, the workspace revision accepted for voice. The earlier conversation notes below describe that line’s history. Production memory is unconfigured.
+
+The authenticated Memory settings handler in `website/owner-auth/memory.mjs` requires an original service capability for the verified subject and issuer, current personal or project permissions, and checked write/readback. The browser records an account-scoped operation reference before writing. After an uncertain acknowledgement, inspect that same intent. An empty list leaves the outcome pending. Only a verified effect or a terminal, verified no-effect decision releases the reference. Never resubmit from a list observation. The generation worker consumes only source-current, confirmed selections from the original service with explicit permission for this application, session, project and conversation purpose. Removing a saved memory retires the selected item. The source transcript, related representations and backups each have separate retention requirements.
+
+Run the hosted build and public site build before `scripts/test-voice-playback.mjs`. Run the inference and account test globs in the workspace CI workflow. `node scripts/test-enterprise-memory-compatibility.mjs <path-to-original-paige-memory-review-service.ts>` uses the verified enterprise source bytes with a disposable RPC double. It runs offline and verifies the required source digest. Browser tests use synthetic accounts and never call a model or a voice provider.
+
+### Persistent Memory qualification
+
+The baseline at `c27abed9` independently passed both recovery corrections. On the successor, the customer selects a preference, decision with reasoning, commitment, unfinished work or project note in Settings. Customers can inspect the source, correct or forget their selection. The same confirmed context and communication style apply to generated text and the text read by the official voice.
+
+The product SQL transport reuses the original Accounts identity lookup, registry membership and reviewed Memory routines. The enterprise service and PostgreSQL 16 ran together with two registered test customers. Independent connections verified persistence, recall in a second conversation, correction, retirement, revocation and separation of accounts and projects. The existing Knowledge source survived retirement. These tests use fixture authentication and source selection. No production customer information is needed to reproduce them.
+
+For the joined test, start an isolated local PostgreSQL 16 instance with `psql` on PATH and the original fixture's `knowledge_test` login. From this branch run `python scripts/test-postgres-memory-fixture.py <enterprise-repo> <original-cloud-accounts-sql-directory> <pinned-memory-service.ts> <local-test-pg-data-directory> <port>`. The runner checks the original fixture, migration, Accounts, Registry and TypeScript digests and drops its disposable database on exit. Run `node --test website/owner-auth/test-reviewed-data-api.mjs website/inference/test-reviewed-context.mjs website/inference/test-persona.mjs` for transaction, retrieval and personality checks.
+
+The server may read an explicitly selected external source only with separate connection and model-disclosure permission for the same tenant, actor, application and project. Revoke or change a selection to exclude its content. An external-only choice with no eligible connector yields no context. Hybrid mode can continue with permitted native context. Actual external connectors and portable export/import are separate roadmap work.
+
+**Production integration.** Inspect metadata through an existing authenticated operator session first. Only on an already running, authorized database may the runtime use `website/owner-auth/sql/inspect-reviewed-memory.sql` to report available routines and existing execute privileges. Check the original authenticated actor and tenant mapping, current project/source consent, and deployment membership. A listing of available routines alone cannot validate that identity. The account handler needs the original source catalog, operation recovery and selected-transaction authority. The generation worker needs the same scope and independent permission to share selected context with the conversation provider. Those protected bindings remain unverified. Keep both consumers disabled until a positive customer read and independent denial controls pass. No new role, provider, database restart or permission expansion is implied.
+
+For live acceptance verify a confirmed preference or decision in a second chat, inspect its source, test project separation and another eligible account, then correct and forget it. Check the changed result and zero inference on inspection or reopen. Confirm one spoken reply uses the same generated text. Use the approved live domain once the release is authorized. Recovery disables the two Memory consumers and restores the previously verified workspace and handlers while preserving original records, customer conversations and audit provenance. Temporary chat and provider retention require separate verification.
+
 Updated: 2026-12-19 (UTC). Authoritative execution record: `ANT-168.md` (same folder). Engineering model: Qwen4 Max (continuing GLM 5.3's implementation).
 
 ## Current revisions
@@ -150,3 +172,12 @@ Updated: 2026-12-19 (UTC). Authoritative execution record: `ANT-168.md` (same fo
 - Next: commit+push; submit candidate to Coordinator for independent assurance; await assurance + Owner voice-budget/key
   + production approval; then execute production deployment and re-verify with existing + new customer.
 - Queued post-acceptance UI/UX: per-message Copy / Feedback / Read Aloud icons.
+## Enterprise Memory production continuation
+
+The current installation receipt and protected custody references are in [ANT-168](https://linear.app/paigeagentai/issue/ANT-168#comment-8efb97da-4163-44bd-9486-8359d7fe910e). Preserve the accepted application at `7423a566` and diagnostic successor `d10787b`. Check the latest receipt before retrying a migration.
+
+The dedicated database starts with connections disabled. Revoke PUBLIC database privileges and verify the owner-only ACL before opening it for installation. Apply `website/owner-auth/sql/prepare-dedicated-memory.sql` once in one transaction. The restricted role starts without LOGIN, database access or membership in a shared runtime role. The retained CloudFormation credential is generated within AWS. Keep its value in protected custody.
+
+The separately approved connection change is `isolate-memory-connections.sql`. All statements run in one transaction on the dedicated database. The protected preimage records effective CONNECT, TEMP and CREATE for each existing role. Verify a fresh backend connection using both the existing application and installation identities on every affected database. Immediate recovery uses `restore-memory-connections.sql` with the Memory login disabled. Reconcile subsequent grant changes before any later rollback. Preserve data and credential versions.
+
+The account-side lock in `prepare-reviewed-memory-access.sql` covers registration only. Its native fixture checks lock contention and the first read following withdrawal. The helper alone cannot establish the verified session, selected working project, Knowledge source, consent or cross-database commit ordering. The production application stays on its incumbent release until the complete authenticated operation has independent acceptance. Run the existing disposable PostgreSQL suite using `scripts/test-postgres-memory-fixture.py`. Never install its fixture authentication or seed records on the service.
