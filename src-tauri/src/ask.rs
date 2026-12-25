@@ -1822,6 +1822,11 @@ pub fn ask_send(
         return Err("Send the public skill search without a specialist, attachment, selected skill, or workflow.".into());
     }
     let web_query = crate::web_search::command(command_message)?.map(str::to_owned);
+    let read_url = crate::web_search::read_command(command_message)?;
+    if read_url.is_some() && (!direct_command || request.skill_id.is_some()
+        || !request.attachments.is_empty() || !request.context_refs.is_empty()) {
+        return Err("Send /read as a single public https:// URL without attachments, a skill, or a workflow.".into());
+    }
     if web_query.is_some() && (!direct_command || request.skill_id.is_some()
         || !request.attachments.is_empty() || !request.context_refs.is_empty()) {
         return Err("Send /web as a public query without attachments, a skill, or a workflow.".into());
@@ -1877,6 +1882,11 @@ pub fn ask_send(
     } else if web_query.is_some() {
         (Vec::new(), ModelSelection {
             selected: None, rationale: "Searching the public web through OmniRoute…".into(),
+            manual_pin_honored: false, considered: 0,
+        })
+    } else if read_url.is_some() {
+        (Vec::new(), ModelSelection {
+            selected: None, rationale: "Reading one public page directly (no model gateway required)...".into(),
             manual_pin_honored: false, considered: 0,
         })
     } else if linear_issue.is_some() {
@@ -2002,6 +2012,8 @@ pub fn ask_send(
             (crate::github_skills::ROUTE.into(), String::new())
         } else if web_query.is_some() {
             (crate::web_search::ROUTE.into(), String::new())
+        } else if read_url.is_some() {
+            (crate::web_search::READ_ROUTE.into(), String::new())
         } else if linear_issue.is_some() {
             (LINEAR_LOOKUP_ROUTE.into(), String::new())
         } else if notion_lookup {
@@ -2025,6 +2037,8 @@ pub fn ask_send(
             crate::github_skills::run(&app2, chat_id.as_deref(), &turn_id2, &query, &cancel_flag)
         } else if let Some(query) = web_query {
             crate::web_search::run(&app2, chat_id.as_deref(), &turn_id2, &query, &cancel_flag)
+        } else if let Some(url) = read_url {
+            crate::web_search::run_read_command(&app2, chat_id.as_deref(), &turn_id2, &url, &cancel_flag)
         } else if let Some(issue) = linear_issue {
             run_linear_lookup(&app2, chat_id.as_deref(), &turn_id2, &issue, &cancel_flag)
         } else if notion_lookup {
