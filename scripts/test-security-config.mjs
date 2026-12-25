@@ -90,6 +90,14 @@ const allowed = new Set([
   "allow-ask-probe",
   "allow-ask-connect-openrouter",
   "allow-ask-disconnect-openrouter",
+  // Owner-approved parity additions on the recovery branch (recorded 2026-12-24/25:
+  // sovereign gateway integration + reasoning controls; capability guard realigned
+  // to 45/45 with these entries in the destroyed lineage. Provenance: ANT-167/169
+  // handbacks and ACCEPTANCE-REGISTER milestones 4, 6 and 10.)
+  "allow-ask-connect-sovereign",
+  "allow-ask-disconnect-sovereign",
+  "allow-ask-set-reasoning-level",
+
   "allow-ask-set-model-selection",
   "allow-ask-send",
   "allow-ask-resume",
