@@ -122,7 +122,7 @@ export function Composer({
     const onDocClick = (event: MouseEvent) => {
       if (!styleRef.current?.contains(event.target as Node)) setStyleOpen(false);
     };
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setStyleOpen(false); };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setStyleOpen(false); } };
     document.addEventListener("mousedown", onDocClick);
     document.addEventListener("keydown", onKey);
     return () => {

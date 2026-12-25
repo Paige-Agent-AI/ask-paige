@@ -1279,11 +1279,17 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   // Focus mode keyboard: Alt+F toggles anywhere; Escape pops the Workbench display
   // first (keeping the open-up display behavior), then exits Focus — document-level so
   // it works regardless of where focus sits.
+  const toggleFocus = () => setFocusMode((current) => {
+    const next = !current;
+    if (next) requestAnimationFrame(() => { if (document.activeElement === document.body) (inputRef.current ?? document.getElementById("ask-focus-toggle"))?.focus({ preventScroll: true }); });
+    return next;
+  });
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === "f" || event.key === "F")) {
+      if (event.altKey && !event.ctrlKey && !event.metaKey && !event.repeat && (event.key === "f" || event.key === "F")) {
         event.preventDefault();
-        setFocusMode((current) => !current);
+        toggleFocus();
         return;
       }
       if (event.key !== "Escape") return;
@@ -1806,7 +1812,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
             </Button>}
           </>}
         </div>
-        <button id="ask-focus-toggle" type="button" className="ask-workbench-toggle" onClick={() => setFocusMode(!focusMode)}
+        <button id="ask-focus-toggle" type="button" className="ask-workbench-toggle" onClick={toggleFocus}
           title={focusMode ? "Exit focus (Esc)" : "Focus mode (Alt+F)"} aria-pressed={focusMode}>
           <ConversationIcon width={14} height={14} aria-hidden /> Focus
         </button>
@@ -2005,7 +2011,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         )}
 
         {/* CENTER — Ask PAIGE */}
-        <section className="ask-main" aria-label="Conversation" inert={(compact && rightOpen && !teamPicker) || (compactHistory && leftOpen)}>
+        <section className="ask-main" aria-label="Conversation" inert={(compact && rightOpen && !teamPicker) || (!focusMode && compactHistory && leftOpen)}>
           {skillHandoffError && <div className="ask-error-banner" role="alert">
             {skillHandoffError}
             <Button variant="ghost" size="sm" onClick={() => setSkillHandoffError(null)}>Dismiss</Button>
