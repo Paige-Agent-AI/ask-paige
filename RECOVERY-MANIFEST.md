@@ -30,3 +30,6 @@ Custody incident: the working repository `ask-paige-connected-candidate` (chain 
 2. Reproducibility: release binaries prove BEHAVIOR, not source identity. No claim that Tier R text equals compiled bytes until a rebuilt exe hashes are compared by an independent verifier.
 3. All future checkpoints: commit + PUSH per checkpoint (standing remote-preservation rule), permanent directories only (C:\Users\tonig\paige\; never %TEMP%).
 4. Next integration steps (Owner-approved sequence): restore Tier R files onto the best recoverable tree, rebuild, hash-compare against 38869804 behavior suite; register entries FND-05 -> FND-04 -> FND-03 -> FND-01/02; Deep Research REUSE per Owner acceptance; provider decision (SearXNG/Trafilatura inside canonical paige-web-search/fetch-url-content) coordinated with canonical technology owner.
+
+---
+Correction: commit 2da94d1 message contains a date typo (2026-12-26); the custody incident and all records here are 2026-12-25. History not rewritten per Owner no-force-push rule; this note is the correction of record.
