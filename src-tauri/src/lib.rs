@@ -31,6 +31,8 @@ mod route_evidence;
 mod identity;
 mod web_search;
 mod word_report;
+mod spreadsheet;
+mod pdf_report;
 
 use ask::AskState;
 use broker::BrokerState;
