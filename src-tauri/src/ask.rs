@@ -340,6 +340,7 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
     // Production gateways in owner preference order.
     for (rank, gw) in PRODUCTION_GATEWAYS.iter().enumerate() {
         let key = match gw {
+            GatewayId::Sovereign => cfg.sovereign_key().ok().flatten(),
             GatewayId::OpenrouterDirect => cfg.openrouter_key().ok().flatten(),
             GatewayId::Omniroute => cfg.omniroute_key().ok().flatten(),
             _ => None,
@@ -359,6 +360,7 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
                     // REQUIRE_API_KEY=false; its catalog is key-gated, so a
                     // 200 catalog (or a 401 we classified) is honest:
                     // authenticated only when the catalog itself authorized.
+                    GatewayId::Sovereign => catalog_auth && !ids.is_empty(),
                     GatewayId::Omniroute => catalog_auth && !ids.is_empty(),
                     GatewayId::OpenrouterDirect => key_verified,
                     _ => catalog_auth,
@@ -571,12 +573,13 @@ fn stream_chat(
     on_delta: &mut dyn FnMut(&str),
     started: std::time::Instant,
     evidence: &mut crate::route_evidence::RoundEvidence,
+    context_bytes: u64,
 ) -> Result<StreamOutcome, String> {
     // Free-only policy: fail closed before any request leaves the app.
     if !gateway.is_test_only() && !crate::gateway::free_only_route(gateway.key(), model) {
         return Err("Free-only policy: this model is not a qualified zero-cost route. Choose a free model or PAIGE Auto.".into());
     }
-    let url = format!("{}/chat/completions", gateway.base_url());
+    let url = format!("{}/chat/completions", gateway.effective_base_url()?);
     let mut body = serde_json::json!({
         "model": model,
         "messages": messages,
@@ -593,6 +596,16 @@ fn stream_chat(
     }
     let body = body.to_string();
     evidence.request_bytes = body.len();
+    // Context-fit guard (Owner directive 42fcbcf, re-applied): when the model's
+    // served window is known, refuse BEFORE sending a request the endpoint can
+    // only reject with an opaque 400. Honest, actionable, and receipt-visible.
+    if context_bytes > 0 && (body.len() as u64) > context_bytes {
+        return Err(format!(
+            "context-overflow: this request needs ~{} KB of context but the connected route serves {} KB. Choose a wider-window intelligence in the model picker, or ask PAIGE to work in smaller pieces.",
+            (body.len() as u64).div_ceil(1024),
+            (context_bytes as usize).div_ceil(1024)
+        ));
+    }
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(600)).build();
     let mut req = agent.post(&url).set("Content-Type", "application/json");
     if let Some(k) = api_key {
@@ -3276,6 +3289,7 @@ fn run_turn(
     }
     let chat_id = request.chat_id.as_deref();
     let api_key = match gateway {
+        GatewayId::Sovereign => GatewayConfig::load().sovereign_key().ok().flatten(),
         GatewayId::OpenrouterDirect => GatewayConfig::load().openrouter_key().ok().flatten(),
         GatewayId::Omniroute => GatewayConfig::load().omniroute_key().ok().flatten(),
         _ => None,
@@ -3580,7 +3594,7 @@ fn run_turn(
                 let started = std::time::Instant::now();
                 let mut evidence = crate::route_evidence::RoundEvidence::default();
                 let result = stream_chat(&gateway, api_key.as_deref(), &model.id, prompt, tools,
-                    required_tool, cancel, on_delta, started, &mut evidence);
+                    required_tool, cancel, on_delta, started, &mut evidence, model.context_bytes);
                 evidence.elapsed_ms = started.elapsed().as_millis();
                 let (status, summary) = match &result {
                     Ok(response) => {
@@ -4415,7 +4429,7 @@ fn inspect_visual(
     let started = std::time::Instant::now();
     let mut evidence = crate::route_evidence::RoundEvidence::default();
     let response = stream_chat(&gateway, Some(key), &model.id, &messages, &[], None, cancel,
-        &mut |_| {}, started, &mut evidence);
+        &mut |_| {}, started, &mut evidence, 0);
     evidence.elapsed_ms = started.elapsed().as_millis();
     if let Ok(response) = &response {
         evidence.finish_reason = Some(response.finish_reason.clone());
@@ -4902,6 +4916,38 @@ mod tests {
             "http://10.0.0.5:8000/v1", "ftp://host.test/x", "https:///no-host",
             "", "https://a b/v1"] {
             assert!(G::validate_sovereign_endpoint(url).is_err(), "{url} must be rejected");
+        }
+    }
+
+    /// Context-fit guard (re-applied 42fcbcf behavior): an oversized request to a
+    /// known small window fails with an honest, actionable message BEFORE any
+    /// network attempt, and a request within the window passes the guard.
+    #[test]
+    fn context_overflow_is_reported_before_sending() {
+        let cancel = AtomicBool::new(false);
+        let big = vec![serde_json::json!({"role": "user", "content": "x".repeat(70_000)})];
+        let mut evidence = crate::route_evidence::RoundEvidence::default();
+        let outcome = stream_chat(
+            &GatewayId::TestHarness, None, "harness-test", &big, &[], None, &cancel,
+            &mut |_| {}, std::time::Instant::now(), &mut evidence, 32_768,
+        );
+        let error = match outcome {
+            Err(error) => error,
+            Ok(_) => panic!("oversized request must trip the fit guard"),
+        };
+        assert!(error.starts_with("context-overflow"), "honest error expected, got: {error}");
+        assert!(error.contains("wider-window"), "must name the remedy: {error}");
+        // Small request + same window passes the guard (fails later at connect,
+        // never with context-overflow).
+        let small = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let mut evidence2 = crate::route_evidence::RoundEvidence::default();
+        let outcome2 = stream_chat(
+            &GatewayId::TestHarness, None, "harness-test", &small, &[], None, &cancel,
+            &mut |_| {}, std::time::Instant::now(), &mut evidence2, 32_768,
+        );
+        match outcome2 {
+            Err(error2) => assert!(!error2.starts_with("context-overflow"), "fit request passed the guard: {error2}"),
+            Ok(_) => {}
         }
     }
 

@@ -95,7 +95,7 @@ GatewayId::Sovereign => None,
 }
 
 /// Production gateways in owner-declared preference order.
-pub const PRODUCTION_GATEWAYS: &[GatewayId] = &[GatewayId::Omniroute, GatewayId::OpenrouterDirect];
+pub const PRODUCTION_GATEWAYS: &[GatewayId] = &[GatewayId::Omniroute, GatewayId::Sovereign, GatewayId::OpenrouterDirect];
 
 // ---------------------------------------------------------------------------
 // Model catalog + qualification
