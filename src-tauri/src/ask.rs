@@ -24,6 +24,8 @@ use crate::secrets::GatewayConfig;
 use crate::terminal::{self, TerminalState};
 use crate::workflows::WorkflowRequest;
 use crate::word_report::{self, CREATE as CREATE_WORD};
+use crate::spreadsheet::{self, CREATE as CREATE_XLSX};
+use crate::pdf_report::{self, CREATE as CREATE_PDF};
 use sha2::Digest;
 use serde::Serialize;
 use std::io::{BufRead, BufReader};
@@ -1034,20 +1036,76 @@ fn report_from_args(
     Ok((path, word_report::Report::from_markdown(markdown, sources.sources())?))
 }
 
-fn finish_word_report(
-    app: &AppHandle, chat_id: Option<&str>, turn_id: &str, model: &ModelCandidate,
+/// Mirror of the Word preparation for Excel workbooks: validate the request
+/// shape first (fail-closed bounds live in the module), produce the .xlsx
+/// bytes, refuse to touch an existing path, and carry the sheet summary as
+/// the owner-review preview.
+fn prepare_excel_workbook(
+    app: &AppHandle, args: &serde_json::Value, workflow: &WorkflowRequest,
+) -> Result<PreparedWrite, String> {
+    let path = crate::workbench_plan::relative_key(args["path"].as_str().ok_or("Name a new workbook filename.")?)?;
+    if std::path::Path::new(&path).extension().is_none_or(|extension| !extension.eq_ignore_ascii_case("xlsx")) {
+        return Err("The workbook filename must end in .xlsx.".into());
+    }
+    let (book, summaries) = spreadsheet::Workbook::from_request(args.clone())?;
+    let content = book.to_xlsx()?;
+    let (target, before_sha) = crate::broker::workflow_file_checksum(
+        app.state::<Mutex<BrokerState>>(), &workflow.workspace_root, &path, true,
+    )?;
+    if !before_sha.is_empty() {
+        return Err("A file already exists at that path. Choose a new workbook filename.".into());
+    }
+    let edit = continuation::FileEdit { path: target, sha256: hex::encode(sha2::Sha256::digest(&content)) };
+    Ok(PreparedWrite {
+        relative_path: path, edit, content, before_sha, targeted: false, already_current: false,
+        preview: Some(serde_json::json!({ "workbook": { "title": book.title, "sheets": summaries } })),
+    })
+}
+
+/// Mirror of the Word preparation for fixed-layout PDF documents.
+fn prepare_pdf_document(
+    app: &AppHandle, args: &serde_json::Value, workflow: &WorkflowRequest,
+) -> Result<PreparedWrite, String> {
+    let path = crate::workbench_plan::relative_key(args["path"].as_str().ok_or("Name a new PDF filename.")?)?;
+    if std::path::Path::new(&path).extension().is_none_or(|extension| !extension.eq_ignore_ascii_case("pdf")) {
+        return Err("The document filename must end in .pdf.".into());
+    }
+    let markdown = args["content"].as_str().ok_or("Provide the complete document text.")?;
+    let (bytes, summary) = pdf_report::build(markdown)?;
+    let (target, before_sha) = crate::broker::workflow_file_checksum(
+        app.state::<Mutex<BrokerState>>(), &workflow.workspace_root, &path, true,
+    )?;
+    if !before_sha.is_empty() {
+        return Err("A file already exists at that path. Choose a new PDF filename.".into());
+    }
+    let edit = continuation::FileEdit { path: target, sha256: hex::encode(sha2::Sha256::digest(&bytes)) };
+    Ok(PreparedWrite {
+        relative_path: path, edit, content: bytes, before_sha, targeted: false, already_current: false,
+        preview: Some(serde_json::json!({ "pdf": summary })),
+    })
+}
+
+/// Per-tool completion text (Word/Excel/PDF share the review pipeline).
+fn finish_artifact(
+    app: &AppHandle, chat_id: Option<&str>, turn_id: &str, model: &ModelCandidate, tool: &str,
 ) -> Result<serde_json::Value, String> {
-    let text = "I created the editable Word report and verified the saved file. Open View report to review it in Workbench.";
+    let name = match tool {
+        CREATE_XLSX => "Excel workbook",
+        CREATE_PDF => "PDF document",
+        _ => "Word report",
+    };
+    let text = format!("I created the {name} and verified the saved file. Open Outputs in Workbench to review, reveal or accept it.");
     publish_receipt(app, chat_id, AskReceipt {
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "workflow".into(),
         tool: "final_answer".into(), gateway: model.gateway.clone(), model: model.id.clone(),
-        outcome: "complete".into(), summary: text.into(), details: String::new(), actor: default_actor(),
+        outcome: "complete".into(), summary: text.clone(), details: String::new(), actor: default_actor(),
     }, Some(ChatMessage {
-        role: "assistant".into(), text: text.into(), tool_events: vec![], model_label: None,
+        role: "assistant".into(), text: text.clone(), tool_events: vec![], model_label: None,
         model: None, gateway: None, turn_id: Some(turn_id.into()),
     }))?;
     Ok(serde_json::json!({"turn_id":turn_id,"status":"complete","text":text}))
 }
+
 
 pub(crate) fn dispatch_saved_visual_test(
     app: &AppHandle, workflow: &WorkflowRequest, arguments: serde_json::Value, call_id: String,
@@ -1113,7 +1171,7 @@ fn dispatch_tool(
             }
             Ok(result)
         }
-        "write_file" | CREATE_WORD => {
+        "write_file" | CREATE_WORD | CREATE_XLSX | CREATE_PDF => {
             if workflow.and_then(|flow| flow.visual.as_ref()).is_some_and(|scope| scope.proposal_only) {
                 return Err("This Visual QA run allows proposals only.".into());
             }
@@ -1123,7 +1181,12 @@ fn dispatch_tool(
                 return Ok(serde_json::json!({ "path": write.edit.path, "after_sha256": write.edit.sha256,
                     "readback_verified": true, "outcome": "already_applied" }));
             }
-            let report = write.preview.as_ref().and_then(|preview| preview.get("report")).cloned();
+            // Artifact preview carries exactly one keyed payload: report,
+            // workbook or pdf summary.
+            let artifact = write.preview.as_ref().and_then(|preview| {
+                ["report", "workbook", "pdf"].iter()
+                    .find_map(|key| preview.get(*key).map(|value| (*key, value.clone())))
+            });
             let prop = crate::broker::propose_bytes(
                 app.state::<Mutex<BrokerState>>(),
                 write.relative_path,
@@ -1191,9 +1254,7 @@ fn dispatch_tool(
                 "readback_verified": receipt.readback_verified,
                 "outcome": receipt.outcome,
             });
-            if receipt.readback_verified && let Some(report) = report {
-                result["report"] = report;
-            }
+            if receipt.readback_verified { if let Some((key, value)) = artifact { result[key] = value; } }
             Ok(result)
         }
         "run_command" => {
@@ -2296,7 +2357,8 @@ fn reconcile_checkpoint(
             } else {
                 None
             }
-        } else if flight.tool == CREATE_WORD && flight.approved && flight.apply_started {
+        } else if matches!(flight.tool.as_str(), CREATE_WORD | CREATE_XLSX | CREATE_PDF)
+            && flight.approved && flight.apply_started {
             (|| {
                 let (path, edit) = flight.relative_path.as_ref().zip(flight.edit.as_ref())?;
                 let workflow = workflow.filter(|flow| flow.word_report())?;
@@ -2307,18 +2369,38 @@ fn reconcile_checkpoint(
                 let call = saved.messages.iter().rev().filter_map(|message| message["tool_calls"].as_array())
                     .flatten().find(|call| call["id"].as_str() == Some(&flight.id))?;
                 let args = serde_json::from_str(call["function"]["arguments"].as_str()?).ok()?;
-                let (_, report) = report_from_args(&args, saved.workbench_plan.as_ref()?).ok()?;
-                if hex::encode(sha2::Sha256::digest(report.to_docx().ok()?)) != hash { return None; }
+                let preview: serde_json::Value = match flight.tool.as_str() {
+                    CREATE_XLSX => {
+                        let (book, summaries) = spreadsheet::Workbook::from_request(args).ok()?;
+                        if hex::encode(sha2::Sha256::digest(book.to_xlsx().ok()?)) != hash { return None; }
+                        serde_json::json!({ "workbook": { "title": book.title, "sheets": summaries } })
+                    }
+                    CREATE_PDF => {
+                        let (bytes, summary) = pdf_report::build(args["content"].as_str()?).ok()?;
+                        if hex::encode(sha2::Sha256::digest(&bytes)) != hash { return None; }
+                        serde_json::json!({ "pdf": summary })
+                    }
+                    _ => {
+                        let (_, report) = report_from_args(&args, saved.workbench_plan.as_ref()?).ok()?;
+                        if hex::encode(sha2::Sha256::digest(report.to_docx().ok()?)) != hash { return None; }
+                        serde_json::json!({ "report": report })
+                    }
+                };
                 saved.verified_edits.insert(edit.key());
-                Some(serde_json::json!({ "path": target, "after_sha256": hash,
-                    "readback_verified": true, "outcome": "target_verified", "report": report }))
+                let mut verified = serde_json::json!({ "path": target, "after_sha256": hash,
+                    "readback_verified": true, "outcome": "target_verified" });
+                if let (Some(base), Some(extra)) = (verified.as_object_mut(), preview.as_object()) {
+                    base.extend(extra.clone());
+                }
+                Some(verified)
             })()
         } else if workflow.is_some_and(|flow| flow.visual.is_some()) && flight.tool == "run_command" && flight.apply_started {
             let (_, events) = ChatsStore::visual_run(chat_id, &saved.turn_id)?;
             crate::visual_qa::recorded_spawn_failure(&events, &flight.id).then(|| serde_json::json!({
                 "outcome": "not_started", "error": "The Windows launcher failed before a test process started. Request approval for the same planned test."
             }))
-        } else if matches!(flight.tool.as_str(), "write_file" | CREATE_WORD) || continuation::safe_to_interrupt(&flight.tool)
+        } else if matches!(flight.tool.as_str(), "write_file" | CREATE_WORD | CREATE_XLSX | CREATE_PDF)
+            || continuation::safe_to_interrupt(&flight.tool)
             || (workflow.is_some_and(|flow| flow.visual.is_some()) && flight.tool == "run_command" && !flight.apply_started) {
             Some(serde_json::json!({ "error": "This interrupted action did not produce a verified result." }))
         } else {
@@ -3387,7 +3469,12 @@ fn run_turn(
         providers.retain(|name, route| saved.provider_registrations.get(*name).is_some_and(|id| id == route.registration()));
         reconcile_checkpoint(app, id, saved, request.workflow.as_ref())?;
         if word_flow.is_some() && !saved.verified_edits.is_empty() {
-            return finish_word_report(app, chat_id, turn_id, &model);
+            let tool = saved.messages.iter().rev()
+                .filter_map(|message| message["tool_calls"].as_array()).flatten()
+                .filter_map(|call| call["function"]["name"].as_str())
+                .find(|name| matches!(*name, CREATE_WORD | CREATE_XLSX | CREATE_PDF))
+                .unwrap_or(CREATE_WORD).to_string();
+            return finish_artifact(app, chat_id, turn_id, &model, &tool);
         }
         if visual_flow.is_some() {
             let (_, events) = ChatsStore::visual_run(id, turn_id)?;
@@ -3484,7 +3571,7 @@ fn run_turn(
     }
     if word_flow.is_some() {
         let [read_source, _] = workbench_plan::tools();
-        tools.extend([read_source, word_report::definition()]);
+        tools.extend([read_source, word_report::definition(), spreadsheet::definition(), pdf_report::definition()]);
     }
     if planning {
         let [read_source, submit] = workbench_plan::tools();
@@ -3968,7 +4055,8 @@ fn run_turn(
                 .or_else(|| request.pinned_workspace.clone());
             let needs_workspace = provider.is_none()
                 && (request.no_project || checkpoint.as_ref().is_some_and(|saved| saved.root.is_none()))
-                && matches!(tc.name.as_str(), "read_file" | "list_files" | "write_file" | CREATE_WORD | "run_command"
+                && matches!(tc.name.as_str(), "read_file" | "list_files" | "write_file" | CREATE_WORD
+                    | CREATE_XLSX | CREATE_PDF | "run_command"
                     | "git_status" | "git_log" | "git_diff" | "git_branches" | "git_worktrees"
                     | "git_create_branch" | "git_create_worktree" | "git_commit");
             if let Some(saved) = checkpoint.as_ref().filter(|_| !needs_workspace) {
@@ -4001,7 +4089,7 @@ fn run_turn(
                 });
             let planning_tool = (planning && matches!(tc.name.as_str(), SUBMIT_PLAN | READ_SOURCE))
                 || (word_flow.is_some() && tc.name == READ_SOURCE);
-            let writes_file = matches!(tc.name.as_str(), "write_file" | CREATE_WORD);
+            let writes_file = matches!(tc.name.as_str(), "write_file" | CREATE_WORD | CREATE_XLSX | CREATE_PDF);
             let workflow_scope = git_scope.and_then(|_| {
                 if mixed_plan_round {
                     return Err("Submit a Workbench plan by itself, then request the edit in a later round.".into());
@@ -4049,8 +4137,9 @@ fn run_turn(
                 }
                 request.workflow.as_ref().filter(|_| provider.is_none() && !planning_tool)
                     .map(|workflow| if workflow.word_report() {
-                        if tc.name != CREATE_WORD || outcome.tool_calls.len() != 1 {
-                            return Err("Open the Word report review as the only action in its round.".into());
+                        if !matches!(tc.name.as_str(), CREATE_WORD | CREATE_XLSX | CREATE_PDF)
+                            || outcome.tool_calls.len() != 1 {
+                            return Err("Open the artifact review as the only action in its round. (Word report, Excel workbook or PDF document).".into());
                         }
                         Ok(())
                     } else {
@@ -4058,11 +4147,21 @@ fn run_turn(
                     })
                     .transpose().map(|_| ())
             });
-            let prepared_write = if workflow_scope.is_ok() && !needs_workspace && tc.name == CREATE_WORD {
-                word_flow.zip(checkpoint.as_ref().and_then(|saved| saved.workbench_plan.as_ref()))
+        let prepared_write = if workflow_scope.is_ok() && !needs_workspace
+            && matches!(tc.name.as_str(), CREATE_WORD | CREATE_XLSX | CREATE_PDF) {
+            match tc.name.as_str() {
+                CREATE_WORD => word_flow.zip(checkpoint.as_ref().and_then(|saved| saved.workbench_plan.as_ref()))
                     .ok_or_else(|| "Create Word reports from a saved Research workflow.".to_string())
-                    .and_then(|(workflow, sources)| prepare_word_report(app, &args, workflow, sources)).map(Some)
-            } else if workflow_scope.is_ok() && !needs_workspace && tc.name == "write_file" && provider.is_none() {
+                    .and_then(|(workflow, sources)| prepare_word_report(app, &args, workflow, sources)),
+                CREATE_XLSX => word_flow
+                    .ok_or_else(|| "Create workbooks from a saved Research workflow.".to_string())
+                    .and_then(|workflow| prepare_excel_workbook(app, &args, workflow)),
+                CREATE_PDF => word_flow
+                    .ok_or_else(|| "Create PDF documents from a saved Research workflow.".to_string())
+                    .and_then(|workflow| prepare_pdf_document(app, &args, workflow)),
+                _ => unreachable!(),
+            }.map(Some)
+        } else if workflow_scope.is_ok() && !needs_workspace && tc.name == "write_file" && provider.is_none() {
                 let plan = checkpoint.as_ref().and_then(|saved| saved.workbench_plan.as_ref());
                 let requested_path = args["path"].as_str().unwrap_or_default();
                 (|| {
@@ -4246,8 +4345,13 @@ fn run_turn(
                 Ok(_) if write_outcome == Some("declined") => "The provider change was declined.".into(),
                 Ok(_) if tc.name == SUBMIT_PLAN => "Workbench plan saved".into(),
                 Ok(_) if tc.name == READ_SOURCE => "Official source read".into(),
-                Ok(_) if tc.name == CREATE_WORD && write_outcome == Some("committed_verified") =>
-                    "Word report saved and checksum verified".into(),
+                Ok(_) if write_outcome == Some("committed_verified")
+                    && matches!(tc.name.as_str(), CREATE_WORD | CREATE_XLSX | CREATE_PDF) =>
+                    match tc.name.as_str() {
+                        CREATE_XLSX => "Excel workbook saved and checksum verified".into(),
+                        CREATE_PDF => "PDF document saved and checksum verified".into(),
+                        _ => "Word report saved and checksum verified".into(),
+                    },
                 Ok(_) if ok => format!("{} ok", tc.name),
                 Ok(_) => format!("{} failed", tc.name),
                 Err(e) => truncate(e, 160),
@@ -4302,8 +4406,9 @@ fn run_turn(
             if wait_for_restart {
                 return Err(RESTART_FOR_TESTS.into());
             }
-            if tc.name == CREATE_WORD && write_outcome == Some("committed_verified") {
-                return finish_word_report(app, chat_id, turn_id, &model);
+            if matches!(tc.name.as_str(), CREATE_WORD | CREATE_XLSX | CREATE_PDF)
+                && write_outcome == Some("committed_verified") {
+                return finish_artifact(app, chat_id, turn_id, &model, &tc.name);
             }
             let _ = app.emit("ask-tool-result", &ToolResultEvent {
                 turn_id: turn_id.into(), tool: tc.name.clone(), call_id: tc.id.clone(),
