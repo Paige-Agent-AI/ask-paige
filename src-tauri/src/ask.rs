@@ -3534,7 +3534,10 @@ fn run_turn(
     let context = system["content"].as_str().ok_or("The conversation system context is invalid.")?;
     let planning = plan_enabled && (read_only_plan.is_some()
         || checkpoint.as_ref().is_some_and(|saved| saved.workbench_plan.is_some()));
-    let guidance = if planning { workbench_plan::GUIDANCE } else { "" };
+    let revision = if word_flow.is_some() {
+        chat_id.map(|id| crate::workflows::word_revision_context(id, turn_id)).unwrap_or_default()
+    } else { String::new() };
+    let guidance = if planning { workbench_plan::GUIDANCE } else { "" }.to_string() + &revision;
     system["content"] = serde_json::Value::String(format!(
         "{context}\nUse at most {MAX_CALLS_PER_ROUND} tool calls per response. Split larger batches across separate rounds.\n{guidance}"
     ));
