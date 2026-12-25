@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GatewayId {
+    Sovereign,
     Omniroute,
     OpenrouterDirect,
     TestHarness,
@@ -28,6 +29,7 @@ pub enum GatewayId {
 impl GatewayId {
     pub fn key(&self) -> &'static str {
         match self {
+GatewayId::Sovereign => "sovereign",
             GatewayId::Omniroute => "omniroute",
             GatewayId::OpenrouterDirect => "openrouter-direct",
             GatewayId::TestHarness => "test-harness",
@@ -36,6 +38,7 @@ impl GatewayId {
 
     pub fn label(&self) -> &'static str {
         match self {
+GatewayId::Sovereign => "PAIGE Sovereign",
             GatewayId::Omniroute => "OmniRoute (preferred)",
             GatewayId::OpenrouterDirect => "OpenRouter (direct alternate)",
             GatewayId::TestHarness => "Local Test Harness (tests only)",
@@ -46,6 +49,10 @@ impl GatewayId {
         match self {
             // The owner's installed engineering gateway (Anthropic/OpenAI
             // compatible relay). Model ids are provider-prefixed upstream.
+// Sovereign has NO compile-time URL: it is owner-configured at runtime
+// (never hardcoded). base_url() must never be called for it; use
+// effective_base_url() which reads the sealed runtime config.
+GatewayId::Sovereign => "",
             GatewayId::Omniroute => "http://127.0.0.1:20128/v1",
             GatewayId::OpenrouterDirect => "https://openrouter.ai/api/v1",
             // OpenAI-compatible local harness; only reachable when the test
@@ -58,8 +65,28 @@ impl GatewayId {
         matches!(self, GatewayId::TestHarness)
     }
 
+    /// True for the owner-configured sovereign inference gateway.
+    pub fn is_sovereign(&self) -> bool {
+        matches!(self, GatewayId::Sovereign)
+    }
+
+    /// Runtime-resolved base URL. Non-sovereign gateways keep their static
+    /// URLs; the sovereign endpoint comes from the sealed runtime config and
+    /// fails closed when unconfigured. Never a hardcoded provider.
+    pub fn effective_base_url(&self) -> Result<String, String> {
+        match self {
+            GatewayId::Sovereign => crate::secrets::GatewayConfig::load()
+                .sovereign_endpoint
+                .ok_or_else(|| "The sovereign gateway is not configured.".to_string()),
+            other => Ok(other.base_url().to_string()),
+        }
+    }
+
+
     fn auto_model(&self) -> Option<&'static str> {
         match self {
+// Manual-pin only: sovereign is never auto-selected (Owner routing decision).
+GatewayId::Sovereign => None,
             GatewayId::Omniroute => Some("auto/best-free"),
             GatewayId::OpenrouterDirect => Some("openrouter/auto"),
             GatewayId::TestHarness => None,
@@ -350,6 +377,7 @@ impl GatewayId {
         match key {
             "omniroute" => Some(GatewayId::Omniroute),
             "openrouter-direct" => Some(GatewayId::OpenrouterDirect),
+"sovereign" => Some(GatewayId::Sovereign),
             "test-harness" => Some(GatewayId::TestHarness),
             _ => None,
         }

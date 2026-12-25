@@ -45,6 +45,8 @@ fn main() {
         "ask_receipts",
         "ask_connect_omniroute",
         "ask_disconnect_omniroute",
+        "ask_connect_sovereign",
+        "ask_disconnect_sovereign",
         "chat_list",
         "chat_search",
         "chat_new",

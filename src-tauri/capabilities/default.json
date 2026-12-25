@@ -36,6 +36,8 @@
     "allow-ask-probe",
     "allow-ask-connect-openrouter",
     "allow-ask-disconnect-openrouter",
+    "allow-ask-connect-sovereign",
+    "allow-ask-disconnect-sovereign",
     "allow-ask-set-model-selection",
     "allow-ask-send",
     "allow-ask-resume",

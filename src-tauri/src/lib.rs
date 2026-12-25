@@ -98,6 +98,8 @@ pub fn run() {
             ask::ask_connect_openrouter,
             ask::ask_disconnect_openrouter,
             ask::ask_set_model_selection,
+ask::ask_connect_sovereign,
+ask::ask_disconnect_sovereign,
             ask::ask_send,
             ask::ask_resume,
             ask::ask_end_task,

@@ -205,7 +205,10 @@ fn known_catalog(gateway: &GatewayId) -> Vec<ModelCandidate> {
     let table: &[(&str, u8, bool, u64)] = match gateway {
         GatewayId::Omniroute => OMNIROUTE_KNOWN_MODELS,
         GatewayId::OpenrouterDirect => OPENROUTER_KNOWN_MODELS,
-        GatewayId::TestHarness => TEST_HARNESS_KNOWN_MODELS,
+    GatewayId::TestHarness => TEST_HARNESS_KNOWN_MODELS,
+        // Sovereign has no static table: its catalog comes from the live
+        // owner-configured endpoint (fetch/verify-before-store).
+        GatewayId::Sovereign => &[],
     };
     table
         .iter()
@@ -2832,6 +2835,55 @@ fn dispatch_provider_tool(
     }
 }
 
+/// Configure the owner's sovereign inference endpoint (provider-independent,
+/// runtime-configurable; no endpoint is hardcoded). Rebuilt onto the recovery
+/// base to the recorded 12-24 acceptance behavior: verified against its live
+/// /models catalog BEFORE storing anything (verify-before-store).
+#[tauri::command]
+pub fn ask_connect_sovereign(url: String, key: Option<String>) -> Result<serde_json::Value, String> {
+    let url = url.trim().trim_end_matches('/').to_string();
+    crate::secrets::GatewayConfig::validate_sovereign_endpoint(&url)?;
+    let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    let probe = format!("{url}/models");
+    let mut req = ureq::get(&probe).timeout(std::time::Duration::from_secs(15));
+    if let Some(k) = &key {
+        req = req.set("Authorization", &format!("Bearer {k}"));
+    }
+    let body = match req.call() {
+        Ok(r) if (200..300).contains(&r.status()) => {
+            let mut bytes = Vec::new();
+            use std::io::Read;
+            r.into_reader().take(1_000_001).read_to_end(&mut bytes)
+                .map_err(|_| "The sovereign catalog could not be read.".to_string())?;
+            if bytes.len() > 1_000_000 { return Err("The sovereign catalog response is too large.".into()); }
+            String::from_utf8_lossy(&bytes).to_string()
+        }
+        Ok(r) if r.status() == 401 || r.status() == 403 =>
+            return Err("The sovereign endpoint rejected the key; nothing was stored".to_string()),
+        Ok(r) => return Err(format!("The sovereign endpoint returned HTTP {}", r.status())),
+        Err(e) => return Err(format!("network: {e}")),
+    };
+    let count = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| a.len()))
+        .ok_or("The sovereign endpoint did not serve a usable model catalog; nothing was stored")?;
+    if count == 0 {
+        return Err("The sovereign catalog is empty; nothing was stored".to_string());
+    }
+    let mut config = crate::secrets::GatewayConfig::load();
+    config.set_sovereign_endpoint(&url, key.as_deref())?;
+    Ok(serde_json::json!({"connected": true, "endpoint": url, "models": count}))
+}
+
+/// Disconnect clears BOTH the endpoint and the sealed key (fail-closed reverse).
+#[tauri::command]
+pub fn ask_disconnect_sovereign() -> Result<serde_json::Value, String> {
+    let mut config = crate::secrets::GatewayConfig::load();
+    config.clear_sovereign_endpoint()?;
+    Ok(serde_json::json!({"connected": false}))
+}
+
+
 fn tool_definitions() -> Vec<serde_json::Value> {
     vec![
         serde_json::json!({
@@ -4838,4 +4890,19 @@ mod tests {
         assert_eq!(rounds_for_session(true, false, true), BUILD_ROUNDS_PER_SESSION * ENGINEERING_BATCHES);
         assert_eq!(rounds_for_session(false, true, true), BUILD_ROUNDS_PER_SESSION);
     }
+
+    #[test]
+    fn sovereign_endpoint_validation_is_strict_and_provider_independent() {
+        use crate::secrets::GatewayConfig as G;
+        for url in ["https://inference.example.com/v1", "http://127.0.0.1:8000/v1",
+            "http://localhost:8000/v1", "https://host.test:8443/base/v1"] {
+            assert!(G::validate_sovereign_endpoint(url).is_ok(), "{url} must be accepted");
+        }
+        for url in ["http://example.com/v1", "https://user:pw@host.test/v1",
+            "http://10.0.0.5:8000/v1", "ftp://host.test/x", "https:///no-host",
+            "", "https://a b/v1"] {
+            assert!(G::validate_sovereign_endpoint(url).is_err(), "{url} must be rejected");
+        }
+    }
+
 }
