@@ -13,7 +13,7 @@ import { finishWebsiteDraft, isWebsiteDraftEntry, readWebsiteDraft, retainWebsit
 import { Welcome } from "../ask/Welcome";
 import { Button } from "../components/Button";
 import { Card } from "../components/Card";
-import { ActivityIcon, ArrowUpIcon, BookIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, CopyIcon, CpuIcon, FileTextIcon, FolderIcon, MoonIcon, NewChatIcon, SettingsIcon, SidebarIcon, SignOutIcon, SunIcon, ThumbsDownIcon, ThumbsUpIcon } from "../components/Icons";
+import { ActivityIcon, ArrowUpIcon, BookIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, ConversationIcon, CopyIcon, CpuIcon, FileTextIcon, FolderIcon, MoonIcon, NewChatIcon, SettingsIcon, SidebarIcon, SignOutIcon, SunIcon, ThumbsDownIcon, ThumbsUpIcon } from "../components/Icons";
 import { ReadAloud } from "../voice/ReadAloud";
 import { VoiceConversation } from "../voice/VoiceConversation";
 import { readVoicePrefs } from "../voice/prefs";
@@ -379,6 +379,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const pendingPinRef = useRef<{ chatId: string; root: string } | null>(null);
   const [mode, setMode] = useState<AskMode>("plan");
   const [leftOpen, setLeftOpen] = useState(() => !window.matchMedia("(max-width: 720px)").matches);
+  const [focusMode, setFocusMode] = useState(false); // presentation-only: never rewrites leftOpen/rightOpen choices
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceOwner] = useState(() => Symbol());
   const [autoVoiceOwner] = useState(() => Symbol());
@@ -1275,6 +1276,29 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     requestAnimationFrame(() => target?.focus({ preventScroll: true }));
   };
 
+  // Focus mode keyboard: Alt+F toggles anywhere; Escape pops the Workbench display
+  // first (keeping the open-up display behavior), then exits Focus — document-level so
+  // it works regardless of where focus sits.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === "f" || event.key === "F")) {
+        event.preventDefault();
+        setFocusMode((current) => !current);
+        return;
+      }
+      if (event.key !== "Escape") return;
+      if (focusMode && !event.defaultPrevented) {
+        if (rightOpen && !teamPicker && !projectPicker) closeWorkbench();
+        else if (!teamPicker && !projectPicker) {
+          setFocusMode(false);
+          requestAnimationFrame(() => document.getElementById("ask-focus-toggle")?.focus({ preventScroll: true }));
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
   const handleInputChange = (value: string) => {
     if (!recheckActiveWebsiteDraft()) return;
     if (workflowIntentText && workflowIntentText !== value.trim()) {
@@ -1734,19 +1758,19 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   ));
 
   return (
-    <div className={hosted ? "ask ask-hosted" : "ask"} onKeyDown={(event) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
+    <div className={hosted ? "ask ask-hosted" : "ask"} data-focus={focusMode ? "true" : undefined} onKeyDown={(event) => {
+      if (event.key !== "Escape" || event.defaultPrevented || focusMode) return;
       if (compactHistory && leftOpen) {
         setLeftOpen(false);
         historyToggle.current?.focus();
       } else if (rightOpen && !teamPicker) closeWorkbench();
     }}>
-      {!hosted && <header className="ask-brandbar">
+      {!focusMode && !hosted && <header className="ask-brandbar">
         <div className="ask-brand"><PaigeCommandMark plated={false} label={null} /><strong>PAIGE</strong> <span>Desktop</span></div>
         <Button size="sm" variant="ghost" onClick={onToggleTheme}>Switch theme</Button>
       </header>}
       <header className="ask-topbar">
-        <button
+        {!focusMode && <button
           id="ask-left-toggle"
           ref={historyToggle}
           type="button"
@@ -1765,7 +1789,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
             {leftOpen ? <ChevronLeftIcon width={14} height={14} aria-hidden /> : <ChevronRightIcon width={14} height={14} aria-hidden />}
             Conversations
           </>}
-        </button>
+        </button>}
         <WorkspaceHistoryButtons />
         <div className="ask-topbar-conversation">
           {!hosted && <span className="ask-scope-chip" title={`Computer Access: ${scopeLabel} ${scopeNote}`}
@@ -1782,6 +1806,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
             </Button>}
           </>}
         </div>
+        <button id="ask-focus-toggle" type="button" className="ask-workbench-toggle" onClick={() => setFocusMode(!focusMode)}
+          title={focusMode ? "Exit focus (Esc)" : "Focus mode (Alt+F)"} aria-pressed={focusMode}>
+          <ConversationIcon width={14} height={14} aria-hidden /> Focus
+        </button>
         <button id="ask-right-toggle" type="button" ref={workbenchToggle} className="ask-workbench-toggle"
           onClick={() => {
             if (rightOpen) closeWorkbench();
@@ -1812,9 +1840,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
       <div className="ask-layout">
         {/* LEFT — Conversations */}
-        {compactHistory && leftOpen && <button type="button" className="ask-history-scrim" tabIndex={-1}
+        {!focusMode && compactHistory && leftOpen && <button type="button" className="ask-history-scrim" tabIndex={-1}
           aria-label="Close conversations" onClick={() => { setLeftOpen(false); historyToggle.current?.focus(); }} />}
-        {hosted && !leftOpen && !compactHistory && (
+        {hosted && !leftOpen && !compactHistory && !focusMode && (
           <aside className="ask-left ask-left-rail" aria-label="Navigation">
             <div className="ask-left-brand">
               <PaigeCommandMark className="ask-left-brand-mark" plated={false} label={null} />
@@ -1841,7 +1869,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
             </div>
           </aside>
         )}
-        {leftOpen && (
+        {leftOpen && !focusMode && (
           <aside className="ask-left" id="ask-left-panel" aria-label="Projects and conversations" data-workspace-scroll="conversations">
             {hosted && <div className="ask-left-brand">
               <PaigeCommandMark className="ask-left-brand-mark" plated={false} label={null} />

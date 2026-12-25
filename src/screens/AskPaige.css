@@ -1804,3 +1804,10 @@
 /* Temporary conversations: one compact section and one factual status line. */
 .ask-left-rail .ask-left-head { flex-direction: column; gap: 6px; }
 .ask-temporary-status { padding: 2px var(--pd-space-2) 0; }
+
+
+/* Focus mode (feat/ux-focus-mode) - presentation-only: hides persistent chrome
+   (brand bar, conversations rail); existing :has() layout rules re-flow the grid.
+   The Workbench display opens exactly as before: same path, same motion. */
+.ask[data-focus] .ask-workbench-toggle[aria-pressed='true'] { background: var(--pd-accent-dim); border-color: var(--pd-accent); }
+.ask[data-focus] .ask-main { max-width: min(100%, 880px); margin-inline: auto; }
