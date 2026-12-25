@@ -118,6 +118,10 @@ pub sovereign_endpoint: Option<String>,
 /// endpoints are legal (None).
 #[serde(default, skip_serializing_if = "Option::is_none")]
 pub sovereign_key_protected: Option<String>,
+/// Owner-selected separated-reasoning level for models that VERIFIED the
+/// capability: None = auto (engine default), or off/minimal/low/medium/high.
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub reasoning_level: Option<String>,
     /// DPAPI-protected OpenRouter API key (base64 of ciphertext). None if not connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openrouter_key_protected: Option<String>,
@@ -140,6 +144,7 @@ impl Default for GatewayConfig {
         Self {
 sovereign_endpoint: None,
 sovereign_key_protected: None,
+reasoning_level: None,
             openrouter_key_protected: None,
             omniroute_key_protected: None,
             selection: default_selection(),
@@ -251,6 +256,22 @@ impl GatewayConfig {
         self.sovereign_key_protected = None;
         self.save()
     }
+
+    pub const REASONING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high"];
+
+    pub fn set_reasoning_level(&mut self, level: &str) -> Result<(), String> {
+        let level = level.trim().to_ascii_lowercase();
+        if level == "auto" {
+            self.reasoning_level = None;
+            return self.save();
+        }
+        if !Self::REASONING_LEVELS.contains(&level.as_str()) {
+            return Err("Reasoning level must be auto, off, minimal, low, medium or high.".into());
+        }
+        self.reasoning_level = Some(level);
+        self.save()
+    }
+
 
 
     pub fn omniroute_key(&self) -> Result<Option<String>, String> {

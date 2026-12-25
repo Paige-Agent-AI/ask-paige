@@ -47,6 +47,7 @@ fn main() {
         "ask_disconnect_omniroute",
         "ask_connect_sovereign",
         "ask_disconnect_sovereign",
+        "ask_set_reasoning_level",
         "chat_list",
         "chat_search",
         "chat_new",

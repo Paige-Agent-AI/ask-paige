@@ -101,7 +101,7 @@ pub const PRODUCTION_GATEWAYS: &[GatewayId] = &[GatewayId::Omniroute, GatewayId:
 // Model catalog + qualification
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct ModelCandidate {
     /// Fully-qualified model id as sent to the gateway.
     pub id: String,
@@ -112,6 +112,15 @@ pub struct ModelCandidate {
     pub tools: bool,
     /// Context window in bytes (approx).
     pub context_bytes: u64,
+/// Separated-reasoning support VERIFIED at connect/probe time (never inferred
+/// from the model name). Levels are advertised only when verified.
+#[serde(default)]
+pub reasoning_supported: bool,
+#[serde(default)]
+pub reasoning_levels: Vec<String>,
+/// Image input support verified from the catalog's input modalities.
+#[serde(default)]
+pub vision_supported: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -410,6 +419,7 @@ mod tests {
             coding_tier: tier,
             tools,
             context_bytes: ctx,
+        reasoning_supported: false, reasoning_levels: Vec::new(), vision_supported: false,
         }
     }
 

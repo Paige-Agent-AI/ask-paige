@@ -190,6 +190,7 @@ mod tests {
     fn fixture() -> Checkpoint {
         Checkpoint::new("turn-1", ModelCandidate {
             id: "fixture".into(), gateway: "test-harness".into(), tools: true, context_bytes: 128_000, coding_tier: 1,
+            reasoning_supported: false, reasoning_levels: Vec::new(), vision_supported: false,
         }, Some("C:\\lab".into()), Vec::new())
     }
 

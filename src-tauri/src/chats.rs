@@ -1132,6 +1132,7 @@ mod tests {
         let mut saved = Checkpoint::new("turn", crate::gateway::ModelCandidate {
             id: "auto/best-free".into(), gateway: "omniroute".into(), coding_tier: 4,
             tools: true, context_bytes: 128_000,
+            reasoning_supported: false, reasoning_levels: Vec::new(), vision_supported: false,
         }, Some("C:\\repo".into()), vec![]);
         saved.workspace_access = (true, true);
         let selected = ExecutionEvent {

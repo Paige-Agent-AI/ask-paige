@@ -218,6 +218,7 @@ fn known_catalog(gateway: &GatewayId) -> Vec<ModelCandidate> {
             coding_tier: *tier,
             tools: *tools,
             context_bytes: *ctx,
+            reasoning_supported: false, reasoning_levels: Vec::new(), vision_supported: false,
         })
         .collect()
 }
@@ -303,6 +304,7 @@ fn build_catalog(gateway: &GatewayId, catalog_ids: &[String], use_known: bool, f
             coding_tier: tier_from_id(id),
             tools: true,
             context_bytes: 128_000,
+reasoning_supported: false, reasoning_levels: Vec::new(), vision_supported: false,
         })
         .collect();
     if matches!(gateway, GatewayId::OpenrouterDirect)
@@ -561,25 +563,19 @@ impl ToolProgress {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream_chat(
-    gateway: &GatewayId,
-    api_key: Option<&str>,
+/// Chat-completions request body, built as pure logic so budget and thinking
+/// rules are unit-testable without a network. (Rebuilt to the recorded 12-25
+/// model-aware semantics.)
+fn build_chat_body(
     model: &str,
     messages: &[serde_json::Value],
     tools: &[serde_json::Value],
     required_tool: Option<&str>,
-    cancel: &AtomicBool,
-    on_delta: &mut dyn FnMut(&str),
-    started: std::time::Instant,
-    evidence: &mut crate::route_evidence::RoundEvidence,
+    gateway: &GatewayId,
     context_bytes: u64,
-) -> Result<StreamOutcome, String> {
-    // Free-only policy: fail closed before any request leaves the app.
-    if !gateway.is_test_only() && !crate::gateway::free_only_route(gateway.key(), model) {
-        return Err("Free-only policy: this model is not a qualified zero-cost route. Choose a free model or PAIGE Auto.".into());
-    }
-    let url = format!("{}/chat/completions", gateway.effective_base_url()?);
+    reasoning_effort: Option<&str>,
+    reasoning_supported: bool,
+) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": model,
         "messages": messages,
@@ -594,6 +590,58 @@ fn stream_chat(
     if matches!(gateway, GatewayId::OpenrouterDirect) {
         body["stream_options"] = serde_json::json!({"include_usage": true});
     }
+    if reasoning_supported {
+        // Model-aware completion budget: a quarter of the served token window,
+        // clamped so neither tiny windows nor huge windows produce silly caps.
+        let ctx_tokens = if context_bytes > 0 { context_bytes / 4 } else { 32_768 };
+        body["max_tokens"] = serde_json::json!((ctx_tokens / 4).clamp(1_024, 4_096));
+        match reasoning_effort {
+            Some("off") => body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false}),
+            Some(level @ ("minimal" | "low" | "medium" | "high")) => {
+                body["reasoning_effort"] = serde_json::json!(level);
+                body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": true});
+            }
+            _ => {}
+        }
+    }
+    // Non-reasoning models keep server defaults (no max_tokens cap imposed).
+    body
+}
+
+/// The owner's persisted reasoning preference applies ONLY to models whose
+/// capability was verified; unverified models never receive thinking kwargs.
+fn resolve_reasoning(model: &crate::gateway::ModelCandidate) -> (Option<String>, bool) {
+    if !model.reasoning_supported {
+        return (None, false);
+    }
+    let stored = crate::secrets::GatewayConfig::load().reasoning_level;
+    (stored, true)
+}
+
+
+#[allow(clippy::too_many_arguments)]
+fn stream_chat(
+    gateway: &GatewayId,
+    api_key: Option<&str>,
+    model: &str,
+    messages: &[serde_json::Value],
+    tools: &[serde_json::Value],
+    required_tool: Option<&str>,
+    cancel: &AtomicBool,
+    on_delta: &mut dyn FnMut(&str),
+    started: std::time::Instant,
+    evidence: &mut crate::route_evidence::RoundEvidence,
+    context_bytes: u64,
+    reasoning_effort: Option<&str>,
+    reasoning_supported: bool,
+) -> Result<StreamOutcome, String> {
+    // Free-only policy: fail closed before any request leaves the app.
+    if !gateway.is_test_only() && !crate::gateway::free_only_route(gateway.key(), model) {
+        return Err("Free-only policy: this model is not a qualified zero-cost route. Choose a free model or PAIGE Auto.".into());
+    }
+    let url = format!("{}/chat/completions", gateway.effective_base_url()?);
+    let mut body = build_chat_body(model, messages, tools, required_tool, gateway,
+        context_bytes, reasoning_effort, reasoning_supported);
     let body = body.to_string();
     evidence.request_bytes = body.len();
     // Context-fit guard (Owner directive 42fcbcf, re-applied): when the model's
@@ -2883,9 +2931,33 @@ pub fn ask_connect_sovereign(url: String, key: Option<String>) -> Result<serde_j
     if count == 0 {
         return Err("The sovereign catalog is empty; nothing was stored".to_string());
     }
+    // Reasoning verification (rebuilt to recorded behavior): one tiny
+    // completion asks the engine to think; a non-empty reasoning_content
+    // channel proves separated reasoning works, so levels are advertised
+    // truthfully. Failure is NOT fatal: plain chat stacks stay valid.
+    let reasoning_verified = (|| -> Option<bool> {
+        let first = serde_json::from_str::<serde_json::Value>(&body).ok()
+            .and_then(|v| v.get("data")?.as_array()?.first()?.get("id")?.as_str().map(|s| s.to_string()))?;
+        let probe_body = serde_json::json!({
+            "model": first, "stream": false, "max_tokens": 64,
+            "chat_template_kwargs": {"enable_thinking": true},
+            "messages": [{"role": "user", "content": "What is 12 times 9? Think briefly, then answer."}],
+        });
+        let mut req = ureq::post(&format!("{url}/chat/completions"))
+            .timeout(std::time::Duration::from_secs(60))
+            .set("Content-Type", "application/json");
+        if let Some(k) = &key {
+            req = req.set("Authorization", &format!("Bearer {k}"));
+        }
+        let resp = req.send_string(&probe_body.to_string()).ok()?;
+        let text = resp.into_string().ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let message = value.get("choices")?.get(0)?.get("message")?;
+        Some(message.get("reasoning_content")?.as_str().is_some_and(|s| !s.trim().is_empty()))
+    })().unwrap_or(false);
     let mut config = crate::secrets::GatewayConfig::load();
     config.set_sovereign_endpoint(&url, key.as_deref())?;
-    Ok(serde_json::json!({"connected": true, "endpoint": url, "models": count}))
+    Ok(serde_json::json!({"connected": true, "endpoint": url, "models": count, "reasoning_verified": reasoning_verified}))
 }
 
 /// Disconnect clears BOTH the endpoint and the sealed key (fail-closed reverse).
@@ -2894,6 +2966,15 @@ pub fn ask_disconnect_sovereign() -> Result<serde_json::Value, String> {
     let mut config = crate::secrets::GatewayConfig::load();
     config.clear_sovereign_endpoint()?;
     Ok(serde_json::json!({"connected": false}))
+}
+
+/// Persist the owner's separated-reasoning preference (validated). It takes
+/// effect only for models whose reasoning capability was verified at connect.
+#[tauri::command]
+pub fn ask_set_reasoning_level(level: String) -> Result<serde_json::Value, String> {
+    let mut config = crate::secrets::GatewayConfig::load();
+    config.set_reasoning_level(&level)?;
+    Ok(serde_json::json!({"reasoning_level": config.reasoning_level}))
 }
 
 
@@ -3594,7 +3675,7 @@ fn run_turn(
                 let started = std::time::Instant::now();
                 let mut evidence = crate::route_evidence::RoundEvidence::default();
                 let result = stream_chat(&gateway, api_key.as_deref(), &model.id, prompt, tools,
-                    required_tool, cancel, on_delta, started, &mut evidence, model.context_bytes);
+                    required_tool, cancel, on_delta, started, &mut evidence, model.context_bytes, resolve_reasoning(&model).0.as_deref(), resolve_reasoning(&model).1);
                 evidence.elapsed_ms = started.elapsed().as_millis();
                 let (status, summary) = match &result {
                     Ok(response) => {
@@ -4429,7 +4510,7 @@ fn inspect_visual(
     let started = std::time::Instant::now();
     let mut evidence = crate::route_evidence::RoundEvidence::default();
     let response = stream_chat(&gateway, Some(key), &model.id, &messages, &[], None, cancel,
-        &mut |_| {}, started, &mut evidence, 0);
+        &mut |_| {}, started, &mut evidence, 0, None, false);
     evidence.elapsed_ms = started.elapsed().as_millis();
     if let Ok(response) = &response {
         evidence.finish_reason = Some(response.finish_reason.clone());
@@ -4634,6 +4715,7 @@ mod tests {
         let model = ModelCandidate {
             id: "test-model".into(), gateway: "test-harness".into(),
             coding_tier: 1, tools: true, context_bytes: 64_000,
+            reasoning_supported: false, reasoning_levels: Vec::new(), vision_supported: false,
         };
         let mut saved = Checkpoint::new("test-turn", model, Some("project".into()), Vec::new());
         saved.workbench_plan = Some(Default::default());
@@ -4929,7 +5011,7 @@ mod tests {
         let mut evidence = crate::route_evidence::RoundEvidence::default();
         let outcome = stream_chat(
             &GatewayId::TestHarness, None, "harness-test", &big, &[], None, &cancel,
-            &mut |_| {}, std::time::Instant::now(), &mut evidence, 32_768,
+            &mut |_| {}, std::time::Instant::now(), &mut evidence, 32_768, None, false,
         );
         let error = match outcome {
             Err(error) => error,
@@ -4943,12 +5025,31 @@ mod tests {
         let mut evidence2 = crate::route_evidence::RoundEvidence::default();
         let outcome2 = stream_chat(
             &GatewayId::TestHarness, None, "harness-test", &small, &[], None, &cancel,
-            &mut |_| {}, std::time::Instant::now(), &mut evidence2, 32_768,
+            &mut |_| {}, std::time::Instant::now(), &mut evidence2, 32_768, None, false,
         );
         match outcome2 {
             Err(error2) => assert!(!error2.starts_with("context-overflow"), "fit request passed the guard: {error2}"),
             Ok(_) => {}
         }
+    }
+
+    #[test]
+    fn reasoning_budgets_and_thinking_mode_follow_verified_capability() {
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        // Off: thinking disabled, completion budget still model-aware.
+        let off = build_chat_body("m", &msgs, &[], None, &GatewayId::Sovereign, 524_288, Some("off"), true);
+        assert_eq!(off["chat_template_kwargs"]["enable_thinking"], serde_json::json!(false));
+        let mt = off["max_tokens"].as_u64().unwrap();
+        assert!((1_024..=4_096).contains(&mt), "budget clamped: {mt}");
+        // Medium: level forwarded and thinking enabled.
+        let mid = build_chat_body("m", &msgs, &[], None, &GatewayId::Sovereign, 524_288, Some("medium"), true);
+        assert_eq!(mid["reasoning_effort"], serde_json::json!("medium"));
+        assert_eq!(mid["chat_template_kwargs"]["enable_thinking"], serde_json::json!(true));
+        // Unverified model: NO thinking kwargs, NO imposed cap (server decides).
+        let plain = build_chat_body("m", &msgs, &[], None, &GatewayId::Sovereign, 524_288, Some("high"), false);
+        assert!(plain.get("max_tokens").is_none());
+        assert!(plain.get("chat_template_kwargs").is_none());
+        assert!(plain.get("reasoning_effort").is_none());
     }
 
 }
