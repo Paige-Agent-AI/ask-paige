@@ -28,6 +28,7 @@ mod visual_qa;
 mod window_capture;
 mod workbench_plan;
 mod route_evidence;
+mod identity;
 mod web_search;
 mod word_report;
 
