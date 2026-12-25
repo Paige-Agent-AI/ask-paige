@@ -244,3 +244,6 @@ Sequence (unchanged, Owner-confirmed): FND-05 -> FND-04 -> FND-03 -> FND-01/02 -
 - Tier-R restoration in progress to permanent custody: harness/harbor-fixture-runner.mjs (verbatim), docs/PROFILE-IDENTITY-BLUEPRINT + docs/BEHAVIORAL-EVALS-IDENTITY restored; further docs (benchmark, investigations, contracts, runbook) queued in this track while agents run.
 - Custody: all recovery work commits+pushes to recovery/desktop-20261225; register + docs mirrored to branch recovery/ folder per checkpoint.
 - Continuous-execution rule set live: blocked items record precise dependency + preserved state, next independently actionable item proceeds; Owner escalation only for genuine Owner-only decisions.
+
+## BASE EXHAUSTION RECORDED (scout verdict 2026-12-25)
+Remote is exhausted: identical ask.rs blob across all post-12-21 branches; the 12-22..12-25 chain (identity.rs, spreadsheet.rs, pdf_report.rs, account_identity.rs, +91.4 KB ask.rs) exists nowhere remote. Reconstruction is therefore Tier-R re-application onto a02 (blob e851f1b3, 247,518 B ask.rs - manifest corrected from the earlier 252,180 figure) in dependency order per the drift audit. Progression rule: every reconstructed module lands as its own commit + push with its evidence tier labelled, tests green before the next module.
