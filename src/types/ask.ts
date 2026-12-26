@@ -67,6 +67,13 @@ export interface AskStatus {
   manual_pin: string | null;
   openrouter_connected: boolean;
   reasoning_level?: string | null;
+  sovereign_window?: SovereignWindow | null;
+}
+
+export interface SovereignWindow {
+  enabled: boolean;
+  start_hour: number;
+  end_hour: number;
 }
 
 export function hasRenderableModelStatus(value: unknown): boolean {

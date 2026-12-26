@@ -343,3 +343,27 @@
   .connection-default-model .ask-model-panel { inset-inline-start: 0; inset-inline-end: auto; width: min(290px, 70vw); }
 }
 
+
+.sovereign-schedule {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.sovereign-schedule label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sovereign-schedule input[type="number"] {
+  width: 52px;
+}
+
+.sovereign-schedule small {
+  color: var(--pd-text-dim, #6b7280);
+  flex-basis: 100%;
+}

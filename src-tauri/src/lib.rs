@@ -105,6 +105,7 @@ pub fn run() {
 ask::ask_connect_sovereign,
 ask::ask_disconnect_sovereign,
 ask::ask_set_reasoning_level,
+            ask::ask_set_sovereign_window,
             ask::ask_send,
             account_identity::account_identity_status,
             account_identity::account_identity_register,

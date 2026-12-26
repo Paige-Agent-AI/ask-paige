@@ -39,7 +39,7 @@
     "allow-ask-connect-sovereign",
     "allow-ask-disconnect-sovereign",
     "allow-ask-set-reasoning-level",
-    "allow-ask-set-model-selection",
+    "allow-ask-set-sovereign-window",    "allow-ask-set-model-selection",
     "allow-ask-send",
     "allow-ask-resume",
     "allow-ask-end-task",

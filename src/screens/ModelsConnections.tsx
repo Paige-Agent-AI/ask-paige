@@ -497,6 +497,26 @@ function NativeModelsConnections() {
                       if (await ask.connectSovereign(sovUrl.trim(), sovKey.trim() || null)) setSovKey("");
                     }}>Connect</Button>{" "}
                     {sovereign?.configured && <Button size="sm" onClick={ask.disconnectSovereign}>Disconnect</Button>}
+                    <div className="sovereign-schedule">
+                      <label><span>Daily availability window</span>
+                        <input type="checkbox" checked={!!ask.status?.sovereign_window}
+                          onChange={(event) => void ask.setSovereignWindow(event.target.checked,
+                            ask.status?.sovereign_window?.start_hour ?? 10, ask.status?.sovereign_window?.end_hour ?? 22)} />
+                      </label>
+                      {ask.status?.sovereign_window && <>
+                        <label><span>From</span>
+                          <input type="number" min={0} max={23} value={ask.status.sovereign_window.start_hour}
+                            onChange={(event) => void ask.setSovereignWindow(true,
+                              Number(event.target.value) || 0, ask.status?.sovereign_window?.end_hour ?? 22)} />
+                        </label>
+                        <label><span>To</span>
+                          <input type="number" min={0} max={23} value={ask.status.sovereign_window.end_hour}
+                            onChange={(event) => void ask.setSovereignWindow(true,
+                              ask.status?.sovereign_window?.start_hour ?? 10, Number(event.target.value) || 0)} />
+                        </label>
+                        <small>ET. Outside the window the node is stopped by schedule.</small>
+                      </>}
+                    </div>
                   </>
                 )}
               </ConnectionRow>

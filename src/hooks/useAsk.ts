@@ -67,6 +67,7 @@ export interface UseAskResult {
   connectSovereign: (url: string, key: string | null) => Promise<boolean>;
   disconnectSovereign: () => Promise<void>;
   setReasoningLevel: (level: string) => Promise<void>;
+  setSovereignWindow: (enabled: boolean, startHour: number, endHour: number) => Promise<void>;
   setModelSelection: (selection: "auto" | "manual", pin: string | null) => Promise<void>;
 }
 
@@ -341,6 +342,16 @@ export function useAsk(): UseAskResult {
     }
   }, []);
 
+  const setSovereignWindow = useCallback(async (enabled: boolean, startHour: number, endHour: number) => {
+    try {
+      await invoke("ask_set_sovereign_window", { enabled, startHour, endHour });
+      const s = (await invoke("ask_status")) as AskStatus;
+      setStatus(s);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
   const setModelSelection = useCallback(
     async (sel: "auto" | "manual", pin: string | null) => {
       try {
@@ -379,6 +390,7 @@ export function useAsk(): UseAskResult {
     connectSovereign,
     disconnectSovereign,
     setReasoningLevel,
+    setSovereignWindow,
     disconnectOmniroute,
     setModelSelection,
   };

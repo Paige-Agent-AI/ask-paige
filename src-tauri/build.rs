@@ -48,6 +48,7 @@ fn main() {
         "ask_connect_sovereign",
         "ask_disconnect_sovereign",
         "ask_set_reasoning_level",
+        "ask_set_sovereign_window",
         "account_identity_status",
         "account_identity_register",
         "account_identity_switch",

@@ -107,6 +107,16 @@ pub fn config_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Daily sovereign availability window (owner-configured; the node
+/// itself is also stopped by schedule server-side - this mirrors that
+/// truth in the UI and is preserved across config rewrites).
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct SovereignWindow {
+    pub enabled: bool,
+    pub start_hour: u8,
+    pub end_hour: u8,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct GatewayConfig {
 /// Owner-configured sovereign inference endpoint (OpenAI-compatible base
@@ -123,6 +133,11 @@ pub sovereign_key_protected: Option<String>,
     /// advertisement: levels are only offered when this is true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sovereign_reasoning_verified: bool,
+    /// Daily availability window shown honestly in Connections (lost in the
+    /// 2026-12-25 config incident; rebuilt to the recorded live shape
+    /// {enabled:true, start_hour:10, end_hour:22}).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sovereign_window: Option<SovereignWindow>,
 /// Owner-selected separated-reasoning level for models that VERIFIED the
 /// capability: None = auto (engine default), or off/minimal/low/medium/high.
 #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,6 +165,7 @@ impl Default for GatewayConfig {
 sovereign_base_url: None,
 sovereign_key_protected: None,
             sovereign_reasoning_verified: false,
+            sovereign_window: Some(SovereignWindow { enabled: true, start_hour: 10, end_hour: 22 }),
 reasoning_level: None,
             openrouter_key_protected: None,
             omniroute_key_protected: None,
@@ -298,6 +314,16 @@ impl GatewayConfig {
         }
     }
 
+    pub fn set_sovereign_window(&mut self, window: Option<SovereignWindow>) -> Result<(), String> {
+        if let Some(w) = window {
+            if w.start_hour > 23 || w.end_hour > 23 || w.start_hour == w.end_hour {
+                return Err("A daily window needs distinct start and end hours (0-23).".to_string());
+            }
+        }
+        self.sovereign_window = window;
+        self.save()
+    }
+
     pub fn set_sovereign_reasoning_verified(&mut self, verified: bool) -> Result<(), String> {
         self.sovereign_reasoning_verified = verified;
         self.save()
@@ -439,6 +465,9 @@ mod tests {
         assert_eq!(cfg.sovereign_base_url.as_deref(), Some("http://127.0.0.1:8000/v1"));
         let out = serde_json::to_string(&cfg).unwrap();
         assert!(out.contains("sovereign_base_url"), "canonical key preserved on save");
+        assert!(out.contains("sovereign_window"), "owner schedule must survive a rewrite");
+        let w = cfg.sovereign_window.unwrap();
+        assert!(w.enabled && w.start_hour == 10 && w.end_hour == 22);
     }
 
     #[test]

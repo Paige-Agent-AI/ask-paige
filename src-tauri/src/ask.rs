@@ -1445,6 +1445,10 @@ pub struct AskStatus {
     /// Levels are only meaningful for models whose support was VERIFIED.
     #[serde(default)]
     pub reasoning_level: Option<String>,
+    /// Daily sovereign availability window (honest UI mirror of the
+    /// server-side schedule; None = always available).
+    #[serde(default)]
+    pub sovereign_window: Option<crate::secrets::SovereignWindow>,
 }
 
 #[tauri::command]
@@ -1465,6 +1469,7 @@ pub fn ask_status() -> AskStatus {
         manual_pin: cfg.manual_pin.clone(),
         openrouter_connected: openrouter_verified,
         reasoning_level: cfg.reasoning_level.clone(),
+        sovereign_window: cfg.sovereign_window,
     }
 }
 
@@ -3087,6 +3092,14 @@ pub fn ask_disconnect_sovereign() -> Result<serde_json::Value, String> {
 
 /// Persist the owner's separated-reasoning preference (validated). It takes
 /// effect only for models whose reasoning capability was verified at connect.
+#[tauri::command]
+pub fn ask_set_sovereign_window(enabled: bool, start_hour: u8, end_hour: u8) -> Result<serde_json::Value, String> {
+    let mut config = crate::secrets::GatewayConfig::load();
+    let window = if enabled { Some(crate::secrets::SovereignWindow { enabled: true, start_hour, end_hour }) } else { None };
+    config.set_sovereign_window(window)?;
+    Ok(serde_json::json!({"sovereign_window": config.sovereign_window}))
+}
+
 #[tauri::command]
 pub fn ask_set_reasoning_level(level: String) -> Result<serde_json::Value, String> {
     let mut config = crate::secrets::GatewayConfig::load();

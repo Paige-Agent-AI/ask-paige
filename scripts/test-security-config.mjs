@@ -97,6 +97,7 @@ const allowed = new Set([
   "allow-ask-connect-sovereign",
   "allow-ask-disconnect-sovereign",
   "allow-ask-set-reasoning-level",
+  "allow-ask-set-sovereign-window",
 
   "allow-ask-set-model-selection",
   "allow-ask-send",
