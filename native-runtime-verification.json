@@ -1,0 +1,55 @@
+{
+  "at": "2026-12-26T02:16:40.249Z",
+  "results": [
+    {
+      "name": "1a. magnitude lane present in status",
+      "pass": true,
+      "detail": "{\"gateway\":\"magnitude\",\"label\":\"PAIGE Native (on-device)\",\"reachable\":true,\"authenticated\":true,\"catalog_count\":8,\"detail\":\"8 local models on-device; loopback only\",\"rank\":2}"
+    },
+    {
+      "name": "1b. lane READY via identity anchor",
+      "pass": true,
+      "detail": "{\"gateway\":\"magnitude\",\"label\":\"PAIGE Native (on-device)\",\"reachable\":true,\"authenticated\":true,\"catalog_count\":8,\"detail\":\"8 local models on-device; loopback only\",\"rank\":2}"
+    },
+    {
+      "name": "1c. baseline model in catalog as tier 1",
+      "pass": true,
+      "detail": "[{\"id\":\"hf:LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-QAD-Q4_0.gguf\",\"gateway\":\"magnitude\",\"coding_tier\":1,\"tools\":true,\"context_bytes\":131072},{\"id\":\"hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf\",\"gateway\":\"magnitude\",\"coding_tier\":1,\"tools\":true,\"context_bytes\":131072},{\"id\""
+    },
+    {
+      "name": "2a. ask_send accepted on native pin",
+      "pass": true,
+      "detail": "{\"turn_id\":\"turn-18f4ac192cee2664-148260-1\",\"chat_id\":\"chat-1a2b0225e98-119\",\"selection\":{\"selected\":{\"id\":\"hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf\",\"gateway\":\"magnitude\",\"coding_tier\":1,\"tools\":true,\"context_bytes\":131072},\"rationale\":\"Manual override honored: hf:unsloth/Qwen3.5-0.8B-"
+    },
+    {
+      "name": "3a. model_round receipt(s) exist with gateway=magnitude",
+      "pass": true,
+      "detail": "\"Model request failed\""
+    },
+    {
+      "name": "3b. turn completed without error",
+      "pass": false,
+      "detail": "{\"timestamp\":1798251394125,\"turn_id\":\"turn-18f4ac192cee2664-148260-1\",\"kind\":\"model_turn\",\"tool\":\"model_round\",\"gateway\":\"magnitude\",\"model\":\"hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf\",\"summary\":\"Model request failed\",\"outcome\":\"error\",\"details\":\"{\\\"cached_prompt_tokens\\\":null,\\\"completi"
+    },
+    {
+      "name": "4a. assistant answer present and on-topic (local processing)",
+      "pass": false,
+      "detail": "\"\""
+    },
+    {
+      "name": "5a. zero hosted model rounds during native turn",
+      "pass": true,
+      "detail": "\"none\""
+    },
+    {
+      "name": "6a. /web refused on native pin",
+      "pass": true,
+      "detail": "{\"__err\":\"PAIGE Native runs entirely on this computer, so web, image, and cloud-service requests are unavailable on this lane. Ask the same thing as a plain question, or select a hosted model in the picker for connected features.\"}"
+    },
+    {
+      "name": "7a. selection remains explicit (no auto-native)",
+      "pass": true,
+      "detail": "{\"s\":\"auto\",\"p\":null}"
+    }
+  ]
+}

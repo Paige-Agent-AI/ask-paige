@@ -635,21 +635,42 @@ fn stream_chat(
         Ok(response) => response,
         Err(ureq::Error::Status(code, response)) => {
             evidence.read_headers(&response, matches!(gateway, GatewayId::Omniroute));
-            // On-device lanes answer capacity pressure with structured,
-            // honest errors instead of queueing: surface them verbatim so
-            // the owner sees "close an app / retry" rather than a generic
-            // gateway failure, and so no hosted fallback is ever implied.
-            if matches!(gateway, GatewayId::Magnitude) && (code == 409 || code == 503) {
-                let detail = response.into_string().unwrap_or_default();
-                let parsed: Result<serde_json::Value, _> = serde_json::from_str(&detail);
-                if let Ok(v) = parsed {
-                    let msg = v["error"]["message"].as_str().unwrap_or("local runtime unavailable").to_string();
-                    let kind = if code == 409 { "Local runtime is out of memory" } else { "Local runtime is busy" };
-                    return Err(format!("{kind}: {msg}"));
-                }
+            let is_capacity = matches!(gateway, GatewayId::Magnitude) && (code == 409 || code == 503);
+            let first_detail = response.into_string().unwrap_or_default();
+            if !is_capacity {
                 return Err(format!("Gateway request failed with HTTP {code}."));
             }
-            return Err(format!("Gateway request failed with HTTP {code}."));
+            // Capacity errors on the local lane are explicitly retryable (the
+            // engine vacates/reloads models under memory pressure). Retry the
+            // SAME local model with bounded backoff - never a hosted fallback.
+            let describe = |raw: &str| -> String {
+                serde_json::from_str::<serde_json::Value>(raw).ok()
+                    .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| "local runtime unavailable".into())
+            };
+            let mut last = describe(&first_detail);
+            let mut recovered: Option<ureq::Response> = None;
+            for attempt in 2..=3u32 {
+                std::thread::sleep(Duration::from_secs(10 * u64::from(attempt)));
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
+                match agent.post(&url).set("Content-Type", "application/json").send_string(&body) {
+                    Ok(ok) => { recovered = Some(ok); break; }
+                    Err(ureq::Error::Status(rc, r2)) => {
+                        let d = r2.into_string().unwrap_or_default();
+                        last = describe(&d);
+                        if !(rc == 409 || rc == 503) {
+                            return Err(format!("Gateway request failed with HTTP {rc}."));
+                        }
+                    }
+                    Err(e2) => return Err(format!("gateway request failed: {e2}")),
+                }
+            }
+            match recovered {
+                Some(r) => r,
+                None => return Err(format!("Local runtime is busy or short on memory: {last}")),
+            }
         }
         Err(error) => return Err(format!("gateway request failed: {error}")),
     };

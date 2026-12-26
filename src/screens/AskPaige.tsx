@@ -1010,6 +1010,8 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
 
   const omnirouteHealth = ask.status?.gateways.find((g) => g.gateway === "omniroute");
   const openrouterHealth = ask.status?.gateways.find((g) => g.gateway === "openrouter-direct");
+  const nativeHealth = ask.status?.gateways.find((g) => g.gateway === "magnitude");
+  const nativeReady = !!(nativeHealth?.reachable && nativeHealth.authenticated);
   const productionReady = !!(omnirouteHealth?.authenticated || openrouterHealth?.authenticated);
 
   // --- Conversations (left panel) ------------------------------------------
@@ -1471,10 +1473,16 @@ export function AskPaige({ visible, enabledSkills, requestedSkillId, onSkillRequ
               {member.name}
             </button>)}
           </div>}
-          {ask.status && !productionReady && (
+          {ask.status && !productionReady && !nativeReady && (
             <div className="ask-connect-banner">
               <span>No model gateway is ready.</span>
               <Button size="sm" onClick={() => onNavigate("models")}>Models &amp; Connections</Button>
+            </div>
+          )}
+          {ask.status && productionReady === false && nativeReady && (
+            <div className="ask-connect-banner">
+              <span>PAIGE Native is ready on this computer — choose it in the Model picker to chat locally.</span>
+              <Button size="sm" onClick={() => onNavigate("models")}>Native status</Button>
             </div>
           )}
 

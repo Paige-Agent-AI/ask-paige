@@ -20,7 +20,8 @@ const check = (name, pass, detail = "") => {
   console.log(`${pass ? "PASS" : "FAIL"}  ${name}${detail ? `   [${String(detail).slice(0, 220)}]` : ""}`);
 };
 
-const child = spawn(exe, [], {
+const ATTACH = process.env.PAIGE_ATTACH === "1";
+const child = ATTACH ? null : spawn(exe, [], {
   env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}` },
   stdio: "ignore",
 });
@@ -118,7 +119,7 @@ try {
   console.log("RUNTIME ERROR", e.message);
 } finally {
   try { ws?.close(); } catch {}
-  try { child.kill(); } catch {}
+  if (!ATTACH) { try { child.kill(); } catch {} }
   const fails = results.filter((r) => !r.pass);
   console.log(`\nNATIVE RUNTIME VERIFICATION: ${results.length - fails.length}/${results.length} passed`);
   fs.writeFileSync(path.join(root, "native-runtime-verification.json"), JSON.stringify({ at: new Date().toISOString(), results }, null, 2));
