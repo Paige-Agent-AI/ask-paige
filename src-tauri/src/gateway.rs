@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GatewayId {
+    Sovereign,
     Omniroute,
     OpenrouterDirect,
     TestHarness,
@@ -28,6 +29,7 @@ pub enum GatewayId {
 impl GatewayId {
     pub fn key(&self) -> &'static str {
         match self {
+GatewayId::Sovereign => "sovereign",
             GatewayId::Omniroute => "omniroute",
             GatewayId::OpenrouterDirect => "openrouter-direct",
             GatewayId::TestHarness => "test-harness",
@@ -36,6 +38,7 @@ impl GatewayId {
 
     pub fn label(&self) -> &'static str {
         match self {
+GatewayId::Sovereign => "PAIGE Sovereign",
             GatewayId::Omniroute => "OmniRoute (preferred)",
             GatewayId::OpenrouterDirect => "OpenRouter (direct alternate)",
             GatewayId::TestHarness => "Local Test Harness (tests only)",
@@ -46,6 +49,10 @@ impl GatewayId {
         match self {
             // The owner's installed engineering gateway (Anthropic/OpenAI
             // compatible relay). Model ids are provider-prefixed upstream.
+// Sovereign has NO compile-time URL: it is owner-configured at runtime
+// (never hardcoded). base_url() must never be called for it; use
+// effective_base_url() which reads the sealed runtime config.
+GatewayId::Sovereign => "",
             GatewayId::Omniroute => "http://127.0.0.1:20128/v1",
             GatewayId::OpenrouterDirect => "https://openrouter.ai/api/v1",
             // OpenAI-compatible local harness; only reachable when the test
@@ -58,8 +65,28 @@ impl GatewayId {
         matches!(self, GatewayId::TestHarness)
     }
 
+    /// True for the owner-configured sovereign inference gateway.
+    pub fn is_sovereign(&self) -> bool {
+        matches!(self, GatewayId::Sovereign)
+    }
+
+    /// Runtime-resolved base URL. Non-sovereign gateways keep their static
+    /// URLs; the sovereign endpoint comes from the sealed runtime config and
+    /// fails closed when unconfigured. Never a hardcoded provider.
+    pub fn effective_base_url(&self) -> Result<String, String> {
+        match self {
+            GatewayId::Sovereign => crate::secrets::GatewayConfig::load()
+                .sovereign_base_url
+                .ok_or_else(|| "The sovereign gateway is not configured.".to_string()),
+            other => Ok(other.base_url().to_string()),
+        }
+    }
+
+
     fn auto_model(&self) -> Option<&'static str> {
         match self {
+// Manual-pin only: sovereign is never auto-selected (Owner routing decision).
+GatewayId::Sovereign => None,
             GatewayId::Omniroute => Some("auto/best-free"),
             GatewayId::OpenrouterDirect => Some("openrouter/auto"),
             GatewayId::TestHarness => None,
@@ -68,13 +95,13 @@ impl GatewayId {
 }
 
 /// Production gateways in owner-declared preference order.
-pub const PRODUCTION_GATEWAYS: &[GatewayId] = &[GatewayId::Omniroute, GatewayId::OpenrouterDirect];
+pub const PRODUCTION_GATEWAYS: &[GatewayId] = &[GatewayId::Omniroute, GatewayId::Sovereign, GatewayId::OpenrouterDirect];
 
 // ---------------------------------------------------------------------------
 // Model catalog + qualification
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct ModelCandidate {
     /// Fully-qualified model id as sent to the gateway.
     pub id: String,
@@ -85,6 +112,15 @@ pub struct ModelCandidate {
     pub tools: bool,
     /// Context window in bytes (approx).
     pub context_bytes: u64,
+/// Separated-reasoning support VERIFIED at connect/probe time (never inferred
+/// from the model name). Levels are advertised only when verified.
+#[serde(default)]
+pub reasoning_supported: bool,
+#[serde(default)]
+pub reasoning_levels: Vec<String>,
+/// Image input support verified from the catalog's input modalities.
+#[serde(default)]
+pub vision_supported: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -95,9 +131,59 @@ pub struct GatewayHealth {
     pub authenticated: bool,
     pub catalog_count: usize,
     pub detail: String,
+    /// A stored credential/endpoint EXISTS for this gateway (may be invalid).
+    /// Distinct from `authenticated`, which requires live verification.
+    #[serde(default)]
+    pub configured: bool,
     /// Preference rank (0 = preferred).
     pub rank: usize,
 }
+
+/// Honest gateway connection state (six-state vocabulary). Derived ONLY from
+/// live probe facts - never inferred from config existence alone.
+/// (String labels are set after verbatim extraction from the original
+/// 12-25 binary; the enum semantics and mapping are the durable design.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayState {
+    /// Live-verified credential AND a non-empty authorized catalog.
+    Connected,
+    /// Endpoint answered, but the stored credential failed verification.
+    NeedsSignIn,
+    /// Credential verified, endpoint answered, but zero usable models.
+    NoModels,
+    /// A credential/endpoint is stored but the endpoint did not answer.
+    ConfiguredOffline,
+    /// Endpoint answered (public catalog) with no verified credential.
+    OnlineUnauthenticated,
+    /// Nothing stored for this gateway.
+    NotConfigured,
+}
+
+impl GatewayState {
+    pub fn derive(configured: bool, reachable: bool, authenticated: bool, catalog_count: usize) -> Self {
+        if !configured {
+            // An anonymous local endpoint still has an honest non-configured
+            // label; reachability shows through detail text.
+            return Self::NotConfigured;
+        }
+        if !reachable {
+            return Self::ConfiguredOffline;
+        }
+        if authenticated {
+            if catalog_count == 0 { Self::NoModels } else { Self::Connected }
+        } else {
+            Self::NeedsSignIn
+        }
+    }
+}
+
+impl GatewayHealth {
+    pub fn state(&self) -> GatewayState {
+        GatewayState::derive(self.configured, self.reachable, self.authenticated, self.catalog_count)
+    }
+}
+
 
 // Proven-live model on this installation (owner's OmniRoute call logs,
 // 2026-11-17: openrouter/openai/gpt-5.4 served successfully).
@@ -258,6 +344,49 @@ fn required_context_bytes(task: &AskTask) -> u64 {
         .saturating_add(8_192)
 }
 
+/// PAIGE Auto qualification roster (Tier D-R rebuild of the recorded ledger):
+/// availability resolves ONLY from live catalogs; ids are matched on
+/// family+size tokens, never on packaging noise (gguf/ud/q4/xl/fp8...).
+/// primary: qwen 3.8 @ 27b; fallbacks: qwen 3.5 @ 9b / 4b.
+pub fn normalize_model_tokens(id: &str) -> (Option<String>, Option<String>) {
+    const NOISE: &[&str] = &["gguf", "ud", "xl", "fp8", "instruct", "models", "it", "sl", "chat", "base"];
+    let mut family = String::new();
+    let mut size: Option<String> = None;
+    let mut absorb = false;
+    for token in id.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.is_empty() || NOISE.contains(&token) { absorb = false; continue; }
+        let all_digits = token.chars().all(|c| c.is_ascii_digit());
+        let ends_b = token.ends_with('b') && token[..token.len() - 1].chars().all(|c| c.is_ascii_digit())
+            && token.len() > 1;
+        if size.is_none() && ends_b {
+            size = Some(token.to_string());
+            absorb = false;
+            continue;
+        }
+        if family.is_empty() && token.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            family = token.to_string();
+            absorb = true;
+            continue;
+        }
+        if absorb && !family.is_empty() && size.is_none() && all_digits {
+            // version continuation: "qwen3" + "8" -> "qwen38"
+            family.push_str(&token);
+        } else {
+            absorb = false;
+        }
+    }
+    (if family.is_empty() { None } else { Some(family) }, size)
+}
+
+pub fn is_sovereign_qualified(id: &str) -> bool {
+    let (family, size) = normalize_model_tokens(id);
+    match (family.as_deref(), size.as_deref()) {
+        (Some(f), Some(s)) => (f == "qwen38" && s == "27b") || (f == "qwen35" && (s == "9b" || s == "4b")),
+        _ => false,
+    }
+}
+
+
 fn auto_select(task: &AskTask, catalog: &[ModelCandidate], healthy: &[&GatewayHealth]) -> ModelSelection {
     if healthy.is_empty() {
         return ModelSelection {
@@ -277,6 +406,9 @@ fn auto_select(task: &AskTask, catalog: &[ModelCandidate], healthy: &[&GatewayHe
     let mut best: Option<(&ModelCandidate, &GatewayHealth, String)> = None;
     for gw in &ranked_gateways {
         let mut candidates: Vec<&ModelCandidate> = catalog.iter().filter(|c| c.gateway == gw.gateway).collect();
+        if gw.gateway == "sovereign" {
+            candidates.retain(|c| is_sovereign_qualified(&c.id));
+        }
         if candidates.is_empty() {
             continue;
         }
@@ -350,6 +482,7 @@ impl GatewayId {
         match key {
             "omniroute" => Some(GatewayId::Omniroute),
             "openrouter-direct" => Some(GatewayId::OpenrouterDirect),
+"sovereign" => Some(GatewayId::Sovereign),
             "test-harness" => Some(GatewayId::TestHarness),
             _ => None,
         }
@@ -361,6 +494,40 @@ impl GatewayId {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gateway_state_derivation_is_exhaustive_and_honest() {
+        use GatewayState::*;
+        assert_eq!(GatewayState::derive(false, false, false, 0), NotConfigured);
+        assert_eq!(GatewayState::derive(false, true, false, 12), NotConfigured);
+        assert_eq!(GatewayState::derive(true, false, false, 0), ConfiguredOffline);
+        assert_eq!(GatewayState::derive(true, true, false, 0), NeedsSignIn);
+        assert_eq!(GatewayState::derive(true, true, true, 0), NoModels);
+        assert_eq!(GatewayState::derive(true, true, true, 7), Connected);
+    }
+
+    #[test]
+    fn ledger_normalization_matches_family_and_size_only() {
+        assert_eq!(normalize_model_tokens("/models/qwen3.8-gguf/Qwen3.8-27B-UD-Q4_K_XL.gguf"),
+            (Some("qwen38".into()), Some("27b".into())));
+        assert_eq!(normalize_model_tokens("/models/qwen3.8-27b-fp8"),
+            (Some("qwen38".into()), Some("27b".into())));
+        assert_eq!(normalize_model_tokens("Qwen3.5-9B-Instruct"),
+            (Some("qwen35".into()), Some("9b".into())));
+        assert!(is_sovereign_qualified("/models/qwen3.8-gguf/Qwen3.8-27B-UD-Q4_K_XL.gguf"));
+        assert!(is_sovereign_qualified("/models/qwen3.8-27b-fp8"));
+        assert!(!is_sovereign_qualified("someother/LLaMA-3-70B"));
+        assert!(!is_sovereign_qualified("qwen39-120b"));
+    }
+
+    #[test]
+    fn sovereign_roster_membership_is_families_and_sizes_only() {
+        assert!(is_sovereign_qualified("/models/qwen3.8-gguf/Qwen3.8-27B-UD-Q4_K_XL.gguf"));
+        assert!(is_sovereign_qualified("/models/qwen3.8-27b-fp8"));
+        assert!(is_sovereign_qualified("Qwen3.5-9B-Instruct"));
+        assert!(!is_sovereign_qualified("someother/LLaMA-3-70B"));
+        assert!(!is_sovereign_qualified("qwen39-120b"));
+        assert!(!is_sovereign_qualified("qwen3.8-70b"), "wrong size for family is not on roster");
+    }
     use super::*;
 
     fn health(gateway: &str, reachable: bool, authenticated: bool, rank: usize) -> GatewayHealth {
@@ -371,6 +538,7 @@ mod tests {
             authenticated,
             catalog_count: 0,
             detail: String::new(),
+            configured: authenticated,
             rank,
         }
     }
@@ -382,6 +550,7 @@ mod tests {
             coding_tier: tier,
             tools,
             context_bytes: ctx,
+        reasoning_supported: false, reasoning_levels: Vec::new(), vision_supported: false,
         }
     }
 

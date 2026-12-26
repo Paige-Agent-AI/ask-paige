@@ -109,6 +109,19 @@ pub fn config_dir() -> Result<PathBuf, String> {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct GatewayConfig {
+/// Owner-configured sovereign inference endpoint (OpenAI-compatible base
+/// URL, runtime-configured, never hardcoded). http is permitted only for
+/// loopback (the SSM tunnel case); https anywhere.
+#[serde(default, skip_serializing_if = "Option::is_none", alias = "sovereign_endpoint")]
+    pub sovereign_base_url: Option<String>,
+/// DPAPI-protected sovereign API key (base64 of ciphertext). Keyless
+/// endpoints are legal (None).
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub sovereign_key_protected: Option<String>,
+/// Owner-selected separated-reasoning level for models that VERIFIED the
+/// capability: None = auto (engine default), or off/minimal/low/medium/high.
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub reasoning_level: Option<String>,
     /// DPAPI-protected OpenRouter API key (base64 of ciphertext). None if not connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openrouter_key_protected: Option<String>,
@@ -129,6 +142,9 @@ fn default_selection() -> String {
 impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
+sovereign_base_url: None,
+sovereign_key_protected: None,
+reasoning_level: None,
             openrouter_key_protected: None,
             omniroute_key_protected: None,
             selection: default_selection(),
@@ -182,6 +198,81 @@ impl GatewayConfig {
         self.openrouter_key_protected = None;
         self.save()
     }
+
+    /// Strict, provider-independent validation (Owner routing decision 2026-12-24):
+    /// https anywhere; http only for 127.0.0.1/localhost/::1 (SSM tunnel); no
+    /// credentials, whitespace or control characters; sane length.
+    pub fn validate_sovereign_endpoint(value: &str) -> Result<(), String> {
+        let url = value.trim();
+        if url.is_empty() || url.len() > 2048 || url.chars().any(char::is_control) || url.split_whitespace().count() != 1 {
+            return Err("Enter one sovereign endpoint URL (https, or http only for loopback).".into());
+        }
+        let rest = if let Some(r) = url.strip_prefix("https://") {
+            r
+        } else if let Some(r) = url.strip_prefix("http://") {
+            let host = r.split(['/', '?', '#']).next().unwrap_or("");
+            let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+            if !matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+                return Err("Plain http is allowed only for a loopback sovereign address (use https otherwise).".into());
+            }
+            r
+        } else {
+            return Err("The sovereign endpoint must be an http(s) URL.".into());
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return Err("The sovereign endpoint needs a host and no credentials.".into());
+        }
+        Ok(())
+    }
+
+    pub fn set_sovereign_endpoint(&mut self, url: &str, key: Option<&str>) -> Result<(), String> {
+        Self::validate_sovereign_endpoint(url)?;
+        self.sovereign_base_url = Some(url.trim().trim_end_matches('/').to_string());
+        match key.map(str::trim).filter(|k| !k.is_empty()) {
+            Some(k) => {
+                let cipher = dpapi_protect(k.as_bytes())?;
+                self.sovereign_key_protected = Some(base64_encode(&cipher));
+            }
+            None => self.sovereign_key_protected = None,
+        }
+        self.save()
+    }
+
+    pub fn sovereign_key(&self) -> Result<Option<String>, String> {
+        match &self.sovereign_key_protected {
+            None => Ok(None),
+            Some(b64) => {
+                let cipher = base64_decode(b64)?;
+                let plain = dpapi_unprotect(&cipher)?;
+                let s = String::from_utf8(plain).map_err(|_| "stored key is not valid UTF-8".to_string())?;
+                Ok(Some(s))
+            }
+        }
+    }
+
+    pub fn clear_sovereign_endpoint(&mut self) -> Result<(), String> {
+        self.sovereign_base_url = None;
+        self.sovereign_key_protected = None;
+        self.save()
+    }
+
+    pub const REASONING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high"];
+
+    pub fn set_reasoning_level(&mut self, level: &str) -> Result<(), String> {
+        let level = level.trim().to_ascii_lowercase();
+        if level == "auto" {
+            self.reasoning_level = None;
+            return self.save();
+        }
+        if !Self::REASONING_LEVELS.contains(&level.as_str()) {
+            return Err("Reasoning level must be auto, off, minimal, low, medium or high.".into());
+        }
+        self.reasoning_level = Some(level);
+        self.save()
+    }
+
+
 
     pub fn omniroute_key(&self) -> Result<Option<String>, String> {
         match &self.omniroute_key_protected {
@@ -264,6 +355,20 @@ pub static TEST_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    /// Original-format compatibility (recorded live evidence 2026-12-25): the
+    /// installed binary's gateways.json used sovereign_base_url; a rebuilt app
+    /// MUST load it and must keep writing it. Unknown owner fields (e.g. the
+    /// schedule window) are ignored, never fatal.
+    #[test]
+    fn owner_config_shape_roundtrips() {
+        let original = r#"{"openrouter_key_protected":"AAAA","selection":"auto","sovereign_base_url":"http://127.0.0.1:8000/v1","sovereign_key_protected":"BBBB","sovereign_window":{"enabled":true,"start_hour":10,"end_hour":22},"sovereign_reasoning_verified":true}"#;
+        let cfg: GatewayConfig = serde_json::from_str(original).expect("owner config must load");
+        assert_eq!(cfg.sovereign_base_url.as_deref(), Some("http://127.0.0.1:8000/v1"));
+        let out = serde_json::to_string(&cfg).unwrap();
+        assert!(out.contains("sovereign_base_url"), "canonical key preserved on save");
+    }
 
     #[test]
     fn base64_round_trip() {

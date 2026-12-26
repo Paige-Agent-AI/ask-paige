@@ -1,5 +1,6 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 mod ask;
+mod account_identity;
 mod attachments;
 mod continuation;
 mod conversation_commands;
@@ -31,6 +32,8 @@ mod route_evidence;
 mod identity;
 mod web_search;
 mod word_report;
+mod spreadsheet;
+mod pdf_report;
 
 use ask::AskState;
 use broker::BrokerState;
@@ -56,6 +59,7 @@ pub fn run() {
         .manage(Mutex::new(BrokerState::new()))
         .manage(Mutex::new(TerminalState::new()))
         .manage(Mutex::new(AskState::new()))
+        .manage(account_identity::AccountIdentityState::new())
         .manage(mcp_state)
         .manage(project_state)
         .manage(github_skills::SkillInstallState::default())
@@ -98,7 +102,15 @@ pub fn run() {
             ask::ask_connect_openrouter,
             ask::ask_disconnect_openrouter,
             ask::ask_set_model_selection,
+ask::ask_connect_sovereign,
+ask::ask_disconnect_sovereign,
+ask::ask_set_reasoning_level,
             ask::ask_send,
+            account_identity::account_identity_status,
+            account_identity::account_identity_register,
+            account_identity::account_identity_switch,
+            account_identity::account_identity_remove,
+            account_identity::account_identity_active_dir,
             ask::ask_resume,
             ask::ask_end_task,
             workflows::workflow_accept_artifact,

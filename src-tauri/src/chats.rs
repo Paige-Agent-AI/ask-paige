@@ -555,6 +555,24 @@ impl ChatsStore {
         })
     }
 
+    /// CJ-01 revision journey: the latest committed, verified Word report in
+    /// this chat from a DIFFERENT turn, taken from its durable receipt.
+    pub(crate) fn previous_word_report(id: &str, exclude_turn: &str) -> Result<Option<serde_json::Value>, String> {
+        Self::access(false, |store| {
+            let chat = store.find(id).ok_or("Conversation was not found.")?;
+            Ok(chat.execution.iter().rev()
+                .filter(|event| event.kind == "tool"
+                    && event.tool == crate::word_report::CREATE
+                    && matches!(event.outcome.as_str(), "committed_verified" | "target_verified")
+                    && event.turn_id.as_deref().unwrap_or("") != exclude_turn)
+                .find_map(|event| {
+                    let details: serde_json::Value = serde_json::from_str(&event.details).ok()?;
+                    let report = details.get("report")?;
+                    report.get("blocks").and_then(|b| b.as_array()).map(|_| report.clone())
+                }))
+        })
+    }
+
     pub(crate) fn visual_run(id: &str, turn_id: &str) -> Result<(WorkflowRun, Vec<ExecutionEvent>), String> {
         Self::access(false, |store| {
             let chat = store.find(id).ok_or("Conversation was not found.")?;
@@ -1132,6 +1150,7 @@ mod tests {
         let mut saved = Checkpoint::new("turn", crate::gateway::ModelCandidate {
             id: "auto/best-free".into(), gateway: "omniroute".into(), coding_tier: 4,
             tools: true, context_bytes: 128_000,
+            reasoning_supported: false, reasoning_levels: Vec::new(), vision_supported: false,
         }, Some("C:\\repo".into()), vec![]);
         saved.workspace_access = (true, true);
         let selected = ExecutionEvent {

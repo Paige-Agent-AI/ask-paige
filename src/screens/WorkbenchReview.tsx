@@ -62,6 +62,11 @@ export function ApprovalCard({ event, reviewed, onReview }: {
   const subject = typeof name === "string" ? name : typeof path === "string" ? path : event.tool;
   const preview = hasWritePreview(event);
   const word = event.tool === "create_word_report";
+  const excel = event.tool === "create_excel_workbook";
+  const pdf = event.tool === "create_pdf_document";
+  const reviewLabel = word ? "Review Word report" : excel ? "Review spreadsheet"
+    : pdf ? "Review PDF document" : preview ? "Review changes"
+      : event.tool === "visual_inspection" ? "Review screenshot" : "Review action";
   return (
     <section className="ask-approval-card" aria-label="Owner approval">
       <div className="ask-approval-heading">
@@ -71,7 +76,7 @@ export function ApprovalCard({ event, reviewed, onReview }: {
       <span className="ask-approval-subject" title={subject}>{subject}</span>
       {event.outcome === "awaiting_review" && <div className="ask-approval-actions">
         <Button id="ask-approval-review" size="sm" variant={reviewed ? "secondary" : "primary"} onClick={onReview}>
-          {word ? "Review Word report" : preview ? "Review changes" : event.tool === "visual_inspection" ? "Review screenshot" : "Review action"}
+          {reviewLabel}
         </Button>
       </div>}
     </section>

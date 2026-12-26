@@ -1,0 +1,299 @@
+//! Excel workbook production (create_excel_workbook).
+//!
+//! Reconstruction milestone 7a (Tier D-R): rebuilt to the recorded behavior of
+//! the destroyed 12-24/25 module - real .xlsx packages (OOXML via the pinned
+//! zip crate), typed cells (numbers stay numbers, money/quantities must not be
+//! formatted strings), Excel-legal unique sheet names, hard fail-closed bounds,
+//! bold row-1 header, and DETERMINISTIC bytes (stored zip entries, fixed
+//! timestamps) so a receipt hash is reproducible.
+
+use serde::Serialize;
+use std::io::{Cursor, Write};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+pub(crate) const CREATE: &str = "create_excel_workbook";
+const MAX_SHEETS: usize = 8;
+const MAX_ROWS: usize = 500;
+const MAX_COLS: usize = 26;
+const MAX_CELL_CHARS: usize = 400;
+const MAX_TOTAL_BYTES: usize = 2_000_000;
+
+/// One cell value. Numbers are stored as IEEE doubles; booleans as Excel
+/// TRUE/FALSE; everything else inline strings. Empty = skipped.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(untagged)]
+pub enum Cell {
+    Number(f64),
+    Text(String),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Sheet {
+    pub name: String,
+    pub rows: Vec<Vec<Cell>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Workbook {
+    pub title: String,
+    pub sheets: Vec<Sheet>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SheetSummary {
+    pub(crate) name: String,
+    pub(crate) rows: usize,
+    pub(crate) columns: usize,
+}
+
+impl Workbook {
+    /// Validate the request shape BEFORE any file is produced. Fail-closed:
+    /// names must be Excel-legal and unique, bounds are enforced, non-finite
+    /// numbers and control characters are rejected.
+    pub fn from_request(value: serde_json::Value) -> Result<(Self, Vec<SheetSummary>), String> {
+        let title = value["title"].as_str().map(str::trim).filter(|t| !t.is_empty() && t.chars().count() <= 120)
+            .ok_or("Name the workbook with a short title.")?;
+        if title.chars().any(char::is_control) {
+            return Err("The workbook title contains control characters.".into());
+        }
+        let sheets = value["sheets"].as_array().filter(|a| !a.is_empty() && a.len() <= MAX_SHEETS)
+            .ok_or_else(|| format!("Provide 1-{MAX_SHEETS} sheets."))?;
+        let mut book = Workbook { title: title.to_string(), sheets: Vec::new() };
+        let mut summaries = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut total_cells = 0usize;
+        for sheet in sheets {
+            let name = sheet["name"].as_str().map(str::trim).unwrap_or("");
+            validate_sheet_name(name)?;
+            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                return Err(format!("Sheet names must be unique: {name} repeats."));
+            }
+            names.push(name.to_string());
+            let rows = sheet["rows"].as_array().ok_or("Each sheet needs an array of rows.")?;
+            if rows.is_empty() || rows.len() > MAX_ROWS {
+                return Err(format!("Sheet {name} needs 1-{MAX_ROWS} rows."));
+            }
+            let mut wide: Vec<Vec<Cell>> = Vec::new();
+            let mut cols = 0usize;
+            for row in rows {
+                let cells = row.as_array().ok_or("Each row must be an array of cells.")?;
+                if cells.len() > MAX_COLS {
+                    return Err(format!("Sheet {name} has a row wider than {MAX_COLS} columns."));
+                }
+                cols = cols.max(cells.len());
+                let mut line = Vec::with_capacity(cells.len());
+                for cell in cells {
+                    let parsed: Cell = serde_json::from_value(cell.clone())
+                        .map_err(|_| "Cells must be numbers, booleans, or strings.".to_string())?;
+                    match &parsed {
+                        Cell::Number(n) if !n.is_finite() =>
+                            return Err(format!("Sheet {name}: non-finite number rejected.")),
+                        Cell::Text(t) => {
+                            if t.chars().count() > MAX_CELL_CHARS {
+                                return Err(format!("Sheet {name}: a cell exceeds {MAX_CELL_CHARS} characters."));
+                            }
+                            if t.chars().any(char::is_control) {
+                                return Err(format!("Sheet {name}: control characters in a cell rejected."));
+                            }
+                        }
+                        _ => {}
+                    }
+                    if parsed != Cell::Text(String::new()) { line.push(parsed); }
+                }
+                wide.push(line);
+            }
+            total_cells += wide.iter().map(|r| r.len()).sum::<usize>();
+            if total_cells > 60_000 { return Err("The workbook exceeds the total cell budget.".into()); }
+            summaries.push(SheetSummary { name: name.to_string(), rows: wide.len(), columns: cols });
+            book.sheets.push(Sheet { name: name.to_string(), rows: wide });
+        }
+        Ok((book, summaries))
+    }
+
+    /// Produce deterministic .xlsx bytes (stored entries, fixed timestamps).
+    pub fn to_xlsx(&self) -> Result<Vec<u8>, String> {
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .last_modified_time(zip::DateTime::default());
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let write = |zip: &mut ZipWriter<Cursor<Vec<u8>>>, path: &str, content: &str| -> Result<(), String> {
+            zip.start_file(path, opts).map_err(|e| e.to_string())?;
+            zip.write_all(content.as_bytes()).map_err(|e| e.to_string())
+        };
+        let n = self.sheets.len();
+        let overrides: String = (1..=n)
+            .map(|i| format!("<Override PartName=\"/xl/worksheets/sheet{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"))
+            .collect();
+        write(&mut zip, "[Content_Types].xml", &format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\u{a}\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\
+{overrides}</Types>"))?;
+        write(&mut zip, "_rels/.rels",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\u{a}\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
+</Relationships>")?;
+        let sheet_entries: String = self.sheets.iter().enumerate()
+            .map(|(i, s)| format!("<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>", escape_xml(&s.name), i + 1, i + 1))
+            .collect();
+        write(&mut zip, "xl/workbook.xml", &format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\u{a}\
+<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+<sheets>{sheet_entries}</sheets></workbook>"))?;
+        let rel_entries: String = (1..=n)
+            .map(|i| format!("<Relationship Id=\"rId{i}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{i}.xml\"/>"))
+            .collect();
+        write(&mut zip, "xl/_rels/workbook.xml.rels", &format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\u{a}\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+{rel_entries}<Relationship Id=\"rId{n1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>", n1 = n + 1))?;
+        // styles.xml: 0 = normal, 1 = bold (row 1 header).
+        write(&mut zip, "xl/styles.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\u{a}\
+<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>\
+<fills count=\"1\"><fill><patternFill patternType=\"none\"/></fill></fills>\
+<borders count=\"1\"><border/></borders>\
+<cellStyleXfs count=\"1\"><xf/></cellStyleXfs>\
+<cellXfs count=\"2\"><xf xfId=\"0\"/><xf fontId=\"1\" applyFont=\"1\" xfId=\"0\"/></cellXfs>\
+</styleSheet>")?;
+        for (i, sheet) in self.sheets.iter().enumerate() {
+            let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\u{a}<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>");
+            for (r, row) in sheet.rows.iter().enumerate() {
+                let row_idx = r + 1;
+                xml.push_str(&format!("<row r=\"{row_idx}\">"));
+                for (c, cell) in row.iter().enumerate() {
+                    let col = column_letter(c);
+                    let style = if r == 0 { " s=\"1\"" } else { "" };
+                    match cell {
+                        Cell::Number(n) => xml.push_str(&format!("<c r=\"{col}{row_idx}\"{style}><v>{}</v></c>", fmt_number(*n))),
+                        Cell::Bool(b) => xml.push_str(&format!("<c r=\"{col}{row_idx}\"{style} t=\"b\"><v>{}</v></c>", if *b { 1 } else { 0 })),
+                        Cell::Text(t) => xml.push_str(&format!("<c r=\"{col}{row_idx}\"{style} t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>", escape_xml(t))),
+                    }
+                }
+                xml.push_str("</row>");
+            }
+            xml.push_str("</sheetData></worksheet>");
+            write(&mut zip, &format!("xl/worksheets/sheet{}.xml", i + 1), &xml)?;
+        }
+        let bytes = zip.finish().map_err(|e| e.to_string())?.into_inner();
+        if bytes.len() > MAX_TOTAL_BYTES { return Err("The workbook exceeds the 2 MB budget.".into()); }
+        Ok(bytes)
+    }
+}
+
+fn validate_sheet_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.chars().count() > 31 {
+        return Err("Sheet names must be 1-31 characters.".into());
+    }
+    if name.contains([':', '\\', '/', '?', '*', '[', ']']) || name.starts_with('\'') || name.ends_with('\'') {
+        return Err(format!("Illegal sheet name: {name}"));
+    }
+    if name.chars().any(char::is_control) { return Err("Control characters in a sheet name rejected.".into()); }
+    Ok(())
+}
+
+fn column_letter(index: usize) -> String {
+    // 0 -> A ... 25 -> Z (bounded by MAX_COLS)
+    char::from(b'A' + (index.min(MAX_COLS - 1)) as u8).to_string()
+}
+
+/// Plain decimal without scientific notation or trailing-zero drift.
+fn fmt_number(n: f64) -> String {
+    if n == n.trunc() && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+pub(crate) fn definition() -> serde_json::Value {
+    serde_json::json!({"type":"function","function":{
+        "name":CREATE,
+        "description":"Create an editable Excel workbook (.xlsx) with real sheets and typed cells, then open owner review. Row 1 of each sheet renders as a bold header. Use numbers for money/quantities, not formatted strings.",
+        "parameters":{"type":"object","required":["path","title","sheets"],"additionalProperties":false,"properties":{
+            "path":{"type":"string","description":"New .xlsx filename relative to the pinned project"},
+            "title":{"type":"string","description":"Short workbook title"},
+            "sheets":{"type":"array","minItems":1,"maxItems":8,"description":"Sheets: [{name, rows:[[number|string|boolean,...],...]}]","items":{"type":"object","required":["name","rows"],"additionalProperties":false,"properties":{
+                "name":{"type":"string","description":"Excel-legal sheet name, unique"},
+                "rows":{"type":"array","maxItems":500,"items":{"type":"array","maxItems":26,"items":{}}}}}
+            }}}
+    }})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn request() -> serde_json::Value {
+        serde_json::json!({
+            "title": "Q4 budget",
+            "sheets": [{
+                "name": "Budget",
+                "rows": [
+                    ["Line", "Planned", "Actual"],
+                    ["Infrastructure", 12500.50, 11874.2],
+                    ["Research", 30000, 28500],
+                    ["Variance OK", true, ""],
+                    ["Notes", "under budget", -1500]
+                ]
+            }, {
+                "name": "Assumptions",
+                "rows": [["growth", 0.03]]
+            }]
+        })
+    }
+
+    #[test]
+    fn builds_real_xlsx_package_with_typed_cells() {
+        let (book, summaries) = Workbook::from_request(request()).unwrap();
+        assert_eq!(summaries[0].columns, 3);
+        assert_eq!(summaries[0].rows, 5);
+        let xlsx = book.to_xlsx().unwrap();
+        assert_eq!(xlsx, book.to_xlsx().unwrap(), "deterministic bytes");
+        let mut zip = zip::ZipArchive::new(Cursor::new(xlsx)).unwrap();
+        assert!(zip.by_name("xl/worksheets/sheet1.xml").is_ok());
+        let mut sheet = String::new();
+        zip.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_string(&mut sheet).unwrap();
+        // Numbers stay numbers; strings are inline; bold header style on row 1.
+        assert!(sheet.contains("<v>12500.5</v>"), "float kept typed: {sheet}");
+        assert!(sheet.contains("<v>30000</v>"), "integer clean");
+        assert!(sheet.contains("under budget"), "text present");
+        assert!(sheet.contains(" s=\"1\" t=\"inlineStr\""), "row 1 bold header");
+        assert!(sheet.contains("t=\"b\""), "boolean typed");
+        let mut wb = String::new();
+        zip.by_name("xl/workbook.xml").unwrap().read_to_string(&mut wb).unwrap();
+        assert!(wb.contains("name=\"Budget\"") && wb.contains("name=\"Assumptions\""));
+    }
+
+    #[test]
+    fn fail_closed_bounds_and_names() {
+        assert!(Workbook::from_request(serde_json::json!({"title":"", "sheets":[{"name":"A","rows":[["x"]]}]})).is_err());
+        assert!(Workbook::from_request(serde_json::json!({"title":"t","sheets":[]})).is_err());
+        assert!(Workbook::from_request(serde_json::json!({"title":"t","sheets":[
+            {"name":"A","rows":[["x"]]}, {"name":"a","rows":[["y"]] }] })).is_err(), "duplicate case-insensitive");
+        assert!(Workbook::from_request(serde_json::json!({"title":"t","sheets":[{"name":"bad:name","rows":[["x"]]}]})).is_err());
+        assert!(Workbook::from_request(serde_json::json!({"title":"t","sheets":[{"name":"A","rows":[[null]]}]})).is_err(), "null cell rejected");
+        assert!(Workbook::from_request(serde_json::json!({"title":"t","sheets":[{"name":"A","rows":[["x\u{1}"]]}]})).is_err(), "control char");
+        let wide = vec![serde_json::json!("c"); 27];
+        assert!(Workbook::from_request(serde_json::json!({"title":"t","sheets":[{"name":"A","rows":[wide]}]})).is_err(), "27 columns");
+    }
+
+    #[test]
+    fn definition_advertises_the_recorded_contract() {
+        let d = definition();
+        assert_eq!(d["function"]["name"].as_str().unwrap(), CREATE);
+        assert_eq!(d["function"]["parameters"]["required"].as_array().unwrap().len(), 3);
+    }
+}

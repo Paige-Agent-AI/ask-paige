@@ -2064,7 +2064,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 : imageData?.source === "generated" ? "Generated image" : imagePath?.split("/").pop() ?? "Project PNG";
               const hasCommands = turnEvidence.some((event) => event.kind === "tool" && event.tool === "run_command");
               const hasPlan = turnEvidence.some(isWorkbenchPlan);
-              const hasReport = turnEvidence.some((event) => event.tool === "create_word_report"
+              const hasReport = turnEvidence.some((event) => ["create_word_report", "create_excel_workbook", "create_pdf_document"].includes(event.tool)
                 && event.kind === "tool" && ["committed_verified", "target_verified"].includes(event.outcome));
               const selectedWorkflow = turnEvidence.find((event) => event.tool === "workflow_selected" && event.outcome === "selected");
               const selectedTemplate = selectedWorkflow && readReceipt(selectedWorkflow).template as WorkflowTemplate | undefined;

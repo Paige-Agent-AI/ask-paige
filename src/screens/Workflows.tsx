@@ -62,6 +62,50 @@ export function WordReportPreview({ report }: { report: WordReport }) {
   );
 }
 
+interface SheetSummary { name: string; rows: number; columns: number; }
+interface WorkbookData { title: string; sheets: SheetSummary[]; }
+interface PdfData { lines: number; pages: number; headings: number; }
+
+function readWorkbook(value: unknown): WorkbookData | null {
+  if (!value || typeof value !== "object") return null;
+  const { title, sheets } = value as Partial<WorkbookData>;
+  if (typeof title !== "string" || !Array.isArray(sheets)
+    || !sheets.every((s) => typeof s?.name === "string"
+      && typeof s.rows === "number" && typeof s.columns === "number")) return null;
+  return { title, sheets };
+}
+
+function readPdf(value: unknown): PdfData | null {
+  if (!value || typeof value !== "object") return null;
+  const { lines: ln, pages, headings } = value as Partial<PdfData>;
+  if (typeof ln !== "number" || typeof pages !== "number" || typeof headings !== "number") return null;
+  return { lines: ln, pages, headings };
+}
+
+// One normalized committed-artifact reader across Word/Excel/PDF. Outputs (and
+// its accept/discard/reveal contract) already handles every recorded binary;
+// this is the inline conversation preview affordance.
+export function artifactPreview(events: ExecutionEvent[]) {
+  const event = [...events].reverse().find((item) => item.kind === "tool"
+    && ["create_word_report", "create_excel_workbook", "create_pdf_document"].includes(item.tool)
+    && ["committed_verified", "target_verified"].includes(item.outcome));
+  if (!event) return null;
+  const write = receiptDetails(event);
+  if (write.readback_verified !== true || typeof write.path !== "string"
+    || typeof write.after_sha256 !== "string") return null;
+  const base = { path: write.path, sha: write.after_sha256 };
+  if (event.tool === "create_excel_workbook") {
+    const workbook = readWorkbook(write.workbook);
+    return workbook ? { kind: "excel" as const, ...base, workbook } : null;
+  }
+  if (event.tool === "create_pdf_document") {
+    const pdf = readPdf(write.pdf);
+    return pdf ? { kind: "pdf" as const, ...base, pdf } : null;
+  }
+  const report = readWordReport(write.report);
+  return report ? { kind: "word" as const, ...base, report } : null;
+}
+
 function wordPreview(events: ExecutionEvent[]) {
   const event = [...events].reverse().find((item) => item.kind === "tool" && item.tool === "create_word_report"
     && ["committed_verified", "target_verified"].includes(item.outcome));
@@ -131,7 +175,7 @@ function runStatus(chat: Chat, run: WorkflowRun, running: boolean, events: Execu
     return "Tests passed · Independent review pending";
   }
   if (events.some((event) => event.tool === "final_answer" && event.outcome === "complete")) {
-    if (run.template === "research_v1") return (run.word_report ? wordPreview(events) : researchPreview(events))
+    if (run.template === "research_v1") return (run.word_report ? artifactPreview(events) : researchPreview(events))
       ? "Ready for your review" : "Reply saved · Preview needed";
     const latestFirst = [...events].reverse();
     const edits = latestFirst.filter((event) => event.kind === "tool" && event.tool === "write_file"
@@ -283,6 +327,7 @@ export function WorkflowDetails({ chat, run, running, events, deciding, onAccept
   const template = workflowTemplates[run.template];
   const preview = run.template === "research_v1" && !run.word_report ? researchPreview(events) : null;
   const word = run.word_report ? wordPreview(events) : null;
+  const artifact = run.word_report ? artifactPreview(events) : null;
   const replied = events.some((event) => event.tool === "final_answer" && event.outcome === "complete");
   const canAccept = replied && !artifactAccepted(events);
   return (
@@ -310,6 +355,29 @@ export function WorkflowDetails({ chat, run, running, events, deciding, onAccept
           <small>{word.path}</small>
           <small>SHA-256 {word.sha}</small>
         </details>
+      </>}
+      {artifact && artifact.kind !== "word" && <>
+        <div className="ask-word-actions">
+          {canAccept && <Button size="sm" variant="secondary" disabled={deciding || running || chat.archived}
+            onClick={onAccept}>Accept this version</Button>}
+        </div>
+        {artifact.kind === "excel" && <div className="ask-workbook-preview">
+          <h4>{artifact.workbook.title}</h4>
+          <ul>{artifact.workbook.sheets.map((sheet) => <li key={sheet.name}>
+            <span>{sheet.name}</span>{" "}
+            <small>{sheet.rows} rows × {sheet.columns} columns</small>
+          </li>)}</ul>
+        </div>}
+        {artifact.kind === "pdf" && <div className="ask-pdf-preview">
+          <p><strong>{artifact.pdf.pages} {artifact.pdf.pages === 1 ? "page" : "pages"}</strong></p>
+          <small>{artifact.pdf.headings} sections · {artifact.pdf.lines} lines</small>
+        </div>}
+        <details>
+          <summary>File verification</summary>
+          <small>{artifact.path}</small>
+          <small>SHA-256 {artifact.sha}</small>
+        </details>
+        <small>Use Outputs to reveal, discard or accept the saved file.</small>
       </>}
       {preview && <>
         <details>
