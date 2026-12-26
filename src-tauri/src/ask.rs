@@ -395,6 +395,7 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
                     authenticated,
                     catalog_count: ids.len(),
                     detail,
+                    configured: key.is_some(),
                     rank,
                 });
                 if authenticated {
@@ -413,6 +414,7 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
                     authenticated: false,
                     catalog_count: 0,
                     detail: format!("unreachable: {e}"),
+                    configured: key.is_some(),
                     rank,
                 });
                 catalog.extend(known_catalog(gw));
@@ -434,6 +436,7 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
                         authenticated,
                         catalog_count: ids.len(),
                         detail: "TEST-ONLY local harness gateway".to_string(),
+                    configured: true,
                         rank: 2,
                     });
                     if authenticated {
@@ -448,6 +451,7 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
                         authenticated: false,
                         catalog_count: 0,
                         detail: format!("test harness not running: {e}"),
+                    configured: true,
                         rank: 2,
                     });
                 }

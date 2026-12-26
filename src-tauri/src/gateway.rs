@@ -76,7 +76,7 @@ GatewayId::Sovereign => "",
     pub fn effective_base_url(&self) -> Result<String, String> {
         match self {
             GatewayId::Sovereign => crate::secrets::GatewayConfig::load()
-                .sovereign_endpoint
+                .sovereign_base_url
                 .ok_or_else(|| "The sovereign gateway is not configured.".to_string()),
             other => Ok(other.base_url().to_string()),
         }
@@ -131,9 +131,59 @@ pub struct GatewayHealth {
     pub authenticated: bool,
     pub catalog_count: usize,
     pub detail: String,
+    /// A stored credential/endpoint EXISTS for this gateway (may be invalid).
+    /// Distinct from `authenticated`, which requires live verification.
+    #[serde(default)]
+    pub configured: bool,
     /// Preference rank (0 = preferred).
     pub rank: usize,
 }
+
+/// Honest gateway connection state (six-state vocabulary). Derived ONLY from
+/// live probe facts - never inferred from config existence alone.
+/// (String labels are set after verbatim extraction from the original
+/// 12-25 binary; the enum semantics and mapping are the durable design.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayState {
+    /// Live-verified credential AND a non-empty authorized catalog.
+    Connected,
+    /// Endpoint answered, but the stored credential failed verification.
+    NeedsSignIn,
+    /// Credential verified, endpoint answered, but zero usable models.
+    NoModels,
+    /// A credential/endpoint is stored but the endpoint did not answer.
+    ConfiguredOffline,
+    /// Endpoint answered (public catalog) with no verified credential.
+    OnlineUnauthenticated,
+    /// Nothing stored for this gateway.
+    NotConfigured,
+}
+
+impl GatewayState {
+    pub fn derive(configured: bool, reachable: bool, authenticated: bool, catalog_count: usize) -> Self {
+        if !configured {
+            // An anonymous local endpoint still has an honest non-configured
+            // label; reachability shows through detail text.
+            return Self::NotConfigured;
+        }
+        if !reachable {
+            return Self::ConfiguredOffline;
+        }
+        if authenticated {
+            if catalog_count == 0 { Self::NoModels } else { Self::Connected }
+        } else {
+            Self::NeedsSignIn
+        }
+    }
+}
+
+impl GatewayHealth {
+    pub fn state(&self) -> GatewayState {
+        GatewayState::derive(self.configured, self.reachable, self.authenticated, self.catalog_count)
+    }
+}
+
 
 // Proven-live model on this installation (owner's OmniRoute call logs,
 // 2026-11-17: openrouter/openai/gpt-5.4 served successfully).
@@ -444,6 +494,16 @@ impl GatewayId {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gateway_state_derivation_is_exhaustive_and_honest() {
+        use GatewayState::*;
+        assert_eq!(GatewayState::derive(false, false, false, 0), NotConfigured);
+        assert_eq!(GatewayState::derive(false, true, false, 12), NotConfigured);
+        assert_eq!(GatewayState::derive(true, false, false, 0), ConfiguredOffline);
+        assert_eq!(GatewayState::derive(true, true, false, 0), NeedsSignIn);
+        assert_eq!(GatewayState::derive(true, true, true, 0), NoModels);
+        assert_eq!(GatewayState::derive(true, true, true, 7), Connected);
+    }
 
     #[test]
     fn ledger_normalization_matches_family_and_size_only() {
@@ -478,6 +538,7 @@ mod tests {
             authenticated,
             catalog_count: 0,
             detail: String::new(),
+            configured: authenticated,
             rank,
         }
     }

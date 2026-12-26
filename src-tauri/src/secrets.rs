@@ -112,8 +112,8 @@ pub struct GatewayConfig {
 /// Owner-configured sovereign inference endpoint (OpenAI-compatible base
 /// URL, runtime-configured, never hardcoded). http is permitted only for
 /// loopback (the SSM tunnel case); https anywhere.
-#[serde(default, skip_serializing_if = "Option::is_none")]
-pub sovereign_endpoint: Option<String>,
+#[serde(default, skip_serializing_if = "Option::is_none", alias = "sovereign_endpoint")]
+    pub sovereign_base_url: Option<String>,
 /// DPAPI-protected sovereign API key (base64 of ciphertext). Keyless
 /// endpoints are legal (None).
 #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,7 +142,7 @@ fn default_selection() -> String {
 impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
-sovereign_endpoint: None,
+sovereign_base_url: None,
 sovereign_key_protected: None,
 reasoning_level: None,
             openrouter_key_protected: None,
@@ -228,7 +228,7 @@ impl GatewayConfig {
 
     pub fn set_sovereign_endpoint(&mut self, url: &str, key: Option<&str>) -> Result<(), String> {
         Self::validate_sovereign_endpoint(url)?;
-        self.sovereign_endpoint = Some(url.trim().trim_end_matches('/').to_string());
+        self.sovereign_base_url = Some(url.trim().trim_end_matches('/').to_string());
         match key.map(str::trim).filter(|k| !k.is_empty()) {
             Some(k) => {
                 let cipher = dpapi_protect(k.as_bytes())?;
@@ -252,7 +252,7 @@ impl GatewayConfig {
     }
 
     pub fn clear_sovereign_endpoint(&mut self) -> Result<(), String> {
-        self.sovereign_endpoint = None;
+        self.sovereign_base_url = None;
         self.sovereign_key_protected = None;
         self.save()
     }
@@ -355,6 +355,20 @@ pub static TEST_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    /// Original-format compatibility (recorded live evidence 2026-12-25): the
+    /// installed binary's gateways.json used sovereign_base_url; a rebuilt app
+    /// MUST load it and must keep writing it. Unknown owner fields (e.g. the
+    /// schedule window) are ignored, never fatal.
+    #[test]
+    fn owner_config_shape_roundtrips() {
+        let original = r#"{"openrouter_key_protected":"AAAA","selection":"auto","sovereign_base_url":"http://127.0.0.1:8000/v1","sovereign_key_protected":"BBBB","sovereign_window":{"enabled":true,"start_hour":10,"end_hour":22},"sovereign_reasoning_verified":true}"#;
+        let cfg: GatewayConfig = serde_json::from_str(original).expect("owner config must load");
+        assert_eq!(cfg.sovereign_base_url.as_deref(), Some("http://127.0.0.1:8000/v1"));
+        let out = serde_json::to_string(&cfg).unwrap();
+        assert!(out.contains("sovereign_base_url"), "canonical key preserved on save");
+    }
 
     #[test]
     fn base64_round_trip() {
