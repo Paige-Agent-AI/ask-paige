@@ -16,8 +16,8 @@ use crate::chats::{ChatMessage, ChatsStore};
 use crate::continuation::{self, Checkpoint, InFlight};
 use crate::gateway::{
     select_model, AskTask, GatewayHealth, GatewayId, ModelCandidate, ModelSelection,
-    OMNIROUTE_KNOWN_MODELS, OPENROUTER_KNOWN_MODELS, PRODUCTION_GATEWAYS,
-    TEST_HARNESS_KNOWN_MODELS,
+    MAGNITUDE_KNOWN_MODELS, OMNIROUTE_KNOWN_MODELS, OPENROUTER_KNOWN_MODELS,
+    PRODUCTION_GATEWAYS, TEST_HARNESS_KNOWN_MODELS,
 };
 use crate::linear_lookup;
 use crate::secrets::GatewayConfig;
@@ -205,6 +205,7 @@ fn known_catalog(gateway: &GatewayId) -> Vec<ModelCandidate> {
     let table: &[(&str, u8, bool, u64)] = match gateway {
         GatewayId::Omniroute => OMNIROUTE_KNOWN_MODELS,
         GatewayId::OpenrouterDirect => OPENROUTER_KNOWN_MODELS,
+        GatewayId::Magnitude => MAGNITUDE_KNOWN_MODELS,
         GatewayId::TestHarness => TEST_HARNESS_KNOWN_MODELS,
     };
     table
@@ -292,12 +293,28 @@ fn tier_from_id(id: &str) -> u8 {
 fn build_catalog(gateway: &GatewayId, catalog_ids: &[String], use_known: bool, free_router_context: Option<u64>) -> Vec<ModelCandidate> {
     let mut out: Vec<ModelCandidate> = catalog_ids
         .iter()
-        .map(|id| ModelCandidate {
-            id: id.clone(),
-            gateway: gateway.key().to_string(),
-            coding_tier: tier_from_id(id),
-            tools: true,
-            context_bytes: 128_000,
+        .map(|id| {
+            // Native lane honesty: discovered local models carry no hosted
+            // coding-tier qualification. Everything on Magnitude defaults to
+            // tier 1 (essential intelligence only) with the conservative
+            // 128 KB serving window; the owner-qualified known table below
+            // still overrides on match.
+            if matches!(gateway, GatewayId::Magnitude) {
+                return ModelCandidate {
+                    id: id.clone(),
+                    gateway: gateway.key().to_string(),
+                    coding_tier: 1,
+                    tools: true,
+                    context_bytes: 131_072,
+                };
+            }
+            ModelCandidate {
+                id: id.clone(),
+                gateway: gateway.key().to_string(),
+                coding_tier: tier_from_id(id),
+                tools: true,
+                context_bytes: 128_000,
+            }
         })
         .collect();
     if matches!(gateway, GatewayId::OpenrouterDirect)
@@ -334,6 +351,7 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
         let key = match gw {
             GatewayId::OpenrouterDirect => cfg.openrouter_key().ok().flatten(),
             GatewayId::Omniroute => cfg.omniroute_key().ok().flatten(),
+            GatewayId::Magnitude => cfg.magnitude_key().ok().flatten(),
             _ => None,
         };
         // For the direct OpenRouter gateway, /v1/models is PUBLIC — a live
@@ -353,6 +371,10 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
                     // authenticated only when the catalog itself authorized.
                     GatewayId::Omniroute => catalog_auth && !ids.is_empty(),
                     GatewayId::OpenrouterDirect => key_verified,
+                    // Local runtime serves its catalog on loopback without
+                    // credentials; a live non-empty catalog is the honest
+                    // "ready" signal (keys optional, never required).
+                    GatewayId::Magnitude => catalog_auth && !ids.is_empty(),
                     _ => catalog_auth,
                 };
                 let detail = match gw {
@@ -370,6 +392,13 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
                             "api reachable; connect an owner key to enable inference".to_string()
                         } else {
                             "public catalog reachable; connect an owner key to enable inference".to_string()
+                        }
+                    }
+                    GatewayId::Magnitude => {
+                        if authenticated {
+                            format!("{} local models on-device; loopback only", ids.len())
+                        } else {
+                            "native runtime reachable but no loaded models — load one in PAIGE Native".to_string()
                         }
                     }
                     _ => format!("{} models in live catalog", ids.len()),
@@ -579,6 +608,15 @@ fn stream_chat(
     if matches!(gateway, GatewayId::OpenrouterDirect) {
         body["stream_options"] = serde_json::json!({"include_usage": true});
     }
+    if matches!(gateway, GatewayId::Magnitude) {
+        // Binding routing restriction (Owner 2026-12-25): the Essential
+        // baseline runs in its measured reliable mode. With thinking ON it
+        // consumed 500-900 token budgets into hidden reasoning before any
+        // visible answer; thinking-off measured 13-17 tok/s with JSON,
+        // tool-call and writing PASSes. Reasoning-critical turns belong on
+        // hosted lanes per the documented capability limits.
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+    }
     let body = body.to_string();
     evidence.request_bytes = body.len();
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(600)).build();
@@ -593,6 +631,20 @@ fn stream_chat(
         Ok(response) => response,
         Err(ureq::Error::Status(code, response)) => {
             evidence.read_headers(&response, matches!(gateway, GatewayId::Omniroute));
+            // On-device lanes answer capacity pressure with structured,
+            // honest errors instead of queueing: surface them verbatim so
+            // the owner sees "close an app / retry" rather than a generic
+            // gateway failure, and so no hosted fallback is ever implied.
+            if matches!(gateway, GatewayId::Magnitude) && (code == 409 || code == 503) {
+                let detail = response.into_string().unwrap_or_default();
+                let parsed: Result<serde_json::Value, _> = serde_json::from_str(&detail);
+                if let Ok(v) = parsed {
+                    let msg = v["error"]["message"].as_str().unwrap_or("local runtime unavailable").to_string();
+                    let kind = if code == 409 { "Local runtime is out of memory" } else { "Local runtime is busy" };
+                    return Err(format!("{kind}: {msg}"));
+                }
+                return Err(format!("Gateway request failed with HTTP {code}."));
+            }
             return Err(format!("Gateway request failed with HTTP {code}."));
         }
         Err(error) => return Err(format!("gateway request failed: {error}")),
@@ -3055,6 +3107,7 @@ fn run_turn(
     let api_key = match gateway {
         GatewayId::OpenrouterDirect => GatewayConfig::load().openrouter_key().ok().flatten(),
         GatewayId::Omniroute => GatewayConfig::load().omniroute_key().ok().flatten(),
+        GatewayId::Magnitude => GatewayConfig::load().magnitude_key().ok().flatten(),
         _ => None,
     };
 

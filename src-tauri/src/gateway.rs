@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 pub enum GatewayId {
     Omniroute,
     OpenrouterDirect,
+    Magnitude,
     TestHarness,
 }
 
@@ -30,6 +31,7 @@ impl GatewayId {
         match self {
             GatewayId::Omniroute => "omniroute",
             GatewayId::OpenrouterDirect => "openrouter-direct",
+            GatewayId::Magnitude => "magnitude",
             GatewayId::TestHarness => "test-harness",
         }
     }
@@ -38,6 +40,7 @@ impl GatewayId {
         match self {
             GatewayId::Omniroute => "OmniRoute (preferred)",
             GatewayId::OpenrouterDirect => "OpenRouter (direct alternate)",
+            GatewayId::Magnitude => "PAIGE Native (on-device)",
             GatewayId::TestHarness => "Local Test Harness (tests only)",
         }
     }
@@ -48,6 +51,10 @@ impl GatewayId {
             // compatible relay). Model ids are provider-prefixed upstream.
             GatewayId::Omniroute => "http://127.0.0.1:20128/v1",
             GatewayId::OpenrouterDirect => "https://openrouter.ai/api/v1",
+            // Local Essential Intelligence runtime (Magnitude). Loopback only:
+            // inference on this lane NEVER leaves the machine. No hosted
+            // fallback and no Auto eligibility (see is_local_only).
+            GatewayId::Magnitude => "http://127.0.0.1:10100/inference/v1",
             // OpenAI-compatible local harness; only reachable when the test
             // feature is enabled and the harness process is running.
             GatewayId::TestHarness => "http://127.0.0.1:41011/v1",
@@ -58,17 +65,28 @@ impl GatewayId {
         matches!(self, GatewayId::TestHarness)
     }
 
+    /// On-device lanes are pinned explicitly by the owner and are never
+    /// eligible for PAIGE Auto. A pinned local lane that is unhealthy
+    /// reports "unavailable" instead of silently falling back to hosted.
+    pub fn is_local_only(&self) -> bool {
+        matches!(self, GatewayId::Magnitude)
+    }
+
     fn auto_model(&self) -> Option<&'static str> {
         match self {
             GatewayId::Omniroute => Some("auto/best-free"),
             GatewayId::OpenrouterDirect => Some("openrouter/auto"),
+            GatewayId::Magnitude => None,
             GatewayId::TestHarness => None,
         }
     }
 }
 
-/// Production gateways in owner-declared preference order.
-pub const PRODUCTION_GATEWAYS: &[GatewayId] = &[GatewayId::Omniroute, GatewayId::OpenrouterDirect];
+//// Production gateways in owner-declared preference order.
+/// Magnitude is listed for health discovery and pinned use only; the Auto
+/// policy excludes local-only lanes from selection entirely (is_local_only).
+pub const PRODUCTION_GATEWAYS: &[GatewayId] =
+    &[GatewayId::Omniroute, GatewayId::OpenrouterDirect, GatewayId::Magnitude];
 
 // ---------------------------------------------------------------------------
 // Model catalog + qualification
@@ -118,6 +136,17 @@ pub const TEST_HARNESS_KNOWN_MODELS: &[(&str, u8, bool, u64)] = &[
     ("harness/alpha-coder", 5, true, 128_000),
     ("harness/beta-analyst", 4, true, 128_000),
     ("harness/gamma-mini", 2, false, 8_192),
+];
+
+// Essential Intelligence baseline candidate (Owner designation 2026-12-25).
+// Live-qualified on the founder workstation: 13.3-17.5 tok/s thinking-off,
+// tool/JSON/writing PASS. Coding tier 1 by measured limitation: NOT for
+// reasoning-critical or fact/memory-critical tasks (bat-ball fail and a
+// code-echo hallucination were both measured, documented, and binding as
+// routing restrictions). Context advertised 64K tokens = ~256 KB bytes at
+// 4/char; qualified budget uses the conservative 128 KB serving window.
+pub const MAGNITUDE_KNOWN_MODELS: &[(&str, u8, bool, u64)] = &[
+    ("hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf", 1, true, 131_072),
 ];
 
 // ---------------------------------------------------------------------------
@@ -251,8 +280,14 @@ fn auto_select(task: &AskTask, catalog: &[ModelCandidate], healthy: &[&GatewayHe
         };
     }
 
-    // Rank gateways by owner preference.
     let mut ranked_gateways: Vec<&GatewayHealth> = healthy.to_vec();
+    // On-device lanes never participate in PAIGE Auto: they are explicit
+    // owner pins only. This keeps hosted quality routing intact and makes an
+    // accidental local downgrade impossible.
+    ranked_gateways.retain(|h| match GatewayId::from_key(&h.gateway) {
+        Some(g) => !g.is_local_only(),
+        None => false,
+    });
     ranked_gateways.sort_by_key(|h| h.rank);
 
     let needed_bytes = required_context_bytes(task);
@@ -333,6 +368,7 @@ impl GatewayId {
         match key {
             "omniroute" => Some(GatewayId::Omniroute),
             "openrouter-direct" => Some(GatewayId::OpenrouterDirect),
+            "magnitude" => Some(GatewayId::Magnitude),
             "test-harness" => Some(GatewayId::TestHarness),
             _ => None,
         }
@@ -555,5 +591,76 @@ mod tests {
     #[test]
     fn estimate_tokens_sane() {
         assert_eq!(estimate_tokens(400), 100);
+    }
+
+    // ---- Native (Magnitude) lane policy ----
+
+    fn native_health(reachable: bool, authenticated: bool) -> GatewayHealth {
+        health("magnitude", reachable, authenticated, 2)
+    }
+
+    fn native_candidate() -> ModelCandidate {
+        candidate(MAGNITUDE_KNOWN_MODELS[0].0, "magnitude", 1, true, 131_072)
+    }
+
+    #[test]
+    fn native_never_selected_by_auto_even_when_only_healthy_gateway() {
+        let catalog = vec![native_candidate()];
+        let hs = vec![native_health(true, true)];
+        let task = AskTask { mode: "plan".into(), message: "hello".into(),
+            attachment_bytes: 0, needs_tools: false };
+        let sel = select_model(&task, &catalog, &hs, None, false);
+        assert!(sel.selected.is_none(), "Auto must never route to the local lane");
+    }
+
+    #[test]
+    fn native_never_selected_by_auto_alongside_healthy_hosted() {
+        let catalog = vec![
+            candidate("auto/best-free", "omniroute", 3, true, 128_000),
+            native_candidate(),
+        ];
+        let hs = vec![health("omniroute", true, true, 0), native_health(true, true)];
+        let task = AskTask { mode: "plan".into(), message: "x".into(),
+            attachment_bytes: 0, needs_tools: false };
+        let sel = select_model(&task, &catalog, &hs, None, false);
+        assert_eq!(sel.selected.unwrap().gateway, "omniroute");
+    }
+
+    #[test]
+    fn native_pin_is_honored_when_healthy() {
+        let catalog = vec![native_candidate()];
+        let hs = vec![
+            health("omniroute", false, false, 0),
+            health("openrouter-direct", false, false, 1),
+            native_health(true, true),
+        ];
+        let pin = format!("magnitude::{}", MAGNITUDE_KNOWN_MODELS[0].0);
+        let task = AskTask { mode: "plan".into(), message: "hello".into(),
+            attachment_bytes: 0, needs_tools: false };
+        let sel = select_model(&task, &catalog, &hs, Some(&pin), false);
+        assert!(sel.manual_pin_honored);
+        assert_eq!(sel.selected.unwrap().gateway, "magnitude");
+    }
+
+    #[test]
+    fn native_pin_down_reports_unavailable_without_hosted_fallback() {
+        // Hosted gateways are fully healthy, but a pinned local lane that is
+        // down must report unavailability, not silently escape to hosted.
+        let catalog = vec![
+            native_candidate(),
+            candidate("openai/gpt-5.4", "openrouter-direct", 5, true, 400_000),
+        ];
+        let hs = vec![
+            health("omniroute", true, true, 0),
+            health("openrouter-direct", true, true, 1),
+            native_health(true, false),
+        ];
+        let pin = format!("magnitude::{}", MAGNITUDE_KNOWN_MODELS[0].0);
+        let task = AskTask { mode: "plan".into(), message: "x".into(),
+            attachment_bytes: 0, needs_tools: false };
+        let sel = select_model(&task, &catalog, &hs, Some(&pin), false);
+        assert!(!sel.manual_pin_honored);
+        assert!(sel.selected.is_none(), "pinned local lane must not fall back to hosted");
+        assert!(sel.rationale.contains("is unavailable"));
     }
 }

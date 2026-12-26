@@ -292,6 +292,7 @@ export function ModelsConnections() {
   const [receiptLimit, setReceiptLimit] = useState(12);
   const omniroute = ask.status?.gateways.find((gateway) => gateway.gateway === "omniroute");
   const openrouter = ask.status?.gateways.find((gateway) => gateway.gateway === "openrouter-direct");
+  const native = ask.status?.gateways.find((gateway) => gateway.gateway === "magnitude");
   const catalog = ask.status?.catalog ?? [];
   const receipts = [...ask.receipts, ...mcp.receipts].sort((a, b) => receiptMillis(b.timestamp) - receiptMillis(a.timestamp));
   const registeredServers = mcp.servers.map((server) => ({ server, preset: serverPreset(server) }));
@@ -414,6 +415,20 @@ export function ModelsConnections() {
                       </>
                     ) : <GatewayKey label="OpenRouter API key" onConnect={ask.connectOpenrouter} />}
                     {ask.error && <p className="connection-error" role="alert">{ask.error}</p>}
+                  </>
+                )}
+              </ConnectionRow>
+              <ConnectionRow name="PAIGE Native" description="On-device intelligence · nothing leaves this computer"
+                status={!native ? ask.status || ask.error ? "Status unavailable" : "Checking…"
+                  : !native.reachable ? "Runtime offline" : native.authenticated ? "Ready" : "No models loaded"}
+                tone={native?.reachable && native.authenticated ? "connection-ready"
+                  : native && !native.reachable ? "connection-offline" : native ? "connection-attention" : ""}
+                action={disclosure("native", "Details", "PAIGE Native")}>
+                {open === "native" && (
+                  <>
+                    <p className="provider-endpoint">http://127.0.0.1:10100/inference/v1</p>
+                    <p className="connection-help">{native?.detail ?? "Checking the local runtime…"}</p>
+                    <p className="connection-help">Essential tasks on-device: drafting, summarizing, structured answers. Reasoning-heavy and fact-recall work stays on your hosted gateways. No account, no key, no upload.</p>
                   </>
                 )}
               </ConnectionRow>

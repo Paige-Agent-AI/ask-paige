@@ -115,6 +115,12 @@ pub struct GatewayConfig {
     /// DPAPI-protected OmniRoute endpoint API key (base64 of ciphertext). None if not connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omniroute_key_protected: Option<String>,
+    /// DPAPI-protected local native runtime key (base64 of ciphertext).
+    /// The Magnitude loopback lane serves without credentials by design; this
+    /// exists only if the owner ever enables authenticated network mode.
+    /// None (the default) is the normal, correct state on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnitude_key_protected: Option<String>,
     /// "auto" by default; a manual model pin (gateway-prefixed id) if the owner set one.
     #[serde(default = "default_selection")]
     pub selection: String,
@@ -131,6 +137,7 @@ impl Default for GatewayConfig {
         Self {
             openrouter_key_protected: None,
             omniroute_key_protected: None,
+            magnitude_key_protected: None,
             selection: default_selection(),
             manual_pin: None,
         }
@@ -207,6 +214,39 @@ impl GatewayConfig {
 
     pub fn clear_omniroute_key(&mut self) -> Result<(), String> {
         self.omniroute_key_protected = None;
+        self.save()
+    }
+
+    pub fn magnitude_key(&self) -> Result<Option<String>, String> {
+        match &self.magnitude_key_protected {
+            None => Ok(None),
+            Some(b64) => {
+                let cipher = base64_decode(b64)?;
+                let plain = dpapi_unprotect(&cipher)?;
+                let s = String::from_utf8(plain).map_err(|_| "stored key is not valid UTF-8".to_string())?;
+                Ok(Some(s))
+            }
+        }
+    }
+
+    // Reserved for the day network exposure is enabled on the local runtime
+    // (loopback needs no key by design). Kept per the Device contract so
+    // credential custody never changes shape; intentionally unreferenced in
+    // v1 to avoid widening the command/capability surface.
+    #[allow(dead_code)]
+    pub fn set_magnitude_key(&mut self, key: &str) -> Result<(), String> {
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            return Err("empty key".to_string());
+        }
+        let cipher = dpapi_protect(key.as_bytes())?;
+        self.magnitude_key_protected = Some(base64_encode(&cipher));
+        self.save()
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_magnitude_key(&mut self) -> Result<(), String> {
+        self.magnitude_key_protected = None;
         self.save()
     }
 }

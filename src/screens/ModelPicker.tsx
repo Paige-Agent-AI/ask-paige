@@ -4,6 +4,7 @@ import type { AskStatus, ModelCandidate } from "../types/ask";
 const gatewayNames: Record<string, string> = {
   omniroute: "OmniRoute",
   "openrouter-direct": "OpenRouter",
+  magnitude: "PAIGE Native",
   "test-harness": "Test gateway",
 };
 
@@ -112,7 +113,7 @@ export function ModelPicker({ status, choice, disabled, onChange }: ModelPickerP
             {models.map(([key, model]) => (
               <button key={key} type="button" aria-pressed={choice === key} onClick={() => pick(key)}>
                 <strong>{model.id}</strong>
-                <small>{gatewayNames[model.gateway] ?? model.gateway}</small>
+                <small>{model.gateway === "magnitude" ? "PAIGE Native · on-device · essential tasks" : (gatewayNames[model.gateway] ?? model.gateway)}</small>
               </button>
             ))}
             {!showPaigeAuto && matches.length === 0 && <p role="status">No models match your search.</p>}
