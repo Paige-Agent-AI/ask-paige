@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const exe = process.env.PAIGE_EXE || path.join(root, "src-tauri/target/release/paige-desktop.exe");
-const PORT = 9241;
+const PORT = process.env.PAIGE_CDP_PORT || 9241;
 const BASELINE = process.env.PAIGE_NATIVE_MODEL || "hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
