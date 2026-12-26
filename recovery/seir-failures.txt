@@ -1,0 +1,11 @@
+﻿project::tests::project_state_authorized_roots_empty ... FAILED
+project::tests::project_state_is_authorized_rejects_unauthorized ... FAILED
+project::tests::rejects_a_sibling_whose_name_starts_with_an_authorized_root ... FAILED
+project::tests::validate_git_root_rejects_unauthorized ... FAILED
+project_access::tests::remembered_access_round_trips_and_rejects_a_replaced_folder ... FAILED
+provider_oauth::tests::grant_requires_both_scopes_and_seals_credentials ... FAILED
+secrets::tests::dpapi_round_trip ... FAILED
+terminal::tests::resolve_cwd_fails_closed_with_no_allowed_roots ... FAILED
+terminal::tests::resolve_cwd_honors_requested_cwd ... FAILED
+terminal::tests::validate_cwd_inside_root ... FAILED
+terminal::tests::validate_cwd_rejects_outside_root ... FAILED
