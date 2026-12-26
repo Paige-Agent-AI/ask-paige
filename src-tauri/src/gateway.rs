@@ -82,7 +82,7 @@ impl GatewayId {
     }
 }
 
-//// Production gateways in owner-declared preference order.
+/// Production gateways in owner-declared preference order.
 /// Magnitude is listed for health discovery and pinned use only; the Auto
 /// policy excludes local-only lanes from selection entirely (is_local_only).
 pub const PRODUCTION_GATEWAYS: &[GatewayId] =
@@ -146,8 +146,15 @@ pub const TEST_HARNESS_KNOWN_MODELS: &[(&str, u8, bool, u64)] = &[
 // routing restrictions). Context advertised 64K tokens = ~256 KB bytes at
 // 4/char; qualified budget uses the conservative 128 KB serving window.
 pub const MAGNITUDE_KNOWN_MODELS: &[(&str, u8, bool, u64)] = &[
-    ("hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf", 1, true, 131_072),
+    (MAGNITUDE_BASELINE_MODEL, 1, true, 131_072),
 ];
+
+/// The owner-qualified baseline artifact. The native lane only reports
+/// Ready when the live catalog contains this exact id — a same-user process
+/// squatting the loopback port cannot impersonate the lane without already
+/// knowing and serving the pinned artifact identity.
+pub const MAGNITUDE_BASELINE_MODEL: &str =
+    "hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf";
 
 // ---------------------------------------------------------------------------
 // Selection policy
@@ -555,6 +562,13 @@ mod tests {
         assert!(!sel.manual_pin_honored);
         assert!(sel.selected.is_none());
         assert!(sel.rationale.contains("is unavailable"));
+    }
+
+    #[test]
+    fn baseline_anchor_constant_matches_qualified_catalog() {
+        // The probe identity anchor and the known table must reference the
+        // same artifact; drift here would silently disable the native lane.
+        assert_eq!(MAGNITUDE_KNOWN_MODELS[0].0, MAGNITUDE_BASELINE_MODEL);
     }
 
     #[test]

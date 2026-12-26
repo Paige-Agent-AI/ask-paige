@@ -428,7 +428,7 @@ export function ModelsConnections() {
                   <>
                     <p className="provider-endpoint">http://127.0.0.1:10100/inference/v1</p>
                     <p className="connection-help">{native?.detail ?? "Checking the local runtime…"}</p>
-                    <p className="connection-help">Essential tasks on-device: drafting, summarizing, structured answers. Reasoning-heavy and fact-recall work stays on your hosted gateways. No account, no key, no upload.</p>
+                    <p className="connection-help">Essential tasks on this device: drafting, summarizing, structured answers. Web, image and cloud-service requests are disabled while this lane is pinned, and connected tools stay off on native turns. Reasoning-heavy work stays on your hosted gateways. No account, no key, no upload.</p>
                   </>
                 )}
               </ConnectionRow>

@@ -16,8 +16,8 @@ use crate::chats::{ChatMessage, ChatsStore};
 use crate::continuation::{self, Checkpoint, InFlight};
 use crate::gateway::{
     select_model, AskTask, GatewayHealth, GatewayId, ModelCandidate, ModelSelection,
-    MAGNITUDE_KNOWN_MODELS, OMNIROUTE_KNOWN_MODELS, OPENROUTER_KNOWN_MODELS,
-    PRODUCTION_GATEWAYS, TEST_HARNESS_KNOWN_MODELS,
+    MAGNITUDE_BASELINE_MODEL, MAGNITUDE_KNOWN_MODELS, OMNIROUTE_KNOWN_MODELS,
+    OPENROUTER_KNOWN_MODELS, PRODUCTION_GATEWAYS, TEST_HARNESS_KNOWN_MODELS,
 };
 use crate::linear_lookup;
 use crate::secrets::GatewayConfig;
@@ -238,8 +238,11 @@ fn verified_free_router_context(item: &serde_json::Value) -> Option<u64> {
 /// Fetch advertised IDs, catalog authorization, and the verified free router's context budget.
 fn fetch_catalog(gateway: &GatewayId, api_key: Option<&str>) -> Result<(Vec<String>, bool, Option<u64>), String> {
     let url = format!("{}/models", gateway.base_url());
+    // Local lanes probe fast: a hung loopback listener must never add 30 s
+    // to every turn on other gateways.
+    let probe_timeout = if gateway.is_local_only() { 3 } else { 30 };
     let mut req = ureq::get(&url)
-        .timeout(Duration::from_secs(30));
+        .timeout(Duration::from_secs(probe_timeout));
     if let Some(k) = api_key {
         req = req.set("Authorization", &format!("Bearer {k}"));
     }
@@ -372,9 +375,10 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
                     GatewayId::Omniroute => catalog_auth && !ids.is_empty(),
                     GatewayId::OpenrouterDirect => key_verified,
                     // Local runtime serves its catalog on loopback without
-                    // credentials; a live non-empty catalog is the honest
-                    // "ready" signal (keys optional, never required).
-                    GatewayId::Magnitude => catalog_auth && !ids.is_empty(),
+                    // credentials; "ready" requires the live catalog to
+                    // contain the owner-pinned baseline artifact id (identity
+                    // anchor against port squatting), not just any 200.
+                    GatewayId::Magnitude => catalog_auth && ids.iter().any(|id| id == MAGNITUDE_BASELINE_MODEL),
                     _ => catalog_auth,
                 };
                 let detail = match gw {
@@ -1771,6 +1775,26 @@ pub fn ask_send(
     if !pin_available && !may_send_while_paused && team.is_none() {
         return Err("Authorize the pinned project before working in this chat.".into());
     }
+    // Requirement-3 enforcement (independent review 2026-12-25): when the
+    // effective pin is the on-device lane, intents that are answered by
+    // hosted shortcuts (web relay, image generation, cloud lookups, skill
+    // search, team/specialist handoff) must refuse, not silently escape to
+    // a hosted route. The local lane's contract is "nothing leaves this
+    // machine on this turn".
+    let native_pinned = {
+        let cfg = GatewayConfig::load();
+        match request.model_choice.as_deref() {
+            Some("auto") => false,
+            Some(model) => model.starts_with("magnitude::"),
+            None => cfg.selection == "manual"
+                && cfg.manual_pin.as_deref().is_some_and(|p| p.starts_with("magnitude::")),
+        }
+    };
+    if native_pinned && (web_query.is_some() || image_request.is_some() || linear_issue.is_some()
+        || notion_lookup || github_issue.is_some() || supabase_logs.is_some()
+        || skill_query.is_some() || team.is_some() || specialist.is_some()) {
+        return Err("PAIGE Native runs entirely on this computer, so web, image, and cloud-service requests are unavailable on this lane. Ask the same thing as a plain question, or select a hosted model in the picker for connected features.".into());
+    }
     let (targets, selection) = if let Some(run) = &specialist {
         (Vec::new(), select_ask_model(&request, run.handoff_requested))
     } else if let Some(team) = &team {
@@ -3116,6 +3140,9 @@ fn run_turn(
         .map(|workflow| require_workflow_binding(app, workflow)).transpose()?;
     let mut providers = crate::mcp::provider_routes(app.state::<Mutex<crate::mcp::McpState>>().inner());
     if word_flow.is_some() || visual_flow.is_some() { providers.clear(); }
+    // On-device lanes must not relay conversation-derived tool arguments to
+    // cloud MCP providers; local turns use local project tools only.
+    if gateway.is_local_only() { providers.clear(); }
     let grant = crate::broker::broker_status(app.state::<Mutex<BrokerState>>());
     let mut messages = if let (Some(saved), Some(id)) = (checkpoint.as_mut(), chat_id) {
         require_saved_workspace(app, saved)?;

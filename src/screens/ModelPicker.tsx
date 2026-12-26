@@ -12,6 +12,7 @@ const routeLabels: Record<string, string> = {
   "omniroute::auto/best-free": "OmniRoute · Free Models Auto",
   "openrouter-direct::openrouter/auto": "OpenRouter · Auto",
   "openrouter-direct::openrouter/free": "OpenRouter · Free",
+  "magnitude::hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf": "PAIGE Native · Essential 0.8B",
 };
 
 function modelKey(model: ModelCandidate) {
@@ -107,7 +108,8 @@ export function ModelPicker({ status, choice, disabled, onChange }: ModelPickerP
               <button key={key} type="button" aria-pressed={choice === key} onClick={() => pick(key)}>
                 <strong>{routeLabels[key]}</strong>
                 <small>{key === "openrouter-direct::openrouter/auto" ? "May use paid models"
-                  : key === "openrouter-direct::openrouter/free" ? "Free model pool" : "OmniRoute routes within your configured pool"}</small>
+                  : key === "openrouter-direct::openrouter/free" ? "Free model pool"
+                  : key.startsWith("magnitude::") ? "Runs on this computer · connected services off" : "OmniRoute routes within your configured pool"}</small>
               </button>
             ))}
             {models.map(([key, model]) => (
