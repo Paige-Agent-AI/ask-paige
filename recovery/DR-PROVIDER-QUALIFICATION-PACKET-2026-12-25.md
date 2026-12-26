@@ -30,3 +30,18 @@ Scope per Owner decisions: SearXNG + Trafilatura evaluated ONLY as candidate pro
 5. Acceptance corpus ownership: agree the 20-question research baseline + scoring rubric (feeds canonical Evals per FND-05).
 
 Prepared by the AskPAIGE dev line under Owner decisions 2026-12-25; evidence classes: license/feature claims = documented (verified from primary sources), performance = expected-until-measured.
+
+## BICES v1.0 conformity (Founder mandate 2026-12-25, Section 5)
+This packet is the Section-5 comparative evaluation record for the WEB-DISC provider decision. Checklist mapping:
+1. Outcome: natural-language request -> DISCOVERED, cited public sources; zero irrelevant engineering receipts; no hardcoded answers; honest no-source degradation.
+2. Leading alternatives identified: SearXNG (self-hosted, AGPL-3.0 metasearch), self-hosted Firecrawl + Trafilatura parsing, Firecrawl-hosted, Brave Search API, DuckDuckGo/DuckAI, hosted SerpAPI-class.
+3. Replica competitive benchmarking: Research owns benchmark methodology; provider result-quality measured on the 20-question baseline corpus below.
+4. Existing original tech evaluated: canonical paige-web-search + fetch-url-content seams are the REQUIRED consumption surface (reuse-first, Section 7); engine invariants (A2 bounds, M0 lineage, anti-fabrication gate) unchanged.
+5. Capability/perf/scale/reliability/security: to be measured at qualification (current: documented feature claims = verified primary-source; performance = expected-until-measured).
+6. Licensing/ownership/sovereignty/commercial: AGPL-3.0 isolation analysis (self-hosted behind our seam, no linking contamination), Apache-2.0 Trafilatura, hosted-provider ToS privacy posture (Firecrawl-hosted REJECTED for customer URLs), no-unapproved-data-transfer per Section 9.
+7. Economics: KVM8 $39.99/mo CPU tier (Owner purchase checkpoint pending) vs canonical preview-server hosting vs per-query API cost at Alpha volumes.
+8. Compatibility/regression: provider plugs in BEHIND the canonical seams only; Desktop behavioral matrix + engine battery must stay green; WEB-DISC-01/02 become PASS-or-honest-FAIL evidence.
+9. Independent qualification: non-author review of the measurement results before adoption (Owner/reviewer per Section 12; Dev may not self-accept).
+10. Selection: superior qualified resource adopted with explicit entry criteria; provisional = SearXNG+Trafilatura behind canonical seams.
+11. Decision record: this packet + ACCEPTANCE-REGISTER entry + ANT handbacks (single authoritative record, Section 2).
+12. Reassessment/retirement criteria: result-coverage < 80% on baseline corpus across 2 consecutive monthly evals, licensing change, privacy-posture regression, or a materially superior qualified alternative -> reopen Section 5 without waiting for market adoption (Section 4).
