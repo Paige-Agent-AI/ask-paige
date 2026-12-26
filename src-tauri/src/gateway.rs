@@ -153,8 +153,16 @@ pub const MAGNITUDE_KNOWN_MODELS: &[(&str, u8, bool, u64)] = &[
 /// Ready when the live catalog contains this exact id — a same-user process
 /// squatting the loopback port cannot impersonate the lane without already
 /// knowing and serving the pinned artifact identity.
+///
+/// Right-sizing decision (BICES §5, 2026-12-25): the Q8_0 variant measured
+/// UNSTABLE under the workstation's real everyday load — a 2.1 GB arena on a
+/// machine that holds ~2 GB free at rest; the engine evicted it mid-turn
+/// three times ("HostStaging capacity exhausted"). Q4_K_M (728 MB weights)
+/// survived the identical load, stayed hot, and served the same task battery
+/// at 9-10 tok/s. Same base model, same commit lineage, smaller quantized
+/// artifact.
 pub const MAGNITUDE_BASELINE_MODEL: &str =
-    "hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf";
+    "hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf";
 
 // ---------------------------------------------------------------------------
 // Selection policy

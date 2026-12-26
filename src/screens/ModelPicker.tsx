@@ -12,7 +12,7 @@ const routeLabels: Record<string, string> = {
   "omniroute::auto/best-free": "OmniRoute · Free Models Auto",
   "openrouter-direct::openrouter/auto": "OpenRouter · Auto",
   "openrouter-direct::openrouter/free": "OpenRouter · Free",
-  "magnitude::hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf": "PAIGE Native · Essential 0.8B",
+  "magnitude::hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf": "PAIGE Native · Essential 0.8B",
 };
 
 function modelKey(model: ModelCandidate) {
