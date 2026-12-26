@@ -296,6 +296,10 @@ fn tier_from_id(id: &str) -> u8 {
 }
 
 fn build_catalog(gateway: &GatewayId, catalog_ids: &[String], use_known: bool, free_router_context: Option<u64>) -> Vec<ModelCandidate> {
+    // Sovereign models inherit the CONNECT-VERIFIED separated-reasoning
+    // fact (never name-inferred): only then are levels advertised.
+    let sov_reasoning_verified = matches!(gateway, GatewayId::Sovereign)
+        && crate::secrets::GatewayConfig::load().sovereign_reasoning_verified;
     let mut out: Vec<ModelCandidate> = catalog_ids
         .iter()
         // Free-only policy: paid routes never enter the selectable catalog.
@@ -306,7 +310,12 @@ fn build_catalog(gateway: &GatewayId, catalog_ids: &[String], use_known: bool, f
             coding_tier: tier_from_id(id),
             tools: true,
             context_bytes: 128_000,
-reasoning_supported: false, reasoning_levels: Vec::new(), vision_supported: false,
+            reasoning_supported: sov_reasoning_verified,
+            reasoning_levels: if sov_reasoning_verified {
+                vec!["off".to_string(), "minimal".to_string(), "low".to_string(),
+                    "medium".to_string(), "high".to_string()]
+            } else { Vec::new() },
+            vision_supported: false,
         })
         .collect();
     if matches!(gateway, GatewayId::OpenrouterDirect)
@@ -3064,6 +3073,7 @@ pub fn ask_connect_sovereign(url: String, key: Option<String>) -> Result<serde_j
     })().unwrap_or(false);
     let mut config = crate::secrets::GatewayConfig::load();
     config.set_sovereign_endpoint(&url, key.as_deref())?;
+    config.set_sovereign_reasoning_verified(reasoning_verified)?;
     Ok(serde_json::json!({"connected": true, "endpoint": url, "models": count, "reasoning_verified": reasoning_verified}))
 }
 
@@ -4811,6 +4821,15 @@ pub fn ask_cancel(state: State<'_, Mutex<AskState>>, turn_id: String) -> Result<
 mod tests {
     use super::*;
 
+    #[test]
+    fn sovereign_reasoning_advertisement_requires_persisted_verification() {
+        // Pure-state guard: the flag defaults false; build_catalog advertises
+        // levels ONLY when the persisted connect-time verification is true.
+        // (clear_sovereign_endpoint sets it false before saving - verified by
+        // reading, never invoked here: it would write the process config dir.)
+        let cfg = crate::secrets::GatewayConfig::default();
+        assert!(!cfg.sovereign_reasoning_verified);
+    }
     #[test]
     fn reply_recovery_keeps_literal_examples_and_rejects_unusable_action_replies() {
         let mut outcome = StreamOutcome {

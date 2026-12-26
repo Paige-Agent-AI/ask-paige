@@ -118,6 +118,11 @@ pub struct GatewayConfig {
 /// endpoints are legal (None).
 #[serde(default, skip_serializing_if = "Option::is_none")]
 pub sovereign_key_protected: Option<String>,
+    /// Separated-reasoning VERIFIED live at the last sovereign connect
+    /// (non-empty reasoning_content on a probe). Controls catalog
+    /// advertisement: levels are only offered when this is true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sovereign_reasoning_verified: bool,
 /// Owner-selected separated-reasoning level for models that VERIFIED the
 /// capability: None = auto (engine default), or off/minimal/low/medium/high.
 #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,6 +149,7 @@ impl Default for GatewayConfig {
         Self {
 sovereign_base_url: None,
 sovereign_key_protected: None,
+            sovereign_reasoning_verified: false,
 reasoning_level: None,
             openrouter_key_protected: None,
             omniroute_key_protected: None,
@@ -159,11 +165,52 @@ impl GatewayConfig {
     }
 
     pub fn load() -> GatewayConfig {
-        Self::path()
-            .and_then(|p| std::fs::read_to_string(p).map_err(|e| e.to_string()))
-            .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
-            .unwrap_or_default()
+        match Self::path() {
+            Ok(p) => Self::backup_and_recover(&p),
+            Err(_) => GatewayConfig::default(),
+        }
     }
+
+    /// Incident guard (2026-12-25: a mis-scoped unit test clobbered the live
+    /// config): every successful read snapshots a MEANINGFUL config to
+    /// gateways.json.bak (at most once per minute), and a defaulted/corrupt
+    /// primary is reloaded FROM the backup instead of silently becoming
+    /// defaults. Best-effort: never blocks startup.
+    fn backup_and_recover(p: &std::path::Path) -> GatewayConfig {
+        let Ok(text) = std::fs::read_to_string(p) else {
+            return GatewayConfig::default();
+        };
+        let Ok(cfg) = serde_json::from_str::<GatewayConfig>(&text) else {
+            return GatewayConfig::default();
+        };
+        let meaningful = cfg.sovereign_base_url.is_some()
+            || cfg.openrouter_key_protected.is_some()
+            || cfg.omniroute_key_protected.is_some()
+            || cfg.manual_pin.is_some();
+        let bak = format!("{}.bak", p.display());
+        if meaningful {
+            let stale = std::fs::metadata(&bak)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .map(|d| d.as_secs() > 60)
+                .unwrap_or(true);
+            if stale { let _ = std::fs::write(&bak, text.as_bytes()); }
+            return cfg;
+        }
+        // Primary looks defaulted/corrupt; trust the backup if it is real.
+        if let Ok(backup) = std::fs::read_to_string(&bak) {
+            if let Ok(from_bak) = serde_json::from_str::<GatewayConfig>(&backup) {
+                let bak_meaningful = from_bak.sovereign_base_url.is_some()
+                    || from_bak.openrouter_key_protected.is_some()
+                    || from_bak.omniroute_key_protected.is_some()
+                    || from_bak.manual_pin.is_some();
+                if bak_meaningful { return from_bak; }
+            }
+        }
+        cfg
+    }
+
 
     pub fn save(&self) -> Result<(), String> {
         let p = Self::path()?;
@@ -251,8 +298,14 @@ impl GatewayConfig {
         }
     }
 
+    pub fn set_sovereign_reasoning_verified(&mut self, verified: bool) -> Result<(), String> {
+        self.sovereign_reasoning_verified = verified;
+        self.save()
+    }
+
     pub fn clear_sovereign_endpoint(&mut self) -> Result<(), String> {
         self.sovereign_base_url = None;
+        self.sovereign_reasoning_verified = false;
         self.sovereign_key_protected = None;
         self.save()
     }
@@ -361,6 +414,24 @@ mod tests {
     /// installed binary's gateways.json used sovereign_base_url; a rebuilt app
     /// MUST load it and must keep writing it. Unknown owner fields (e.g. the
     /// schedule window) are ignored, never fatal.
+    #[test]
+    fn clobbered_primary_recovers_from_backup() {
+        let _guard = crate::secrets::TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join("paige-gw-backup-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("PAIGE_TEST_CONFIG_DIR", &dir); }
+        let p = dir.join("gateways.json");
+        let real = r#"{"sovereign_base_url":"http://127.0.0.1:8000/v1"}"#;
+        std::fs::write(&p, real).unwrap();
+        let _ = GatewayConfig::load(); // snapshots .bak
+        std::fs::write(&p, "{\n  \"selection\": \"auto\"\n}").unwrap(); // the clobber shape
+        let cfg = GatewayConfig::load();
+        assert_eq!(cfg.sovereign_base_url.as_deref(), Some("http://127.0.0.1:8000/v1"),
+            "defaulted primary must reload from backup");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn owner_config_shape_roundtrips() {
         let original = r#"{"openrouter_key_protected":"AAAA","selection":"auto","sovereign_base_url":"http://127.0.0.1:8000/v1","sovereign_key_protected":"BBBB","sovereign_window":{"enabled":true,"start_hour":10,"end_hour":22},"sovereign_reasoning_verified":true}"#;
