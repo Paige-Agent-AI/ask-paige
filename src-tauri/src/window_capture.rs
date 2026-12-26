@@ -17,7 +17,7 @@ pub(crate) fn capture(app: &AppHandle) -> Result<Vec<u8>, String> {
     if !window.is_visible().map_err(|e| e.to_string())?
         || window.is_minimized().map_err(|e| e.to_string())?
     {
-        return Err("Open the PAIGE Desktop window before capturing it.".into());
+        return Err("Open the Ask PAIGE window before capturing it.".into());
     }
     let size = window.inner_size().map_err(|e| e.to_string())?;
     if size.width == 0 || size.height == 0 || size.width > 2560 || size.height > 1600 {

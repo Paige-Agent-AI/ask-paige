@@ -167,7 +167,7 @@ pub(crate) fn run(
             Ok((visual_qa::load_project_png(app, root, &path)?, "project", json!({})))
         }
         Request::Capture => {
-            if !same_active_chat() { return Err("Open this chat before capturing the PAIGE Desktop window.".into()); }
+            if !same_active_chat() { return Err("Open this chat before capturing the Ask PAIGE window.".into()); }
             record("tool", "capture_chat_window", "awaiting_confirmation", "Waiting for Windows capture approval.", json!({}), None)?;
             if !visual_qa::confirm_window_capture() { return Err("Window capture was declined.".into()); }
             if !same_active_chat() { return Err("Window capture was cancelled because this chat is no longer active.".into()); }
@@ -180,7 +180,7 @@ pub(crate) fn run(
             record("tool", "generate_chat_image", "awaiting_confirmation", "Waiting for Windows image generation approval.",
                 json!({"provider":"OpenRouter","model":MODEL,"images":1}), None)?;
             let confirmation = format!("Create one image using {MODEL} through OpenRouter?\n\nThis sends the prompt below to OpenRouter and may use your credits. Once submitted, stopping the chat cannot cancel the provider request. Project files, screenshots and chat history are excluded.\n\n{prompt}");
-            if !crate::broker::native_confirm(&confirmation, "PAIGE Desktop - Create image") {
+            if !crate::broker::native_confirm(&confirmation, "Ask PAIGE - Create image") {
                 return Err("Image generation was declined.".into());
             }
             if !active() { return Err("cancelled".into()); }
@@ -201,7 +201,7 @@ pub(crate) fn run(
     let (text, outcome, details) = match result {
         Ok((image, source, extra)) => {
             let text = match source {
-                "screenshot" => "I captured this screenshot of PAIGE Desktop.",
+                "screenshot" => "I captured this screenshot of Ask PAIGE.",
                 "generated" => "I created this image from your prompt.",
                 _ => "Here’s the PNG from this project.",
             };

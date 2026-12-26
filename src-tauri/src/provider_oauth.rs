@@ -167,7 +167,7 @@ impl SignIn {
                             browser_reply(
                                 &mut stream,
                                 "200 OK",
-                                "Sign-in was declined. Return to PAIGE Desktop.",
+                                "Sign-in was declined. Return to Ask PAIGE.",
                             );
                             return Err(format!("{} sign-in was declined.", profile.name));
                         }
@@ -177,7 +177,7 @@ impl SignIn {
                             browser_reply(
                                 &mut stream,
                                 "200 OK",
-                                "Return to PAIGE Desktop to check your connection.",
+                                "Return to Ask PAIGE to check your connection.",
                             );
                             drop(stream);
                             drop(listener);
@@ -239,7 +239,7 @@ struct Registration {
 
 fn register(profile: &Profile, redirect: &str) -> Result<Registration, String> {
     let metadata = serde_json::json!({
-        "client_name": "PAIGE Desktop",
+        "client_name": "Ask PAIGE",
         "redirect_uris": [redirect],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],

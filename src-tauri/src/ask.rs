@@ -1300,7 +1300,7 @@ fn dispatch_tool(
                     record_approval("test_bypass", &call.id, directory, "Test harness bypassed native confirmation")?;
                 } else {
                     record_approval("awaiting_confirmation", &call.id, directory, "Test command awaits native confirmation")?;
-                    if !crate::broker::native_confirm(&description, "PAIGE Desktop - Approve workflow test") {
+                    if !crate::broker::native_confirm(&description, "Ask PAIGE - Approve workflow test") {
                         record_approval("declined", &call.id, directory, "Native dialog declined the test command")?;
                         return Err("owner declined the native confirmation dialog".into());
                     }
@@ -2966,7 +2966,7 @@ fn dispatch_provider_tool(
         record_approval("awaiting_confirmation", &call.id, &route.scope, &format!("{name} change awaits native confirmation"))?;
         let confirmed = crate::broker::native_confirm(
             &format!("Allow this {name} change?\n\n{}\n{tool}\n{preview}", route.scope),
-            &format!("PAIGE Desktop — Approve {name} change"),
+            &format!("Ask PAIGE — Approve {name} change"),
         );
         let (decision, summary) = if confirmed {
             ("confirmed", "Native confirmation returned Yes; identity unverified")
@@ -4603,7 +4603,7 @@ fn inspect_visual(
             visual_qa::load(app, workflow, &scope.before)?
         };
         record("workflow", visual_qa::BEFORE, "verified",
-            if scope.capture_window { "Captured the PAIGE Desktop window locally." } else { "Read the selected Before screenshot." },
+            if scope.capture_window { "Captured the Ask PAIGE window locally." } else { "Read the selected Before screenshot." },
             json!({"before":screenshot.meta}))?;
         screenshot
     };
@@ -4622,7 +4622,7 @@ fn inspect_visual(
     let approved = crate::broker::native_confirm(
         &format!("Send these screenshot pixels to OpenRouter Free for visual inspection?\n\n{}\n{} × {} pixels\nOriginal SHA-256: {}\nPNG payload SHA-256: {}",
             screenshot.meta.path, screenshot.meta.width, screenshot.meta.height, screenshot.meta.sha256, payload_hash),
-        "PAIGE Desktop - Share screenshot");
+        "Ask PAIGE - Share screenshot");
     record("approval", visual_qa::INSPECT, if approved { "confirmed" } else { "declined" },
         if approved { "Screenshot sharing approved in Windows." } else { "Screenshot sharing declined in Windows." }, approval)?;
     if !approved { return Err("Screenshot sharing was declined.".into()); }

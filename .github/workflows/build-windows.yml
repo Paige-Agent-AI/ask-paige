@@ -62,4 +62,4 @@ jobs:
         with:
           name: paige-desktop-windows-installer
           if-no-files-found: error
-          path: 'src-tauri/target/release/bundle/nsis/PAIGE Desktop_*.exe'
+          path: 'src-tauri/target/release/bundle/nsis/Ask PAIGE_*.exe'

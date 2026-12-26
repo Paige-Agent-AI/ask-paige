@@ -165,8 +165,8 @@ fn capture_dir() -> Result<PathBuf, String> {
 
 pub(crate) fn confirm_window_capture() -> bool {
     broker::native_confirm(
-        "Capture the visible content of this PAIGE Desktop window once?\n\nThe PNG stays on this device. Sharing it with an image model requires a separate approval.",
-        "PAIGE Desktop - Capture window",
+        "Capture the visible content of this Ask PAIGE window once?\n\nThe PNG stays on this device. Sharing it with an image model requires a separate approval.",
+        "Ask PAIGE - Capture window",
     )
 }
 
@@ -175,7 +175,7 @@ fn capture_pixels(app: &AppHandle) -> Result<Screenshot, String> {
     let bytes = crate::window_capture::capture(app)?;
     #[cfg(not(windows))]
     let bytes = { let _ = app; return Err("PAIGE window capture is available on Windows.".into()); };
-    image("PAIGE Desktop window".into(), bytes, true)
+    image("Ask PAIGE window".into(), bytes, true)
 }
 
 pub(crate) fn capture_window(
@@ -248,7 +248,7 @@ pub(crate) fn load_recorded(
 ) -> Result<Screenshot, String> {
     let screenshot = if recorded.captured_window {
         let bytes = saved_png(chat_id, turn_id, &recorded.sha256)?;
-        image("PAIGE Desktop window".into(), bytes, true)?
+        image("Ask PAIGE window".into(), bytes, true)?
     } else {
         load(app, workflow, &recorded.path)?
     };

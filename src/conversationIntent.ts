@@ -25,7 +25,7 @@ function requestText(message: string): string {
 }
 
 const recurrence = /\b(?:every (?:day|week|weekday|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|on a (?:daily|weekly|monthly) basis|on a schedule)\b/i;
-const paigeWindow = /\b(?:this screen|your own window|(?:this|the current|your) (?:PAIGE(?: Desktop)? |app )?window|(?:the )?PAIGE Desktop window)\b/i;
+const paigeWindow = /\b(?:this screen|your own window|(?:this|the current|your) (?:PAIGE(?: Desktop)? |app )?window|(?:the )?(?:Ask )?PAIGE(?: Desktop)? window)\b/i;
 const visualSubject = /\b(?:screenshots?|screen ?captures?)\b|\.png\b/i;
 const hasVisualSubject = (text: string) => visualSubject.test(text) || paigeWindow.test(text);
 const visualCorrection = /\b(?:fix(?:es|ing)?|correct(?:ion|ions|ing)?|improv(?:e|ement|ements)|refine(?:ment)?)\b/i;

@@ -1287,6 +1287,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (!visible) return;
       if (event.altKey && !event.ctrlKey && !event.metaKey && !event.repeat && (event.key === "f" || event.key === "F")) {
         event.preventDefault();
         toggleFocus();
@@ -1772,7 +1773,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
       } else if (rightOpen && !teamPicker) closeWorkbench();
     }}>
       {!focusMode && !hosted && <header className="ask-brandbar">
-        <div className="ask-brand"><PaigeCommandMark plated={false} label={null} /><strong>PAIGE</strong> <span>Desktop</span></div>
+        <div className="ask-brand"><PaigeCommandMark plated={false} label={null} /><strong>Ask PAIGE</strong></div>
         <Button size="sm" variant="ghost" onClick={onToggleTheme}>Switch theme</Button>
       </header>}
       <header className="ask-topbar">

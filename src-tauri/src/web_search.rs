@@ -270,7 +270,7 @@ pub(crate) fn read_command(message: &str) -> Result<Option<String>, String> {
 fn read_url(url: &str) -> Result<Value, String> {
     let safe = validate_public_https_url(url)?;
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(22)).build();
-    let response = match agent.get(&safe).set("User-Agent", "PAIGE Desktop direct read").call() {
+    let response = match agent.get(&safe).set("User-Agent", "Ask PAIGE direct read").call() {
         Ok(r) if (200..300).contains(&r.status()) => r,
         Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) =>
             return Err("The page redirects; the redirect target was not followed.".into()),

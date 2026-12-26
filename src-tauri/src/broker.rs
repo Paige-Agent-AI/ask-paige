@@ -1180,14 +1180,14 @@ pub fn broker_approve(
     if !uses_test_confirmation() {
         let proposed_hash = sha256_hex(&p.new_content);
         let msg = format!(
-            "PAIGE Desktop - approve file write?\\n\\nTarget: {}\\nSession: {}\\n\\nSHA-256 before: {}\\nSHA-256 after : {}\\nBytes: {}\\n\\nApprove this write?",
+            "Ask PAIGE - approve file write?\\n\\nTarget: {}\\nSession: {}\\n\\nSHA-256 before: {}\\nSHA-256 after : {}\\nBytes: {}\\n\\nApprove this write?",
             display_path(&p.path),
             session_id,
             p.before_sha256,
             proposed_hash,
             p.new_content.len()
         );
-        if !native_confirm(&msg, "PAIGE Desktop - Owner Approval") {
+        if !native_confirm(&msg, "Ask PAIGE - Owner Approval") {
             return Err("owner declined the native confirmation dialog".to_string());
         }
     }

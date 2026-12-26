@@ -797,7 +797,7 @@ fn confirm_project_access(owner: usize, path: &str) -> Result<bool, String> {
         hwndParent: HWND(owner as *mut _),
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
         dwCommonButtons: TDCBF_CANCEL_BUTTON,
-        pszWindowTitle: w!("PAIGE Desktop - Authorize project folder"),
+        pszWindowTitle: w!("Ask PAIGE - Authorize project folder"),
         pszMainInstruction: w!("Allow access to this project?"),
         pszContent: PCWSTR(content.as_ptr()),
         cButtons: 1,

@@ -548,7 +548,7 @@ pub fn scope_set_mode(
                 profile
             );
             if !crate::broker::uses_test_confirmation()
-                && !crate::broker::native_confirm(&text, "PAIGE Desktop - Full Computer Access")
+                && !crate::broker::native_confirm(&text, "Ask PAIGE - Full Computer Access")
             {
                 return Err("Full Computer Access was declined.".into());
             }
@@ -674,7 +674,7 @@ pub fn scope_add_root(
                     ""
                 },
             );
-            if !crate::broker::native_confirm(&text, "PAIGE Desktop - Add Computer Access root") {
+            if !crate::broker::native_confirm(&text, "Ask PAIGE - Add Computer Access root") {
                 return Err("The new root was declined.".into());
             }
         }

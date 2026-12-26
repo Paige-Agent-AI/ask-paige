@@ -303,7 +303,7 @@ pub async fn workflow_accept_artifact(app: AppHandle, chat_id: String, turn_id: 
         verify_artifact(&app, &run, &artifact)?;
         let accepted = broker::native_confirm(
             &format!("Accept this research deliverable?\n\n{}\n\nSHA-256: {}", artifact.path, artifact.sha256),
-            "PAIGE Desktop - Accept research artifact",
+            "Ask PAIGE - Accept research artifact",
         );
         if accepted {
             verify_artifact(&app, &run, &artifact)?;

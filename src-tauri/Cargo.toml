@@ -1,7 +1,7 @@
 [package]
 name = "paige-desktop"
 version = "0.1.0"
-description = "PAIGE Desktop - local multi-agent engineering command center (prototype)"
+description = "Ask PAIGE - your intelligent Windows workstation"
 authors = ["PAIGE Desktop Builder"]
 edition = "2024"
 
