@@ -4,6 +4,7 @@ import type { AskStatus, ModelCandidate } from "../types/ask";
 const gatewayNames: Record<string, string> = {
   omniroute: "OmniRoute",
   "openrouter-direct": "OpenRouter",
+  sovereign: "PAIGE Sovereign",
   "test-harness": "Test gateway",
 };
 
