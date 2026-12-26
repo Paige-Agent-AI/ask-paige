@@ -264,10 +264,7 @@ mod tests {
 
     fn scoped(tag: &str) -> std::sync::MutexGuard<'static, ()> {
         let guard = crate::secrets::TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { std::env::set_var(
-            "PAIGE_TEST_CONFIG_DIR",
-            std::env::temp_dir().join(format!("paige-acct-{tag}")).to_string_lossy().to_string(),
-        ); }
+        crate::secrets::scope_test_config_dir("acct"); // guard held by caller
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("paige-acct-{tag}")));
         guard
     }

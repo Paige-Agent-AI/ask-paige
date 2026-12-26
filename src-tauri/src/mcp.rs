@@ -2403,12 +2403,7 @@ mod tests {
         // Shared with secrets::config_key_store_round_trip: the env var is
         // process-global and cargo runs lib tests in parallel.
         let _guard = crate::secrets::TEST_CONFIG_LOCK.lock().unwrap();
-        unsafe {
-            std::env::set_var(
-                "PAIGE_TEST_CONFIG_DIR",
-                std::env::temp_dir().join("paige-mcp-test").to_string_lossy().to_string(),
-            );
-        }
+        crate::secrets::scope_test_config_dir("mcp"); // guard held by caller
         let mut cfg = McpConfig::default();
         cfg.servers.push(McpServerConfig {
             registration: String::new(),

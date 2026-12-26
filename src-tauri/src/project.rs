@@ -1076,6 +1076,7 @@ mod tests {
 
     #[test]
     fn project_state_is_authorized_rejects_unauthorized() {
+let _scope = crate::secrets::scope_test_config_dir("project_state_is_authorized_rejects_unauthorized");
         let state = ProjectState::new();
         let tmp = std::env::temp_dir().join("paige-project-test-unauthorized");
         assert!(!state.is_authorized(&tmp));
@@ -1083,12 +1084,14 @@ mod tests {
 
     #[test]
     fn project_state_authorized_roots_empty() {
+let _scope = crate::secrets::scope_test_config_dir("project_state_authorized_roots_empty");
         let state = ProjectState::new();
         assert!(state.authorized_roots().is_empty());
     }
 
     #[test]
     fn rejects_a_sibling_whose_name_starts_with_an_authorized_root() {
+let _scope = crate::secrets::scope_test_config_dir("rejects_a_sibling_whose_name_starts_with_an_authorized_root");
         let mut state = ProjectState::new();
         let base = std::env::temp_dir();
         state.grants.insert("fixture".into(), ProjectGrant {
@@ -1101,6 +1104,7 @@ mod tests {
 
     #[test]
     fn validate_git_root_rejects_unauthorized() {
+let _scope = crate::secrets::scope_test_config_dir("validate_git_root_rejects_unauthorized");
         let state = ProjectState::new();
         let tmp = std::env::temp_dir();
         let tmp_str = tmp.to_string_lossy().to_string();

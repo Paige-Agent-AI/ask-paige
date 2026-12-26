@@ -677,6 +677,7 @@ mod tests {
 
     #[test]
     fn grant_requires_both_scopes_and_seals_credentials() {
+let _scope = crate::secrets::scope_test_config_dir("grant_requires_both_scopes_and_seals_credentials");
         let profile = Provider::Linear.profile();
         assert!(!has_scopes("read openid", profile.scopes));
         assert!(has_scopes("read,write", profile.scopes));

@@ -65,6 +65,19 @@ pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+    // SEIR (Vault boundary, Owner directive 2026-12-25): DPAPI unprotection
+    // is closed to test builds UNLESS this same thread explicitly allowed
+    // it via allow_test_unprotect() - which only makes sense for blobs the
+    // test itself protected. Live-blob decryption from ordinary tests fails
+    // closed; credential round-trip QUALIFICATION runs out-of-process in the
+    // acceptance harness.
+    #[cfg(test)]
+    {
+        if !TEST_UNPROTECT_ALLOWED.with(|c| c.get()) {
+            return Err("SEIR: credential unprotection is not available in test builds".to_string());
+        }
+    }
+
     unsafe {
         let in_blob = DATA_BLOB {
             cb_size: cipher.len() as u32,
@@ -93,7 +106,84 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
 /// %APPDATA%\paige-desktop\ — created on demand.
 /// `PAIGE_TEST_CONFIG_DIR` overrides the location so tests never touch the
 /// owner's real gateway configuration.
+    // SEIR (Owner directive 2026-12-25, after the live-config incident): test
+    // code MUST NOT reach the real owner config directory, even by accident.
+    // A test that wants persistent state must declare a scoped directory via
+    // mark_scoped_tests() (thread-local) AND the PAIGE_TEST_CONFIG_DIR env -
+    // production behavior is unchanged.
+    thread_local! {
+        static TESTS_SCOPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_UNPROTECT_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Explicit, per-thread, test-only allowance for DPAPI unprotect (for
+    /// round-trip tests on blobs the test itself created). Never call this
+    /// against live owner secrets - qualification of those is out-of-process.
+    #[cfg(test)]
+    pub fn allow_test_unprotect() {
+        TEST_UNPROTECT_ALLOWED.with(|c| c.set(true));
+    }
+
+    /// Call while holding TEST_CONFIG_LOCK from any test that touches config;
+    /// marks THIS thread as scoped. Combined with the env var it satisfies
+    /// the test-build isolation gate (see config_dir).
+    pub fn mark_scoped_tests() {
+        TESTS_SCOPED.with(|c| c.set(true));
+    }
+
+    /// Variant for callers that ALREADY hold TEST_CONFIG_LOCK on this
+    /// thread (scoped() helpers in test modules): std Mutex is NOT
+    /// reentrant, so re-acquiring would stall the suite (Codex review
+    /// 2026-12-26). Marks the thread and points the env; caller keeps its
+    /// existing guard responsible for mutual exclusion.
+    #[cfg(test)]
+    pub fn scope_test_config_dir_held(tag: &str) {
+        mark_scoped_tests();
+        unsafe { std::env::set_var(
+            "PAIGE_TEST_CONFIG_DIR",
+            std::env::temp_dir().join(format!("paige-scope-{tag}")).to_string_lossy().to_string(),
+        ); }
+    }
+
+    /// Canonical test scoping: acquires the config lock, marks this thread,
+    /// and points PAIGE_TEST_CONFIG_DIR at a private temp root.
+    /// ALL config-touching tests must use this (SEIR, Owner directive
+    /// 2026-12-25): an unscoped test build panics in config_dir instead
+    /// of touching live state. Returns the lock guard - keep it alive.
+    /// NEVER call while the same thread already holds the lock (non-reentrant) -
+    /// use scope_test_config_dir_held instead.
+    #[cfg(test)]
+    pub fn scope_test_config_dir(tag: &str) -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        mark_scoped_tests();
+        unsafe { std::env::set_var(
+            "PAIGE_TEST_CONFIG_DIR",
+            std::env::temp_dir().join(format!("paige-scope-{tag}")).to_string_lossy().to_string(),
+        ); }
+        guard
+    }
+
+    /// Pure rule (deterministically testable): a test build may resolve the
+    /// config dir only when BOTH the thread marker and the env scoping are set.
+    pub fn test_access_allowed(marker: bool, env_set: bool) -> bool {
+        marker && env_set
+    }
+
+    fn assert_test_isolation(env_set: bool) {
+        TESTS_SCOPED.with(|m| {
+            if !test_access_allowed(m.get(), env_set) {
+                panic!("SEIR: unscoped config access in test build - acquire TEST_CONFIG_LOCK, call mark_scoped_tests(), and set PAIGE_TEST_CONFIG_DIR first (custody: ENVIRONMENT-ISOLATION-REQUIREMENT-2026-12-25.md)");
+            }
+        });
+    }
+
 pub fn config_dir() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    assert_test_isolation(std::env::var("PAIGE_TEST_CONFIG_DIR").map(|v| !v.is_empty()).unwrap_or(false));
     let dir = match std::env::var("PAIGE_TEST_CONFIG_DIR") {
         Ok(p) if !p.is_empty() => PathBuf::from(p),
         _ => {
@@ -433,6 +523,13 @@ pub static TEST_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seir_gate_requires_marker_and_env() {
+        assert!(!test_access_allowed(false, false));
+        assert!(!test_access_allowed(true, false), "marker alone must not unlock live state");
+        assert!(!test_access_allowed(false, true), "env alone must not unlock live state");
+        assert!(test_access_allowed(true, true));
+    }
     use super::*;
 
 
@@ -482,6 +579,7 @@ mod tests {
 
     #[test]
     fn dpapi_round_trip() {
+        crate::secrets::allow_test_unprotect();
         let plain = b"paige-desktop-test-key-123";
         let cipher = dpapi_protect(plain).unwrap();
         assert_ne!(&cipher, plain);

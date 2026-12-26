@@ -1035,6 +1035,7 @@ mod tests {
 
     #[test]
     fn validate_cwd_inside_root() {
+let _scope = crate::secrets::scope_test_config_dir("validate_cwd_inside_root");
         let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         let allowed = vec![root.clone()];
         let sub = root.join("paige-terminal-test-sub");
@@ -1046,6 +1047,7 @@ mod tests {
 
     #[test]
     fn validate_cwd_rejects_outside_root() {
+let _scope = crate::secrets::scope_test_config_dir("validate_cwd_rejects_outside_root");
         let root = std::env::temp_dir();
         let allowed = vec![root.clone()];
         let res = validate_cwd(r"C:\Windows", &allowed);
@@ -1054,6 +1056,7 @@ mod tests {
 
     #[test]
     fn resolve_cwd_fails_closed_with_no_allowed_roots() {
+let _scope = crate::secrets::scope_test_config_dir("resolve_cwd_fails_closed_with_no_allowed_roots");
         // An empty authorized-root set must fail closed for any existing path:
         // never panic, never launch a command.
         let res = validate_cwd(
@@ -1066,6 +1069,7 @@ mod tests {
 
     #[test]
     fn resolve_cwd_honors_requested_cwd() {
+let _scope = crate::secrets::scope_test_config_dir("resolve_cwd_honors_requested_cwd");
         let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         let sub = root.join("paige-terminal-test-sub2");
         let _ = std::fs::create_dir_all(&sub);
