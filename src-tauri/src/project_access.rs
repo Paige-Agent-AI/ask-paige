@@ -161,7 +161,8 @@ mod tests {
 
     #[test]
     fn remembered_access_round_trips_and_rejects_a_replaced_folder() {
-let _scope = crate::secrets::scope_test_config_dir("remembered_access_round_trips_and_rejects_a_replaced_folder");
+        let scope = crate::secrets::scope_test_config_dir("remembered_access_round_trips_and_rejects_a_replaced_folder");
+        scope.allow_test_unprotect();
         let mut random = [0u8; 16];
         crate::broker::os_random_bytes(&mut random).unwrap();
         let config = std::env::temp_dir().join(format!("paige-project-access-{}", hex::encode(random)));

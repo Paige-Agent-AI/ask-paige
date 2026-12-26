@@ -2400,10 +2400,7 @@ mod tests {
 
     #[test]
     fn mcp_config_round_trip() {
-        // Shared with secrets::config_key_store_round_trip: the env var is
-        // process-global and cargo runs lib tests in parallel.
-        let _guard = crate::secrets::TEST_CONFIG_LOCK.lock().unwrap();
-        crate::secrets::scope_test_config_dir("mcp"); // guard held by caller
+        let _scope = crate::secrets::scope_test_config_dir("mcp");
         let mut cfg = McpConfig::default();
         cfg.servers.push(McpServerConfig {
             registration: String::new(),

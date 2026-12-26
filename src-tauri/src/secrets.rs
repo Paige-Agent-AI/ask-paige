@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 // --- Windows DPAPI (crypt32) ---
+#[cfg(not(test))]
 #[link(name = "crypt32")]
 unsafe extern "system" {
     fn CryptProtectData(
@@ -31,14 +32,17 @@ unsafe extern "system" {
     fn LocalFree(h: *const std::ffi::c_void) -> *const std::ffi::c_void;
 }
 
+#[cfg(not(test))]
 #[repr(C)]
 struct DATA_BLOB {
     cb_size: u32,
     pb_data: *mut u8,
 }
 
+#[cfg(not(test))]
 const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
 
+#[cfg(not(test))]
 pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     unsafe {
         let in_blob = DATA_BLOB {
@@ -64,20 +68,8 @@ pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+#[cfg(not(test))]
 pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
-    // SEIR (Vault boundary, Owner directive 2026-12-25): DPAPI unprotection
-    // is closed to test builds UNLESS this same thread explicitly allowed
-    // it via allow_test_unprotect() - which only makes sense for blobs the
-    // test itself protected. Live-blob decryption from ordinary tests fails
-    // closed; credential round-trip QUALIFICATION runs out-of-process in the
-    // acceptance harness.
-    #[cfg(test)]
-    {
-        if !TEST_UNPROTECT_ALLOWED.with(|c| c.get()) {
-            return Err("SEIR: credential unprotection is not available in test builds".to_string());
-        }
-    }
-
     unsafe {
         let in_blob = DATA_BLOB {
             cb_size: cipher.len() as u32,
@@ -102,88 +94,82 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Per-user app config directory (outside the repository):
-/// %APPDATA%\paige-desktop\ — created on demand.
-/// `PAIGE_TEST_CONFIG_DIR` overrides the location so tests never touch the
-/// owner's real gateway configuration.
-    // SEIR (Owner directive 2026-12-25, after the live-config incident): test
-    // code MUST NOT reach the real owner config directory, even by accident.
-    // A test that wants persistent state must declare a scoped directory via
-    // mark_scoped_tests() (thread-local) AND the PAIGE_TEST_CONFIG_DIR env -
-    // production behavior is unchanged.
-    thread_local! {
-        static TESTS_SCOPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
+// Synthetic unit-test handles only. Actual DPAPI round trips are qualified
+// in a separate native fixture process. No Windows credential API in this shim.
+#[cfg(test)]
+type FixtureBlobs = Vec<([u8; 32], Vec<u8>)>;
 
-    #[cfg(test)]
-    thread_local! {
-        static TEST_UNPROTECT_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
+#[cfg(test)]
+pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    let _ = config_dir()?;
+    let mut handle = [0; 32];
+    crate::broker::os_random_bytes(&mut handle)?;
+    TEST_BLOBS.with(|slot| {
+        if let Some(blobs) = slot.borrow_mut().as_mut() {
+            blobs.push((handle, plain.to_vec()));
+        }
+    });
+    Ok(handle.to_vec())
+}
 
-    /// Explicit, per-thread, test-only allowance for DPAPI unprotect (for
-    /// round-trip tests on blobs the test itself created). Never call this
-    /// against live owner secrets - qualification of those is out-of-process.
-    #[cfg(test)]
-    pub fn allow_test_unprotect() {
-        TEST_UNPROTECT_ALLOWED.with(|c| c.set(true));
-    }
+#[cfg(test)]
+pub fn dpapi_unprotect(handle: &[u8]) -> Result<Vec<u8>, String> {
+    TEST_BLOBS.with(|slot| {
+        slot.borrow().as_ref()
+            .and_then(|blobs| blobs.iter().find(|(id, _)| id == handle))
+            .map(|(_, payload)| payload.clone())
+            .ok_or_else(|| "SEIR: unknown fixture handle".to_string())
+    })
+}
 
-    /// Call while holding TEST_CONFIG_LOCK from any test that touches config;
-    /// marks THIS thread as scoped. Combined with the env var it satisfies
-    /// the test-build isolation gate (see config_dir).
-    pub fn mark_scoped_tests() {
-        TESTS_SCOPED.with(|c| c.set(true));
-    }
+// SEIR. Unit tests never resolve the live profile, read ambient config
+// overrides or change process-global variables. Native fixtures are separate.
+#[cfg(test)]
+thread_local! {
+    static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_BLOBS: std::cell::RefCell<Option<FixtureBlobs>> = const { std::cell::RefCell::new(None) };
+}
 
-    /// Variant for callers that ALREADY hold TEST_CONFIG_LOCK on this
-    /// thread (scoped() helpers in test modules): std Mutex is NOT
-    /// reentrant, so re-acquiring would stall the suite (Codex review
-    /// 2026-12-26). Marks the thread and points the env; caller keeps its
-    /// existing guard responsible for mutual exclusion.
-    #[cfg(test)]
-    pub fn scope_test_config_dir_held(tag: &str) {
-        mark_scoped_tests();
-        unsafe { std::env::set_var(
-            "PAIGE_TEST_CONFIG_DIR",
-            std::env::temp_dir().join(format!("paige-scope-{tag}")).to_string_lossy().to_string(),
-        ); }
-    }
+#[cfg(test)]
+#[must_use]
+pub(crate) struct IsolationGrant(std::marker::PhantomData<std::rc::Rc<()>>);
 
-    /// Canonical test scoping: acquires the config lock, marks this thread,
-    /// and points PAIGE_TEST_CONFIG_DIR at a private temp root.
-    /// ALL config-touching tests must use this (SEIR, Owner directive
-    /// 2026-12-25): an unscoped test build panics in config_dir instead
-    /// of touching live state. Returns the lock guard - keep it alive.
-    /// NEVER call while the same thread already holds the lock (non-reentrant) -
-    /// use scope_test_config_dir_held instead.
-    #[cfg(test)]
-    pub fn scope_test_config_dir(tag: &str) -> std::sync::MutexGuard<'static, ()> {
-        let guard = TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        mark_scoped_tests();
-        unsafe { std::env::set_var(
-            "PAIGE_TEST_CONFIG_DIR",
-            std::env::temp_dir().join(format!("paige-scope-{tag}")).to_string_lossy().to_string(),
-        ); }
-        guard
+#[cfg(test)]
+impl IsolationGrant {
+    pub(crate) fn allow_test_unprotect(&self) {
+        TEST_BLOBS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     }
+}
 
-    /// Pure rule (deterministically testable): a test build may resolve the
-    /// config dir only when BOTH the thread marker and the env scoping are set.
-    pub fn test_access_allowed(marker: bool, env_set: bool) -> bool {
-        marker && env_set
+#[cfg(test)]
+impl Drop for IsolationGrant {
+    fn drop(&mut self) {
+        TEST_BLOBS.with(|slot| slot.borrow_mut().take());
+        TEST_DIR.with(|slot| slot.borrow_mut().take());
     }
+}
 
-    fn assert_test_isolation(env_set: bool) {
-        TESTS_SCOPED.with(|m| {
-            if !test_access_allowed(m.get(), env_set) {
-                panic!("SEIR: unscoped config access in test build - acquire TEST_CONFIG_LOCK, call mark_scoped_tests(), and set PAIGE_TEST_CONFIG_DIR first (custody: ENVIRONMENT-ISOLATION-REQUIREMENT-2026-12-25.md)");
-            }
-        });
-    }
+#[cfg(test)]
+pub(crate) fn scope_test_config_dir(tag: &str) -> IsolationGrant {
+    assert!(!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    TEST_DIR.with(|slot| {
+        assert!(slot.borrow().is_none(), "nested test config scope");
+        let mut nonce = [0u8; 16];
+        crate::broker::os_random_bytes(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!("paige-scope-{tag}-{}", hex::encode(nonce)));
+        std::fs::create_dir(&dir).expect("create new isolated test directory");
+        *slot.borrow_mut() = Some(dir);
+    });
+    IsolationGrant(std::marker::PhantomData)
+}
 
+#[cfg(test)]
 pub fn config_dir() -> Result<PathBuf, String> {
-    #[cfg(test)]
-    assert_test_isolation(std::env::var("PAIGE_TEST_CONFIG_DIR").map(|v| !v.is_empty()).unwrap_or(false));
+    TEST_DIR.with(|slot| Ok(slot.borrow().clone().expect("SEIR: unscoped config access in test build")))
+}
+
+#[cfg(not(test))]
+pub fn config_dir() -> Result<PathBuf, String> {
     let dir = match std::env::var("PAIGE_TEST_CONFIG_DIR") {
         Ok(p) if !p.is_empty() => PathBuf::from(p),
         _ => {
@@ -515,23 +501,42 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Shared lock for tests that mutate the process-global PAIGE_TEST_CONFIG_DIR;
-/// cargo runs lib tests in parallel and env is process-global, so without a
-/// lock two such tests can race (one test's save/load reads the other's dir).
-#[cfg(test)]
-pub static TEST_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn seir_gate_requires_marker_and_env() {
-        assert!(!test_access_allowed(false, false));
-        assert!(!test_access_allowed(true, false), "marker alone must not unlock live state");
-        assert!(!test_access_allowed(false, true), "env alone must not unlock live state");
-        assert!(test_access_allowed(true, true));
-    }
     use super::*;
 
+    #[test]
+    #[should_panic(expected = "SEIR: unscoped config access")]
+    fn unscoped_gateway_writer_is_rejected_before_save() {
+        let _ = GatewayConfig::default().save();
+    }
+
+    #[test]
+    fn unscoped_test_has_no_profile_even_with_ambient_config() {
+        assert!(std::panic::catch_unwind(config_dir).is_err());
+        let grant = scope_test_config_dir("scope");
+        let first = config_dir().unwrap();
+        assert!(std::thread::spawn(|| std::panic::catch_unwind(config_dir).is_err()).join().unwrap());
+        drop(grant);
+        assert!(std::panic::catch_unwind(config_dir).is_err());
+        let _second = scope_test_config_dir("scope");
+        assert_ne!(first, config_dir().unwrap());
+    }
+
+    #[test]
+    fn fixture_readback_authority_expires_and_is_never_retroactive() {
+        let grant = scope_test_config_dir("isolate");
+        let before = dpapi_protect(b"fictional").unwrap();
+        grant.allow_test_unprotect();
+        assert!(dpapi_unprotect(&before).is_err());
+        let after = dpapi_protect(b"fixture").unwrap();
+        assert_eq!(dpapi_unprotect(&after).unwrap(), b"fixture");
+        drop(grant);
+        assert!(dpapi_unprotect(&after).is_err());
+        let second = scope_test_config_dir("isolate");
+        second.allow_test_unprotect();
+        assert!(dpapi_unprotect(&after).is_err());
+    }
 
     /// Original-format compatibility (recorded live evidence 2026-12-25): the
     /// installed binary's gateways.json used sovereign_base_url; a rebuilt app
@@ -539,11 +544,8 @@ mod tests {
     /// schedule window) are ignored, never fatal.
     #[test]
     fn clobbered_primary_recovers_from_backup() {
-        let _guard = crate::secrets::TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join("paige-gw-backup-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        unsafe { std::env::set_var("PAIGE_TEST_CONFIG_DIR", &dir); }
+        let _scope = scope_test_config_dir("gateway_backup");
+        let dir = config_dir().unwrap();
         let p = dir.join("gateways.json");
         let real = r#"{"sovereign_base_url":"http://127.0.0.1:8000/v1"}"#;
         std::fs::write(&p, real).unwrap();
@@ -578,8 +580,9 @@ mod tests {
     }
 
     #[test]
-    fn dpapi_round_trip() {
-        crate::secrets::allow_test_unprotect();
+    fn synthetic_handle_round_trip() {
+        let scope = scope_test_config_dir("round_trip");
+        scope.allow_test_unprotect();
         let plain = b"paige-desktop-test-key-123";
         let cipher = dpapi_protect(plain).unwrap();
         assert_ne!(&cipher, plain);
@@ -589,12 +592,8 @@ mod tests {
 
     #[test]
     fn config_key_store_round_trip() {
-        let _guard = crate::secrets::TEST_CONFIG_LOCK.lock().unwrap();
-        // Isolate the config location so this test never touches the owner's
-        // real gateway configuration.
-        unsafe {
-            std::env::set_var("PAIGE_TEST_CONFIG_DIR", std::env::temp_dir().join("paige-cfg-test").to_string_lossy().to_string());
-        }
+        let scope = scope_test_config_dir("gateway_key");
+        scope.allow_test_unprotect();
         let mut cfg = GatewayConfig::default();
         cfg.set_openrouter_key("sk-or-test-abc123").unwrap();
         assert!(cfg.openrouter_key_protected.is_some());

@@ -262,11 +262,8 @@ pub fn account_identity_active_dir(state: tauri::State<'_, AccountIdentityState>
 mod tests {
     use super::*;
 
-    fn scoped(tag: &str) -> std::sync::MutexGuard<'static, ()> {
-        let guard = crate::secrets::TEST_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::secrets::scope_test_config_dir("acct"); // guard held by caller
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("paige-acct-{tag}")));
-        guard
+    fn scoped(tag: &str) -> crate::secrets::IsolationGrant {
+        crate::secrets::scope_test_config_dir(tag)
     }
 
     #[test]
