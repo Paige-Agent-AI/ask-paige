@@ -1804,3 +1804,35 @@
 /* Temporary conversations: one compact section and one factual status line. */
 .ask-left-rail .ask-left-head { flex-direction: column; gap: 6px; }
 .ask-temporary-status { padding: 2px var(--pd-space-2) 0; }
+
+.ask-workbook-preview,
+.ask-pdf-preview {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--pd-border, rgba(0, 0, 0, 0.08));
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.ask-workbook-preview h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.ask-workbook-preview ul {
+  margin: 0;
+  padding-inline-start: 18px;
+}
+
+.ask-workbook-preview li + li {
+  margin-top: 3px;
+}
+
+.ask-workbook-preview small,
+.ask-pdf-preview small {
+  color: var(--pd-text-dim, #6b7280);
+}
+
+.ask-pdf-preview p {
+  margin: 0;
+}
