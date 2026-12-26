@@ -1811,6 +1811,18 @@
 .ask[data-focus] .ask-workbench-toggle[aria-pressed='true'] { background: var(--pd-accent-dim); border-color: var(--pd-accent); }
 .ask[data-focus] .ask-main { max-width: min(100%, 880px); margin-inline: auto; }
 
+/* ---- WP2a: conversation density path (feat/ux-wp2a-density) -----------------
+ * Surgical additive overrides from the deliverable-10 density audit, items
+ * D-2 / D-4 / D-6 / D-7 / D-8: less chrome per exchange, no information or
+ * behavior removed. D-1 (grouped labels) and D-5 (composer single-box) are
+ * intentionally excluded: markup changes, pending milestone-5/6 ordering.
+ * Hosted-shell mirrors live at the end of experience.css (it loads last). */
+.ask-transcript { padding-block: 24px 16px; }
+.ask-msg-user .ask-msg-text { padding: 8px 12px; }
+.ask-tool { border-color: transparent; }
+.ask-inline-receipt { padding: var(--pd-space-1) var(--pd-space-3); }
+.ask-run-progress { border-bottom: 0; padding: 4px 0 8px; }
+
 .ask-workbook-preview,
 .ask-pdf-preview {
   margin-top: 8px;

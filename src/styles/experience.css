@@ -357,3 +357,8 @@
 .ask-left-rail .ask-rail-nav button { width: 40px; height: 40px; padding: 0; justify-content: center; border-radius: 10px; }
 .ask-left-rail .ask-rail-footer { width: 100%; align-items: center; margin-top: 0; }
 .ask-left-rail .ask-left-signout.ask-rail-btn { width: 40px; height: 40px; padding: 0; justify-content: center; border-radius: 10px; }
+
+/* WP2a density mirrors (feat/ux-wp2a-density): transcript top/side 20px, bottom 16px;
+   user bubble padding 8px 12px. Selectors mirror the premium layer above. */
+.ask-hosted .ask-transcript { padding: var(--pd-space-5) var(--pd-space-4) var(--pd-space-4); }
+.ask-hosted .ask-msg-user .ask-msg-text { padding: 8px var(--pd-space-3); }
