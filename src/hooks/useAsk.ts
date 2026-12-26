@@ -64,6 +64,9 @@ export interface UseAskResult {
   disconnectOpenrouter: () => Promise<void>;
   connectOmniroute: (key: string) => Promise<void>;
   disconnectOmniroute: () => Promise<void>;
+  connectSovereign: (url: string, key: string | null) => Promise<boolean>;
+  disconnectSovereign: () => Promise<void>;
+  setReasoningLevel: (level: string) => Promise<void>;
   setModelSelection: (selection: "auto" | "manual", pin: string | null) => Promise<void>;
 }
 
@@ -303,6 +306,41 @@ export function useAsk(): UseAskResult {
     }
   }, []);
 
+  const connectSovereign = useCallback(
+    async (url: string, key: string | null) => {
+      try {
+        // Verify-before-store is enforced backend-side; a rejection throws and
+        // nothing is saved. Resolves true when the endpoint was accepted.
+        const s = (await invoke("ask_connect_sovereign", { url, key })) as AskStatus;
+        setStatus(s);
+        return true;
+      } catch (e) {
+        setError(String(e));
+        return false;
+      }
+    },
+    [],
+  );
+
+  const disconnectSovereign = useCallback(async () => {
+    try {
+      const s = (await invoke("ask_disconnect_sovereign")) as AskStatus;
+      setStatus(s);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  const setReasoningLevel = useCallback(async (level: string) => {
+    try {
+      await invoke("ask_set_reasoning_level", { level });
+      const s = (await invoke("ask_status")) as AskStatus;
+      setStatus(s);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
   const setModelSelection = useCallback(
     async (sel: "auto" | "manual", pin: string | null) => {
       try {
@@ -338,6 +376,9 @@ export function useAsk(): UseAskResult {
     connectOpenrouter,
     disconnectOpenrouter,
     connectOmniroute,
+    connectSovereign,
+    disconnectSovereign,
+    setReasoningLevel,
     disconnectOmniroute,
     setModelSelection,
   };

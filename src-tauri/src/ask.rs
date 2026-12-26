@@ -396,6 +396,7 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
                     catalog_count: ids.len(),
                     detail,
                     configured: key.is_some(),
+                    state: crate::gateway::GatewayState::derive(key.is_some(), true, authenticated, ids.len()),
                     rank,
                 });
                 if authenticated {
@@ -415,6 +416,7 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
                     catalog_count: 0,
                     detail: format!("unreachable: {e}"),
                     configured: key.is_some(),
+                    state: crate::gateway::GatewayState::derive(key.is_some(), false, false, 0),
                     rank,
                 });
                 catalog.extend(known_catalog(gw));
@@ -1430,6 +1432,10 @@ pub struct AskStatus {
     pub selection: String,
     pub manual_pin: Option<String>,
     pub openrouter_connected: bool,
+    /// Owner-selected separated-reasoning level (None = engine default).
+    /// Levels are only meaningful for models whose support was VERIFIED.
+    #[serde(default)]
+    pub reasoning_level: Option<String>,
 }
 
 #[tauri::command]
@@ -1449,6 +1455,7 @@ pub fn ask_status() -> AskStatus {
         selection: cfg.selection.clone(),
         manual_pin: cfg.manual_pin.clone(),
         openrouter_connected: openrouter_verified,
+        reasoning_level: cfg.reasoning_level.clone(),
     }
 }
 

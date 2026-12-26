@@ -1,4 +1,5 @@
 import { useState, type FormEvent, type ReactNode } from "react";
+import { gatewayStateLabels, gatewayStateTones } from "../types/ask";
 import { hostAdapter } from "../adapter";
 import { invoke } from "../adapter/core";
 import { Button } from "../components/Button";
@@ -340,9 +341,23 @@ function NativeModelsConnections() {
   const [receiptLimit, setReceiptLimit] = useState(12);
   const omniroute = ask.status?.gateways.find((gateway) => gateway.gateway === "omniroute");
   const openrouter = ask.status?.gateways.find((gateway) => gateway.gateway === "openrouter-direct");
+  const sovereign = ask.status?.gateways.find((gateway) => gateway.gateway === "sovereign");
+  const [sovUrl, setSovUrl] = useState("");
+  const [sovKey, setSovKey] = useState("");
   const catalog = ask.status?.catalog ?? [];
   const receipts = [...ask.receipts, ...mcp.receipts].sort((a, b) => receiptMillis(b.timestamp) - receiptMillis(a.timestamp));
   const registeredServers = mcp.servers.map((server) => ({ server, preset: serverPreset(server) }));
+  // Single source for both the word and its tone: the derived six-state.
+  const rowStatus = (g?: GatewayHealthLike) => g ? (ask.error && !ask.status ? "Status unavailable"
+    : gatewayStateLabels[g.state ?? (g.reachable ? (g.authenticated ? "connected" : "needs_sign_in") : g.configured ? "configured_offline" : "not_configured")])
+    : ask.status ? "Status unavailable" : "Checking…";
+  const rowTone = (g?: GatewayHealthLike) => {
+    if (!g) return "";
+    const state = g.state ?? (g.reachable ? (g.authenticated ? "connected" : "needs_sign_in") : g.configured ? "configured_offline" : "not_configured");
+    return `connection-${gatewayStateTones[state]}`;
+  };
+  type GatewayHealthLike = { state?: import("../types/ask").GatewayState; reachable: boolean; authenticated: boolean; configured?: boolean; detail: string };
+
   const gatewayName = (id: string) => ask.status?.gateways.find((gateway) => gateway.gateway === id)?.label ?? id;
   const gatewayOptions = [...new Set(catalog.map((model) => model.gateway))];
   const filteredModels = catalog.filter((model) => (!gatewayFilter || model.gateway === gatewayFilter)
@@ -433,8 +448,8 @@ function NativeModelsConnections() {
             </header>
             <div className="provider-list">
               <ConnectionRow name="OmniRoute" mark={omniMark} description="Preferred local gateway"
-                status={!omniroute ? ask.error ? "Status unavailable" : "Checking…" : !omniroute.reachable ? "Offline" : omniroute.authenticated ? "Ready" : "Key needed"}
-                tone={omniroute?.reachable && omniroute.authenticated ? "connection-ready" : omniroute && !omniroute.reachable ? "connection-offline" : omniroute ? "connection-attention" : ""}
+                status={rowStatus(omniroute)}
+                tone={rowTone(omniroute)}
                 action={disclosure("omni", omniroute?.reachable && !omniroute.authenticated ? "Add key" : "Manage", "OmniRoute")}>
                 {open === "omni" && (
                   <>
@@ -447,11 +462,10 @@ function NativeModelsConnections() {
                 )}
               </ConnectionRow>
               <ConnectionRow name="OpenRouter" mark={routerLightMark} darkMark={routerDarkMark} description="Alternate model gateway"
-                status={!openrouter ? ask.status || ask.error ? "Status unavailable" : "Checking…"
-                  : !openrouter.reachable ? "Offline" : openrouter.authenticated ? "Ready" : "Key not verified"}
-                tone={openrouter?.reachable && openrouter.authenticated ? "connection-ready"
-                  : openrouter && !openrouter.reachable ? "connection-offline" : openrouter ? "connection-attention" : ""}
+                status={rowStatus(openrouter)}
+                tone={rowTone(openrouter)}
                 action={disclosure("router", openrouter?.reachable && !openrouter.authenticated ? "Add key" : "Manage", "OpenRouter")}>
+
                 {open === "router" && (
                   <>
                     {openrouter?.detail && <p className="connection-help">{openrouter.detail}</p>}
@@ -464,7 +478,29 @@ function NativeModelsConnections() {
                     {ask.error && <p className="connection-error" role="alert">{ask.error}</p>}
                   </>
                 )}
+              </ConnectionRow>              <ConnectionRow name="PAIGE Sovereign" mark={omniMark} description="Owner-operated inference node"
+                status={rowStatus(sovereign)}
+                tone={rowTone(sovereign)}
+                action={disclosure("sovereign", sovereign && !sovereign.authenticated ? (sovereign.reachable ? "Connect" : "Retry") : "Manage", "PAIGE Sovereign")}>
+                {open === "sovereign" && (
+                  <>
+                    <p className="connection-help">{sovereign?.detail || "Configure the node endpoint when you are ready."}</p>
+                    <label className="connection-field"><span>Endpoint URL</span>
+                      <input type="url" placeholder="https://node.example/v1 or http://127.0.0.1:8000/v1"
+                        value={sovUrl} onChange={(event) => setSovUrl(event.target.value)} />
+                    </label>
+                    <label className="connection-field"><span>API key (optional)</span>
+                      <input type="password" autoComplete="off" value={sovKey}
+                        onChange={(event) => setSovKey(event.target.value)} />
+                    </label>
+                    <Button size="sm" disabled={!sovUrl.trim()} onClick={async () => {
+                      if (await ask.connectSovereign(sovUrl.trim(), sovKey.trim() || null)) setSovKey("");
+                    }}>Connect</Button>{" "}
+                    {sovereign?.configured && <Button size="sm" onClick={ask.disconnectSovereign}>Disconnect</Button>}
+                  </>
+                )}
               </ConnectionRow>
+
             </div>
           </section>
         </>

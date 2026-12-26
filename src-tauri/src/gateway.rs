@@ -135,6 +135,10 @@ pub struct GatewayHealth {
     /// Distinct from `authenticated`, which requires live verification.
     #[serde(default)]
     pub configured: bool,
+    /// Derived honest state, serialized for the UI; computed via
+    /// GatewayState::derive at every construction site.
+    #[serde(default)]
+    pub state: GatewayState,
     /// Preference rank (0 = preferred).
     pub rank: usize,
 }
@@ -143,7 +147,7 @@ pub struct GatewayHealth {
 /// live probe facts - never inferred from config existence alone.
 /// (String labels are set after verbatim extraction from the original
 /// 12-25 binary; the enum semantics and mapping are the durable design.)
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GatewayState {
     /// Live-verified credential AND a non-empty authorized catalog.
@@ -157,6 +161,7 @@ pub enum GatewayState {
     /// Endpoint answered (public catalog) with no verified credential.
     OnlineUnauthenticated,
     /// Nothing stored for this gateway.
+    #[default]
     NotConfigured,
 }
 
@@ -539,6 +544,7 @@ mod tests {
             catalog_count: 0,
             detail: String::new(),
             configured: authenticated,
+            state: GatewayState::derive(authenticated, reachable, authenticated, 0),
             rank,
         }
     }

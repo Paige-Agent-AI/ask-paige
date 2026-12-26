@@ -37,6 +37,8 @@ import { SkillDiscovery, type SkillSearch } from "../components/SkillDiscovery";
 import type { InstalledSkill, SkillInfo } from "../skills";
 import { TeamPicker } from "./TeamPicker";
 import { ModelPicker, modelLabel } from "./ModelPicker";
+import { gatewayStateLabels, gatewayStateTones, type GatewayState } from "../types/ask";
+import { ReasoningPill } from "./ReasoningPill";
 import type { BrokerStatus, FileEntry } from "../types/broker";
 import { folderName, LAB_ROOT, rememberFolder, savedFolders } from "../projectFolders";
 import { liveRunLabel, runStep } from "./runProgress";
@@ -1339,11 +1341,14 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   };
 
   const gatewaySummary = ask.status
-    ? ask.status.gateways.map((g) => `${g.label}: ${g.reachable ? (g.authenticated ? "ready" : "auth needed") : "offline"}`).join(" · ")
+    ? ask.status.gateways.map((g) => `${g.label}: ${gatewayStateLabels[g.state] ?? (g.authenticated ? "Ready" : g.reachable ? "Key needed" : "Offline")}`).join(" · ")
     : "probing…";
 
+  const dotFor = (state?: GatewayState) =>
+    state === undefined ? "off" : gatewayStateTones[state] === "ready" ? "on" : gatewayStateTones[state] === "attention" ? "warn" : "off";
   const omnirouteHealth = ask.status?.gateways.find((g) => g.gateway === "omniroute");
   const openrouterHealth = ask.status?.gateways.find((g) => g.gateway === "openrouter-direct");
+  const sovereignHealth = ask.status?.gateways.find((g) => g.gateway === "sovereign");
   const productionReady = !!(omnirouteHealth?.authenticated || openrouterHealth?.authenticated);
 
   // --- Conversations (left panel) ------------------------------------------
@@ -2517,12 +2522,18 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   disabled={!historyLoaded || ask.busy || chatPending || !!savedTask || !!activeChat?.archived}
                   onClick={() => { setComposerMenu((menu) => menu ? null : "options"); setAttachOpen(false); }}>＋</button>}
                 modelNode={!hosted && <div className="ask-composer-model"><ModelPicker status={ask.status} choice={modelChoice} onChange={changeModel}
-                  disabled={ask.busy || !ask.status} /></div>}
+                  disabled={ask.busy || !ask.status} />
+                  <ReasoningPill status={ask.status} choice={modelChoice} disabled={ask.busy || !ask.status}
+                    onSet={ask.setReasoningLevel} /></div>}
                 healthNode={!hosted && <div className="ask-status-chip" title={gatewaySummary} aria-label={gatewaySummary}>
-                  <span className={`ask-dot ${omnirouteHealth?.reachable && omnirouteHealth?.authenticated ? "on" : omnirouteHealth?.reachable ? "warn" : "off"}`} />
+                  <span className={`ask-dot ${dotFor(omnirouteHealth?.state)}`} />
                   OmniRoute
-                  <span className={`ask-dot ask-dot-second ${openrouterHealth?.authenticated ? "on" : "off"}`} />
+                  <span className={`ask-dot ask-dot-second ${dotFor(openrouterHealth?.state)}`} />
                   OpenRouter
+                  {sovereignHealth && <>
+                    <span className={`ask-dot ask-dot-second ${dotFor(sovereignHealth?.state)}`} />
+                    PAIGE Sovereign
+                  </>}
                 </div>}
                 routeLine={<>
                   {temporaryChat && <div className="ap-status-line ask-temporary-status" id="ask-temporary-status" role="status">
