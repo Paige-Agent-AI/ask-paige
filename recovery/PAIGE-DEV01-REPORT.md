@@ -53,14 +53,42 @@ All failures panic at compaction.rs:94 (`not implemented: … red-phase stub`) �
 tests exercise the real harness, not a compile error. Side-fact: lib contains
 214 tests total (204 filtered out).
 
-### Green evidence (commit 2)
-- [pending: `cargo test --lib compaction` pass counts]
+### Green evidence (commit 2) — VERIFIED 2026-12-27
+Command: `cargo test --lib compaction --manifest-path src-tauri\Cargo.toml`
+```
+running 10 tests
+test compaction::tests::empty_history_yields_empty_window ... ok
+test compaction::tests::determinism_across_two_calls ... ok
+test compaction::tests::exact_boundary_keeps_one_over_drops ... ok
+test compaction::tests::pinned_exactly_at_budget_is_accepted ... ok
+test compaction::tests::pinned_matches_on_id_field ... ok
+test compaction::tests::pinned_old_turn_survives_while_newer_drop ... ok
+test compaction::tests::single_huge_message_is_dropped_not_truncated ... ok
+test compaction::tests::zero_budget_drops_everything_when_unpinned ... ok
+test compaction::tests::pinned_over_budget_refuses_with_details ... ok
+test compaction::tests::unicode_emoji_budget_is_utf8_byte_accurate ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 204 filtered out; finished in 0.00s
+```
+Red→green transition observed on an identical test set: the implementation,
+not the tests, changed between the two runs.
 
 ### lib.rs wiring (sanctioned exception, single line)
-- Added `mod compaction;` at line 13 of the module list. [pending verified-by-build]
+- Added `mod compaction;` to the module list. [verified] — both red and green
+  `cargo test --lib` runs compiled the crate with this declaration present.
 
-## Task B — connectivity inventory
-[deferred until Task A push, per assignment order]
+## Task B — evidenced connectivity inventory (this repo, this session)
+
+| # | Check | Command | Result |
+| --- | --- | --- | --- |
+| 1 | Branch/SHA truth | `git branch --show-current`; `git log --oneline -3` | [verified] `paige/inventory-exercise`, session start b8fcb04; commits 569867b (red), 37f4b3a (green), docs commit on top |
+| 2 | Toolchain | `cargo --version`; `rustc --version`; `node --version` | [verified] 1.100.0 / 1.100.0 / v24.18.0 |
+| 3 | compaction suite | `cargo test --lib compaction` | [verified] PASS 10/10 (snippets above) |
+| 4 | Full lib test count | `cargo test --lib` | [pending below] |
+| 5 | npm run test:security | `npm run test:security` | [pending below] |
+| 6 | Journey suite | per package.json scripts | [pending below] |
+| 7 | Cold-build baseline | `cargo check --lib` (before any of my edits beyond stub) | [verified] Finished dev profile in 2m 39s; 15 pre-existing warnings, none introduced by compaction beyond unused-stub params (gone in green) |
+
+[full-suite results appended after runs]
 
 ## Boundaries compliance log
 - No edits to ask.rs, chats.rs, provider_oauth.rs, mcp.rs, connected_tools.rs,
