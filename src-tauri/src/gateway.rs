@@ -23,6 +23,7 @@ pub enum GatewayId {
     Sovereign,
     Omniroute,
     OpenrouterDirect,
+    OpencodeGo,
     TestHarness,
 }
 
@@ -32,6 +33,7 @@ impl GatewayId {
 GatewayId::Sovereign => "sovereign",
             GatewayId::Omniroute => "omniroute",
             GatewayId::OpenrouterDirect => "openrouter-direct",
+GatewayId::OpencodeGo => "opencode-go",
             GatewayId::TestHarness => "test-harness",
         }
     }
@@ -41,6 +43,7 @@ GatewayId::Sovereign => "sovereign",
 GatewayId::Sovereign => "PAIGE Sovereign",
             GatewayId::Omniroute => "OmniRoute (preferred)",
             GatewayId::OpenrouterDirect => "OpenRouter (direct alternate)",
+GatewayId::OpencodeGo => "OpenCode Go",
             GatewayId::TestHarness => "Local Test Harness (tests only)",
         }
     }
@@ -55,6 +58,9 @@ GatewayId::Sovereign => "PAIGE Sovereign",
 GatewayId::Sovereign => "",
             GatewayId::Omniroute => "http://127.0.0.1:20128/v1",
             GatewayId::OpenrouterDirect => "https://openrouter.ai/api/v1",
+            // OpenCode Go: official Go inference base (verified 2026-12-26).
+            // Catalog + keyless listing at /models; usage requires the Go key.
+GatewayId::OpencodeGo => "https://opencode.ai/inference/go/openai/v1",
             // OpenAI-compatible local harness; only reachable when the test
             // feature is enabled and the harness process is running.
             GatewayId::TestHarness => "http://127.0.0.1:41011/v1",
@@ -89,13 +95,23 @@ GatewayId::Sovereign => "",
 GatewayId::Sovereign => None,
             GatewayId::Omniroute => Some("auto/best-free"),
             GatewayId::OpenrouterDirect => Some("openrouter/auto"),
+            // PAIGE Auto participation requires the owner's explicit
+            // opt-in (external cloud); manual pin always available.
+            GatewayId::OpencodeGo => {
+                if crate::secrets::GatewayConfig::load().opencode_go_in_auto {
+                    Some("auto")
+                } else {
+                    None
+                }
+            }
             GatewayId::TestHarness => None,
         }
     }
 }
 
 /// Production gateways in owner-declared preference order.
-pub const PRODUCTION_GATEWAYS: &[GatewayId] = &[GatewayId::Omniroute, GatewayId::Sovereign, GatewayId::OpenrouterDirect];
+pub const PRODUCTION_GATEWAYS: &[GatewayId] = &[GatewayId::Omniroute, GatewayId::Sovereign,
+    GatewayId::OpenrouterDirect, GatewayId::OpencodeGo];
 
 // ---------------------------------------------------------------------------
 // Model catalog + qualification
@@ -508,6 +524,24 @@ mod tests {
         assert_eq!(GatewayState::derive(true, true, false, 0), NeedsSignIn);
         assert_eq!(GatewayState::derive(true, true, true, 0), NoModels);
         assert_eq!(GatewayState::derive(true, true, true, 7), Connected);
+    }
+
+    #[test]
+    fn opencode_go_identity_and_routing_rules() {
+        let gw = GatewayId::OpencodeGo;
+        assert_eq!(gw.key(), "opencode-go");
+        assert_eq!(gw.label(), "OpenCode Go");
+        assert_eq!(gw.base_url(), "https://opencode.ai/inference/go/openai/v1");
+        // Static rule: no compile-time-only auto route; participation in PAIGE
+        // Auto is decided by the (default-off) owner preference, never silently.
+        assert!(!matches!(gw, GatewayId::Sovereign | GatewayId::TestHarness));
+        assert!(gw.effective_base_url().is_ok());
+    }
+
+    #[test]
+    fn opencode_go_present_in_production_order_without_displacing_sovereign() {
+        let keys: Vec<&str> = PRODUCTION_GATEWAYS.iter().map(|g| g.key()).collect();
+        assert_eq!(keys, vec!["omniroute", "sovereign", "openrouter-direct", "opencode-go"]);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-// PAIGE Desktop - owner-side credential protection (Increment 1E).
+﻿// PAIGE Desktop - owner-side credential protection (Increment 1E).
 //
 // Owner-connected gateway keys are stored OUTSIDE the repository, in the
 // per-user app config directory, encrypted at rest with Windows DPAPI
@@ -214,12 +214,11 @@ pub sovereign_key_protected: Option<String>,
     /// {enabled:true, start_hour:10, end_hour:22}).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sovereign_window: Option<SovereignWindow>,
-    /// Google OAuth NATIVE app client id (public identifier - NOT a
-    /// secret; owner-created per the in-app instructions). Required for
-    /// Gmail/Drive connections; tokens themselves are DPAPI-sealed
-    /// inside the MCP grant stores, never here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub google_client_id: Option<String>,
+    /// PAIGE Auto may route to OpenCode Go (external cloud). OFF by
+    /// default per intelligence-sovereignty policy; the owner enables it
+    /// explicitly in Models & Connections. Manual pin works regardless.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opencode_go_in_auto: bool,
 /// Owner-selected separated-reasoning level for models that VERIFIED the
 /// capability: None = auto (engine default), or off/minimal/low/medium/high.
 #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,6 +229,14 @@ pub reasoning_level: Option<String>,
     /// DPAPI-protected OmniRoute endpoint API key (base64 of ciphertext). None if not connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omniroute_key_protected: Option<String>,
+    /// DPAPI-protected OpenCode Go API key (base64 ciphertext). None if
+    /// not connected. Key comes from the owner's OpenCode console
+    /// (opencode.ai/console), Bearer-auth against the Go endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_go_key_protected: Option<String>,
+    /// Google OAuth client id for Google Workspace MCP (identifier, not a secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_client_id: Option<String>,
     /// "auto" by default; a manual model pin (gateway-prefixed id) if the owner set one.
     #[serde(default = "default_selection")]
     pub selection: String,
@@ -248,10 +255,12 @@ sovereign_base_url: None,
 sovereign_key_protected: None,
             sovereign_reasoning_verified: false,
             sovereign_window: Some(SovereignWindow { enabled: true, start_hour: 10, end_hour: 22 }),
-            google_client_id: None,
+            opencode_go_in_auto: false,
 reasoning_level: None,
             openrouter_key_protected: None,
             omniroute_key_protected: None,
+            opencode_go_key_protected: None,
+            google_client_id: None,
             selection: default_selection(),
             manual_pin: None,
         }
@@ -397,15 +406,6 @@ impl GatewayConfig {
         }
     }
 
-    pub fn set_google_client_id(&mut self, value: &str) -> Result<(), String> {
-        let v = value.trim();
-        if v.is_empty() || v.len() > 128 || !v.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
-            return Err("Enter the OAuth client id exactly as shown in Google Cloud Console.".to_string());
-        }
-        self.google_client_id = Some(v.to_string());
-        self.save()
-    }
-
     pub fn set_sovereign_window(&mut self, window: Option<SovereignWindow>) -> Result<(), String> {
         if let Some(w) = window {
             if w.start_hour > 23 || w.end_hour > 23 || w.start_hour == w.end_hour {
@@ -469,6 +469,39 @@ impl GatewayConfig {
 
     pub fn clear_omniroute_key(&mut self) -> Result<(), String> {
         self.omniroute_key_protected = None;
+        self.save()
+    }
+
+    pub fn opencode_go_key(&self) -> Result<Option<String>, String> {
+        match &self.opencode_go_key_protected {
+            None => Ok(None),
+            Some(b64) => {
+                let cipher = base64_decode(b64)?;
+                let plain = dpapi_unprotect(&cipher)?;
+                let s = String::from_utf8(plain).map_err(|_| "stored key is not valid UTF-8".to_string())?;
+                Ok(Some(s))
+            }
+        }
+    }
+
+    pub fn set_opencode_go_key(&mut self, key: &str) -> Result<(), String> {
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            return Err("empty key".to_string());
+        }
+        let cipher = dpapi_protect(key.as_bytes())?;
+        self.opencode_go_key_protected = Some(base64_encode(&cipher));
+        self.save()
+    }
+
+    pub fn clear_opencode_go_key(&mut self) -> Result<(), String> {
+        self.opencode_go_key_protected = None;
+        self.save()
+    }
+
+    /// Sovereignty-gated PAIGE Auto participation for OpenCode Go (default off).
+    pub fn set_opencode_go_in_auto(&mut self, enabled: bool) -> Result<(), String> {
+        self.opencode_go_in_auto = enabled;
         self.save()
     }
 }
@@ -583,7 +616,9 @@ mod tests {
         assert!(out.contains("sovereign_window"), "owner schedule must survive a rewrite");
         let w = cfg.sovereign_window.unwrap();
         assert!(w.enabled && w.start_hour == 10 && w.end_hour == 22);
-    }
+
+        assert!(!cfg.opencode_go_in_auto, "external auto participation defaults OFF");
+        assert!(cfg.opencode_go_key_protected.is_none());    }
 
     #[test]
     fn base64_round_trip() {
@@ -621,3 +656,31 @@ mod tests {
         assert!(cfg.openrouter_key().unwrap().is_none());
     }
 }
+    #[test]
+    fn opencode_go_fields_default_closed_and_serializable() {
+        let cfg = GatewayConfig::default();
+        assert!(!cfg.opencode_go_in_auto);
+        assert!(cfg.opencode_go_key_protected.is_none());
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(!text.contains("opencode_go_in_auto"), "false must not serialize");
+        assert!(!text.contains("opencode_go_key_protected"), "none must not serialize");
+        let back: GatewayConfig = serde_json::from_str(r#"{"opencode_go_in_auto":true,"opencode_go_key_protected":"AAA"}"#).unwrap();
+        assert!(back.opencode_go_in_auto);
+    }
+
+
+
+    #[test]
+    #[cfg(test)]
+    fn opencode_go_fields_default_closed_and_serializable() {
+        let cfg = GatewayConfig::default();
+        assert!(!cfg.opencode_go_in_auto);
+        assert!(cfg.opencode_go_key_protected.is_none());
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(!text.contains("opencode_go_in_auto"), "false must not serialize");
+        assert!(!text.contains("opencode_go_key_protected"), "none must not serialize");
+        let back: GatewayConfig = serde_json::from_str(r#"{"opencode_go_in_auto":true,"opencode_go_key_protected":"AAA"}"#).unwrap();
+        assert!(back.opencode_go_in_auto);
+    }
+
+

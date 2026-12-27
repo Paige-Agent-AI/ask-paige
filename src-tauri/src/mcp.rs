@@ -1,4 +1,4 @@
-// PAIGE Desktop - Native MCP client + connection manager (Increment 1D).
+﻿// PAIGE Desktop - Native MCP client + connection manager (Increment 1D).
 //
 // This module makes PAIGE Desktop a full MCP client supporting multiple
 // simultaneous independent servers:
@@ -1625,13 +1625,6 @@ pub(crate) async fn mcp_gmail_oauth(app: AppHandle, id: Option<String>) -> Resul
 #[tauri::command]
 pub(crate) async fn mcp_drive_oauth(app: AppHandle, id: Option<String>) -> Result<McpServerStatus, String> {
     sign_in_remote(app, Service::Drive, id, None).await
-}
-
-#[tauri::command]
-pub(crate) fn mcp_google_client(client_id: String) -> Result<serde_json::Value, String> {
-    let mut config = crate::secrets::GatewayConfig::load();
-    config.set_google_client_id(&client_id)?;
-    Ok(serde_json::json!({"google_client_id_set": true}))
 }
 
 

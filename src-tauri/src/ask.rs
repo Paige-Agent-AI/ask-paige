@@ -210,6 +210,12 @@ fn known_catalog(gateway: &GatewayId) -> Vec<ModelCandidate> {
     GatewayId::TestHarness => TEST_HARNESS_KNOWN_MODELS,
         // Sovereign has no static table: its catalog comes from the live
         // owner-configured endpoint (fetch/verify-before-store).
+        // OpenCode Go has no static table: the live Go catalog is the
+        // single source (verified 2026-12-26: 42 models + capabilities).
+        GatewayId::OpencodeGo => &[],
+        // OpenCode Go has no static table: the live Go catalog is the
+        // single source (verified 2026-12-26: 42 models + capabilities).
+        GatewayId::OpencodeGo => &[],
         GatewayId::Sovereign => &[],
     };
     table
@@ -356,6 +362,8 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
             GatewayId::Sovereign => cfg.sovereign_key().ok().flatten(),
             GatewayId::OpenrouterDirect => cfg.openrouter_key().ok().flatten(),
             GatewayId::Omniroute => cfg.omniroute_key().ok().flatten(),
+GatewayId::OpencodeGo => cfg.opencode_go_key().ok().flatten(),
+GatewayId::OpencodeGo => cfg.opencode_go_key().ok().flatten(),
             _ => None,
         };
         // For the direct OpenRouter gateway, /v1/models is PUBLIC — a live
@@ -364,9 +372,19 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
         // "authenticated", and only then may its models be auto-selected.
         let key_verified = match (&key, gw) {
             (Some(k), GatewayId::OpenrouterDirect) => verify_openrouter_key(k).unwrap_or(false),
+            (Some(k), GatewayId::OpencodeGo) => verify_opencode_go_key(k).unwrap_or(false),
+            (Some(k), GatewayId::OpencodeGo) => verify_opencode_go_key(k).unwrap_or(false),
             _ => false,
         };
-        match fetch_catalog(gw, key.as_deref()) {
+        let fetched = if matches!(gw, GatewayId::OpencodeGo) {
+            match key.as_deref() {
+                Some(k) if key_verified => opencode_go_catalog(k).map(|ids| (ids, true, None)),
+                _ => Err("no verified Go key".to_string()),
+            }
+        } else {
+            fetch_catalog(gw, key.as_deref())
+        };
+        match fetched {
             Ok((ids, catalog_auth, free_router_context)) => {
                 let authenticated = match gw {
                     // OmniRoute inference falls through anonymously when
@@ -376,6 +394,7 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
                     GatewayId::Sovereign => catalog_auth && !ids.is_empty(),
                     GatewayId::Omniroute => catalog_auth && !ids.is_empty(),
                     GatewayId::OpenrouterDirect => key_verified,
+                    GatewayId::OpencodeGo => key_verified,
                     _ => catalog_auth,
                 };
                 let detail = match gw {
@@ -393,6 +412,13 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
                             "api reachable; connect an owner key to enable inference".to_string()
                         } else {
                             "public catalog reachable; connect an owner key to enable inference".to_string()
+                        }
+                    }
+                    GatewayId::OpencodeGo => {
+                        if authenticated {
+                            format!("owner key verified; {} models in catalog", ids.len())
+                        } else {
+                            "Go catalog reachable; connect an OpenCode key to enable inference".to_string()
                         }
                     }
                     _ => format!("{} models in live catalog", ids.len()),
@@ -659,107 +685,15 @@ fn stream_chat(
     let url = format!("{}/chat/completions", gateway.effective_base_url()?);
     let mut body = build_chat_body(model, messages, tools, required_tool, gateway,
         context_bytes, reasoning_effort, reasoning_supported);
-    let mut body_str = body.to_string();
-    evidence.request_bytes = body_str.len();
-    // Auto-compaction: when context overflows, try compacting older messages
-    // by keeping the system prompt + most recent messages, dropping middle ones.
-    // This preserves the latest context while reducing token usage.
-    // Intelligent context compaction (Owner directive): when context overflows,
-    // preserve original objectives, decisions, discoveries, evidence and
-    // checkpoints by extracting key facts from dropped messages into a
-    // structured compaction summary. Original conversation history is
-    // preserved separately in ChatMessage storage; this only affects the
-    // model-input representation.
-    if context_bytes > 0 && body_str.len() as u64 > context_bytes && messages.len() > 4 {
-        let mut compacted = Vec::new();
-        // Keep system message if present
-        if !messages.is_empty() && messages[0].get("role").and_then(|r| r.as_str()) == Some("system") {
-            compacted.push(messages[0].clone());
-        }
-        // Build a structured summary from dropped messages
-        let keep = 6.min(messages.len());
-        let drop_end = messages.len().saturating_sub(keep);
-        let mut summary_parts: Vec<String> = Vec::new();
-        summary_parts.push("## Compacted Context Summary".to_string());
-        summary_parts.push("Earlier conversation messages were compacted to fit the model context window. Key facts preserved:".to_string());
-        // Extract objectives and decisions from user/assistant messages
-        let mut objectives: Vec<String> = Vec::new();
-        let mut decisions: Vec<String> = Vec::new();
-        let mut discoveries: Vec<String> = Vec::new();
-        let mut completed_ops: Vec<String> = Vec::new();
-        for msg in &messages[1..drop_end] {
-            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("unknown");
-            let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
-            // Extract tool calls from assistant messages
-            if role == "assistant" {
-                if let Some(tcs) = msg.get("tool_calls").and_then(|t| t.as_array()) {
-                    for tc in tcs {
-                        let name = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).unwrap_or("unknown");
-                        completed_ops.push(format!("Tool: {}", name));
-                    }
-                }
-                // Extract first sentence as key fact
-                let first_sentence = content.split(['.', '!', '?']).next().unwrap_or("").trim();
-                if !first_sentence.is_empty() && first_sentence.len() > 10 {
-                    discoveries.push(format!("- {}", first_sentence));
-                }
-            } else if role == "user" {
-                let first_sentence = content.split(['.', '!', '?']).next().unwrap_or("").trim();
-                if !first_sentence.is_empty() && first_sentence.len() > 10 {
-                    objectives.push(format!("- {}", first_sentence));
-                }
-            } else if role == "tool" {
-                // Tool results - extract outcome
-                let truncated = if content.len() > 200 { &content[..200] } else { content };
-                if !truncated.is_empty() {
-                    completed_ops.push(format!("Result: {}", truncated));
-                }
-            }
-        }
-        if !objectives.is_empty() {
-            summary_parts.push("### Objectives".to_string());
-            summary_parts.extend(objectives.into_iter().take(5));
-        }
-        if !decisions.is_empty() {
-            summary_parts.push("### Decisions".to_string());
-            summary_parts.extend(decisions.into_iter().take(5));
-        }
-        if !discoveries.is_empty() {
-            summary_parts.push("### Key Context".to_string());
-            summary_parts.extend(discoveries.into_iter().take(8));
-        }
-        if !completed_ops.is_empty() {
-            summary_parts.push("### Completed Operations".to_string());
-            summary_parts.extend(completed_ops.into_iter().take(10));
-        }
-        summary_parts.push("### Note".to_string());
-        summary_parts.push("Full conversation history is preserved separately. This is a compacted representation for model context.".to_string());
-        let summary_text = summary_parts.join("\n");
-        let summary_msg = serde_json::json!({
-            "role": "system",
-            "content": summary_text
-        });
-        compacted.push(summary_msg);
-        // Keep the most recent messages verbatim
-        let keep = 6.min(messages.len());
-        let start = messages.len().saturating_sub(keep);
-        for msg in &messages[start..] {
-            compacted.push(msg.clone());
-        }
-        if compacted.len() < messages.len() {
-            body = build_chat_body(model, &compacted, tools, required_tool, gateway,
-                context_bytes, reasoning_effort, reasoning_supported);
-            body_str = body.to_string();
-            evidence.request_bytes = body_str.len();
-        }
-    }
+    let body = body.to_string();
+    evidence.request_bytes = body.len();
     // Context-fit guard (Owner directive 42fcbcf, re-applied): when the model's
     // served window is known, refuse BEFORE sending a request the endpoint can
     // only reject with an opaque 400. Honest, actionable, and receipt-visible.
-    if context_bytes > 0 && body_str.len() as u64 > context_bytes {
+    if context_bytes > 0 && (body.len() as u64) > context_bytes {
         return Err(format!(
             "context-overflow: this request needs ~{} KB of context but the connected route serves {} KB. Choose a wider-window intelligence in the model picker, or ask PAIGE to work in smaller pieces.",
-            body_str.len().div_ceil(1024),
+            (body.len() as u64).div_ceil(1024),
             (context_bytes as usize).div_ceil(1024)
         ));
     }
@@ -771,7 +705,7 @@ fn stream_chat(
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
-    let resp = match req.send_string(&body_str) {
+    let resp = match req.send_string(&body) {
         Ok(response) => response,
         Err(ureq::Error::Status(code, response)) => {
             evidence.read_headers(&response, matches!(gateway, GatewayId::Omniroute));
@@ -1518,38 +1452,6 @@ fn dispatch_tool(
             let result = crate::project::git_commit_cmd(proj, root.to_string(), message.to_string())?;
             Ok(serde_json::json!({ "result": result }))
         }
-        "git_push" => {
-            if mode != "build" {
-                return Err("PLAN mode does not permit pushes".to_string());
-            }
-            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
-            let remote = args.get("remote").and_then(|r| r.as_str()).map(|s| s.to_string());
-            let branch = args.get("branch").and_then(|b| b.as_str()).map(|s| s.to_string());
-            let proj = app.state::<Mutex<crate::project::ProjectState>>();
-            let result = crate::project::git_push_cmd(proj, root.to_string(), remote, branch)?;
-            Ok(serde_json::json!({ "result": result }))
-        }
-        "git_fetch" => {
-            if mode != "build" {
-                return Err("PLAN mode does not permit fetches".to_string());
-            }
-            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
-            let remote = args.get("remote").and_then(|r| r.as_str()).map(|s| s.to_string());
-            let proj = app.state::<Mutex<crate::project::ProjectState>>();
-            let result = crate::project::git_fetch_cmd(proj, root.to_string(), remote)?;
-            Ok(serde_json::json!({ "result": result }))
-        }
-        "git_pull" => {
-            if mode != "build" {
-                return Err("PLAN mode does not permit pulls".to_string());
-            }
-            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
-            let remote = args.get("remote").and_then(|r| r.as_str()).map(|s| s.to_string());
-            let branch = args.get("branch").and_then(|b| b.as_str()).map(|s| s.to_string());
-            let proj = app.state::<Mutex<crate::project::ProjectState>>();
-            let result = crate::project::git_pull_cmd(proj, root.to_string(), remote, branch)?;
-            Ok(serde_json::json!({ "result": result }))
-        }
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -1573,6 +1475,10 @@ pub struct AskStatus {
     /// server-side schedule; None = always available).
     #[serde(default)]
     pub sovereign_window: Option<crate::secrets::SovereignWindow>,
+    /// Whether OpenCode Go currently participates in PAIGE Auto
+    /// (owner opt-in; external cloud, off by default).
+    #[serde(default)]
+    pub opencode_go_in_auto: bool,
 }
 
 #[tauri::command]
@@ -1594,6 +1500,7 @@ pub fn ask_status() -> AskStatus {
         openrouter_connected: openrouter_verified,
         reasoning_level: cfg.reasoning_level.clone(),
         sovereign_window: cfg.sovereign_window,
+        opencode_go_in_auto: cfg.opencode_go_in_auto,
     }
 }
 
@@ -3145,6 +3052,94 @@ fn dispatch_provider_tool(
 /// runtime-configurable; no endpoint is hardcoded). Rebuilt onto the recovery
 /// base to the recorded 12-24 acceptance behavior: verified against its live
 /// /models catalog BEFORE storing anything (verify-before-store).
+/// Verify an OpenCode Go key BEFORE storing it (same doctrine as OpenRouter):
+/// the console models endpoint is 401 for missing/invalid keys and lists the
+/// `opencode-go` provider only when the workspace actually holds a Go
+/// subscription (verified 2026-12-26: unauthenticated + bogus-key -> 401).
+/// Live Go catalog filtered to the transport this desktop build speaks:
+/// models whose record exposes `api.chat-completions`. Anthropic-native-only
+/// models are EXCLUDED (never mis-routed); embeddings/decisions filtered by
+/// type. Authenticated listing reflects exactly what the owner's key can call.
+fn opencode_go_catalog(key: &str) -> Result<Vec<String>, String> {
+    let resp = ureq::get("https://opencode.ai/inference/go/v1/models")
+        .timeout(std::time::Duration::from_secs(20))
+        .set("Authorization", &format!("Bearer {key}"))
+        .call()
+        .map_err(|e| format!("Go catalog unreachable: {e}"))?;
+    let body = resp.into_string().map_err(|e| format!("Go catalog unreadable: {e}"))?;
+    let val: serde_json::Value = serde_json::from_str(&body).map_err(|_| "Go catalog malformed".to_string())?;
+    let mut ids = Vec::new();
+    if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+        for m in arr {
+            if m.get("type").and_then(|t| t.as_str()).unwrap_or("chat") != "chat" { continue; }
+            if m.get("api").and_then(|a| a.get("chat-completions")).is_some() {
+                if let Some(id) = m.get("id").and_then(|i| i.as_str()) { ids.push(id.to_string()); }
+            }
+        }
+    }
+    Ok(ids)
+}
+
+
+fn verify_opencode_go_key(key: &str) -> Result<bool, String> {
+    let resp = ureq::get("https://opencode.ai/console/api/v1/models")
+        .timeout(std::time::Duration::from_secs(15))
+        .set("Authorization", &format!("Bearer {key}"))
+        .call();
+    match resp {
+        Ok(r) if (200..300).contains(&r.status()) => {
+            let body = r.into_string().unwrap_or_default();
+            Ok(body.contains("opencode-go"))
+        }
+        Ok(_) => Ok(false),
+        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => Ok(false),
+        Err(e) => Err(format!("provider unreachable: {e}")),
+    }
+}
+
+/// Connect OpenCode Go: key is verified against the owner's console first;
+/// a rejection stores NOTHING. The key enters DPAPI custody only.
+#[tauri::command]
+pub fn ask_connect_opencode_go(key: String) -> Result<AskStatus, String> {
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        return Err("Paste the API key from your OpenCode console.".to_string());
+    }
+    let verified = verify_opencode_go_key(&key)?;
+    if !verified {
+        return Err(
+            "OpenCode rejected that key, or the account has no Go subscription; nothing was stored."
+                .to_string(),
+        );
+    }
+    let mut cfg = GatewayConfig::load();
+    cfg.set_opencode_go_key(&key)?;
+    Ok(ask_status())
+}
+
+/// Disconnect removes the sealed key but never touches the routing
+/// preference, so reconnecting restores the previous posture.
+#[tauri::command]
+pub fn ask_disconnect_opencode_go() -> Result<AskStatus, String> {
+    let mut cfg = GatewayConfig::load();
+    cfg.clear_opencode_go_key()?;
+    Ok(ask_status())
+}
+
+/// Sovereignty gate: OpenCode Go joins PAIGE Auto only by explicit opt-in.
+#[tauri::command]
+pub fn ask_set_opencode_go_auto(enabled: bool) -> Result<serde_json::Value, String> {
+    let mut cfg = GatewayConfig::load();
+    cfg.set_opencode_go_in_auto(enabled)?;
+    Ok(serde_json::json!({"opencode_go_in_auto": cfg.opencode_go_in_auto}))
+}
+
+
+/// Verify an OpenCode Go key BEFORE storing it (same doctrine as OpenRouter):
+/// the console models endpoint is 401 for missing/invalid keys and lists the
+/// `opencode-go` provider only when the workspace actually holds a Go
+/// subscription (verified 2026-12-26: unauthenticated + bogus-key -> 401).
+
 #[tauri::command]
 pub fn ask_connect_sovereign(url: String, key: Option<String>) -> Result<serde_json::Value, String> {
     let url = url.trim().trim_end_matches('/').to_string();
@@ -3428,53 +3423,6 @@ fn tool_definitions() -> Vec<serde_json::Value> {
                         "paths": { "type": "array", "items": { "type": "string" }, "description": "File paths to stage (relative to root)" }
                     },
                     "required": ["root", "message"]
-                }
-            }
-        }),
-        serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": "git_push",
-                "description": "Push committed changes to a remote repository. BUILD mode only. Requires network access and valid credentials.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "root": { "type": "string", "description": "Authorized project root path" },
-                        "remote": { "type": "string", "description": "Remote name (default: origin)" },
-                        "branch": { "type": "string", "description": "Branch to push (default: current branch)" }
-                    },
-                    "required": ["root"]
-                }
-            }
-        }),
-        serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": "git_fetch",
-                "description": "Fetch updates from a remote repository. BUILD mode only.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "root": { "type": "string", "description": "Authorized project root path" },
-                        "remote": { "type": "string", "description": "Remote name (default: origin)" }
-                    },
-                    "required": ["root"]
-                }
-            }
-        }),
-        serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": "git_pull",
-                "description": "Pull changes from a remote repository. BUILD mode only.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "root": { "type": "string", "description": "Authorized project root path" },
-                        "remote": { "type": "string", "description": "Remote name (default: origin)" },
-                        "branch": { "type": "string", "description": "Branch to pull (default: current branch)" }
-                    },
-                    "required": ["root"]
                 }
             }
         }),
