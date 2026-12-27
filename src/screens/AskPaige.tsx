@@ -448,6 +448,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   // conversation is active, the draft context is discarded.
   useEffect(() => { if (activeChatId) { setPendingWorkspace(null); setTemporaryDraft(false); } }, [activeChatId]);
   const [chatQuery, setChatQuery] = useState("");
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const [teamPicker, setTeamPicker] = useState(false);
   const [projectPicker, setProjectPicker] = useState(false);
@@ -804,6 +805,22 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     window.addEventListener("keydown", focusSearch);
     return () => window.removeEventListener("keydown", focusSearch);
   }, [visible]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const openPalette = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandPaletteOpen(true);
+      }
+      if (event.key === "Escape" && commandPaletteOpen) {
+        event.preventDefault();
+        setCommandPaletteOpen(false);
+      }
+    };
+    window.addEventListener("keydown", openPalette);
+    return () => window.removeEventListener("keydown", openPalette);
+  }, [visible, commandPaletteOpen]);
 
   useEffect(() => {
     if (!(atOpen || attachOpen) || !pinnedReady || noProject) return;
@@ -2091,6 +2108,13 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                      ))}
                    </div>
                  )}
+                 {m.role === "assistant" && evidenceOf(m).some((e) => e.kind === "tool" && e.tool === "git_diff") && (
+                   <div className="ask-inline-diff-view">
+                     {evidenceOf(m).filter((e) => e.kind === "tool" && e.tool === "git_diff").map((e, i) => (
+                       <Receipt event={e} key={i} />
+                     ))}
+                   </div>
+                 )}
                 {m.tool_events && m.tool_events.length > 0 && (
                   <div className="ask-msg-tools">
                     {m.tool_events.map((t, j) => (
@@ -2199,6 +2223,25 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
           )}
           </div>
 
+           {commandPaletteOpen && (
+             <div className="ask-command-palette-overlay" onClick={() => setCommandPaletteOpen(false)}>
+               <div className="ask-command-palette" onClick={(e) => e.stopPropagation()}>
+                 <input className="ask-command-palette-search" type="search" placeholder="Type a command..." autoFocus
+                   onKeyDown={(e) => { if (e.key === "Escape") setCommandPaletteOpen(false); }} />
+                 <div className="ask-command-palette-actions">
+                   <button type="button" onClick={() => { setCommandPaletteOpen(false); /* new chat */ }}>
+                     <strong>New chat</strong><small>Start a new conversation</small>
+                   </button>
+                   <button type="button" onClick={() => { setCommandPaletteOpen(false); setLeftOpen(true); requestAnimationFrame(() => searchRef.current?.focus()); }}>
+                     <strong>Search conversations</strong><small>Find past chats</small>
+                   </button>
+                   <button type="button" onClick={() => { setCommandPaletteOpen(false); }}>
+                     <strong>Open settings</strong><small>Models &amp; Connections</small>
+                   </button>
+                 </div>
+               </div>
+             </div>
+           )}
           <div className="ask-composer">
             {websiteDraftRecovery !== null ? <div className="ask-hosted-status" id="ask-hosted-status" role="alert">
               <span>{websiteDraftRecoveryCopy[websiteDraftRecovery.reason].message}</span>
