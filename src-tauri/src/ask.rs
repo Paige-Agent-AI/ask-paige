@@ -1,4 +1,4 @@
-// PAIGE Desktop - Ask PAIGE engineering inference session layer (Increment 1E).
+﻿// PAIGE Desktop - Ask PAIGE engineering inference session layer (Increment 1E).
 //
 // One conversational engineering surface over the existing 1B file broker and
 // 1C terminal engine. Gateway routing is a fixed table (OmniRoute preferred,
@@ -1424,6 +1424,17 @@ fn dispatch_tool(
                 let _ = crate::project::git_add_cmd(proj.clone(), root.to_string(), paths)?;
             }
             let result = crate::project::git_commit_cmd(proj, root.to_string(), message.to_string())?;
+            Ok(serde_json::json!({ "result": result }))
+        }
+        "git_push" => {
+            if mode != "build" {
+                return Err("PLAN mode does not permit pushes".to_string());
+            }
+            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
+            let remote = args.get("remote").and_then(|r| r.as_str()).map(|s| s.to_string());
+            let branch = args.get("branch").and_then(|b| b.as_str()).map(|s| s.to_string());
+            let proj = app.state::<Mutex<crate::project::ProjectState>>();
+            let result = crate::project::git_push_cmd(proj, root.to_string(), remote, branch)?;
             Ok(serde_json::json!({ "result": result }))
         }
         other => Err(format!("unknown tool: {other}")),
@@ -3304,6 +3315,22 @@ fn tool_definitions() -> Vec<serde_json::Value> {
                         "paths": { "type": "array", "items": { "type": "string" }, "description": "File paths to stage (relative to root)" }
                     },
                     "required": ["root", "message"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "git_push",
+                "description": "Push committed changes to a remote repository. BUILD mode only. Requires network access and valid credentials.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "root": { "type": "string", "description": "Authorized project root path" },
+                        "remote": { "type": "string", "description": "Remote name (default: origin)" },
+                        "branch": { "type": "string", "description": "Branch to push (default: current branch)" }
+                    },
+                    "required": ["root"]
                 }
             }
         }),

@@ -616,6 +616,20 @@ pub fn git_commit(
     Ok(out.trim().to_string())
 }
 
+pub fn git_push(
+    state: &ProjectState,
+    root: &str,
+    remote: Option<&str>,
+    branch: Option<&str>,
+) -> Result<String, String> {
+    let cwd = validate_git_root(state, root)?;
+    let mut args = vec!["push"];
+    if let Some(r) = remote { args.push(r); }
+    if let Some(b) = branch { args.push(b); }
+    let out = run_git(&cwd, &args)?;
+    Ok(out.trim().to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Tauri commands
 // ---------------------------------------------------------------------------
@@ -1064,6 +1078,17 @@ pub fn git_commit_cmd(
 ) -> Result<String, String> {
     let s = state.lock().unwrap();
     git_commit(&s, &root, &message)
+}
+
+#[tauri::command]
+pub fn git_push_cmd(
+    state: tauri::State<std::sync::Mutex<ProjectState>>,
+    root: String,
+    remote: Option<String>,
+    branch: Option<String>,
+) -> Result<String, String> {
+    let s = state.lock().unwrap();
+    git_push(&s, &root, remote.as_deref(), branch.as_deref())
 }
 
 // ---------------------------------------------------------------------------

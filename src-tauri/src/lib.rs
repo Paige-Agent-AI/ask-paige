@@ -1,4 +1,4 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+﻿// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 mod ask;
 mod account_identity;
 mod attachments;
@@ -165,6 +165,7 @@ ask::ask_set_reasoning_level,
             project::git_checkout_cmd,
             project::git_add_cmd,
             project::git_commit_cmd,
+            project::git_push_cmd,
             scope::scope_status,
             scope::scope_set_mode,
             scope::scope_add_root,
