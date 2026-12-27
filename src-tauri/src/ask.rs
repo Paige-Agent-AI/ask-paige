@@ -659,15 +659,37 @@ fn stream_chat(
     let url = format!("{}/chat/completions", gateway.effective_base_url()?);
     let mut body = build_chat_body(model, messages, tools, required_tool, gateway,
         context_bytes, reasoning_effort, reasoning_supported);
-    let body = body.to_string();
-    evidence.request_bytes = body.len();
+    let mut body_str = body.to_string();
+    evidence.request_bytes = body_str.len();
+    // Auto-compaction: when context overflows, try compacting older messages
+    // by keeping the system prompt + most recent messages, dropping middle ones.
+    // This preserves the latest context while reducing token usage.
+    if context_bytes > 0 && body_str.len() as u64 > context_bytes && messages.len() > 3 {
+        let mut compacted = Vec::new();
+        // Keep system message if present
+        if !messages.is_empty() && messages[0].get("role").and_then(|r| r.as_str()) == Some("system") {
+            compacted.push(messages[0].clone());
+        }
+        // Keep the most recent messages (up to 6)
+        let keep = 6.min(messages.len());
+        let start = messages.len().saturating_sub(keep);
+        for msg in &messages[start..] {
+            compacted.push(msg.clone());
+        }
+        if compacted.len() < messages.len() {
+            body = build_chat_body(model, &compacted, tools, required_tool, gateway,
+                context_bytes, reasoning_effort, reasoning_supported);
+            body_str = body.to_string();
+            evidence.request_bytes = body_str.len();
+        }
+    }
     // Context-fit guard (Owner directive 42fcbcf, re-applied): when the model's
     // served window is known, refuse BEFORE sending a request the endpoint can
     // only reject with an opaque 400. Honest, actionable, and receipt-visible.
-    if context_bytes > 0 && (body.len() as u64) > context_bytes {
+    if context_bytes > 0 && body_str.len() as u64 > context_bytes {
         return Err(format!(
             "context-overflow: this request needs ~{} KB of context but the connected route serves {} KB. Choose a wider-window intelligence in the model picker, or ask PAIGE to work in smaller pieces.",
-            (body.len() as u64).div_ceil(1024),
+            body_str.len().div_ceil(1024),
             (context_bytes as usize).div_ceil(1024)
         ));
     }
@@ -679,7 +701,7 @@ fn stream_chat(
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
-    let resp = match req.send_string(&body) {
+    let resp = match req.send_string(&body_str) {
         Ok(response) => response,
         Err(ureq::Error::Status(code, response)) => {
             evidence.read_headers(&response, matches!(gateway, GatewayId::Omniroute));
