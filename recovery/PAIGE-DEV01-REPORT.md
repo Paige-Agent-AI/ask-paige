@@ -78,17 +78,21 @@ not the tests, changed between the two runs.
 
 ## Task B — evidenced connectivity inventory (this repo, this session)
 
+Final tally [verified 2026-12-27]: compaction suite 10/10 · full lib suite
+214/214 · security static 45/45 · MCP journey 9/9 · release build clean
+(12 pre-existing warnings, 0 from compaction). Zero test failures attributable
+to this branch's changes.
+
 | # | Check | Command | Result |
 | --- | --- | --- | --- |
-| 1 | Branch/SHA truth | `git branch --show-current`; `git log --oneline -3` | [verified] `paige/inventory-exercise`, session start b8fcb04; commits 569867b (red), 37f4b3a (green), docs commit on top |
+| 1 | Branch/SHA truth | `git branch --show-current`; `git log --oneline -4`; `git push origin paige/inventory-exercise` | [verified] `paige/inventory-exercise`; start b8fcb04 → 569867b (red) → 37f4b3a (green) → c8551af (docs). Push succeeded: new remote branch on `Paige-Agent-AI/ask-paige`; no merges, no force-push |
 | 2 | Toolchain | `cargo --version`; `rustc --version`; `node --version` | [verified] 1.100.0 / 1.100.0 / v24.18.0 |
 | 3 | compaction suite | `cargo test --lib compaction` | [verified] PASS 10/10 (snippets above) |
-| 4 | Full lib test count | `cargo test --lib` | [pending below] |
-| 5 | npm run test:security | `npm run test:security` | [pending below] |
-| 6 | Journey suite | per package.json scripts | [pending below] |
+| 4 | Full lib test count | `cargo test --lib` | [verified] **PASS 214/214, 0 failed** (includes all 10 compaction tests; pre-existing 204 unaffected → no regression from branch changes) |
+| 5 | npm run test:security | `npm run test:security` | [verified] 1st run FAIL 1/43 — `ENOENT dist/index.html`: script reads built frontend; cold worktree had no `dist`. After `npm run build` (vite ✓ 478ms): 42/43, sole FAIL = missing release exe. **Final run after `cargo build --release`: 45/45 PASS, exit 0** |
+| 5a | release exe embedded-policy | `cargo build --release` (2m 29s, `paige-desktop.exe` 8,723,456 B) then `npm run test:security` | [verified] PASS — `executable references the CSP enforcement path`, `executable embeds the IPC origin allowlist`, `executable no longer carries csp:null`. Attempt-1 note: killed at 10 min by a self-imposed background timeout (exit 143, no artifacts); relaunched without timeout, incremental |
+| 6 | Journey suite | `npm run test:mcp:journey` | [verified] **PASS 9/9** exit 0: name-first form, error surfacing, honest state words, capability disclosure, discovery, persistence restore, 3 preset brand marks, favicon resolution without remote loads, derived brand marks |
 | 7 | Cold-build baseline | `cargo check --lib` (before any of my edits beyond stub) | [verified] Finished dev profile in 2m 39s; 15 pre-existing warnings, none introduced by compaction beyond unused-stub params (gone in green) |
-
-[full-suite results appended after runs]
 
 ## Boundaries compliance log
 - No edits to ask.rs, chats.rs, provider_oauth.rs, mcp.rs, connected_tools.rs,
