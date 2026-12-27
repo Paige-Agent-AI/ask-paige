@@ -149,6 +149,7 @@ const allowed = new Set([
   "allow-mcp-revoke",
   "allow-mcp-call-tool",
   "allow-mcp-receipts",
+  "allow-mcp-server-icon",
   "allow-project-grant",
   "allow-project-rename",
   "allow-project-remove",

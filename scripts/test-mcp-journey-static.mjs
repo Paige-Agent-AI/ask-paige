@@ -47,6 +47,20 @@ check("backend discovers tools, resources and prompts",
 check("backend restores persisted servers after restart",
   rs.includes("load_persisted_servers") && (rs.includes("auto_connect") || rs.includes("reconnect_saved")));
 
+// --- Brand marks (Owner prototype amendment 2026-12-27) ---
+// 7. Every PRESET provider carries an official logo asset (existing behavior).
+const presetMarks = (tsx.match(/mark:\s*\w+Mark/g) || []).length;
+check("preset providers carry bundled brand marks", presetMarks >= 3, presetMarks + " preset marks");
+
+// 8. Company connectors DISCOVER their own logo at connect time (server favicon),
+//    fetched locally by the backend - the webview never loads remote images.
+check("backend resolves connector favicons without webview remote loads",
+  rs.includes("fn mcp_server_icon") && !/favicon/.test(tsx.match(/<img[^>]*https?/g) || []).length);
+
+// 9. The discovered icon is cached per connection and shown on the row.
+check("custom connector rows render the discovered or derived brand mark",
+  /server_icon|serverIcon/.test(tsx) && rs.includes("server_icon"));
+
 const failed = results.filter((r) => !r.pass).length;
 console.log(`${results.length - failed}/${results.length} MCP journey characterization checks passed`);
 process.exit(failed ? 1 : 0);

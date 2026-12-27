@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { gatewayStateLabels, gatewayStateTones } from "../types/ask";
 import { hostAdapter } from "../adapter";
 import { invoke } from "../adapter/core";
@@ -13,6 +13,7 @@ import linearMark from "../assets/providers/linear.svg";
 import supabaseMark from "../assets/providers/supabase.svg";
 import githubMark from "../assets/providers/github.svg";
 import omniMark from "../assets/providers/omniroute.png";
+import opencodeMark from "../assets/providers/opencode.png";
 import routerLightMark from "../assets/providers/openrouter-light.svg";
 import routerDarkMark from "../assets/providers/openrouter-dark.svg";
 import "./ModelsConnections.css";
@@ -80,6 +81,14 @@ function ConnectionRow({ name, mark, darkMark, description, status, tone = "", a
 
 function ServerDetails({ server, mcp }: { server: McpServerStatus; mcp: UseMcpResult }) {
   const [busy, setBusy] = useState(false);
+  const [brand, setBrand] = useState<string | null>(null);
+  const [tried, setTried] = useState(false);
+
+  useEffect(() => {
+    if (tried || server.state !== "ready" || !server.oauth_provider) return;
+    setTried(true);
+    invoke<string | null>("mcp_server_icon", { id: server.id }).then(setBrand).catch(() => undefined);
+  }, [server.state, server.id, server.oauth_provider, tried]);
 
   async function change(operation: () => Promise<unknown>) {
     setBusy(true);
@@ -95,6 +104,8 @@ function ServerDetails({ server, mcp }: { server: McpServerStatus; mcp: UseMcpRe
   return (
     <>
       <p className="provider-endpoint">{server.display}</p>
+      {brand && <p className="connection-help"><img className="connector-brand" src={brand}
+        alt="" width={20} height={20} /> This is the company's own connector mark, discovered on connect.</p>}
       <p className="connection-help">
         {server.state === "ready"
           ? server.capabilities.tools.length + " tools · " + server.capabilities.resources.length + " resources · " + server.capabilities.prompts.length + " prompts"
@@ -502,7 +513,7 @@ function NativeModelsConnections() {
                     {ask.error && <p className="connection-error" role="alert">{ask.error}</p>}
                   </>
                 )}
-              <ConnectionRow name="OpenCode Go" mark={routerLightMark} darkMark={routerDarkMark}
+              <ConnectionRow name="OpenCode Go" mark={opencodeMark}
                 description="External coding-model subscription"
                 status={rowStatus(opencodeGo)}
                 tone={rowTone(opencodeGo)}

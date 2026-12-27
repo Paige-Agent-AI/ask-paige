@@ -367,3 +367,9 @@
   color: var(--pd-text-dim, #6b7280);
   flex-basis: 100%;
 }
+
+.connector-brand {
+  vertical-align: middle;
+  border-radius: 5px;
+  margin-right: 6px;
+}
