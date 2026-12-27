@@ -12,6 +12,8 @@ import type { McpServerStatus, OAuthProvider } from "../types/mcp";
 import linearMark from "../assets/providers/linear.svg";
 import supabaseMark from "../assets/providers/supabase.svg";
 import githubMark from "../assets/providers/github.svg";
+import gmailMark from "../assets/providers/gmail_2020q4_48dp.png";
+import driveMark from "../assets/providers/drive_2020q4_48dp.png";
 import omniMark from "../assets/providers/omniroute.png";
 import opencodeMark from "../assets/providers/opencode.png";
 import routerLightMark from "../assets/providers/openrouter-light.svg";
@@ -26,6 +28,8 @@ const presets = [
   { id: "linear", name: "Linear", mark: linearMark, description: "Find, create and update issues and projects." },
   { id: "supabase", name: "Supabase", mark: supabaseMark, description: "Work with a project's database, documentation, and scoped log counts." },
   { id: "github", name: "GitHub", mark: githubMark, description: "Read, create and update issues in a repository." },
+  { id: "gmail", name: "Gmail", mark: gmailMark, description: "Search, read and draft email through your own Gmail." },
+  { id: "drive", name: "Google Drive", mark: driveMark, description: "Search and read the files in your own Drive." },
   { id: "notion", name: "Notion", mark: undefined, description: "Read a selected Notion page as your Second Brain." },
 ] as const;
 
@@ -141,11 +145,15 @@ function ProviderSignIn({ provider, mcp, id, onSaved }: {
     const form = event.currentTarget;
     const target = String(new FormData(form).get("target") ?? "").trim();
     const pat = String(new FormData(form).get("pat") ?? "").trim();
+    const gclient = String(new FormData(form).get("gclient") ?? "").trim();
     const patInput = form.elements.namedItem("pat");
     if (patInput instanceof HTMLInputElement) patInput.value = "";
     setBusy(true);
     setStatus(provider === "github" && pat ? "Connecting GitHub..." : "Finish signing in to " + name + " in your browser.");
     try {
+      if (gclient && (provider === "gmail" || provider === "drive")) {
+        await mcp.setGoogleClient(gclient);
+      }
       const connection = provider === "github" && pat
         ? await mcp.connectGithubPat(pat)
         : await mcp.signIn(provider, id, target);
@@ -180,6 +188,16 @@ function ProviderSignIn({ provider, mcp, id, onSaved }: {
       {!id && provider === "supabase" && (
         <label>Project reference<input name="target" required pattern="[a-z0-9]{20}" placeholder="20-character project reference" disabled={busy} /></label>
       )}
+      {(provider === "gmail" || provider === "drive") && <>
+        <p className="connection-help">One free Google client powers both Gmail and Drive. In Google Cloud
+          Console create a Desktop app OAuth client and add this authorized redirect URI:
+          <code> http://127.0.0.1:8717/oauth/paige</code></p>
+        {!id && (
+          <label>Google OAuth client id<input name="gclient"
+            placeholder="000000-abcdefghijklmnopqrstuvwxyz.apps.googleusercontent.com" /></label>
+        )}
+      </>}
+
       {provider === "notion" && <p className="connection-help">
         Sign in to the Notion workspace that contains your chosen page. Use /notion in a chat to read that page and see its receipt.
       </p>}

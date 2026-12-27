@@ -137,6 +137,10 @@ const allowed = new Set([
   "allow-mcp-add-stdio",
   "allow-mcp-add-remote",
   "allow-mcp-linear-oauth",
+  // Google Workspace MCP (Gmail/Drive) - Owner green light 2026-12-27.
+  "allow-mcp-gmail-oauth",
+  "allow-mcp-drive-oauth",
+  "allow-mcp-google-client",
   "allow-mcp-supabase-oauth",
   "allow-mcp-notion-oauth",
   "allow-mcp-paige-oauth",

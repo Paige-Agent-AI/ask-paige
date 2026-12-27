@@ -21,7 +21,7 @@ export interface McpCapabilities {
   prompts: McpPrompt[];
 }
 
-export type OAuthProvider = "linear" | "supabase" | "github" | "notion" | "paige";
+export type OAuthProvider = "linear" | "supabase" | "github" | "notion" | "paige" | "gmail" | "drive";
 
 export interface McpServerStatus {
   id: string;

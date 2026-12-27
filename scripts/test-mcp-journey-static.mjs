@@ -61,6 +61,24 @@ check("backend resolves connector favicons without webview remote loads",
 check("custom connector rows render the discovered or derived brand mark",
   /server_icon|serverIcon/.test(tsx) && rs.includes("server_icon"));
 
+// --- Google Workspace (Gmail + Drive) - Owner green light 2026-12-27 ---
+const ct = read("src-tauri/src/connected_tools.rs");
+const po = read("src-tauri/src/provider_oauth.rs");
+// 10. Preset policy exists and is conservative (draft/send gated; Drive read-only).
+check("Gmail/Drive declared as preset services with policy lists",
+  ct.includes("Self::Gmail => GMAIL") && ct.includes("Self::Drive => DRIVE")
+  && ct.includes('Tool::write("gmail.create_draft"')
+  && !/Tool::write\("drive\./.test(ct));
+// 11. Google OAuth rules: static client, fixed loopback redirect, offline consent, no resource param.
+check("Google OAuth follows native-app rules (static client, fixed redirect, offline, no resource)",
+  po.includes("GOOGLE_REDIRECT_PORT: u16 = 8717") && po.includes("static_client: true")
+  && po.includes('("access_type", "offline")') && po.includes("send_resource: false"));
+// 12. UI exposes Gmail + Drive rows and the client-id step.
+check("connection UI offers Gmail and Drive with the Google client step",
+  tsx.includes('id: "gmail"') && tsx.includes('id: "drive"') && tsx.includes("127.0.0.1:8717/oauth/paige"));
+// 13. Brand marks bundled (no remote image loads).
+check("Gmail/Drive brand marks bundled", tsx.includes("gmail_2020q4_48dp.png") && tsx.includes("drive_2020q4_48dp.png"));
+
 const failed = results.filter((r) => !r.pass).length;
 console.log(`${results.length - failed}/${results.length} MCP journey characterization checks passed`);
 process.exit(failed ? 1 : 0);

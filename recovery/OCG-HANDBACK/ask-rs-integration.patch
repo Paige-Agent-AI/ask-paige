@@ -169,31 +169,48 @@
  #[tauri::command]
  pub fn ask_connect_sovereign(url: String, key: Option<String>) -> Result<serde_json::Value, String> {
      let url = url.trim().trim_end_matches('/').to_string();
-
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
-@@ -100,6 +100,10 @@
+@@ -99,6 +99,10 @@
+             terminal::terminal_output,
              ask::ask_status,
              ask::ask_probe,
-             ask::ask_connect_openrouter,
 +            ask::ask_connect_opencode_go,
 +            ask::ask_disconnect_opencode_go,
 +            ask::ask_set_opencode_go_auto,
 +            mcp::mcp_server_icon,
+             ask::ask_connect_openrouter,
              ask::ask_disconnect_openrouter,
              ask::ask_set_model_selection,
- ask::ask_connect_sovereign,
-
+@@ -128,9 +132,6 @@
+             mcp::mcp_status,
+             mcp::mcp_add_stdio,
+             mcp::mcp_add_remote,
+-            mcp::mcp_gmail_oauth,
+-            mcp::mcp_drive_oauth,
+-            mcp::mcp_google_client,
+             mcp::mcp_linear_oauth,
+             mcp::mcp_supabase_oauth,
+             mcp::mcp_notion_oauth,
 --- a/src-tauri/build.rs
 +++ b/src-tauri/build.rs
-@@ -29,6 +29,10 @@
+@@ -28,6 +28,9 @@
+         "terminal_output",
          "ask_status",
          "ask_probe",
-         "ask_connect_openrouter",
 +        "ask_connect_opencode_go",
 +        "ask_disconnect_opencode_go",
 +        "ask_set_opencode_go_auto",
-+        "mcp_server_icon",
+         "ask_connect_openrouter",
          "ask_disconnect_openrouter",
          "ask_set_model_selection",
-         "ask_send",
+@@ -69,9 +72,6 @@
+         "mcp_status",
+         "mcp_add_stdio",
+         "mcp_add_remote",
+-        "mcp_gmail_oauth",
+-        "mcp_drive_oauth",
+-        "mcp_google_client",
+         "mcp_linear_oauth",
+         "mcp_supabase_oauth",
+         "mcp_notion_oauth",

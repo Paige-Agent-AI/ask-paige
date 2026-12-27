@@ -214,6 +214,12 @@ pub sovereign_key_protected: Option<String>,
     /// {enabled:true, start_hour:10, end_hour:22}).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sovereign_window: Option<SovereignWindow>,
+    /// Google OAuth NATIVE app client id (public identifier - NOT a
+    /// secret; owner-created per the in-app instructions). Required for
+    /// Gmail/Drive connections; tokens themselves are DPAPI-sealed
+    /// inside the MCP grant stores, never here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_client_id: Option<String>,
 /// Owner-selected separated-reasoning level for models that VERIFIED the
 /// capability: None = auto (engine default), or off/minimal/low/medium/high.
 #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -242,6 +248,7 @@ sovereign_base_url: None,
 sovereign_key_protected: None,
             sovereign_reasoning_verified: false,
             sovereign_window: Some(SovereignWindow { enabled: true, start_hour: 10, end_hour: 22 }),
+            google_client_id: None,
 reasoning_level: None,
             openrouter_key_protected: None,
             omniroute_key_protected: None,
@@ -388,6 +395,15 @@ impl GatewayConfig {
                 Ok(Some(s))
             }
         }
+    }
+
+    pub fn set_google_client_id(&mut self, value: &str) -> Result<(), String> {
+        let v = value.trim();
+        if v.is_empty() || v.len() > 128 || !v.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+            return Err("Enter the OAuth client id exactly as shown in Google Cloud Console.".to_string());
+        }
+        self.google_client_id = Some(v.to_string());
+        self.save()
     }
 
     pub fn set_sovereign_window(&mut self, window: Option<SovereignWindow>) -> Result<(), String> {

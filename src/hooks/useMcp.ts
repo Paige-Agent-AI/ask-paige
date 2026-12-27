@@ -27,6 +27,7 @@ export interface UseMcpResult {
   addRemote: (id: string, name: string, url: string, authHeader?: string, authToken?: string, autoConnect?: boolean) => Promise<McpServerStatus>;
   signIn: (provider: OAuthProvider, id?: string, target?: string) => Promise<McpServerStatus>;
   cancelSignIn: () => Promise<void>;
+  setGoogleClient: (clientId: string) => Promise<void>;
   connectGithubPat: (pat: string) => Promise<McpServerStatus>;
   connect: (id: string) => Promise<McpServerStatus>;
   disconnect: (id: string) => Promise<void>;
@@ -198,6 +199,7 @@ export function useMcp(): UseMcpResult {
     addRemote,
     signIn,
     cancelSignIn: () => invoke<void>("mcp_oauth_cancel"),
+    setGoogleClient: (clientId) => invoke<void>("mcp_google_client", { clientId }),
     connectGithubPat,
     connect,
     disconnect,

@@ -74,6 +74,8 @@ pub enum McpTransport {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         notion_oauth: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        google_oauth: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         paige_oauth: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         notion_page: Option<String>,
@@ -83,18 +85,22 @@ pub enum McpTransport {
 impl McpTransport {
     fn service(&self) -> Option<Service> {
         match self {
-            Self::Remote { url, linear_oauth: Some(_), supabase_oauth: None, notion_oauth: None, paige_oauth: None, .. }
+            Self::Remote { url, linear_oauth: Some(_), supabase_oauth: None, google_oauth: None, notion_oauth: None, paige_oauth: None, .. }
                 if url == provider_oauth::LINEAR_RESOURCE => Some(Service::Linear),
-            Self::Remote { url, linear_oauth: None, supabase_oauth: Some(_), notion_oauth: None, paige_oauth: None, .. }
+            Self::Remote { url, linear_oauth: None, supabase_oauth: Some(_), google_oauth: None, notion_oauth: None, paige_oauth: None, .. }
                 if connected_tools::supabase_project(url).is_some() => Some(Service::Supabase),
-            Self::Remote { url, linear_oauth: None, supabase_oauth: None, notion_oauth: Some(_), paige_oauth: None,
+            Self::Remote { url, linear_oauth: None, supabase_oauth: None, google_oauth: None, notion_oauth: Some(_), paige_oauth: None,
                 notion_page: Some(page), auth_header: None, auth_token: None }
                 if url == provider_oauth::NOTION_RESOURCE
                     && page.len() == 32 && crate::notion_lookup::canonical_page_id(page).as_ref() == Some(page)
                     => Some(Service::Notion),
-            Self::Remote { url, linear_oauth: None, supabase_oauth: None, notion_oauth: None, paige_oauth: Some(_),
+            Self::Remote { url, linear_oauth: None, supabase_oauth: None, google_oauth: None, notion_oauth: None, paige_oauth: Some(_),
                 notion_page: None, auth_header: None, auth_token: None }
                 if url == provider_oauth::PAIGE_RESOURCE => Some(Service::Paige),
+            Self::Remote { url, google_oauth: Some(_), .. }
+                if url == provider_oauth::GMAIL_RESOURCE => Some(Service::Gmail),
+            Self::Remote { url, google_oauth: Some(_), .. }
+                if url == provider_oauth::DRIVE_RESOURCE => Some(Service::Drive),
             Self::Stdio { github_repository: Some(repository), .. }
                 if connected_tools::github_repository(repository).is_some() => Some(Service::GitHub),
             _ => None,
@@ -352,6 +358,8 @@ fn oauth_header(provider: Provider, registration: &str, rejected: Option<&str>) 
         McpTransport::Remote { supabase_oauth: Some(sealed), .. } if provider == Provider::Supabase => sealed,
         McpTransport::Remote { notion_oauth: Some(sealed), .. } if provider == Provider::Notion => sealed,
         McpTransport::Remote { paige_oauth: Some(sealed), .. } if provider == Provider::Paige => sealed,
+        McpTransport::Remote { google_oauth: Some(sealed), .. }
+            if matches!(provider, Provider::Gmail | Provider::Drive) => sealed,
         _ => return Err("MCP authentication failed: sign in again.".into()),
     };
     let mut grant = Grant::unseal(sealed)
@@ -1482,7 +1490,6 @@ fn truncate(s: &str, n: usize) -> String {
 pub struct McpStatus {
     pub servers: Vec<McpServerStatus>,
 }
-
 #[tauri::command]
 pub fn mcp_status(state: State<'_, Mutex<McpState>>) -> McpStatus {
     McpStatus {
@@ -1585,6 +1592,7 @@ pub fn mcp_add_remote(
             supabase_oauth: None,
             notion_oauth: None,
             paige_oauth: None,
+            google_oauth: None,
             notion_page: None,
         },
         auto_connect: request.auto_connect,
@@ -1608,6 +1616,24 @@ pub fn mcp_add_remote(
 pub(crate) async fn mcp_paige_oauth(app: AppHandle, id: Option<String>) -> Result<McpServerStatus, String> {
     sign_in_remote(app, Service::Paige, id, None).await
 }
+
+#[tauri::command]
+pub(crate) async fn mcp_gmail_oauth(app: AppHandle, id: Option<String>) -> Result<McpServerStatus, String> {
+    sign_in_remote(app, Service::Gmail, id, None).await
+}
+
+#[tauri::command]
+pub(crate) async fn mcp_drive_oauth(app: AppHandle, id: Option<String>) -> Result<McpServerStatus, String> {
+    sign_in_remote(app, Service::Drive, id, None).await
+}
+
+#[tauri::command]
+pub(crate) fn mcp_google_client(client_id: String) -> Result<serde_json::Value, String> {
+    let mut config = crate::secrets::GatewayConfig::load();
+    config.set_google_client_id(&client_id)?;
+    Ok(serde_json::json!({"google_client_id_set": true}))
+}
+
 
 #[tauri::command]
 pub(crate) async fn mcp_linear_oauth(app: AppHandle, id: Option<String>) -> Result<McpServerStatus, String> {
@@ -1690,6 +1716,8 @@ async fn sign_in_remote(
             Service::Linear => provider_oauth::LINEAR_RESOURCE.into(),
             Service::Notion => provider_oauth::NOTION_RESOURCE.into(),
             Service::Paige => provider_oauth::PAIGE_RESOURCE.into(),
+            Service::Gmail => provider_oauth::GMAIL_RESOURCE.into(),
+            Service::Drive => provider_oauth::DRIVE_RESOURCE.into(),
             Service::Supabase => {
                 let project = if let Some(saved) = saved_scope.as_deref() {
                     connected_tools::supabase_project(saved)
@@ -1704,14 +1732,16 @@ async fn sign_in_remote(
         let provider = service.remote_oauth().ok_or("Unknown remote OAuth provider.")?;
         let grant = sign_in.run(provider)?;
         let sealed = grant.seal()?;
-        let (linear_oauth, supabase_oauth, notion_oauth, paige_oauth) = match provider {
-            Provider::Linear => (Some(sealed), None, None, None),
-            Provider::Supabase => (None, Some(sealed), None, None),
-            Provider::Notion => (None, None, Some(sealed), None),
-            Provider::Paige => (None, None, None, Some(sealed)),
+        let (linear_oauth, supabase_oauth, notion_oauth, paige_oauth, google_oauth) = match provider {
+Provider::Linear => (Some(sealed), None, None, None, None),
+Provider::Supabase => (None, Some(sealed), None, None, None),
+Provider::Notion => (None, None, Some(sealed), None, None),
+            Provider::Paige => (None, None, None, Some(sealed), None),
+            Provider::Gmail | Provider::Drive => (None, None, None, None, Some(sealed)),
         };
         let transport = McpTransport::Remote {
             url, auth_header: None, auth_token: None, linear_oauth, supabase_oauth, notion_oauth, paige_oauth, notion_page,
+            google_oauth,
         };
         let id = sign_in.commit(|| save_managed_connection(state.inner(), service, existing, transport))?;
         do_connect(app.clone(), state.inner(), &id, None)
@@ -2473,6 +2503,7 @@ mod tests {
                 supabase_oauth: None,
                 notion_oauth: None,
                 paige_oauth: None,
+                google_oauth: None,
                 notion_page: None,
             },
             auto_connect: false,

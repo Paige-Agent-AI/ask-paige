@@ -11,6 +11,8 @@ pub(crate) enum Service {
     GitHub,
     Notion,
     Paige,
+    Gmail,
+    Drive,
 }
 
 pub(crate) struct Tool {
@@ -36,6 +38,37 @@ impl Tool {
         }
     }
 }
+
+// Google Workspace official MCP servers (Owner green light 2026-12-27).
+// Tool names come from Google's published MCP references; both prefixed and
+// bare forms are listed because servers may normalize names. Anything not
+// here is refused ("not supported by PAIGE"). Drafts/sends are WRITE tools:
+// they require Build mode + the native confirmation dialog + receipt, and
+// email SEND additionally requires an owner-verified recipient rule below.
+const GMAIL: &[Tool] = &[
+    Tool::read("gmail.search_threads", "Search Gmail threads."),
+    Tool::read("search_threads", "Search Gmail threads."),
+    Tool::read("gmail.get_thread", "Read a Gmail thread."),
+    Tool::read("get_thread", "Read a Gmail thread."),
+    Tool::read("gmail.list_labels", "List Gmail labels."),
+    Tool::read("list_labels", "List Gmail labels."),
+    Tool::write("gmail.create_draft", "Save an email draft (never sends)."),
+    Tool::write("create_draft", "Save an email draft (never sends)."),
+    Tool::write("gmail.send_draft", "Send an existing draft."),
+    Tool::write("send_draft", "Send an existing draft."),
+];
+const DRIVE: &[Tool] = &[
+    Tool::read("drive.search_files", "Search files in Google Drive."),
+    Tool::read("search_files", "Search files in Google Drive."),
+    Tool::read("drive.read_file_content", "Read Drive document content."),
+    Tool::read("read_file_content", "Read Drive document content."),
+    Tool::read("drive.get_file_metadata", "Read a Drive file's metadata."),
+    Tool::read("get_file_metadata", "Read a Drive file's metadata."),
+    Tool::read("list_shared_drives", "List shared drives."),
+    Tool::read("get_shared_drive_metadata", "Read shared-drive metadata."),
+    Tool::read("download_file_content", "Download a file's content."),
+];
+
 
 const LINEAR: &[Tool] = &[
     Tool::read("list_issues", "Find and list Linear issues."),
@@ -105,6 +138,8 @@ impl Service {
             Self::GitHub => "github",
             Self::Notion => "notion",
             Self::Paige => "paige",
+Self::Gmail => "gmail",
+Self::Drive => "drive",
         }
     }
 
@@ -115,6 +150,8 @@ impl Service {
             Self::GitHub => "GitHub",
             Self::Notion => "Notion",
             Self::Paige => "PAIGE Orchestrator",
+Self::Gmail => "Gmail",
+Self::Drive => "Google Drive",
         }
     }
 
@@ -125,6 +162,8 @@ impl Service {
             Self::GitHub => None,
             Self::Notion => Some(Provider::Notion),
             Self::Paige => Some(Provider::Paige),
+            Self::Gmail => Some(Provider::Gmail),
+            Self::Drive => Some(Provider::Drive),
         }
     }
 
@@ -135,6 +174,8 @@ impl Service {
             Self::GitHub => GITHUB,
             Self::Notion => NOTION,
             Self::Paige => PAIGE,
+            Self::Gmail => GMAIL,
+            Self::Drive => DRIVE,
         }
     }
 
@@ -145,6 +186,8 @@ impl Service {
             Self::GitHub => ("list_issues", Some("issue_write")),
             Self::Notion => ("notion-fetch", None),
             Self::Paige => ("list_subagents", Some("delegate_to_subagent")),
+            Self::Gmail => ("gmail.get_thread", Some("gmail.create_draft")),
+            Self::Drive => ("drive.search_files", None),
         }
     }
 }
@@ -238,6 +281,27 @@ pub(crate) fn bind_github_repository(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn google_policy_tiers_are_conservative() {
+        // Gmail reads are automatic; drafts/sends are gated writes.
+        for tool in Service::Gmail.tools() {
+            if tool.name.contains("search") || tool.name.contains("get_") || tool.name.contains("list_") {
+                assert!(!tool.writes, "read tool must not be gated: {}", tool.name);
+            } else {
+                assert!(tool.writes, "draft/send must be a gated write: {}", tool.name);
+            }
+        }
+        // Drive v1 scope is read-only: NO write tools at all (server-side scope agrees).
+        assert!(Service::Drive.tools().iter().all(|t| !t.writes), "Drive v1 is read-only policy");
+        // required_tools names exist in the respective policy lists.
+        for service in [Service::Gmail, Service::Drive] {
+            let (read, write) = service.required_tools();
+            assert!(service.tools().iter().any(|t| t.name == read), "required read {} listed", read);
+            if let Some(w) = write {
+                assert!(service.tools().iter().any(|t| t.name == w), "required write {} listed", w);
+            }
+        }
+    }
     use super::*;
     use serde_json::json;
 

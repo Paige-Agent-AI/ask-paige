@@ -23,7 +23,14 @@ pub(crate) const LINEAR_RESOURCE: &str = "https://mcp.linear.app/mcp";
 pub(crate) const SUPABASE_RESOURCE: &str = "https://mcp.supabase.com/mcp";
 pub(crate) const NOTION_RESOURCE: &str = "https://mcp.notion.com/mcp";
 pub(crate) const PAIGE_RESOURCE: &str = "https://xygzykjyynhzqytbqnzu.supabase.co/functions/v1/paige-mcp";
+pub(crate) const GMAIL_RESOURCE: &str = "https://gmailmcp.googleapis.com/mcp/v1";
+pub(crate) const DRIVE_RESOURCE: &str = "https://drivemcp.googleapis.com/mcp/v1";
 const CALLBACK: &str = "/oauth/paige";
+// Google native-app loopback redirect must be an EXACT registered URI; the
+// desktop pins a fixed loopback port for Google sign-in only (Owner
+// green light 2026-12-27). Register http://127.0.0.1:8717/oauth/paige in
+// the Google OAuth client.
+const GOOGLE_REDIRECT_PORT: u16 = 8717;
 const MAX_BODY: u64 = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(150);
 
@@ -35,6 +42,8 @@ pub(crate) enum Provider {
     Supabase,
     Notion,
     Paige,
+    Gmail,
+    Drive,
 }
 
 struct Profile {
@@ -46,11 +55,54 @@ struct Profile {
     scopes: &'static str,
     token_auth: &'static str,
     resource: &'static str,
+    // Google has no dynamic registration endpoint; the owner provisions
+    // one native client and its id is stored plain (ids are not secrets).
+    static_client: bool,
+    // RFC 8707 resource indicator: sent only to issuers that use it.
+    send_resource: bool,
+    // Provider-specific extra authorize params (Google needs the offline
+    // consent fields to receive a refresh token at all).
+    extra_authorize: &'static [(&'static str, &'static str)],
 }
 
 impl Provider {
     fn profile(self) -> Profile {
         match self {
+            Self::Gmail => Profile {
+                name: "Gmail",
+                issuer: "https://accounts.google.com",
+                authorize: "https://accounts.google.com/o/oauth2/v2/auth",
+                token: "https://oauth2.googleapis.com/token",
+                register: "",
+                scopes: "https://www.googleapis.com/auth/gmail.modify",
+                token_auth: "none",
+                resource: GMAIL_RESOURCE,
+                static_client: true,
+                send_resource: false,
+                extra_authorize: &[
+                    ("access_type", "offline"),
+                    ("prompt", "consent"),
+                    ("include_granted_scopes", "true"),
+                ],
+            },
+            Self::Drive => Profile {
+                name: "Google Drive",
+                issuer: "https://accounts.google.com",
+                authorize: "https://accounts.google.com/o/oauth2/v2/auth",
+                token: "https://oauth2.googleapis.com/token",
+                register: "",
+                scopes: "https://www.googleapis.com/auth/drive.readonly",
+                token_auth: "none",
+                resource: DRIVE_RESOURCE,
+                static_client: true,
+                send_resource: false,
+                extra_authorize: &[
+                    ("access_type", "offline"),
+                    ("prompt", "consent"),
+                    ("include_granted_scopes", "true"),
+                ],
+            },
+            
             Self::Paige => Profile {
                 name: "PAIGE Orchestrator",
                 issuer: "https://paigeagent.ai",
@@ -60,6 +112,9 @@ impl Provider {
                 scopes: "crm.read workflows.run",
                 token_auth: "none",
                 resource: PAIGE_RESOURCE,
+                static_client: false,
+                send_resource: true,
+                extra_authorize: &[],
             },
             Self::Notion => Profile {
                 name: "Notion",
@@ -70,6 +125,9 @@ impl Provider {
                 scopes: "default",
                 token_auth: "none",
                 resource: NOTION_RESOURCE,
+                static_client: false,
+                send_resource: true,
+                extra_authorize: &[],
             },
             Self::Linear => Profile {
                 name: "Linear",
@@ -80,6 +138,9 @@ impl Provider {
                 scopes: "read write",
                 token_auth: "none",
                 resource: LINEAR_RESOURCE,
+                static_client: false,
+                send_resource: true,
+                extra_authorize: &[],
             },
             Self::Supabase => Profile {
                 name: "Supabase",
@@ -90,6 +151,9 @@ impl Provider {
                 scopes: SUPABASE_ANALYTICS_SCOPES,
                 token_auth: "client_secret_post",
                 resource: SUPABASE_RESOURCE,
+                static_client: false,
+                send_resource: true,
+                extra_authorize: &[],
             },
         }
     }
@@ -98,6 +162,34 @@ impl Provider {
 pub(crate) struct SignIn {
     cancelled: Arc<AtomicBool>,
 }
+
+fn google_client_id(provider_name: &str) -> Result<String, String> {
+    crate::secrets::GatewayConfig::load()
+        .google_client_id
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().to_string())
+        .ok_or_else(|| format!(
+            "{provider_name} needs your Google OAuth client id once. It is free: create a native-app client \
+             (Personal mode) in Google Cloud Console, add the redirect http://127.0.0.1:8717, \
+             then paste the client id here. The client id is an identifier, not a secret."
+        ))
+}
+
+
+fn exchange_params<'a>(profile: &Profile, client_id: &'a str, code: &'a str, verifier: &'a str, redirect: &'a str) -> Vec<(&'static str, &'a str)> {
+    let mut params: Vec<(&'static str, &'a str)> = vec![
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("code", code),
+        ("code_verifier", verifier),
+        ("redirect_uri", redirect),
+    ];
+    if profile.send_resource {
+        params.push(("resource", profile.resource));
+    }
+    params
+}
+
 
 impl SignIn {
     pub(crate) fn flag(&self) -> Arc<AtomicBool> {
@@ -128,8 +220,15 @@ impl SignIn {
 
     pub(crate) fn run(&self, provider: Provider) -> Result<Grant, String> {
         let profile = provider.profile();
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|_| "Could not open the local sign-in callback.")?;
+        let google = matches!(provider, Provider::Gmail | Provider::Drive);
+        let listener = if google {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, GOOGLE_REDIRECT_PORT))
+                .map_err(|_| "Could not open the Google sign-in callback port (8717). Close the other PAIGE window and try again.")?
+        } else {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .map_err(|_| "Could not open the local sign-in callback.")?
+        };
+
         listener
             .set_nonblocking(true)
             .map_err(|_| "Could not prepare the local sign-in callback.")?;
@@ -138,7 +237,15 @@ impl SignIn {
             .map_err(|_| "Could not read the local sign-in address.")?
             .to_string();
         let redirect = format!("http://{address}{CALLBACK}");
-        let registration = register(&profile, &redirect)?;
+        let registration = if profile.static_client {
+            Registration {
+                client_id: google_client_id(profile.name)?,
+                client_secret: None,
+                token_endpoint_auth_method: Some("none".to_string()),
+            }
+        } else {
+            register(&profile, &redirect)?
+        };
         let state = random_value()?;
         let verifier = random_value()?;
         let challenge = base64_url(&Sha256::digest(verifier.as_bytes()));
@@ -190,7 +297,6 @@ impl SignIn {
                                     ("code", &code),
                                     ("code_verifier", &verifier),
                                     ("redirect_uri", &redirect),
-                                    ("resource", profile.resource),
                                 ],
                             )?;
                             self.check()?;
@@ -285,8 +391,13 @@ fn authorization_url(
         .append_pair("state", state)
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256")
-        .append_pair("scope", profile.scopes)
-        .append_pair("resource", profile.resource);
+        .append_pair("scope", profile.scopes);
+    if profile.send_resource {
+        url.query_pairs_mut().append_pair("resource", profile.resource);
+    }
+    for (key, value) in profile.extra_authorize {
+        url.query_pairs_mut().append_pair(key, value);
+    }
     url
 }
 
@@ -416,7 +527,7 @@ impl Grant {
                 ("grant_type", "refresh_token"),
                 ("client_id", &self.client_id),
                 ("refresh_token", &self.refresh_token),
-                ("resource", profile.resource),
+
             ],
         )?;
         Self::from_response(
@@ -623,6 +734,56 @@ fn open_browser(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn google_profiles_are_static_client_offline_and_resource_free() {
+        for provider in [Provider::Gmail, Provider::Drive] {
+            let profile = provider.profile();
+            assert!(profile.static_client, "Google has no dynamic registration");
+            assert!(!profile.send_resource, "Google must not receive RFC 8707 resource");
+            assert_eq!(profile.token_auth, "none", "native app clients are public (no secret)");
+            assert_eq!(profile.issuer, "https://accounts.google.com");
+            assert!(profile.extra_authorize.iter().any(|(k, v)| *k == "access_type" && *v == "offline"),
+                "offline is required for a refresh token");
+            assert!(profile.extra_authorize.iter().any(|(k, v)| *k == "prompt" && *v == "consent"));
+        }
+        assert_eq!(Provider::Gmail.profile().resource, GMAIL_RESOURCE);
+        assert_eq!(Provider::Drive.profile().resource, DRIVE_RESOURCE);
+        assert!(GMAIL_RESOURCE.starts_with("https://") && DRIVE_RESOURCE.starts_with("https://"));
+    }
+
+    #[test]
+    fn preset_profiles_keep_resource_and_no_static_client() {
+        for provider in [Provider::Linear, Provider::Supabase, Provider::Notion, Provider::Paige] {
+            let profile = provider.profile();
+            assert!(profile.send_resource);
+            assert!(!profile.static_client);
+            assert!(profile.extra_authorize.is_empty());
+        }
+    }
+
+    #[test]
+    fn google_authorize_url_carries_offline_params_and_no_resource() {
+        let profile = Provider::Gmail.profile();
+        let url = authorization_url(&profile, "cid", "http://127.0.0.1:8717/oauth/paige", "st", "ch");
+        let q = url.query().unwrap_or("");
+        assert!(q.contains("access_type=offline"));
+        assert!(q.contains("prompt=consent"));
+        assert!(q.contains("include_granted_scopes=true"));
+        assert!(!q.contains("resource="), "Google gets no resource indicator");
+        assert!(q.contains("code_challenge_method=S256"));
+        assert!(q.contains("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.modify")
+            || url.as_str().contains("gmail.modify"));
+    }
+
+    #[test]
+    fn exchange_params_omit_resource_for_google() {
+        let g = Provider::Gmail.profile();
+        let params = exchange_params(&g, "c", "code", "v", "r");
+        assert!(params.iter().all(|(k, _)| *k != "resource"));
+        let l = Provider::Linear.profile();
+        let params = exchange_params(&l, "c", "code", "v", "r");
+        assert!(params.iter().any(|(k, _)| *k == "resource"));
+    }
     use super::*;
 
     #[test]
