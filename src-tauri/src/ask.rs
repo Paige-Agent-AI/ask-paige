@@ -1437,6 +1437,27 @@ fn dispatch_tool(
             let result = crate::project::git_push_cmd(proj, root.to_string(), remote, branch)?;
             Ok(serde_json::json!({ "result": result }))
         }
+        "git_fetch" => {
+            if mode != "build" {
+                return Err("PLAN mode does not permit fetches".to_string());
+            }
+            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
+            let remote = args.get("remote").and_then(|r| r.as_str()).map(|s| s.to_string());
+            let proj = app.state::<Mutex<crate::project::ProjectState>>();
+            let result = crate::project::git_fetch_cmd(proj, root.to_string(), remote)?;
+            Ok(serde_json::json!({ "result": result }))
+        }
+        "git_pull" => {
+            if mode != "build" {
+                return Err("PLAN mode does not permit pulls".to_string());
+            }
+            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
+            let remote = args.get("remote").and_then(|r| r.as_str()).map(|s| s.to_string());
+            let branch = args.get("branch").and_then(|b| b.as_str()).map(|s| s.to_string());
+            let proj = app.state::<Mutex<crate::project::ProjectState>>();
+            let result = crate::project::git_pull_cmd(proj, root.to_string(), remote, branch)?;
+            Ok(serde_json::json!({ "result": result }))
+        }
         other => Err(format!("unknown tool: {other}")),
     }
 }
@@ -3329,6 +3350,37 @@ fn tool_definitions() -> Vec<serde_json::Value> {
                         "root": { "type": "string", "description": "Authorized project root path" },
                         "remote": { "type": "string", "description": "Remote name (default: origin)" },
                         "branch": { "type": "string", "description": "Branch to push (default: current branch)" }
+                    },
+                    "required": ["root"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "git_fetch",
+                "description": "Fetch updates from a remote repository. BUILD mode only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "root": { "type": "string", "description": "Authorized project root path" },
+                        "remote": { "type": "string", "description": "Remote name (default: origin)" }
+                    },
+                    "required": ["root"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "git_pull",
+                "description": "Pull changes from a remote repository. BUILD mode only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "root": { "type": "string", "description": "Authorized project root path" },
+                        "remote": { "type": "string", "description": "Remote name (default: origin)" },
+                        "branch": { "type": "string", "description": "Branch to pull (default: current branch)" }
                     },
                     "required": ["root"]
                 }

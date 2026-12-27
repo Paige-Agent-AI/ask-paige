@@ -86,7 +86,7 @@ impl WorkflowTemplate {
 
     pub fn local_tool(self, name: &str) -> bool {
         match self {
-            Self::EngineeringV1 => matches!(name, "read_file" | "list_files" | "write_file" | "run_command" | "git_diff" | "git_status" | "git_log" | "git_branches" | "git_create_branch" | "git_create_worktree" | "git_commit" | "git_push"),
+            Self::EngineeringV1 => matches!(name, "read_file" | "list_files" | "write_file" | "run_command" | "git_diff" | "git_status" | "git_log" | "git_branches" | "git_create_branch" | "git_create_worktree" | "git_commit" | "git_push" | "git_fetch" | "git_pull"),
             Self::ResearchV1 => matches!(name, "read_file" | "list_files" | "write_file"),
             Self::VisualQaV1 => matches!(name, "read_file" | "write_file" | "run_command"),
         }

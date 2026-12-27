@@ -630,6 +630,32 @@ pub fn git_push(
     Ok(out.trim().to_string())
 }
 
+pub fn git_fetch(
+    state: &ProjectState,
+    root: &str,
+    remote: Option<&str>,
+) -> Result<String, String> {
+    let cwd = validate_git_root(state, root)?;
+    let mut args = vec!["fetch"];
+    if let Some(r) = remote { args.push(r); }
+    let out = run_git(&cwd, &args)?;
+    Ok(out.trim().to_string())
+}
+
+pub fn git_pull(
+    state: &ProjectState,
+    root: &str,
+    remote: Option<&str>,
+    branch: Option<&str>,
+) -> Result<String, String> {
+    let cwd = validate_git_root(state, root)?;
+    let mut args = vec!["pull"];
+    if let Some(r) = remote { args.push(r); }
+    if let Some(b) = branch { args.push(b); }
+    let out = run_git(&cwd, &args)?;
+    Ok(out.trim().to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Tauri commands
 // ---------------------------------------------------------------------------
@@ -1089,6 +1115,27 @@ pub fn git_push_cmd(
 ) -> Result<String, String> {
     let s = state.lock().unwrap();
     git_push(&s, &root, remote.as_deref(), branch.as_deref())
+}
+
+#[tauri::command]
+pub fn git_fetch_cmd(
+    state: tauri::State<std::sync::Mutex<ProjectState>>,
+    root: String,
+    remote: Option<String>,
+) -> Result<String, String> {
+    let s = state.lock().unwrap();
+    git_fetch(&s, &root, remote.as_deref())
+}
+
+#[tauri::command]
+pub fn git_pull_cmd(
+    state: tauri::State<std::sync::Mutex<ProjectState>>,
+    root: String,
+    remote: Option<String>,
+    branch: Option<String>,
+) -> Result<String, String> {
+    let s = state.lock().unwrap();
+    git_pull(&s, &root, remote.as_deref(), branch.as_deref())
 }
 
 // ---------------------------------------------------------------------------
