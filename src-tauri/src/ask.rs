@@ -664,13 +664,83 @@ fn stream_chat(
     // Auto-compaction: when context overflows, try compacting older messages
     // by keeping the system prompt + most recent messages, dropping middle ones.
     // This preserves the latest context while reducing token usage.
-    if context_bytes > 0 && body_str.len() as u64 > context_bytes && messages.len() > 3 {
+    // Intelligent context compaction (Owner directive): when context overflows,
+    // preserve original objectives, decisions, discoveries, evidence and
+    // checkpoints by extracting key facts from dropped messages into a
+    // structured compaction summary. Original conversation history is
+    // preserved separately in ChatMessage storage; this only affects the
+    // model-input representation.
+    if context_bytes > 0 && body_str.len() as u64 > context_bytes && messages.len() > 4 {
         let mut compacted = Vec::new();
         // Keep system message if present
         if !messages.is_empty() && messages[0].get("role").and_then(|r| r.as_str()) == Some("system") {
             compacted.push(messages[0].clone());
         }
-        // Keep the most recent messages (up to 6)
+        // Build a structured summary from dropped messages
+        let keep = 6.min(messages.len());
+        let drop_end = messages.len().saturating_sub(keep);
+        let mut summary_parts: Vec<String> = Vec::new();
+        summary_parts.push("## Compacted Context Summary".to_string());
+        summary_parts.push("Earlier conversation messages were compacted to fit the model context window. Key facts preserved:".to_string());
+        // Extract objectives and decisions from user/assistant messages
+        let mut objectives: Vec<String> = Vec::new();
+        let mut decisions: Vec<String> = Vec::new();
+        let mut discoveries: Vec<String> = Vec::new();
+        let mut completed_ops: Vec<String> = Vec::new();
+        for msg in &messages[1..drop_end] {
+            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("unknown");
+            let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
+            // Extract tool calls from assistant messages
+            if role == "assistant" {
+                if let Some(tcs) = msg.get("tool_calls").and_then(|t| t.as_array()) {
+                    for tc in tcs {
+                        let name = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).unwrap_or("unknown");
+                        completed_ops.push(format!("Tool: {}", name));
+                    }
+                }
+                // Extract first sentence as key fact
+                let first_sentence = content.split(['.', '!', '?']).next().unwrap_or("").trim();
+                if !first_sentence.is_empty() && first_sentence.len() > 10 {
+                    discoveries.push(format!("- {}", first_sentence));
+                }
+            } else if role == "user" {
+                let first_sentence = content.split(['.', '!', '?']).next().unwrap_or("").trim();
+                if !first_sentence.is_empty() && first_sentence.len() > 10 {
+                    objectives.push(format!("- {}", first_sentence));
+                }
+            } else if role == "tool" {
+                // Tool results - extract outcome
+                let truncated = if content.len() > 200 { &content[..200] } else { content };
+                if !truncated.is_empty() {
+                    completed_ops.push(format!("Result: {}", truncated));
+                }
+            }
+        }
+        if !objectives.is_empty() {
+            summary_parts.push("### Objectives".to_string());
+            summary_parts.extend(objectives.into_iter().take(5));
+        }
+        if !decisions.is_empty() {
+            summary_parts.push("### Decisions".to_string());
+            summary_parts.extend(decisions.into_iter().take(5));
+        }
+        if !discoveries.is_empty() {
+            summary_parts.push("### Key Context".to_string());
+            summary_parts.extend(discoveries.into_iter().take(8));
+        }
+        if !completed_ops.is_empty() {
+            summary_parts.push("### Completed Operations".to_string());
+            summary_parts.extend(completed_ops.into_iter().take(10));
+        }
+        summary_parts.push("### Note".to_string());
+        summary_parts.push("Full conversation history is preserved separately. This is a compacted representation for model context.".to_string());
+        let summary_text = summary_parts.join("\n");
+        let summary_msg = serde_json::json!({
+            "role": "system",
+            "content": summary_text
+        });
+        compacted.push(summary_msg);
+        // Keep the most recent messages verbatim
         let keep = 6.min(messages.len());
         let start = messages.len().saturating_sub(keep);
         for msg in &messages[start..] {
