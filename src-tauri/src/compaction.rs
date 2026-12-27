@@ -91,7 +91,64 @@ pub fn select_history_window(
     byte_budget: usize,
     pinned_turns: &[&str],
 ) -> Result<Window, WindowError> {
-    unimplemented!("M-03 compaction: red-phase stub — tests must fail before implementation")
+    // 1. Reserve budget for pinned turns first, in original order.
+    let mut keep: Vec<bool> = vec![false; messages.len()];
+    let mut pinned_bytes = 0usize;
+    let mut pinned_count = 0usize;
+    for (index, message) in messages.iter().enumerate() {
+        if is_pinned(message, pinned_turns) {
+            keep[index] = true;
+            pinned_bytes = pinned_bytes.saturating_add(message_bytes(message));
+            pinned_count += 1;
+        }
+    }
+    if pinned_bytes > byte_budget {
+        // Honest refusal: never silently drop a pinned turn.
+        return Err(WindowError::PinnedExceedsBudget {
+            pinned_bytes,
+            byte_budget,
+        });
+    }
+
+    // 2. Fill the remaining budget greedily, newest unpinned first.
+    let mut remaining = byte_budget - pinned_bytes;
+    for index in (0..messages.len()).rev() {
+        if keep[index] {
+            continue;
+        }
+        let size = message_bytes(&messages[index]);
+        if size <= remaining {
+            keep[index] = true;
+            remaining -= size;
+        }
+    }
+
+    // 3. Emit the kept window in chronological order with a stable digest.
+    let kept: Vec<Value> = messages
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| keep[*index])
+        .map(|(_, message)| message.clone())
+        .collect();
+    let dropped = messages.len() - kept.len();
+    let kept_bytes = byte_budget - remaining;
+    let digest_note = format!(
+        "compaction v1: kept {}/{} turns ({}B of {}B budget), dropped {} oldest-until-full unpinned, \
+         pinned kept {}/{}; fnv1a={}",
+        kept.len(),
+        messages.len(),
+        kept_bytes,
+        byte_budget,
+        dropped,
+        pinned_count,
+        pinned_count,
+        fingerprint(&kept),
+    );
+    Ok(Window {
+        kept,
+        dropped,
+        digest_note,
+    })
 }
 
 // ---------------------------------------------------------------------------
