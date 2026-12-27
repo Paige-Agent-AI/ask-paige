@@ -808,19 +808,27 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
   useEffect(() => {
     if (!visible) return;
-    const openPalette = (event: KeyboardEvent) => {
+    const handleShortcuts = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setCommandPaletteOpen(true);
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "n") {
+        event.preventDefault();
+        const newChatBtn = document.querySelector("[data-new-chat]") as HTMLButtonElement | null;
+        newChatBtn?.click();
+        return;
       }
       if (event.key === "Escape" && commandPaletteOpen) {
         event.preventDefault();
         setCommandPaletteOpen(false);
       }
     };
-    window.addEventListener("keydown", openPalette);
-    return () => window.removeEventListener("keydown", openPalette);
+    window.addEventListener("keydown", handleShortcuts);
+    return () => window.removeEventListener("keydown", handleShortcuts);
   }, [visible, commandPaletteOpen]);
+
 
   useEffect(() => {
     if (!(atOpen || attachOpen) || !pinnedReady || noProject) return;
