@@ -1,4 +1,4 @@
-.ask {
+﻿.ask {
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -317,6 +317,21 @@
   font-size: var(--pd-text-xs);
   font-family: var(--pd-font-mono);
   color: var(--pd-accent);
+}
+
+.ask-msg-evidence-dot {
+  color: var(--pd-text-muted);
+  margin-left: var(--pd-space-1);
+}
+
+.ask-msg-evidence-inline {
+  margin-top: var(--pd-space-2);
+  font-size: var(--pd-text-xs);
+  font-family: var(--pd-font-mono);
+  color: var(--pd-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ask-msg-tools {

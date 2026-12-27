@@ -1,4 +1,4 @@
-import { useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+﻿import { useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { HostAdapterError, invoke } from "../adapter/core";
 import { hostAdapter } from "../adapter";
 import { OwnerContext } from "../components/ownerContext";
@@ -257,6 +257,16 @@ function turnRanNoTools(events: ExecutionEvent[]): boolean {
   } catch {
     return false;
   }
+}
+
+function toolNamesOf(events: ExecutionEvent[]): string[] {
+  const names: string[] = [];
+  for (const event of events) {
+    if (event.kind === "tool" && !names.includes(event.tool)) {
+      names.push(event.tool);
+    }
+  }
+  return names;
 }
 
 function CodePre({ children }: { children?: ReactNode }) {
@@ -2059,9 +2069,18 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   <VerifiedPng chatId={activeChat.id} turnId={m.turn_id} label={imageLabel} alt={imageLabel}
                     onDisplay={() => { if (followLatest.current) transcriptRef.current?.scrollTo({ top: transcriptRef.current.scrollHeight }); }} />
                 )}
-                {m.role === "assistant" && m.model_label && (
-                  <div className="ask-msg-model">{m.model_label}{turnRanNoTools(evidenceOf(m)) ? " · no tools executed" : ""}</div>
-                )}
+                 {m.role === "assistant" && m.model_label && (
+                    <div className="ask-msg-model">
+                      {m.model_label}
+                      {evidenceOf(m).length > 0 ? (
+                        <span className="ask-msg-evidence-dot" title="Tools executed">·</span>
+                      ) : turnRanNoTools(evidenceOf(m)) ? " · no tools executed" : ""
+                      }
+                    </div>
+                    )}
+                 {m.role === "assistant" && evidenceOf(m).length > 0 && toolNamesOf(evidenceOf(m)).length > 0 && (
+                    <div className="ask-msg-evidence-inline">Tools: {toolNamesOf(evidenceOf(m)).join(", ")}</div>
+                    )}
                 {m.tool_events && m.tool_events.length > 0 && (
                   <div className="ask-msg-tools">
                     {m.tool_events.map((t, j) => (
