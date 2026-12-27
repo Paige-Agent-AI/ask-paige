@@ -249,6 +249,19 @@
   color: var(--pd-text-dim);
   font-size: var(--pd-text-xs);
   margin-top: var(--pd-space-2);
+
+.ask-live-activity {
+  margin-top: var(--pd-space-2);
+  border-top: 1px solid var(--pd-border);
+  padding-top: var(--pd-space-2);
+}
+
+.ask-live-activity-header {
+  color: var(--pd-text-muted);
+  font-size: var(--pd-text-xs);
+  font-family: var(--pd-font-mono);
+  margin-bottom: var(--pd-space-1);
+}
 }
 
 .ask-workspace-path {
@@ -332,6 +345,15 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ask-inline-command-output {
+  margin-top: var(--pd-space-2);
+  border-top: 1px solid var(--pd-border);
+  padding-top: var(--pd-space-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .ask-msg-tools {

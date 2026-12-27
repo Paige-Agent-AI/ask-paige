@@ -2081,6 +2081,16 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                  {m.role === "assistant" && evidenceOf(m).length > 0 && toolNamesOf(evidenceOf(m)).length > 0 && (
                     <div className="ask-msg-evidence-inline">Tools: {toolNamesOf(evidenceOf(m)).join(", ")}</div>
                     )}
+                 {m.role === "assistant" && evidenceOf(m).some((e) => e.kind === "tool" && e.tool === "run_command") && (
+                   <div className="ask-inline-command-output">
+                     {evidenceOf(m).filter((e) => e.kind === "tool" && e.tool === "run_command").map((e, i) => (
+                       <div key={i} className={`ask-tool ${e.outcome === "ok" ? "ok" : "err"}`}>
+                         <span className="ask-tool-name">{e.tool}</span>
+                         <span className="ask-tool-summary">{e.summary}</span>
+                       </div>
+                     ))}
+                   </div>
+                 )}
                 {m.tool_events && m.tool_events.length > 0 && (
                   <div className="ask-msg-tools">
                     {m.tool_events.map((t, j) => (
@@ -2151,19 +2161,19 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 ) : null}
                 {livePlan && <button type="button" className="ask-whatpdid-toggle"
                   onClick={(event) => showEvidence(livePlan.turn_id ?? null, "Plan", event.currentTarget)}>View plan</button>}
-                {ask.toolEvents.length > 0 && (
-                  <details className="ask-live-receipts">
-                    <summary>What PAIGE did ({ask.toolEvents.length})</summary>
-                    <div className="ask-msg-tools">
-                      {ask.toolEvents.map((event, index) => (
-                        <div key={index} className={`ask-tool ${event.ok ? "ok" : "err"}`}>
-                          <span className="ask-tool-name">{event.tool}</span>
-                          <span className="ask-tool-summary">{event.summary}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </details>
-                )}
+                 {ask.toolEvents.length > 0 && (
+                   <div className="ask-live-activity" role="status" aria-live="polite" aria-label="PAIGE activity">
+                     <div className="ask-live-activity-header">PAIGE is working ({ask.toolEvents.length} {ask.toolEvents.length === 1 ? "step" : "steps"})</div>
+                     <div className="ask-msg-tools">
+                       {ask.toolEvents.map((event, index) => (
+                         <div key={index} className={`ask-tool ${event.ok ? "ok" : "err"}`}>
+                           <span className="ask-tool-name">{event.tool}</span>
+                           <span className="ask-tool-summary">{event.summary}</span>
+                         </div>
+                       ))}
+                     </div>
+                   </div>
+                 )}
               </div>
             )}
             {pendingApproval && <ApprovalCard event={pendingApproval}
