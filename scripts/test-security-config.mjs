@@ -98,6 +98,11 @@ const allowed = new Set([
   "allow-ask-disconnect-sovereign",
   "allow-ask-set-reasoning-level",
   "allow-ask-set-sovereign-window",
+  // OpenCode Go provider (Owner assignment 2026-12-26): connect/disconnect +
+  // sovereignty-gated Auto opt-in (default off). No other new grants.
+  "allow-ask-connect-opencode-go",
+  "allow-ask-disconnect-opencode-go",
+  "allow-ask-set-opencode-go-auto",
 
   "allow-ask-set-model-selection",
   "allow-ask-send",

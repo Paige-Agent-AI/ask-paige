@@ -67,6 +67,9 @@ export interface UseAskResult {
   connectSovereign: (url: string, key: string | null) => Promise<boolean>;
   disconnectSovereign: () => Promise<void>;
   setReasoningLevel: (level: string) => Promise<void>;
+  connectOpencodeGo: (key: string) => Promise<boolean>;
+  disconnectOpencodeGo: () => Promise<void>;
+  setOpencodeGoAuto: (enabled: boolean) => Promise<void>;
   setSovereignWindow: (enabled: boolean, startHour: number, endHour: number) => Promise<void>;
   setModelSelection: (selection: "auto" | "manual", pin: string | null) => Promise<void>;
 }
@@ -352,6 +355,39 @@ export function useAsk(): UseAskResult {
     }
   }, []);
 
+  const connectOpencodeGo = useCallback(async (key: string) => {
+    try {
+      // Verify-before-store runs backend-side; rejection throws and stores
+      // nothing. Resolves true only when the Go subscription was confirmed.
+      const s = (await invoke("ask_connect_opencode_go", { key })) as AskStatus;
+      setStatus(s);
+      return true;
+    } catch (e) {
+      setError(String(e));
+      return false;
+    }
+  }, []);
+
+  const disconnectOpencodeGo = useCallback(async () => {
+    try {
+      const s = (await invoke("ask_disconnect_opencode_go")) as AskStatus;
+      setStatus(s);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  const setOpencodeGoAuto = useCallback(async (enabled: boolean) => {
+    try {
+      await invoke("ask_set_opencode_go_auto", { enabled });
+      const s = (await invoke("ask_status")) as AskStatus;
+      setStatus(s);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+
   const setModelSelection = useCallback(
     async (sel: "auto" | "manual", pin: string | null) => {
       try {
@@ -390,6 +426,9 @@ export function useAsk(): UseAskResult {
     connectSovereign,
     disconnectSovereign,
     setReasoningLevel,
+    connectOpencodeGo,
+    disconnectOpencodeGo,
+    setOpencodeGoAuto,
     setSovereignWindow,
     disconnectOmniroute,
     setModelSelection,

@@ -1,0 +1,173 @@
+diff --git "a/C:\\Users\\tonig\\paige\\work\\desktop-recovery\\src-tauri\\src\\ask.rs" "b/C:\\Users\\tonig\\paige\\work\\verify-opencode-go\\src-tauri\\src\\ask.rs"
+index 7968eac..d9c2684 100644
+--- "a/C:\\Users\\tonig\\paige\\work\\desktop-recovery\\src-tauri\\src\\ask.rs"
++++ "b/C:\\Users\\tonig\\paige\\work\\verify-opencode-go\\src-tauri\\src\\ask.rs"
+@@ -210,6 +210,9 @@ fn known_catalog(gateway: &GatewayId) -> Vec<ModelCandidate> {
+     GatewayId::TestHarness => TEST_HARNESS_KNOWN_MODELS,
+         // Sovereign has no static table: its catalog comes from the live
+         // owner-configured endpoint (fetch/verify-before-store).
++        // OpenCode Go has no static table: the live Go catalog is the
++        // single source (verified 2026-12-26: 42 models + capabilities).
++        GatewayId::OpencodeGo => &[],
+         GatewayId::Sovereign => &[],
+     };
+     table
+@@ -356,6 +359,7 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
+             GatewayId::Sovereign => cfg.sovereign_key().ok().flatten(),
+             GatewayId::OpenrouterDirect => cfg.openrouter_key().ok().flatten(),
+             GatewayId::Omniroute => cfg.omniroute_key().ok().flatten(),
++GatewayId::OpencodeGo => cfg.opencode_go_key().ok().flatten(),
+             _ => None,
+         };
+         // For the direct OpenRouter gateway, /v1/models is PUBLIC â€” a live
+@@ -364,9 +368,18 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
+         // "authenticated", and only then may its models be auto-selected.
+         let key_verified = match (&key, gw) {
+             (Some(k), GatewayId::OpenrouterDirect) => verify_openrouter_key(k).unwrap_or(false),
++            (Some(k), GatewayId::OpencodeGo) => verify_opencode_go_key(k).unwrap_or(false),
+             _ => false,
+         };
+-        match fetch_catalog(gw, key.as_deref()) {
++        let fetched = if matches!(gw, GatewayId::OpencodeGo) {
++            match key.as_deref() {
++                Some(k) if key_verified => opencode_go_catalog(k).map(|ids| (ids, true, None)),
++                _ => Err("no verified Go key".to_string()),
++            }
++        } else {
++            fetch_catalog(gw, key.as_deref())
++        };
++        match fetched {
+             Ok((ids, catalog_auth, free_router_context)) => {
+                 let authenticated = match gw {
+                     // OmniRoute inference falls through anonymously when
+@@ -376,6 +389,7 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
+                     GatewayId::Sovereign => catalog_auth && !ids.is_empty(),
+                     GatewayId::Omniroute => catalog_auth && !ids.is_empty(),
+                     GatewayId::OpenrouterDirect => key_verified,
++GatewayId::OpencodeGo => key_verified,
+                     _ => catalog_auth,
+                 };
+                 let detail = match gw {
+@@ -395,6 +409,13 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
+                             "public catalog reachable; connect an owner key to enable inference".to_string()
+                         }
+                     }
++                    GatewayId::OpencodeGo => {
++                        if authenticated {
++                            format!("owner key verified; {} models in catalog", ids.len())
++                        } else {
++                            "Go catalog reachable; connect an OpenCode key to enable inference".to_string()
++                        }
++                    }
+                     _ => format!("{} models in live catalog", ids.len()),
+                 };
+                 healths.push(GatewayHealth {
+@@ -1449,6 +1470,10 @@ pub struct AskStatus {
+     /// server-side schedule; None = always available).
+     #[serde(default)]
+     pub sovereign_window: Option<crate::secrets::SovereignWindow>,
++    /// Whether OpenCode Go currently participates in PAIGE Auto
++    /// (owner opt-in; external cloud, off by default).
++    #[serde(default)]
++    pub opencode_go_in_auto: bool,
+ }
+ 
+ #[tauri::command]
+@@ -1470,6 +1495,7 @@ pub fn ask_status() -> AskStatus {
+         openrouter_connected: openrouter_verified,
+         reasoning_level: cfg.reasoning_level.clone(),
+         sovereign_window: cfg.sovereign_window,
++        opencode_go_in_auto: cfg.opencode_go_in_auto,
+     }
+ }
+ 
+@@ -3021,6 +3047,89 @@ fn dispatch_provider_tool(
+ /// runtime-configurable; no endpoint is hardcoded). Rebuilt onto the recovery
+ /// base to the recorded 12-24 acceptance behavior: verified against its live
+ /// /models catalog BEFORE storing anything (verify-before-store).
++/// Verify an OpenCode Go key BEFORE storing it (same doctrine as OpenRouter):
++/// the console models endpoint is 401 for missing/invalid keys and lists the
++/// `opencode-go` provider only when the workspace actually holds a Go
++/// subscription (verified 2026-12-26: unauthenticated + bogus-key -> 401).
++/// Live Go catalog filtered to the transport this desktop build speaks:
++/// models whose record exposes `api.chat-completions`. Anthropic-native-only
++/// models are EXCLUDED (never mis-routed); embeddings/decisions filtered by
++/// type. Authenticated listing reflects exactly what the owner's key can call.
++fn opencode_go_catalog(key: &str) -> Result<Vec<String>, String> {
++    let resp = ureq::get("https://opencode.ai/inference/go/v1/models")
++        .timeout(std::time::Duration::from_secs(20))
++        .set("Authorization", &format!("Bearer {key}"))
++        .call()
++        .map_err(|e| format!("Go catalog unreachable: {e}"))?;
++    let body = resp.into_string().map_err(|e| format!("Go catalog unreadable: {e}"))?;
++    let val: serde_json::Value = serde_json::from_str(&body).map_err(|_| "Go catalog malformed".to_string())?;
++    let mut ids = Vec::new();
++    if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
++        for m in arr {
++            if m.get("type").and_then(|t| t.as_str()).unwrap_or("chat") != "chat" { continue; }
++            if m.get("api").and_then(|a| a.get("chat-completions")).is_some() {
++                if let Some(id) = m.get("id").and_then(|i| i.as_str()) { ids.push(id.to_string()); }
++            }
++        }
++    }
++    Ok(ids)
++}
++
++
++fn verify_opencode_go_key(key: &str) -> Result<bool, String> {
++    let resp = ureq::get("https://opencode.ai/console/api/v1/models")
++        .timeout(std::time::Duration::from_secs(15))
++        .set("Authorization", &format!("Bearer {key}"))
++        .call();
++    match resp {
++        Ok(r) if (200..300).contains(&r.status()) => {
++            let body = r.into_string().unwrap_or_default();
++            Ok(body.contains("opencode-go"))
++        }
++        Ok(_) => Ok(false),
++        Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => Ok(false),
++        Err(e) => Err(format!("provider unreachable: {e}")),
++    }
++}
++
++/// Connect OpenCode Go: key is verified against the owner's console first;
++/// a rejection stores NOTHING. The key enters DPAPI custody only.
++#[tauri::command]
++pub fn ask_connect_opencode_go(key: String) -> Result<AskStatus, String> {
++    let key = key.trim().to_string();
++    if key.is_empty() {
++        return Err("Paste the API key from your OpenCode console.".to_string());
++    }
++    let verified = verify_opencode_go_key(&key)?;
++    if !verified {
++        return Err(
++            "OpenCode rejected that key, or the account has no Go subscription; nothing was stored."
++                .to_string(),
++        );
++    }
++    let mut cfg = GatewayConfig::load();
++    cfg.set_opencode_go_key(&key)?;
++    Ok(ask_status())
++}
++
++/// Disconnect removes the sealed key but never touches the routing
++/// preference, so reconnecting restores the previous posture.
++#[tauri::command]
++pub fn ask_disconnect_opencode_go() -> Result<AskStatus, String> {
++    let mut cfg = GatewayConfig::load();
++    cfg.clear_opencode_go_key()?;
++    Ok(ask_status())
++}
++
++/// Sovereignty gate: OpenCode Go joins PAIGE Auto only by explicit opt-in.
++#[tauri::command]
++pub fn ask_set_opencode_go_auto(enabled: bool) -> Result<serde_json::Value, String> {
++    let mut cfg = GatewayConfig::load();
++    cfg.set_opencode_go_in_auto(enabled)?;
++    Ok(serde_json::json!({"opencode_go_in_auto": cfg.opencode_go_in_auto}))
++}
++
++
+ #[tauri::command]
+ pub fn ask_connect_sovereign(url: String, key: Option<String>) -> Result<serde_json::Value, String> {
+     let url = url.trim().trim_end_matches('/').to_string();

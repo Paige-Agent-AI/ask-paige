@@ -1,0 +1,14 @@
+diff --git "a/C:\\Users\\tonig\\paige\\work\\desktop-recovery\\src-tauri\\build.rs" "b/C:\\Users\\tonig\\paige\\work\\verify-opencode-go\\src-tauri\\build.rs"
+index f2e23b2..9e0a5d3 100644
+--- "a/C:\\Users\\tonig\\paige\\work\\desktop-recovery\\src-tauri\\build.rs"
++++ "b/C:\\Users\\tonig\\paige\\work\\verify-opencode-go\\src-tauri\\build.rs"
+@@ -28,6 +28,9 @@ fn main() {
+         "terminal_output",
+         "ask_status",
+         "ask_probe",
++        "ask_connect_opencode_go",
++        "ask_disconnect_opencode_go",
++        "ask_set_opencode_go_auto",
+         "ask_connect_openrouter",
+         "ask_disconnect_openrouter",
+         "ask_set_model_selection",

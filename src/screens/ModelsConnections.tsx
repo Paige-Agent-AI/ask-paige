@@ -342,6 +342,8 @@ function NativeModelsConnections() {
   const omniroute = ask.status?.gateways.find((gateway) => gateway.gateway === "omniroute");
   const openrouter = ask.status?.gateways.find((gateway) => gateway.gateway === "openrouter-direct");
   const sovereign = ask.status?.gateways.find((gateway) => gateway.gateway === "sovereign");
+  const opencodeGo = ask.status?.gateways.find((gateway) => gateway.gateway === "opencode-go");
+  const [goKey, setGoKey] = useState("");
   const [sovUrl, setSovUrl] = useState("");
   const [sovKey, setSovKey] = useState("");
   const catalog = ask.status?.catalog ?? [];
@@ -478,6 +480,35 @@ function NativeModelsConnections() {
                     {ask.error && <p className="connection-error" role="alert">{ask.error}</p>}
                   </>
                 )}
+              <ConnectionRow name="OpenCode Go" mark={routerLightMark} darkMark={routerDarkMark}
+                description="External coding-model subscription"
+                status={rowStatus(opencodeGo)}
+                tone={rowTone(opencodeGo)}
+                action={disclosure("go", opencodeGo && !opencodeGo.authenticated ? "Connect" : "Manage", "OpenCode Go")}>
+                {open === "go" && (
+                  <>
+                    <p className="connection-help">{opencodeGo?.detail
+                      ?? "Go models are verified against your OpenCode console key before anything is stored."}</p>
+                    <label className="connection-field"><span>OpenCode API key</span>
+                      <input type="password" autoComplete="off" spellCheck={false} value={goKey}
+                        onChange={(event) => setGoKey(event.target.value)} />
+                    </label>
+                    <Button size="sm" disabled={!goKey.trim()} onClick={async () => {
+                      if (await ask.connectOpencodeGo(goKey.trim())) setGoKey("");
+                    }}>Connect</Button>{" "}
+                    {opencodeGo?.configured && <Button size="sm" onClick={ask.disconnectOpencodeGo}>Disconnect</Button>}
+                    {opencodeGo?.authenticated && (
+                      <label className="connection-field"><span>Include in PAIGE Auto (external cloud)</span>
+                        <input type="checkbox" checked={!!ask.status?.opencode_go_in_auto}
+                          onChange={(event) => void ask.setOpencodeGoAuto(event.target.checked)} />
+                      </label>
+                    )}
+                    <small>Off by default: routing to an external provider is your explicit choice.
+                      Pinned models work without Auto.</small>
+                  </>
+                )}
+              </ConnectionRow>
+
               </ConnectionRow>              <ConnectionRow name="PAIGE Sovereign" mark={omniMark} description="Owner-operated inference node"
                 status={rowStatus(sovereign)}
                 tone={rowTone(sovereign)}

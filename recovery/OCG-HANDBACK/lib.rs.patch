@@ -1,0 +1,14 @@
+diff --git "a/C:\\Users\\tonig\\paige\\work\\desktop-recovery\\src-tauri\\src\\lib.rs" "b/C:\\Users\\tonig\\paige\\work\\verify-opencode-go\\src-tauri\\src\\lib.rs"
+index f2a1993..5ee3aae 100644
+--- "a/C:\\Users\\tonig\\paige\\work\\desktop-recovery\\src-tauri\\src\\lib.rs"
++++ "b/C:\\Users\\tonig\\paige\\work\\verify-opencode-go\\src-tauri\\src\\lib.rs"
+@@ -99,6 +99,9 @@ pub fn run() {
+             terminal::terminal_output,
+             ask::ask_status,
+             ask::ask_probe,
++            ask::ask_connect_opencode_go,
++            ask::ask_disconnect_opencode_go,
++            ask::ask_set_opencode_go_auto,
+             ask::ask_connect_openrouter,
+             ask::ask_disconnect_openrouter,
+             ask::ask_set_model_selection,

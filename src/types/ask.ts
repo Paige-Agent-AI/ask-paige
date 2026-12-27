@@ -68,6 +68,7 @@ export interface AskStatus {
   openrouter_connected: boolean;
   reasoning_level?: string | null;
   sovereign_window?: SovereignWindow | null;
+  opencode_go_in_auto?: boolean;
 }
 
 export interface SovereignWindow {
