@@ -10,6 +10,7 @@ mod supabase_logs;
 mod broker;
 mod chats;
 mod chat_images;
+mod compaction;
 mod connected_tools;
 mod gateway;
 mod github_mcp;
