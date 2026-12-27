@@ -199,6 +199,16 @@ function McpSetup({ mcp, onSaved }: {
   const [transport, setTransport] = useState<"remote" | "stdio">("remote");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
+  const [savedAs, setSavedAs] = useState("");
+
+  // Customer journey (Owner assignment 2026-12-26): the connection is named,
+  // not administered. The internal id is DERIVED from the display name and
+  // de-duplicated - the raw identifier is never a required customer field.
+  function deriveId(name: string) {
+    const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40)
+      || "connector";
+    return Date.now().toString(36) + "-" + base;
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -207,22 +217,29 @@ function McpSetup({ mcp, onSaved }: {
     const fields = new FormData(form);
     const value = (field: string) => String(fields.get(field) ?? "").trim();
     const name = value("name");
-    const id = value("id");
+    const id = deriveId(name);
     const token = value("token");
+    const headerName = value("header");
     const tokenInput = form.elements.namedItem("token");
     if (tokenInput instanceof HTMLInputElement) tokenInput.value = "";
     setProblem("");
+    setSavedAs("");
     setBusy(true);
     try {
       if (transport === "stdio") {
         await mcp.addStdio(id, name, value("command"), value("args").split(/\s+/).filter(Boolean), {}, true);
       } else {
-        await mcp.addRemote(id, name, value("url"), token ? "Bearer " + token : undefined, undefined, true);
+        const authorization = headerName && token ? headerName + " " + token
+          : token ? "Bearer " + token : undefined;
+        await mcp.addRemote(id, name, value("url"), authorization, undefined, true);
       }
+      setSavedAs(name);
       onSaved(id);
-    } catch {
-      // Add stores the configuration before connecting. A failed handshake can still leave a saved server.
-      setProblem("Check the connection error below. If PAIGE saved the server, open Manage to reconnect or remove it.");
+    } catch (e) {
+      // Honest, actionable failure: show WHY, and say explicitly whether the
+      // connector was saved so "saved" and "connected" are never conflated.
+      setProblem(String(e).replace(/^Error:\s*/, "") || "The connector could not be reached.");
+      setSavedAs("Saved but not connected - open it from the list to fix the details and retry.");
     } finally {
       setBusy(false);
     }
@@ -232,36 +249,41 @@ function McpSetup({ mcp, onSaved }: {
     <form className="provider-form" onSubmit={submit}>
           <label>Transport
             <select value={transport} onChange={(event) => setTransport(event.target.value as "remote" | "stdio")}>
-              <option value="remote">Remote HTTPS</option>
-              <option value="stdio">Local process (stdio)</option>
+              <option value="remote">Remote server (HTTPS)</option>
+              <option value="stdio">Local process</option>
             </select>
           </label>
-          <div className="provider-fields">
-            <label>Connection ID<input name="id" required /></label>
-            <label>Display name<input name="name" required /></label>
-          </div>
+          <label>Connector name<input name="name" required placeholder="Company Ticket System" /></label>
           {transport === "remote" ? (
             <label>Server URL<input name="url" type="url" placeholder="https://example.com/mcp" required /></label>
           ) : (
             <div className="provider-fields">
-              <label>Command<input name="command" required /></label>
-              <label>Arguments<input name="args" placeholder="Space-separated arguments" /></label>
+              <label>Command<input name="command" required placeholder="node" /></label>
+              <label>Arguments<input name="args" placeholder="path\\to\\server.js" /></label>
             </div>
           )}
       {transport === "remote" && (
-        <label>
-          Bearer token (optional)
-          <input name="token" type="password" autoComplete="off" spellCheck={false} />
-        </label>
+        <>
+          <label>
+            Authentication token (optional)
+            <input name="token" type="password" autoComplete="off" spellCheck={false} />
+          </label>
+          <label>
+            Header name (leave blank for Authorization: Bearer)
+            <input name="header" type="text" placeholder="apikey" autoComplete="off" />
+          </label>
+        </>
       )}
-      {problem && <p className="connection-help" role="status">{problem}</p>}
+      {problem && <p className="connection-error" role="alert">{problem}</p>}
+      {savedAs && <p className="connection-help" role="status">{savedAs}</p>}
       <div className="provider-buttons">
-        <Button type="submit" size="sm" variant="primary" disabled={busy}>{busy ? "Connecting…" : "Add & connect"}</Button>
+        <Button type="submit" size="sm" variant="primary" disabled={busy}>
+          {busy ? "Connecting…" : "Connect"}
+        </Button>
       </div>
     </form>
   );
 }
-
 function GatewayKey({ label, onConnect }: { label: string; onConnect: (key: string) => Promise<unknown> }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
