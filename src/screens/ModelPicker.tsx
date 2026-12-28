@@ -237,7 +237,7 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
           </div>
           {onConnections && <div className="ask-model-connections">
             {status?.gateways.length ? <dl aria-label="Connection status">
-              {status.gateways.map(item => <div key={item.gateway}>
+              {status.gateways.filter(item => item.gateway !== "omniroute").map(item => <div key={item.gateway}>
                 <dt>{gatewayNames[item.gateway] ?? item.label}</dt>
                 <dd>{item.gateway === "sovereign" ? privateChatStatus(status).label
                   : item.gateway === "opencode-go" && go ? go.label : gatewayStateLabels[item.state] ?? "Status unavailable"}</dd>
