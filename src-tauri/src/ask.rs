@@ -213,9 +213,6 @@ fn known_catalog(gateway: &GatewayId) -> Vec<ModelCandidate> {
         // OpenCode Go has no static table: the live Go catalog is the
         // single source (verified 2026-12-26: 42 models + capabilities).
         GatewayId::OpencodeGo => &[],
-        // OpenCode Go has no static table: the live Go catalog is the
-        // single source (verified 2026-12-26: 42 models + capabilities).
-        GatewayId::OpencodeGo => &[],
         GatewayId::Sovereign => &[],
     };
     table
@@ -363,7 +360,6 @@ pub fn probe_gateways() -> (Vec<GatewayHealth>, Vec<ModelCandidate>) {
             GatewayId::OpenrouterDirect => cfg.openrouter_key().ok().flatten(),
             GatewayId::Omniroute => cfg.omniroute_key().ok().flatten(),
 GatewayId::OpencodeGo => cfg.opencode_go_key().ok().flatten(),
-GatewayId::OpencodeGo => cfg.opencode_go_key().ok().flatten(),
             _ => None,
         };
         // For the direct OpenRouter gateway, /v1/models is PUBLIC — a live
@@ -372,7 +368,6 @@ GatewayId::OpencodeGo => cfg.opencode_go_key().ok().flatten(),
         // "authenticated", and only then may its models be auto-selected.
         let key_verified = match (&key, gw) {
             (Some(k), GatewayId::OpenrouterDirect) => verify_openrouter_key(k).unwrap_or(false),
-            (Some(k), GatewayId::OpencodeGo) => verify_opencode_go_key(k).unwrap_or(false),
             (Some(k), GatewayId::OpencodeGo) => verify_opencode_go_key(k).unwrap_or(false),
             _ => false,
         };
