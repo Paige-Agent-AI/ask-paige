@@ -2761,12 +2761,52 @@ fn reflect_sovereign_status(gateways: &mut Vec<GatewayHealth>, configured: bool,
     }
 }
 
+/// Report configured gateways even when this session's probe scope never reached them.
+///
+/// The startup scope covers the free routers only, which is correct for spend and privacy. But no
+/// status row meant no UI state, and the Connections panel rendered that silence as a missing
+/// connection: "Not checked", an empty API key field, and a disabled work switch - while a valid
+/// sealed OpenCode Go key sat on disk and worked. The practical effect was worse than confusing:
+/// it trained the owner to paste a stored credential again, exposing on screen a secret that never
+/// needed to leave the machine (Owner complaint 2026-12-28).
+///
+/// Reports presence only. It never claims reachability or authentication, because no check ran.
+fn reflect_saved_gateways(gateways: &mut Vec<GatewayHealth>, cfg: &GatewayConfig) {
+    for gw in [GatewayId::OpencodeGo, GatewayId::OpenrouterDirect, GatewayId::Omniroute, GatewayId::Magnitude] {
+        if gateways.iter().any(|row| row.gateway == gw.key()) {
+            continue;
+        }
+        let stored = match gw {
+            GatewayId::OpencodeGo => &cfg.opencode_go_key_protected,
+            GatewayId::OpenrouterDirect => &cfg.openrouter_key_protected,
+            GatewayId::Omniroute => &cfg.omniroute_key_protected,
+            GatewayId::Magnitude => &cfg.magnitude_key_protected,
+            GatewayId::Sovereign | GatewayId::TestHarness => continue,
+        };
+        if stored.as_deref().unwrap_or_default().is_empty() {
+            continue;
+        }
+        gateways.push(GatewayHealth {
+            gateway: gw.key().to_string(),
+            label: gw.label().to_string(),
+            configured: true,
+            reachable: false,
+            authenticated: false,
+            catalog_count: 0,
+            detail: "Saved on this computer - not contacted yet this session.".into(),
+            state: crate::gateway::GatewayState::SavedUnchecked,
+            rank: gateways.len(),
+        });
+    }
+}
+
 fn status_for_connections(explicit_refresh: bool) -> AskStatus {
     let cfg = GatewayConfig::load();
     let (mut gateways, catalog) = probe_gateways(&cfg, status_scope(&cfg, explicit_refresh));
     if !isolated_harness() && std::env::var_os("PAIGE_OFFLINE_FIXTURE").is_none() {
         reflect_sovereign_status(&mut gateways, cfg.sovereign_base_url.is_some(), sovereign_open(&cfg));
     }
+    reflect_saved_gateways(&mut gateways, &cfg);
     // "Connected" means the stored key VERIFIED live against OpenRouter's
     // authenticated endpoint during this probe — not merely that a key exists.
     let openrouter_verified = gateways
@@ -5992,6 +6032,34 @@ mod voice_tests {
         // External routes stay minimal: personality yes, named company facts no.
         assert!(!go[0]["content"].as_str().unwrap().contains("Alijah"),
             "named company facts must not ride a third-party transport by default");
+    }
+
+    #[test]
+    fn a_saved_key_is_never_reported_as_no_connection() {
+        // The RC9 live complaint: key sealed on disk, panel claiming "Not checked" and asking for it.
+        let mut cfg = GatewayConfig::default();
+        cfg.opencode_go_key_protected = Some("sealed-blob".into());
+        let mut rows = Vec::new();
+        reflect_saved_gateways(&mut rows, &cfg);
+        let go = rows.iter().find(|row| row.gateway == "opencode-go")
+            .expect("a configured gateway must be reported even when unprobed");
+        assert!(go.configured, "presence of a sealed key is a configured connection");
+        assert_eq!(go.state, crate::gateway::GatewayState::SavedUnchecked);
+        assert!(!go.reachable && !go.authenticated,
+            "no check ran, so nothing may claim reachability or authentication");
+        // And an unconfigured gateway stays genuinely absent rather than being invented.
+        let mut bare = GatewayConfig::default();
+        bare.opencode_go_key_protected = Some(String::new());
+        let mut none = Vec::new();
+        reflect_saved_gateways(&mut none, &bare);
+        assert!(none.iter().all(|row| row.gateway != "opencode-go"),
+            "an empty stored value is not a connection");
+        bare.opencode_go_key_protected = Some("x".into());
+        let mut once = Vec::new();
+        reflect_saved_gateways(&mut once, &bare);
+        reflect_saved_gateways(&mut once, &bare);
+        assert_eq!(once.iter().filter(|row| row.gateway == "opencode-go").count(), 1,
+            "a probed row is never duplicated");
     }
 
     #[test]

@@ -16,6 +16,7 @@ export type GatewayState =
   | "no_models"
   | "configured_offline"
   | "online_unauthenticated"
+  | "saved_unchecked"
   | "not_configured";
 
 // Six-state vocabulary (parity rebuild of the 12-24/25 Intelligence UX;
@@ -30,15 +31,19 @@ export const gatewayStateLabels: Record<GatewayState, string> = {
   no_models: "No models",
   configured_offline: "Offline",
   online_unauthenticated: "Key needed",
+  saved_unchecked: "Saved",
   not_configured: "Not configured",
 };
 
+// A saved, unverified key is not a fault. Marking it "attention" is what pushed owners to re-enter
+// credentials they had already stored safely.
 export const gatewayStateTones: Record<GatewayState, "ready" | "attention" | "offline"> = {
   connected: "ready",
   needs_sign_in: "attention",
   no_models: "attention",
   configured_offline: "offline",
   online_unauthenticated: "attention",
+  saved_unchecked: "ready",
   not_configured: "offline",
 };
 

@@ -188,6 +188,11 @@ pub enum GatewayState {
     ConfiguredOffline,
     /// Endpoint answered (public catalog) with no verified credential.
     OnlineUnauthenticated,
+    /// A credential is stored on this computer and no check has run against it yet in this session.
+    /// Deliberately distinct from ConfiguredOffline: nothing failed and no endpoint was contacted.
+    /// Owners were previously told a saved key was missing because an unprobed gateway produced no
+    /// status row at all (Owner complaint 2026-12-28).
+    SavedUnchecked,
     /// Nothing stored for this gateway.
     #[default]
     NotConfigured,

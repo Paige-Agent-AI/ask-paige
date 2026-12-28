@@ -250,6 +250,18 @@ export function useAsk(): UseAskResult {
     void invoke<AskReceipt[]>("ask_receipts").then(setReceipts).catch(() => {});
   }, [refresh]);
 
+  // A stored credential should behave like a connection. Verify saved gateways once after launch so
+  // the owner can simply use them instead of hunting for a key they already entered - the complaint
+  // on 2026-12-28 was not that Go failed, it was that Go looked disconnected while its sealed key sat
+  // on disk. One probe per session; no key is re-entered and no inference spend occurs.
+  const verifiedStoredRoutes = useRef(false);
+  useEffect(() => {
+    if (verifiedStoredRoutes.current || !status) return;
+    if (!status.gateways.some((gateway) => gateway.state === "saved_unchecked")) return;
+    verifiedStoredRoutes.current = true;
+    void refresh(true);
+  }, [status, refresh]);
+
   const start = useCallback(
     async (invokeTurn: (requestId: string) => Promise<AskTurnStarted>): Promise<AskTurnStarted | null> => {
       if (turnRef.current || earlyEvents.current) return null;
