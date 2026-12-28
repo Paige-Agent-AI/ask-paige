@@ -1,4 +1,38 @@
+/// UTC wall-clock stamp from unix seconds, without pulling a date crate into the build.
+fn utc_stamp(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 1 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y0 + 1 } else { y0 };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d,
+        (secs % 86400) / 3600, (secs % 3600) / 60, secs % 60)
+}
+
 fn main() {
+    // Build identity: the Owner must be able to verify which build is live on their own workstation
+    // instead of trusting an agent's report. Override with PAIGE_BUILD_REV when the source tree is
+    // not a checkout; unknown stays unknown rather than becoming a guess.
+    let rev = std::env::var("PAIGE_BUILD_REV").ok().filter(|s| !s.is_empty())
+        .or_else(|| std::process::Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"]).output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=PAIGE_BUILD_REV={}", rev);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    println!("cargo:rustc-env=PAIGE_BUILD_UTC={}", utc_stamp(secs));
+    println!("cargo:rerun-if-env-changed=PAIGE_BUILD_REV");
+    println!("cargo:rerun-if-changed=canonical/PAIGE-VOICE.md");
+    println!("cargo:rerun-if-changed=canonical/PAIGE-ORIGINS.md");
     let mut app_manifest = tauri_build::AppManifest::new();
     app_manifest = app_manifest.commands(&[
         "greet",

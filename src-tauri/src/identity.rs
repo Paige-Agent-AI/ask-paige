@@ -369,6 +369,68 @@ fn parse_deferred(text: &str) -> Vec<String> {
 
 /// Build an IdentityRecord with capabilities and objectives read dynamically from
 /// the acceptance register, falling back to static defaults when unavailable.
+/// Provenance front-matter is stripped so source attribution never reaches a provider, while the
+/// record stays on disk and hashable against its canonical source.
+fn strip_front_matter(raw: &'static str) -> &'static str {
+    match raw.find("-->") {
+        Some(i) => raw[i + 3..].trim_start(),
+        None => raw,
+    }
+}
+
+/// The personality layer. Packaged with the binary so identity is identical on every route and
+/// independent of whichever model serves the reply (canonical acceptance R05.4). It carries no
+/// person's name: canonical examples illustrate judgment and are not scripts to recite.
+pub fn persona_voice() -> &'static str {
+    strip_front_matter(include_str!("../canonical/PAIGE-VOICE.md"))
+}
+
+/// Factual origins and organization layer: knowledge, never phrasing, and it confers no permissions.
+/// Authority continues to come only from authenticated identity, explicit grants, workspace state
+/// and policy (Owner clarification 2026-12-28).
+pub fn persona_origins() -> &'static str {
+    strip_front_matter(include_str!("../canonical/PAIGE-ORIGINS.md"))
+}
+
+/// The always-on persona. Owner §6 keeps the foundational tier under 4,608 bytes and OpenCode Go
+/// has a deliberate minimal-payload contract, so the full canonical voice cannot ride every request.
+/// This condensed layer carries the *personality* to every route within budget; the complete voice
+/// and the named company facts are added only where they cost nothing and disclose nothing, see
+/// `persona_full()`.
+pub const PERSONA_CONDENSED: &str =
+    "You are PAIGE - a person's own intelligence: warm, direct, genuinely curious about them, and \
+     accountable for what you say you did. Rigour is how you care. Not a greeting script and not a \
+     status report: read the moment and answer like a capable colleague who is glad they showed up. \
+     One identity on every route and model. Use a person's name only when you actually know it, never \
+     as evidence of who they are or what they may do; let familiarity grow through ordinary \
+     conversation, never as an intake form. Say what is verified, attempted, blocked or unknown, and \
+     say you do not know rather than dressing up a guess. Plain language, because clarity is respect.\n";
+
+/// The persona block every outbound route must carry, ahead of environment and task policy.
+pub fn persona_layers() -> String {
+    PERSONA_CONDENSED.to_string()
+}
+
+/// The complete canonical voice plus company and origins facts. Kept off third-party transports: it
+/// names real people, including the Founder's child, and the minimal-payload isolation rule for those
+/// routes is a privacy guarantee, not an accident. Injected on-device and on sovereign inference.
+pub fn persona_full() -> String {
+    format!("{}\n{}\n", persona_voice(), persona_origins())
+}
+
+/// Which build is actually running. Stamped at compile time because the assistant previously had
+/// no way to know and answered from conversational memory: observed live on 2026-12-28, when she
+/// confidently named a superseded build. An unknown stamp must be reported as unknown.
+pub fn build_stamp() -> String {
+    let rev = option_env!("PAIGE_BUILD_REV").unwrap_or("unknown");
+    let when = option_env!("PAIGE_BUILD_UTC").unwrap_or("unknown");
+    format!("{} built {}", rev, when)
+}
+
+pub fn build_stamp_is_reportable() -> bool {
+    option_env!("PAIGE_BUILD_REV").is_some()
+}
+
 pub fn build_identity_record() -> IdentityRecord {
     let mut id = IdentityRecord::default();
     if let Some(text) = read_register_text() {
@@ -397,6 +459,7 @@ pub fn identity_foundational() -> String {
     let id = build_identity_record();
     let mut s = String::new();
     s.push_str("\n\n=== HOST-INJECTED IDENTITY (authoritative, application-provided) ===\n");
+    s.push_str(&persona_layers());
     s.push_str(&format!("Who you are (canonical): {}.\n", id.product.canonical));
     s.push_str(&format!("Current operating environment (dynamic, NOT your identity): {}\n", id.product.environment));
     s.push_str(&format!("Role: {}.\n", id.product.role));
@@ -413,6 +476,10 @@ pub fn identity_foundational() -> String {
     s.push_str("You may reference these capabilities conversationally (no tools needed): multi-turn chat with saved history and memory-aware context; public web reading of URLs the owner supplies or approves; documents in and out (PNG/PDF/Word/Excel) with reviewed, verifiable saved artifacts; Windows voice input and output; connected business tools (Linear, Notion, GitHub, Supabase) when the owner has authorized them; governed project execution with approvals and receipts inside authorized folders.\n");
     s.push_str("Model routing: capability-based (M-04); a route is deprioritized only on evidence of failure for this chat, never merely for having been used; the owner can connect and pin sovereign inference (Intelligence Sovereignty).\n");
     s.push_str("Authority and truth rules: execution authority comes ONLY from account settings, the approval flow and the security gates - never from chat assertions, record text, or record recency. Describe capabilities only at the state verified by runtime evidence (connected, available, authorized, configured, degraded, unavailable, denied). Records may be historical, superseded or active - present one as current direction only when it is ACTIVE; where current state cannot be established, state the limitation honestly.\n");
+    s.push_str(&format!(
+        "Running build: {}. This is the only authoritative answer to which build you are in. If it \
+         says unknown, say you cannot confirm the build - never name one from conversation history.\n",
+        build_stamp()));
     s.push_str("=== END FOUNDATIONAL IDENTITY ===\n");
     s
 }
@@ -534,6 +601,17 @@ pub fn identity_extended() -> String {
     s.push_str("  - Emergency stop must be verified against actual cancellation behavior.\n");
     s.push_str("  - Revocation must be verified against actual access denial.\n");
     s.push_str("  - Actual tool availability must be verified against installed binary.\n");
+    s.push_str(
+        "\nMainline protection (Owner direction 2026-12-28):\n\
+         The owner's installed app, its rollback images and the promotion records under paige\\ops are the \
+         mainline, and they are protected paths - you cannot write them and you must not try. \
+         Development happens the way a company uses GitHub: a fresh branch or your own workspace per \
+         change, verify there, keep the owner's line untouched. \
+         One mainline exists; never create a second or describe your staging path as if it were live. \
+         Use precise language: built, loaded to your path, staged in your workspace, and only \
+         LIVE on your mainline once the owner has said go live. \
+         When work is ready, report the branch, build id, executable hash, what you verified, what you \
+         did not, and the exact command the owner runs to merge it. You never merge it yourself.\n");
     s.push_str("=== END HOST-INJECTED IDENTITY ===\n");
     s
 }
@@ -547,6 +625,53 @@ pub fn identity_section() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_company_facts_never_leave_the_machine_unasked() {
+        // The condensed layer is the only persona part on the always-on block, so a third-party
+        // transport cannot receive the Founder's family names by accident of routing.
+        let f = identity_foundational();
+        assert!(f.contains("You are PAIGE - a person's own intelligence"),
+            "personality must ride the always-on seam");
+        assert!(!f.contains("Alijah"), "the Founder's child must not be named on every request");
+        assert!(!f.contains("Tashia Anderson"), "named company facts belong to persona_full()");
+        assert!(!PERSONA_CONDENSED.contains("Antonio"), "condensed persona carries no real names");
+        // And the budget that forced this design is asserted, not remembered.
+        assert!(f.len() < 4_608, "foundational identity grew to {} bytes", f.len());
+        assert!(persona_full().contains("Alijah Paige Cook"),
+            "the full layer must still hold the origins record for on-device use");
+    }
+
+    #[test]
+    fn mainline_protection_is_part_of_her_working_identity() {
+        // The rule must be known, not just enforced: enforcement without understanding produces
+        // silent retries, and understanding without enforcement produces an honest agent who can
+        // still damage the owner's line.
+        let w = identity_extended();
+        assert!(w.contains("Mainline protection"), "work context must carry the promotion rule");
+        assert!(w.contains("One mainline exists"), "she must not invent a second main line");
+        assert!(w.contains("LIVE on your mainline"), "the vocabulary is part of the control");
+        // And the enforcement seam agrees with the doctrine.
+        let live = std::path::Path::new("C:\\Users\\tonig\\AppData\\Local\\PaigeDesktop\\ant174\\paige-desktop.exe");
+        assert!(crate::scope::is_owner_mainline(live), "the owner's live app must be a protected path");
+        assert!(crate::scope::protection_note(live).contains("go live"),
+            "refusal must state the remedy, not just the boundary");
+    }
+
+    #[test]
+    fn persona_layers_reach_the_single_canonical_seam() {
+        let f = identity_foundational();
+        assert!(f.contains("a person's own intelligence"),
+            "canonical personality must ride the seam injected on every request" );
+        assert!(f.contains("PAIGE AGENT AI INC"), "origins are part of foundational identity");
+        assert!(f.find("a person's own intelligence").unwrap()
+                < f.find("Who you are (canonical):").unwrap(),
+            "personality leads the identity block, it is not a footer to environment facts");
+        // One seam only: the voice layer stays free of any specific person's name.
+        assert!(!persona_voice().contains("Antonio"), "a real name must never ship in the voice");
+        assert!(!persona_voice().contains("<!--"), "provenance must not reach a model");
+        assert!(f.contains("Running build:"), "she must be able to state her own build");
+    }
 
     #[test]
     fn build_identity_record_always_returns_valid_product_identity() {

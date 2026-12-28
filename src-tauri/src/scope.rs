@@ -373,7 +373,51 @@ fn protected_config_dir() -> Option<PathBuf> {
     .clone()
 }
 
+fn canonical_root(path: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&path).map(|c| compare_form(&c)).unwrap_or_else(|_| compare_form(&path))
+}
+
+/// The owner's mainline: the installed app they launch, every rollback image, and the promotion
+/// records that authorize changing them. An agent or PAIGE must never be able to replace the binary
+/// the owner runs, or edit the ledger that says a change was approved. Owner direction 2026-12-28:
+/// work happens on a branch or in PAIGE's own workspace and merges to mainline only on an explicit
+/// go-live. Enforced here because prose is not a control.
+fn owner_protected_roots() -> Vec<PathBuf> {
+    static ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let mut out = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            for live in ["PaigeDesktop", "AskPaigePreview"] {
+                out.push(canonical_root(local.join(live)));
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            out.push(canonical_root(home.join("paige").join("ops")));
+        }
+        out
+    }).clone()
+}
+
+pub(crate) fn is_owner_mainline(canon: &Path) -> bool {
+    let canon = compare_form(canon);
+    owner_protected_roots().iter().any(|r| canon.starts_with(r))
+}
+
+/// Actionable refusal: the old text was accurate but told her nothing about the boundary.
+pub(crate) fn protection_note(canon: &Path) -> String {
+    if is_owner_mainline(canon) {
+        "That is the owner's live app or promotion record (mainline). I do not write there: I develop \
+         on my own branch or in my own workspace, verify the build, then report the build id and hash \
+         and ask the owner to go live. Ask me for the go-live command if you want it applied.".to_string()
+    } else {
+        "This is a protected location.".into()
+    }
+}
+
 pub(crate) fn is_protected_path(canon: &Path) -> bool {
+    if is_owner_mainline(canon) {
+        return true;
+    }
     let Some(config) = protected_config_dir() else { return false };
     let canon = compare_form(canon);
     canon == config || canon.starts_with(&config)
@@ -392,7 +436,7 @@ pub fn is_authorized_canonical(canon: &Path, want_write: bool) -> bool {
 /// attachment. A nested grant belonging to a different entity is not covered by
 /// a chat pinned to an enclosing entity's root.
 pub(crate) fn verify_attachment_scope(path: &Path, project: Option<&str>) -> Result<(), String> {
-    if is_protected_path(path) { return Err("This is a protected location.".into()); }
+    if is_protected_path(path) { return Err(protection_note(path)); }
     read_scope(|state| {
         let grant_for = |target: &Path| state.grants.iter()
             .filter(|g| grant_covers(g, target, false, state.mode))

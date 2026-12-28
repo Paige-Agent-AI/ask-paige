@@ -1019,7 +1019,7 @@ pub(crate) fn open_attachment(input: &str, project: Option<&str>) -> Result<(Pat
         let checked = validate_target(&current, name.to_str().ok_or("Invalid filename.")?, true)?;
         current.push(name);
         if checked != current { return Err("The attachment path was redirected or aliased.".into()); }
-        if crate::scope::is_protected_path(&current) { return Err("This is a protected location.".into()); }
+        if crate::scope::is_protected_path(&current) { return Err(crate::scope::protection_note(&current)); }
         parents.push(parent);
     }
     if !crate::scope::is_authorized_canonical(&current, false) {

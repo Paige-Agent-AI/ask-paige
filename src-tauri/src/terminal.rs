@@ -351,7 +351,7 @@ fn validate_cwd(cwd: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, String>
     // The same protected-location invariant the broker applies must hold for
     // every native execution surface, including the terminal.
     if crate::scope::is_protected_path(&canon) {
-        return Err("working directory is inside a protected PAIGE location".to_string());
+        return Err(crate::scope::protection_note(&canon));
     }
     let allowed = allowed_roots.iter().any(|r| canon == *r || canon.starts_with(r));
     if !allowed {

@@ -506,9 +506,20 @@ pub async fn project_provision_worktree(
 }
 
 /// Provisioning core shared by the command and the conversational tool.
+/// One workspace provisioning operation at a time. Deliberately NOT the turn lock: provisioning runs
+/// as a tool *inside* a turn that already holds the turn lock, so taking it here deadlocked by
+/// construction - the live record on 2026-12-28 was "Could not acquire the active turn lock: lock
+/// acquisition failed", which is why PAIGE could never create her own workspace during real work.
+/// This mutex still serializes provisioning against itself and leaves turn serialization untouched.
+static WORKTREE_PROVISION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_provision() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    Ok(WORKTREE_PROVISION.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub(crate) fn provision_worktree_sync(app: &AppHandle, owner: usize, root: &str, branch: &str) -> Result<String, String> {
     let branch = sanitize_worktree_branch(branch)?;
-    let _turn = crate::chats::ChatsStore::lock_turn()?;
+    let _turn = lock_provision()?;
     let state = app.state::<Mutex<ProjectState>>();
     let cwd = validate_workflow_git_root(&state.lock().unwrap(), root)?;
         let probe = run_workflow_git(&cwd, &[
