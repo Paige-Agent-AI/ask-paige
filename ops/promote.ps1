@@ -12,7 +12,7 @@ $ROLLBACK  = 'C:\Users\tonig\AppData\Local\PaigeDesktop\ant174\rollback'
 $AGENT     = 'C:\Users\tonig\paige\work\combined52\source\src-tauri\target\release\paige-desktop.exe'
 $CUSTODY   = 'C:\Users\tonig\paige\custody\ZONES'
 $Z1ROOT    = 'C:\Users\tonig\AppData\Local\PaigeZones'
-$LEDGER    = 'C:\Users\tonig\paige\ops\zone-ledger.json'
+$LEDGER    = 'C:\Users\tonig\paige\ops\zone-ledger.jsonl'
 $SHORTCUT  = 'C:\Users\tonig\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Ask PAIGE.lnk'
 
 function Get-H16($p) { if (Test-Path $p) { (Get-FileHash $p).Hash.Substring(0,16) } else { 'MISSING' } }
@@ -27,12 +27,12 @@ function LiveTarget {
     return '(no shortcut found)'
 }
 
-$read = [System.Collections.Generic.List[object]]::new()
-if (Test-Path $LEDGER) { $read = (Get-Content $LEDGER -Raw | ConvertFrom-Json) }
-
+# Append-only journal. The earlier whole-file rewrite threw "Collection was of a fixed size" once a
+# promotion had already completed, which meant the binary changed while its authorization record
+# silently failed to write - the exact failure this file exists to prevent. Appending cannot do that.
 function Save-Ledger($entry) {
-    $read.Add($entry) | Out-Null
-    $read | ConvertTo-Json -Depth 6 | Set-Content $LEDGER -Encoding UTF8
+    $line = $entry | ConvertTo-Json -Compress -Depth 6
+    Add-Content -Path $LEDGER -Value $line -Encoding UTF8
 }
 
 function Show-Status {
@@ -100,6 +100,10 @@ switch ($Verb) {
         $bk = Join-Path $ROLLBACK "paige-desktop.$before.exe"
         Copy-Item $MAINLINE $bk -Force
         if ((Get-H16 $bk) -ne $before) { throw 'rollback image verification failed' }
+        # Authorization is recorded BEFORE the owner's binary changes, so an interrupted promotion is
+        # still a traceable one rather than an unexplained hash drift.
+        Save-Ledger ([pscustomobject]@{ at=(Stamp); action='promote-intent'; id=$Id; hash=(Get-H16 $src); zone='Z3';
+            source=$src; mainline_before=$before; rollback_image=$bk; approved=$GoLive; note='authorized, not yet written' })
         # The mainline carries a read-only tripwire so agents cannot overwrite it silently. A recorded
         # owner go-live is the only thing permitted to clear it, and the flag goes straight back up.
         Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $false

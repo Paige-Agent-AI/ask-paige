@@ -1,0 +1,81 @@
+﻿{
+    "tested_utc":  "2026-12-28 20:46:25Z",
+    "method":  "strict fixture isolation (PAIGE_OFFLINE_FIXTURE); launch + window + 22s liveness",
+    "scope_note":  "Rollback readiness only. Not a functional acceptance of older builds, and not a T3 customer outcome.",
+    "mainline_now":  "60363095A302FE18",
+    "store_drift":  [
+
+                    ],
+    "results":  [
+                    {
+                        "build":  "RC1",
+                        "hash":  "6FE35D8380A55424",
+                        "result":  "PASS launch + window + liveness",
+                        "window":  "Ask PAIGE",
+                        "pid":  140780,
+                        "stderr_bytes":  0,
+                        "fixture":  "C:\\Users\\tonig\\AppData\\Local\\Temp\\ask-founder-reopen-rollback-154315\\b-RC1",
+                        "path":  "C:\\Users\\tonig\\AppData\\Local\\PaigeDesktop\\ant174\\rollback\\paige-desktop.pre-20261228-115123.exe"
+                    },
+                    {
+                        "build":  "RC2",
+                        "hash":  "33B8D6973534B60C",
+                        "result":  "PASS launch + window + liveness",
+                        "window":  "Ask PAIGE",
+                        "pid":  56784,
+                        "stderr_bytes":  0,
+                        "fixture":  "C:\\Users\\tonig\\AppData\\Local\\Temp\\ask-founder-reopen-rollback-154315\\b-RC2",
+                        "path":  "C:\\Users\\tonig\\AppData\\Local\\PaigeDesktop\\ant174\\rollback\\paige-desktop.pre-20261228-123653.exe"
+                    },
+                    {
+                        "build":  "RC3",
+                        "hash":  "79DF1271056B5CF9",
+                        "result":  "PASS launch + window + liveness",
+                        "window":  "Ask PAIGE",
+                        "pid":  35604,
+                        "stderr_bytes":  0,
+                        "fixture":  "C:\\Users\\tonig\\AppData\\Local\\Temp\\ask-founder-reopen-rollback-154315\\b-RC3",
+                        "path":  "C:\\Users\\tonig\\AppData\\Local\\PaigeDesktop\\ant174\\rollback\\paige-desktop.pre-20261228-130159.exe"
+                    },
+                    {
+                        "build":  "RC5",
+                        "hash":  "A9E50342FF47F196",
+                        "result":  "PASS launch + window + liveness",
+                        "window":  "Ask PAIGE",
+                        "pid":  31152,
+                        "stderr_bytes":  0,
+                        "fixture":  "C:\\Users\\tonig\\AppData\\Local\\Temp\\ask-founder-reopen-rollback-154315\\b-RC5",
+                        "path":  "C:\\Users\\tonig\\AppData\\Local\\PaigeDesktop\\ant174\\rollback\\paige-desktop.pre-20261228-143929.exe"
+                    },
+                    {
+                        "build":  "RC6",
+                        "hash":  "5F77F1696BA0E53E",
+                        "result":  "PASS launch + window + liveness",
+                        "window":  "Ask PAIGE",
+                        "pid":  164992,
+                        "stderr_bytes":  0,
+                        "fixture":  "C:\\Users\\tonig\\AppData\\Local\\Temp\\ask-founder-reopen-rollback-154315\\b-RC6",
+                        "path":  "C:\\Users\\tonig\\AppData\\Local\\PaigeDesktop\\ant174\\rollback\\paige-desktop.pre-20261228-145735.exe"
+                    },
+                    {
+                        "build":  "RC7",
+                        "hash":  "4740ABDA57891CA9",
+                        "result":  "PASS launch + window + liveness",
+                        "window":  "Ask PAIGE",
+                        "pid":  91544,
+                        "stderr_bytes":  0,
+                        "fixture":  "C:\\Users\\tonig\\AppData\\Local\\Temp\\ask-founder-reopen-rollback-154315\\b-RC7",
+                        "path":  "C:\\Users\\tonig\\AppData\\Local\\PaigeDesktop\\ant174\\rollback\\paige-desktop.pre-20261228-151013.exe"
+                    },
+                    {
+                        "build":  "RC8",
+                        "hash":  "60363095A302FE18",
+                        "result":  "PASS launch + window + liveness",
+                        "window":  "Ask PAIGE",
+                        "pid":  136564,
+                        "stderr_bytes":  0,
+                        "fixture":  "C:\\Users\\tonig\\AppData\\Local\\Temp\\ask-founder-reopen-rollback-154315\\b-RC8",
+                        "path":  "C:\\Users\\tonig\\AppData\\Local\\PaigeDesktop\\ant174\\rollback\\paige-desktop.60363095A302FE18.exe"
+                    }
+                ]
+}
