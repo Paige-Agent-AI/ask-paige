@@ -1,0 +1,137 @@
+<# Ask PAIGE zone promotion. Z3 (owner mainline) requires an explicit -GoLive phrase.
+   Read-only unless a verb is given. Never touches Z3 without a recorded owner authorization. #>
+[CmdletBinding()]
+param(
+    [Parameter(Position=0)][ValidateSet('status','stage','promote','rollback','zones')][string]$Verb='status',
+    [string]$From, [string]$Id, [string]$GoLive, [string]$To, [switch]$WithWorkspace
+)
+
+$ErrorActionPreference = 'Stop'
+$MAINLINE  = 'C:\Users\tonig\AppData\Local\PaigeDesktop\ant174\paige-desktop.exe'
+$ROLLBACK  = 'C:\Users\tonig\AppData\Local\PaigeDesktop\ant174\rollback'
+$AGENT     = 'C:\Users\tonig\paige\work\combined52\source\src-tauri\target\release\paige-desktop.exe'
+$CUSTODY   = 'C:\Users\tonig\paige\custody\ZONES'
+$Z1ROOT    = 'C:\Users\tonig\AppData\Local\PaigeZones'
+$LEDGER    = 'C:\Users\tonig\paige\ops\zone-ledger.json'
+$SHORTCUT  = 'C:\Users\tonig\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Ask PAIGE.lnk'
+
+function Get-H16($p) { if (Test-Path $p) { (Get-FileHash $p).Hash.Substring(0,16) } else { 'MISSING' } }
+function Stamp { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+
+# The launch target is read from the shortcut, so status proves what the owner actually runs.
+function LiveTarget {
+    if (Test-Path $SHORTCUT) {
+        $sh = (New-Object -ComObject WScript.Shell).CreateShortcut($SHORTCUT)
+        return $sh.TargetPath
+    }
+    return '(no shortcut found)'
+}
+
+$read = [System.Collections.Generic.List[object]]::new()
+if (Test-Path $LEDGER) { $read = (Get-Content $LEDGER -Raw | ConvertFrom-Json) }
+
+function Save-Ledger($entry) {
+    $read.Add($entry) | Out-Null
+    $read | ConvertTo-Json -Depth 6 | Set-Content $LEDGER -Encoding UTF8
+}
+
+function Show-Status {
+    $live = LiveTarget
+    Write-Host '=== Ask PAIGE zones (hash = SHA-256 first 16 hex, uppercase) ==='
+    Write-Host ("  Z0 agent build path : {0}  {1}" -f (Get-H16 $AGENT), $AGENT)
+    Write-Host ("  Z1 PAIGE workspaces : {0}" -f $(if (Test-Path $Z1ROOT) {
+        (Get-ChildItem $Z1ROOT -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 3 |
+          ForEach-Object { $_.Name }) -join ', ' } else { '(none provisioned)' }))
+    Write-Host ("  Z2 custody          : {0} builds" -f $(if (Test-Path $CUSTODY) {
+        (Get-ChildItem $CUSTODY -Directory | Measure-Object).Count } else { 0 }))
+    Write-Host ("  Z3 MAINLINE         : {0}" -f (Get-H16 $MAINLINE))
+    Write-Host ("      launch target   : {0}" -f $live)
+    Write-Host ("      matches Z3 file : {0}" -f ($live -eq $MAINLINE))
+    $run = @(Get-Process paige-desktop -EA SilentlyContinue)
+    Write-Host ("      app running     : {0}" -f ($run.Count -gt 0))
+    if ($run.Count) {
+        foreach ($p in $run) { Write-Host ("        PID {0} <- {1}" -f $p.Id, $p.Path) }
+    }
+    Write-Host ("  rollback images     : {0}" -f (Get-ChildItem $ROLLBACK -Filter *.exe -EA SilentlyContinue | Measure-Object).Count)
+}
+
+switch ($Verb) {
+    'status' { Show-Status; break }
+
+    'zones'  { Show-Status; break }
+
+    'stage' {
+        if (-not $From -or -not (Test-Path $From)) { throw 'stage needs -From <exe>' }
+        if (-not $Id) { throw 'stage needs -Id <build id>' }
+        $dst = Join-Path $CUSTODY $Id
+        New-Item -ItemType Directory -Force -Path $dst | Out-Null
+        Copy-Item $From (Join-Path $dst 'paige-desktop.exe') -Force
+        $h = Get-H16 (Join-Path $dst 'paige-desktop.exe')
+        Save-Ledger ([pscustomobject]@{ at=(Stamp); action='stage'; id=$Id; hash=$h; zone='Z2';
+            source=$From; mainline_before=(Get-H16 $MAINLINE); approved=$null; note='custody copy, NOT live' })
+        Write-Host "  staged $Id -> Z2 custody ($h). Mainline unchanged: NOT LIVE."
+        if ($WithWorkspace) {
+            $z1 = Join-Path $Z1ROOT $Id
+            New-Item -ItemType Directory -Force -Path (Join-Path $z1 'data') | Out-Null
+            Copy-Item $From (Join-Path $z1 'paige-desktop.exe') -Force
+            Save-Ledger ([pscustomobject]@{ at=(Stamp); action='stage'; id=$Id; hash=(Get-H16 $From); zone='Z1';
+                source=$z1; mainline_before=(Get-H16 $MAINLINE); approved=$null; note='PAIGE workspace, isolated data dir' })
+            Write-Host "  staged $Id -> Z1 PAIGE workspace: $z1"
+        }
+        break
+    }
+
+    'promote' {
+        if (-not $Id) { throw 'promote needs -Id <staged build id>' }
+        if (-not $GoLive) {
+            throw 'REFUSED: Z3 mainline requires -GoLive "<owner phrase>". No build reaches the owner without it.'
+        }
+        $src = Join-Path $CUSTODY "$Id\paige-desktop.exe"
+        if (-not (Test-Path $src)) { throw "staged build $Id not found in Z2" }
+        $live = LiveTarget
+        if ($live -ne $MAINLINE) {
+            Write-Host "  WARNING: shortcut points to $live, not $MAINLINE. Refusing to promote the wrong file."
+            throw 'mainline identity mismatch'
+        }
+        if (@(Get-Process paige-desktop -EA SilentlyContinue).Count -gt 0) {
+            throw 'REFUSED: owner app is running. Coordinate a safe checkpoint before promotion.'
+        }
+        $before = Get-H16 $MAINLINE
+        $bk = Join-Path $ROLLBACK "paige-desktop.$before.exe"
+        Copy-Item $MAINLINE $bk -Force
+        if ((Get-H16 $bk) -ne $before) { throw 'rollback image verification failed' }
+        # The mainline carries a read-only tripwire so agents cannot overwrite it silently. A recorded
+        # owner go-live is the only thing permitted to clear it, and the flag goes straight back up.
+        Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $false
+        Copy-Item $src $MAINLINE -Force
+        Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $true
+        $after = Get-H16 $MAINLINE
+        Save-Ledger ([pscustomobject]@{ at=(Stamp); action='promote'; id=$Id; hash=$after; zone='Z3';
+            source=$src; mainline_before=$before; rollback_image=$bk; approved=$GoLive; note='LIVE on owner mainline' })
+        Write-Host "  LIVE: $Id ($after) is now on mainline. Previous $before preserved at $bk"
+        break
+    }
+
+    'rollback' {
+        if (-not $To) { throw 'rollback needs -To <hash16>' }
+        if (-not $GoLive) { throw 'REFUSED: changing mainline requires -GoLive "<owner phrase>".' }
+        $img = Join-Path $ROLLBACK "paige-desktop.$To.exe"
+        if (-not (Test-Path $img)) {
+            $img = Get-ChildItem $ROLLBACK -Filter *.exe | Where-Object { (Get-H16 $_.FullName) -eq $To } | Select-Object -First 1
+            if (-not $img) { throw "no verified rollback image with hash $To" }
+            $img = $img.FullName
+        } else { $img = $img }
+        if ((Get-H16 $img) -ne $To) { throw 'hash mismatch on rollback image' }
+        if (@(Get-Process paige-desktop -EA SilentlyContinue).Count -gt 0) {
+            throw 'REFUSED: owner app is running.'
+        }
+        $before = Get-H16 $MAINLINE
+        Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $false
+        Copy-Item $img $MAINLINE -Force
+        Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $true
+        Save-Ledger ([pscustomobject]@{ at=(Stamp); action='rollback'; id="rollback-to-$To"; hash=$To; zone='Z3';
+            source=$img; mainline_before=$before; approved=$GoLive; note='mainline restored' })
+        Write-Host "  mainline rolled back $before -> $To"
+        break
+    }
+}
