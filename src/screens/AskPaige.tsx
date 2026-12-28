@@ -2876,7 +2876,11 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   <span>Review <bdi>{savedReport.path.split(/[\\/]/).pop()}</bdi></span>
                   <ChevronRightIcon width={14} height={14} aria-hidden />
                 </button>}
-                {activeChat && m.role === "assistant" && m.turn_id && savedReplies.has(m.turn_id) &&
+                {activeChat && m.role === "assistant" && m.turn_id && savedReplies.has(m.turn_id) && (hasReport || !!savedReport) &&
+                  // An export affordance under every reply implies a document under every reply.
+                  // It now appears only when the turn produced or committed one, or when a real saved
+                  // artifact exists - the same authority the "Review <file>" link already uses
+                  // (Owner direction 2026-12-28).
                   <DocumentCopy key={JSON.stringify([activeChat.id,m.turn_id])} chatId={activeChat.id} turnId={m.turn_id}
                     text={m.text} disabled={ask.busy || chatPending}
                     onOpen={(button) => {
