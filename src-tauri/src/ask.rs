@@ -1504,73 +1504,25 @@ fn stream_chat(
         context_bytes, reasoning_effort, reasoning_supported);
     let mut body = body.to_string();
     evidence.request_bytes = body.len();
-    // Intelligent context compaction (Owner directive 2026-12-27): when the
-    // request would overflow the served window, compact older messages into a
-    // structured summary that preserves objectives, decisions, discoveries and
-    // completed operations. The authoritative conversation history lives in the
-    // chat store; this only rewrites the model-input representation.
-    if context_bytes > 0 && body.len() as u64 > context_bytes && messages.len() > 4 {
-        let keep = 6.min(messages.len());
-        let drop_end = messages.len() - keep;
-        let mut compacted: Vec<serde_json::Value> = Vec::new();
-        if !messages.is_empty() && messages[0].get("role").and_then(|r| r.as_str()) == Some("system") {
-            compacted.push(messages[0].clone());
-        }
-        let mut objectives: Vec<String> = Vec::new();
-        let mut context_facts: Vec<String> = Vec::new();
-        let mut operations: Vec<String> = Vec::new();
-        for msg in &messages[if compacted.is_empty() { 0 } else { 1 }..drop_end] {
-            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-            let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
-            if role == "assistant" {
-                if let Some(tcs) = msg.get("tool_calls").and_then(|t| t.as_array()) {
-                    for tc in tcs {
-                        let name = tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).unwrap_or("tool");
-                        if operations.len() < 10 { operations.push(format!("Called {name}")); }
-                    }
-                }
-                let lead: String = content.chars().take(160).collect();
-                let lead = lead.split(['.', '!', '?']).next().unwrap_or("").trim();
-                if lead.chars().count() > 10 && context_facts.len() < 8 {
-                    context_facts.push(format!("- {lead}"));
-                }
-            } else if role == "user" {
-                let lead: String = content.chars().take(160).collect();
-                let lead = lead.split(['.', '!', '?']).next().unwrap_or("").trim();
-                if lead.chars().count() > 10 && objectives.len() < 5 {
-                    objectives.push(format!("- {lead}"));
-                }
-            } else if role == "tool" {
-                let head: String = content.chars().take(80).collect();
-                if !head.trim().is_empty() && operations.len() < 10 {
-                    operations.push(format!("Tool result: {}", head.trim()));
-                }
-            }
-        }
-        let mut summary = String::from(
-            "## Compacted context summary (earlier turns; full history remains in the chat store)\n");
-        if !objectives.is_empty() {
-            summary.push_str("Objectives:\n");
-            for o in &objectives { summary.push_str(o); summary.push('\n'); }
-        }
-        if !context_facts.is_empty() {
-            summary.push_str("Key context:\n");
-            for o in &context_facts { summary.push_str(o); summary.push('\n'); }
-        }
-        if !operations.is_empty() {
-            summary.push_str("Completed operations:\n");
-            for o in &operations { summary.push_str(o); summary.push('\n'); }
-        }
-        compacted.push(serde_json::json!({ "role": "system", "content": summary }));
-        for msg in &messages[drop_end..] {
-            compacted.push(msg.clone());
-        }
-        if compacted.len() < messages.len() {
-            body = build_chat_body(model, &compacted, tools, required_tool, gateway,
+    // Proactive context management (Founder directive 2026-12-28 section 2), built on PAIGE's
+    // M-03 selector with a planning layer that corrects three defects in the previous inline
+    // path: historical content is never promoted into an authoritative system block, short
+    // histories can neither grow the request nor duplicate the system message, and tool-call
+    // turn groups move atomically. It acts before the hard limit rather than only after it.
+    // The complete conversation stays in the chat store untouched; this rewrites only the
+    // model-input representation.
+    if context_bytes > 0 {
+        let budget = context_bytes as usize;
+        // Reserve headroom for expected output and the next turns, so a turn that still fits
+        // is left completely alone and one approaching the wall is organized early.
+        let headroom = (budget / 10).max(1024);
+        if let Some(plan) = crate::compaction::plan_history(messages, budget, headroom, &[]) {
+            body = build_chat_body(model, &plan.messages, tools, required_tool, gateway,
                 context_bytes, reasoning_effort, reasoning_supported).to_string();
             evidence.request_bytes = body.len();
         }
     }
+
     // Context-fit guard (Owner directive 42fcbcf, re-applied): when the model's
     // served window is known, refuse BEFORE sending a request the endpoint can
     // only reject with an opaque 400. Honest, actionable, and receipt-visible.
