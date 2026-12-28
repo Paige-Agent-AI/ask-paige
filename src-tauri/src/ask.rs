@@ -3331,9 +3331,13 @@ fn select_ask_model(request: &AskSendRequest, handoff: bool, has_root: bool, cfg
         if include_test || request.model_choice.is_none() || !go_scope(request,has_root,handoff,route_trusted_for_work(GatewayId::OpencodeGo.key())) {return unavailable(GO_SCOPE);}
         let Some((_,id))=pin.and_then(|p|p.split_once("::")) else{return unavailable(GO_SCOPE)};
         let candidate=ModelCandidate{gateway:GatewayId::OpencodeGo.key().into(),id:id.into(),..Default::default()};
-        let Some(history)=go_stored_text(request,&candidate,cfg) else{
-            return unavailable("This chat does not match the selected Go model and connection. Open a new Plan chat to use Go.");
-        };
+        // MS-9 (Owner green light 2026-12-28): a Go conversation may be entered from any chat,
+        // including one that previously used another route. Provider-facing state is still never
+        // replayed across a re-sealed connection - the stored Go history lookup is only a cache of
+        // that route's own model-facing text, so a miss simply means we start that cache clean.
+        // Refusing the turn and telling the customer to open a new chat was the wrong enforcement
+        // of a correct isolation rule.
+        let history=go_stored_text(request,&candidate,cfg).unwrap_or_default();
         let key=cfg.opencode_go_key().ok().flatten();
         let selected=go_key(key.as_deref()).and_then(|k|go_selected(k,id));
         return match selected {
