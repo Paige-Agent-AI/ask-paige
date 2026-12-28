@@ -193,3 +193,26 @@ Runtime behaviour of a pinned Go turn in Build with the switch enabled; whether 
 `reasoning_effort` for Go; connector **write** end to end (depends on the live GitHub MCP server
 advertising `create_pull_request`); in-app WebView2 rendering of the new permission rows at both
 widths and in light theme; and the unreproduced test flake carried as an open item on PAIGE's list.
+
+## Checkpoint classes - development versus release
+
+To stop an unqualified checkpoint being mistaken for a shippable build, every checkpoint on this
+repository is classified:
+
+| Class | Meaning | Requirements | May be installed / merged / released? |
+|---|---|---|---|
+| **RELEASE** | qualified increment | built, static security 45/45, rollback hash-verified, **and** live customer outcomes verified by PAIGE with receipts | yes, at Owner discretion |
+| **DEVELOPMENT** | source preserved for review, continuation and later qualification | compiles and unit tests pass; **no build, no install, no customer-outcome verification** | **no** |
+| **HISTORICAL** | superseded candidate preserved for lineage | hash-verified patch in custody | reference only |
+
+Currently:
+
+- `opencode/combined58` @ `5894660` - RELEASE lineage, was built and installed (superseded by 59).
+- `opencode/combined59` @ `286b547` - RELEASE: built, 45/45, installed as `A77A350B...C59C9` and
+  still the live application on the Founder Workstation.
+- `opencode/combined60-dev` - **DEVELOPMENT ONLY**. Preserves the sovereign-routing, capability-roster
+  and honest-unavailability changes plus picker copy fixes. Unit tests 316/316 and `tsc` 0 pass, but it
+  has **not** been built, packaged, installed or customer-outcome qualified, and research capability,
+  workspace creation, skill selection, transports and OmniRoute retirement are still incomplete. It
+  must not be described as production-ready, merged, released or installed before qualification.
+

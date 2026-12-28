@@ -867,7 +867,7 @@ function NativeModelsConnections() {
                     <p className="connection-help">
                       {goWork
                         ? "Choose Go in a Plan or Build chat to use it for work."
-                        : "Choose Go manually in a Plan chat without a project."}{" "}
+                        : "Choose Go manually in a chat without a project, or turn the switch on above to use it in project and Build chats."}{" "}
                       Keep balance usage off in OpenCode to avoid overage charges.
                     </p>
                     {ask.status?.opencode_go_in_auto && (

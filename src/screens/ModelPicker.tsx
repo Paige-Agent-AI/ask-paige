@@ -145,7 +145,7 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
   const goNotice = go && (gateway === "opencode-go" || models.some(([, m]) => m.gateway === "opencode-go")
     || matchesQuery("OpenCode Go opencode-go") && (go.label !== "Not checked" || query.trim()))
     ? go.detail : !canPinGo && models.some(([, model]) => model.gateway === "opencode-go")
-      ? "Choose Go manually in a Plan chat without a project." : "";
+      ? "Go is chat-only in this conversation. Either start a chat with no project, or turn on \u201cProject work on Go\u201d in Models & Connections \u2192 OpenCode Go \u2192 Details \u2014 then choose it here." : "";
   const notice = refreshing ? "Checking model connections…"
     : refreshFailed ? "Couldn’t check models. Try Refresh models again."
     : onRefresh && !status ? "Checking model status…"

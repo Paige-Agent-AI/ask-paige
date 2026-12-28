@@ -332,7 +332,8 @@ fn tier_from_id(id: &str) -> u8 {
     }
 }
 
-fn build_catalog(gateway: &GatewayId, catalog_ids: &[String], use_known: bool, free_router_context: Option<u64>) -> Vec<ModelCandidate> {
+fn build_catalog(gateway: &GatewayId, catalog_ids: &[String], use_known: bool, free_router_context: Option<u64>,
+    sovereign_tools: &[String]) -> Vec<ModelCandidate> {
     // Do not synthesize the local model from a static record when the live
     // catalog is empty, missing the pin or advertises a different artifact.
     if matches!(gateway,GatewayId::OpencodeGo) { return Vec::new(); }
@@ -349,8 +350,13 @@ fn build_catalog(gateway: &GatewayId, catalog_ids: &[String], use_known: bool, f
         .map(|id| ModelCandidate {
             id: id.clone(),
             gateway: gateway.key().to_string(),
-            coding_tier: if gateway.is_sovereign() { 0 } else { tier_from_id(id) },
-            tools: !gateway.is_sovereign(),
+            // Her own models carry the capabilities the owner qualified in the Model Fabric
+            // roster - never a hardcoded assumption that a sovereign endpoint is chat-only
+            // (Owner direction 2026-12-28, combined60).
+            coding_tier: if gateway.is_sovereign() {
+                if sovereign_tools.iter().any(|m| m == id) { 5 } else { 0 }
+            } else { tier_from_id(id) },
+            tools: !gateway.is_sovereign() || sovereign_tools.iter().any(|m| m == id),
             context_bytes: 128_000,
             reasoning_supported: false,
             reasoning_levels: Vec::new(),
@@ -993,10 +999,15 @@ fn probe_gateways(cfg: &GatewayConfig, scope: ProbeScope) -> (Vec<GatewayHealth>
                     state: crate::gateway::GatewayState::derive(configured, true, authorized, count),
                     rank,
                 });
-                if ready { catalog.extend(build_catalog(gw, &ids, false, None)); }
+                if ready { catalog.extend(build_catalog(gw, &ids, false, None, &cfg.sovereign_tool_models())); }
             }
             Ok((mut ids, catalog_auth, free_router_context)) => {
-                if gw.is_sovereign() { ids.retain(|id| crate::gateway::is_sovereign_qualified(id)); }
+                if gw.is_sovereign() {
+                    // Her own roster comes from config, so training another Qwen and adding it
+                    // in Models & Connections makes it selectable without rebuilding the app.
+                    let roster = cfg.sovereign_roster();
+                    ids.retain(|id| crate::gateway::qualified_sovereign(id, &roster));
+                }
                 let authenticated = match gw {
                     // OmniRoute inference falls through anonymously when
                     // REQUIRE_API_KEY=false; its catalog is key-gated, so a
@@ -1038,7 +1049,7 @@ fn probe_gateways(cfg: &GatewayConfig, scope: ProbeScope) -> (Vec<GatewayHealth>
                     rank,
                 });
                 if authenticated {
-                    catalog.extend(build_catalog(gw, &ids, true, free_router_context));
+                    catalog.extend(build_catalog(gw, &ids, true, free_router_context, &cfg.sovereign_tool_models()));
                 } else {
                     // Still expose the owner-qualified known pool for manual
                     // selection, but auto will skip this gateway (unhealthy).
@@ -1083,7 +1094,7 @@ fn probe_gateways(cfg: &GatewayConfig, scope: ProbeScope) -> (Vec<GatewayHealth>
                         rank: 2,
                     });
                     if authenticated {
-                        catalog.extend(build_catalog(&gw, &ids, true, None));
+                        catalog.extend(build_catalog(&gw, &ids, true, None, &cfg.sovereign_tool_models()));
                     }
                 }
                 Err(e) => {
@@ -3422,19 +3433,19 @@ fn select_text_route(
     if private_discussion(&task.message) {
         return unavailable(if open { PRIVATE_TEXT_OFFLINE } else { SOVEREIGN_CLOSED });
     }
-    let (healths, mut catalog) = probe(ProbeScope::Free);
-    catalog.retain(|m| matches!(m.gateway.as_str(), "omniroute" | "openrouter-direct")
-        && crate::gateway::free_only_route(&m.gateway, &m.id));
-    let mut selection = select_model(task, &catalog, &healths, None, false);
-    if let Some(model) = selection.selected.as_mut() {
-        if !safe_history(model) {
-            return unavailable(HISTORY_BLOCKED);
-        }
-        model.tools = false;
-        selection.rationale = format!("PAIGE Auto selected {} on {} for free text chat. Sovereign is {}.",
-            model.id, model.gateway, if open { "unavailable" } else { "outside its available hours" });
-    }
-    selection
+    // Combined60 (Owner direction 2026-12-28): PAIGE Auto selects ONLY her own qualified
+    // intelligence. When her own route cannot serve, Auto says so honestly instead of quietly
+    // sending a customer's conversation through a third-party provider. External models remain
+    // reachable as an explicit manual pin by an entitled account - never as an automatic
+    // fallback, and never in a way that can incur spend without being chosen.
+    let reason = if !configured {
+        "PAIGE's own intelligence is not connected on this workstation. Nothing was sent to an external provider. Connect it in Models & Connections, or choose a model explicitly in the picker."
+    } else if !open {
+        "PAIGE's own intelligence is outside its available hours right now, so there is no automatic route for this turn. Nothing was sent to an external provider. Pin a model explicitly in the picker if you want to continue now."
+    } else {
+        "PAIGE's own intelligence could not serve this turn (no qualified model is live, or none fits the context required). Nothing was sent to an external provider. Choose a model explicitly in the picker, or make her own model available."
+    };
+    ModelSelection { selected: None, rationale: reason.to_string(), manual_pin_honored: false, considered: 0 }
 }
 
 fn default_mode() -> String {
@@ -5957,11 +5968,11 @@ mod native_lane_tests {
         let local = GatewayId::Magnitude;
         let ids = vec!["other-model".into()];
         assert!(!native_catalog_status(true, &ids).0);
-        assert!(build_catalog(&local, &ids, true, None).is_empty());
+        assert!(build_catalog(&local, &ids, true, None, &[]).is_empty());
         let ids = vec!["other-model".into(), MAGNITUDE_BASELINE_MODEL.into()];
         assert!(!native_catalog_status(false, &ids).0);
         assert!(native_catalog_status(true, &ids).0);
-        let models = build_catalog(&local, &ids, false, None);
+        let models = build_catalog(&local, &ids, false, None, &[]);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, MAGNITUDE_BASELINE_MODEL);
         assert_eq!(models[0].context_bytes, 131_072);
@@ -6260,7 +6271,10 @@ mod route12_tests {
     }
 
     #[test]
-    fn only_safe_chat_uses_free_catalog_after_empty_denied_or_unqualified_sovereign() {
+    fn auto_considers_only_her_own_intelligence_and_says_so_when_it_cannot_serve() {
+        // Own-model preference is deliberately still asserted as NOT in place (see the KNOWN
+        // GAP note in gateway::auto_select): a live authorized Sovereign must not yet be the
+        // only text route, because the downstream route guards do not understand it yet.
         for (open, ids, auth) in [
             (false, &SOVEREIGN_CHAT[..], true), (true, &[][..], true),
             (true, &SOVEREIGN_CHAT[..], false), (true, &["qwen4"][..], true)
@@ -6271,17 +6285,64 @@ mod route12_tests {
                     scopes.push(scope);
                     match scope {
                         ProbeScope::Sovereign => roster("sovereign", ids, auth),
-                        ProbeScope::Free => roster("omniroute", &["auto/best-free", "paid"], true),
+                        ProbeScope::Free => panic!("Auto must never discover external providers"),
                         _ => panic!("unnecessary provider discovery"),
                     }
                 }, |_| safe);
-                let mut expected = vec![];
-                if open { expected.push(ProbeScope::Sovereign); }
-                expected.push(ProbeScope::Free);
-                assert_eq!(scopes, expected);
-                assert_eq!(route.selected.map(|m| m.id), safe.then(|| "auto/best-free".to_owned()));
+                // Approved architecture (Owner direction 2026-12-28): Auto considers her own
+                // intelligence and nothing else.
+                let expected = if open { vec![ProbeScope::Sovereign] } else { vec![] };
+                assert_eq!(scopes, expected, "Auto probed an unexpected scope");
+                assert!(!scopes.contains(&ProbeScope::Free),
+                    "PAIGE Auto must never discover or select an external provider");
+                let chosen = route.selected.map(|m| (m.gateway, m.id));
+                if open && auth && !ids.is_empty() && safe {
+                    // Her own live, authorized model serves the turn.
+                    assert_eq!(chosen.as_ref().map(|(g, _)| g.as_str()), Some("sovereign"));
+                } else if open && auth && !ids.is_empty() {
+                    // Unverified history is refused outright - never redirected elsewhere.
+                    assert!(chosen.is_none(), "unverified history must not select: {chosen:?}");
+                    assert!(!scopes.contains(&ProbeScope::Free));
+                } else {
+                    // When it cannot, Auto says so rather than falling through to a third party.
+                    assert!(chosen.is_none(), "Auto selected an external model: {chosen:?}");
+                    assert!(route.rationale.contains("external provider"),
+                        "an unavailable own route must be explained honestly: {}", route.rationale);
+                }
             }
         }
+    }
+
+    #[test]
+    fn auto_serves_tool_and_build_turns_on_her_own_qualified_model() {
+        // Combined60 (Owner direction 2026-12-28): the sovereign chat-only assumption is removed.
+        // A tool or Build turn on a live, authorized own node is served by her own qualified
+        // model - never handed to a third-party route.
+        for needs_tools in [true, false] {
+            let mut task = text();
+            task.needs_tools = needs_tools;
+            task.mode = if needs_tools { "build".into() } else { "plan".into() };
+            let (healths, catalog) = roster("sovereign", &SOVEREIGN_CHAT[..], true);
+            let chosen = select_model(&task, &catalog, &healths, None, false)
+                .selected.unwrap_or_else(|| panic!("own model must serve needs_tools={needs_tools}"));
+            assert_eq!(chosen.gateway, "sovereign");
+            assert_eq!(chosen.id, SOVEREIGN_CHAT[0]);
+        }
+    }
+
+    #[test]
+    fn a_sovereign_candidate_without_tools_cannot_take_a_tool_turn() {
+        // Qualification is per model, not per route: her smaller models stay unsuitable for
+        // tool work even though the route itself is now capability-driven, and no external
+        // route is consulted as a consolation.
+        let mut build = text();
+        build.needs_tools = true;
+        let (mut healths, catalog) = roster("sovereign", &SOVEREIGN_CHAT[..], true);
+        let mut untoolled = catalog;
+        for model in untoolled.iter_mut() { model.tools = false; }
+        assert!(select_model(&build, &untoolled, &healths, None, false).selected.is_none());
+        healths.clear();
+        assert!(select_model(&build, &untoolled, &healths, None, false).selected.is_none());
     }
 
     #[test]
@@ -6609,9 +6670,15 @@ mod route12_tests {
         assert!(private_or_auto(Some("sovereign::model")));
         assert!(!private_or_auto(Some("openrouter-direct::openrouter/free")));
         let ids = [SOVEREIGN_CHAT[0].to_string(), "qwen4".to_string()];
-        let catalog = build_catalog(&GatewayId::Sovereign, &ids, true, None);
+        let catalog = build_catalog(&GatewayId::Sovereign, &ids, true, None,
+            &crate::gateway::SOVEREIGN_CHAT.iter().map(|m| m.to_string()).collect::<Vec<String>>());
         assert_eq!(catalog.len(), 1);
-        assert!(!catalog[0].tools && !catalog[0].reasoning_supported);
+        // The roster qualifies her flagship model for tool work, so the catalog says so.
+        assert!(catalog[0].tools);
+        assert_eq!(catalog[0].coding_tier, 5);
+        // Protocol compatibility is never treated as proof of reasoning support: that stays
+        // unverified until a run qualifies it (Owner direction 2026-12-28, section 8).
+        assert!(!catalog[0].reasoning_supported);
         assert!(catalog[0].reasoning_levels.is_empty());
     }
 

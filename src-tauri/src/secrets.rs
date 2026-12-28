@@ -230,6 +230,17 @@ pub sovereign_key_protected: Option<String>,
     /// explicitly in Models & Connections. Manual pin works regardless.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opencode_go_in_auto: bool,
+/// Which of her own models are qualified for tool use and engineering work. Empty entries
+/// fall back to the first roster model. Qualification is an owner statement about a served
+/// artifact, verified by the runs recorded in Evals - it is not inferred from protocol.
+#[serde(default, skip_serializing_if = "Vec::is_empty")]
+pub sovereign_tool_models: Vec<String>,
+/// The chat models that count as PAIGE's own intelligence, in preference order. The first
+/// entry is also the one qualified for engineering work. Configurable so a newly trained
+/// Qwen becomes available to Auto without rebuilding the app.
+#[serde(default = "default_sovereign_models")]
+pub sovereign_models: Vec<String>,
+
 /// Owner assertion that a route whose catalog publishes no capability metadata (OpenCode
 /// Go) may carry tools, reasoning levels and Build work for an explicitly pinned model.
 /// Empty by default; changing it needs the native Windows confirmation; it never adds the
@@ -274,6 +285,10 @@ pub reasoning_level: Option<String>,
     pub saved_explicitly: bool,
 }
 
+fn default_sovereign_models() -> Vec<String> {
+    crate::gateway::SOVEREIGN_CHAT.iter().map(|id| id.to_string()).collect()
+}
+
 fn default_provider_write_allowlist() -> Vec<String> {
     vec!["github::create_pull_request".to_string(), "github::issue_write".to_string()]
 }
@@ -292,6 +307,8 @@ sovereign_key_protected: None,
             google_client_id: None,
             opencode_go_in_auto: false,
             project_tool_routes: Vec::new(),
+            sovereign_models: default_sovereign_models(),
+            sovereign_tool_models: vec![crate::gateway::SOVEREIGN_CHAT[0].to_string()],
 reasoning_level: None,
             provider_write_allowlist: default_provider_write_allowlist(),
             openrouter_key_protected: None,
@@ -568,6 +585,31 @@ impl GatewayConfig {
     }
 
     /// Sovereignty-gated PAIGE Auto participation for OpenCode Go (default off).
+    /// The models of her own that may carry tools and Build work. A blank or whitespace-only
+    /// config falls back to the roster's first entry so a bad edit cannot disable engineering.
+    pub fn sovereign_tool_models(&self) -> Vec<String> {
+        let listed: Vec<String> = self.sovereign_tool_models.iter()
+            .map(|id| id.trim().to_string()).filter(|id| !id.is_empty()).collect();
+        if listed.is_empty() { vec![self.sovereign_roster().first().cloned()
+            .unwrap_or_else(|| crate::gateway::SOVEREIGN_CHAT[0].to_string())] } else { listed }
+    }
+
+    /// PAIGE Auto exclusively selects her own qualified intelligence (Owner direction
+    /// 2026-12-28). This is a policy constant, not a setting: no configuration, entitlement or
+    /// UI state may make Auto choose a third-party model or incur external spend. External
+    /// providers remain available only as an explicit manual selection by an entitled account.
+    pub fn auto_is_paige_only(&self) -> bool { true }
+
+    /// The live roster of her own models, never empty: an emptied config falls back to the
+    /// built-in list so a bad edit cannot leave PAIGE with no intelligence of her own.
+    pub fn sovereign_roster(&self) -> Vec<String> {
+        if self.sovereign_models.iter().any(|id| !id.trim().is_empty()) {
+            self.sovereign_models.iter().map(|id| id.trim().to_string()).collect()
+        } else {
+            default_sovereign_models()
+        }
+    }
+
     pub fn set_opencode_go_in_auto(&mut self, enabled: bool) -> Result<(), String> {
         self.opencode_go_in_auto = enabled;
         self.save()

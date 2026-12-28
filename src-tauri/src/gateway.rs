@@ -324,9 +324,13 @@ pub fn select_model(
         let selected = catalog.iter()
             .find(|c| c.id == id && c.gateway == gateway
                 && (gateway != GatewayId::Magnitude.key() || id == MAGNITUDE_BASELINE_MODEL)
+                // Capability, not category: any Sovereign entry the owner qualified and the
+                // catalog served may carry this turn. Reaching catalog membership already means
+                // it is on the owner's roster; tool and Build turns require the entry to advertise
+                // tools, which the roster's tool qualification decides (Owner direction 2026-12-28).
                 && (gateway != GatewayId::Sovereign.key() ||
-                    (is_sovereign_qualified(id) && !task.needs_tools && task.mode == "plan"
-                        && c.context_bytes >= required_context_bytes(task)))
+                    (c.context_bytes >= required_context_bytes(task)
+                        && (!task.needs_tools && task.mode == "plan" || c.tools)))
                 && healthy.iter().any(|h| h.gateway == gateway))
             .cloned();
         let rationale = match &selected {
@@ -409,6 +413,18 @@ pub(crate) const SOVEREIGN_CHAT: [&str; 3] = [
     "/models/qwen3.5-4b",
 ];
 
+/// Roster-aware qualification: the config list is the authority at runtime, while the
+/// built-in const keeps this pure function testable without touching stored config.
+pub fn qualified_sovereign(id: &str, roster: &[String]) -> bool {
+    roster.iter().any(|entry| entry == id)
+}
+
+/// The model among her own that is qualified for tool use and engineering work: the first
+/// entry of the owner's roster, by preference order.
+pub fn sovereign_tool_model(roster: &[String]) -> Option<&str> {
+    roster.first().map(String::as_str)
+}
+
 pub fn is_sovereign_qualified(id: &str) -> bool {
     SOVEREIGN_CHAT.contains(&id)
 }
@@ -426,8 +442,9 @@ fn auto_select(task: &AskTask, catalog: &[ModelCandidate], healthy: &[&GatewayHe
     // Rank gateways by owner preference.
     let mut ranked_gateways: Vec<&GatewayHealth> = healthy.iter().copied()
         .filter(|h| match GatewayId::from_key(&h.gateway) {
-            // External paid provider: never eligible for PAIGE Auto unless
-            // the owner explicitly opted it in. Manual pin bypasses this.
+            // The owner's Auto scope is decided by the caller from config, so this selector
+            // stays pure and unit-testable (SEIR): what arrives here is already what the
+            // owner allowed. Only the Go opt-in is consulted directly, as before.
             Some(GatewayId::OpencodeGo) => crate::secrets::GatewayConfig::load().opencode_go_in_auto,
             Some(gateway) => !gateway.is_local_only(),
             None => false,
@@ -441,13 +458,18 @@ fn auto_select(task: &AskTask, catalog: &[ModelCandidate], healthy: &[&GatewayHe
     for gw in &ranked_gateways {
         let mut candidates: Vec<&ModelCandidate> = catalog.iter().filter(|c| c.gateway == gw.gateway).collect();
         if gw.gateway == "sovereign" {
-            if task.needs_tools || task.mode != "plan" { continue; }
-            candidates.retain(|c| is_sovereign_qualified(&c.id) && c.context_bytes >= needed_bytes);
+            // Her own intelligence serves every workload its qualified capabilities allow,
+            // including tool and Build turns (Owner direction 2026-12-28). What a candidate may
+            // do comes from the catalog entry the roster produced, never from an assumption that
+            // a sovereign model is chat-only.
+            let tool_turn = task.needs_tools || task.mode == "build";
+            candidates.retain(|c| c.context_bytes >= needed_bytes && (!tool_turn || c.tools));
             if let Some(model) = candidates.into_iter()
-                .min_by_key(|c| SOVEREIGN_CHAT.iter().position(|id| *id == c.id)) {
+                .min_by_key(|c| SOVEREIGN_CHAT.iter().position(|id| *id == c.id).unwrap_or(usize::MAX)) {
                 return ModelSelection {
                     selected: Some(model.clone()),
-                    rationale: format!("PAIGE Auto selected {} on Sovereign for text chat.", model.id),
+                    rationale: format!("PAIGE Auto selected {} on Sovereign for {}.", model.id,
+                        if tool_turn { "project work" } else { "text chat" }),
                     manual_pin_honored: false,
                     considered: catalog.len(),
                 };
