@@ -122,7 +122,7 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
 
   const ready = new Set(status?.gateways.filter((gateway) => gateway.reachable && gateway.authenticated)
     .map((gateway) => gateway.gateway));
-  const catalog = new Map(status?.catalog.filter((model) => model.id.trim() && ready.has(model.gateway))
+  const catalog = new Map(status?.catalog.filter((model) => model.id.trim() && model.gateway !== 'omniroute' && ready.has(model.gateway))
     .map((model) => [modelKey(model), model]));
   const gateway = choice?.includes("::") ? choice.split("::", 1)[0] : null;
   const selectedLabel = gateway && choice && !(choice in routeLabels)

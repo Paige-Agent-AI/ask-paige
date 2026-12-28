@@ -3058,7 +3058,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                       {(ask.status?.catalog ?? [])
                         .filter((m) => m.tools
                           && !(m.gateway === savedTask.model_gateway && m.id === savedTask.model_id)
-                          && (m.gateway === "sovereign" || m.gateway === "omniroute"
+                          && (m.gateway === "sovereign"
                             || (m.gateway === "openrouter-direct" && (m.id === "openrouter/free" || m.id.endsWith(":free")))))
                         .slice(0, 6).map((m) => (
                         <Button key={`${m.gateway}::${m.id}`} size="sm" variant="ghost"

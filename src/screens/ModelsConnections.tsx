@@ -14,7 +14,6 @@ import supabaseMark from "../assets/providers/supabase.svg";
 import githubMark from "../assets/providers/github.svg";
 import gmailMark from "../assets/providers/gmail_2020q4_48dp.png";
 import driveMark from "../assets/providers/drive_2020q4_48dp.png";
-import omniMark from "../assets/providers/omniroute.png";
 import opencodeMark from "../assets/providers/opencode.png";
 import routerLightMark from "../assets/providers/openrouter-light.svg";
 import routerDarkMark from "../assets/providers/openrouter-dark.svg";
@@ -593,8 +592,7 @@ function NativeModelsConnections() {
   const [gatewayFilter, setGatewayFilter] = useState("");
   const [checking, setChecking] = useState(false);
   const [receiptLimit, setReceiptLimit] = useState(12);
-  const omniroute = ask.status?.gateways.find((gateway) => gateway.gateway === "omniroute");
-  const openrouter = ask.status?.gateways.find((gateway) => gateway.gateway === "openrouter-direct");
+    const openrouter = ask.status?.gateways.find((gateway) => gateway.gateway === "openrouter-direct");
   const native = ask.status?.gateways.find((gateway) => gateway.gateway === "magnitude");
   const opencodeGo = ask.status?.gateways.find((gateway) => gateway.gateway === "opencode-go");
   const go = goAvailability(ask.statusFailure ? null : ask.status);
@@ -793,21 +791,7 @@ function NativeModelsConnections() {
                   </>
                 )}
               </ConnectionRow>
-              <ConnectionRow name="OmniRoute" mark={omniMark} description="Optional model connection"
-                status={rowStatus(omniroute)}
-                tone={rowTone(omniroute)}
-                action={disclosure("omni", omniroute?.reachable && !omniroute.authenticated ? "Add key" : "Manage", "OmniRoute")}>
-                {open === "omni" && (
-                  <>
-                    <p className="provider-endpoint">http://127.0.0.1:20128/v1</p>
-                    <p className="connection-help">{omniroute?.authenticated ? "OmniRoute is connected." : "Check that OmniRoute is running and verify access."}</p>
-                    {omniroute?.authenticated
-                      ? <Button size="sm" onClick={ask.disconnectOmniroute}>Disconnect</Button>
-                      : <GatewayKey label="OmniRoute endpoint key" onConnect={ask.connectOmniroute} />}
-                  </>
-                )}
-              </ConnectionRow>
-              <ConnectionRow name="OpenRouter" mark={routerLightMark} darkMark={routerDarkMark} description="Optional external provider"
+              {/* OmniRoute is retired from customer-facing controls: it is a legacy internal route with no customer entitlement, and its web-search and handoff dependencies remain supported behind the scenes until qualified replacements exist. Historical conversations and receipts keep their provenance. */}              <ConnectionRow name="OpenRouter" mark={routerLightMark} darkMark={routerDarkMark} description="Optional external provider"
                 status={rowStatus(openrouter)}
                 tone={rowTone(openrouter)}
                 action={disclosure("router", openrouter?.reachable && !openrouter.authenticated ? "Add key" : "Manage", "OpenRouter")}>
