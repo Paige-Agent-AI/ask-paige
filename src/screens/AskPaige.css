@@ -362,6 +362,17 @@
   border-top: 1px solid var(--pd-border);
   padding-top: var(--pd-space-2);
 }
+
+.ask-inline-diff-view.side-by-side {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--pd-space-2);
+}
+
+.ask-inline-diff-view.side-by-side .ask-artifact-details {
+  max-height: 300px;
+  overflow: auto;
+}
 .ask-msg-tools {
   margin-top: var(--pd-space-2);
   display: flex;

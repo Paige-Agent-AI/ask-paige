@@ -824,6 +824,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         event.preventDefault();
         setCommandPaletteOpen(false);
       }
+      if ((event.ctrlKey || event.metaKey) && event.key === "/") {
+        event.preventDefault();
+        setCommandPaletteOpen(true);
+      }
     };
     window.addEventListener("keydown", handleShortcuts);
     return () => window.removeEventListener("keydown", handleShortcuts);
