@@ -130,6 +130,63 @@ Credentials (DPAPI-protected in `%APPDATA%\paige-desktop`), conversation and gat
 protected acceptance evidence, release archives, and `ACCEPTANCE-REGISTER.md`. The register remains
 in custody at `C:\Users\tonig\paige\custody\ACCEPTANCE-REGISTER.md` and is referenced, not copied.
 
+## Verification-method correction (matters for every runtime claim in this file)
+
+Earlier tonight, installs appeared to "exit silently" within a minute: the process was present at
+the end of the launching command and absent from a later command, with no panic output, no stderr
+and no Windows Application-Log or WER events. That was **not** an application defect. It was the
+agent shell: a process started with `Start-Process` from a tool command is a child of that command's
+Windows job object, and it is terminated when the command completes.
+
+Tested and confirmed: launching the identical binary detached via
+`Invoke-CimMethod Win32_Process Create` produced PID 237412, still alive and `Responding: True`
+with window "Ask PAIGE" 40 seconds later, checked from a **different** command. Stdout and stderr
+redirects from a job-bound launch were empty with exit code unretrievable.
+
+Consequences, stated plainly:
+- Every "app relaunched and running" line above was verified only *inside* the launching command and
+  therefore only proves the binary starts; it never proved persistence.
+- Owner launches via the desktop shortcut are unaffected by this artifact.
+- Any future runtime qualification of PAIGE must be launched detached (WMI/Scheduled Task) or by the
+  owner, and re-checked from a separate command. This is now a benchmark validity requirement, not a
+  footnote: **F7 (persist) and F8-style recovery claims are invalid if measured from a job-bound
+  launch.**
+
+## combined59 - conversational operating-context resolution
+
+Installed 2026-12-28 00:18 (local). Executable
+`A77A350BA6DC56D5CC731929486615C5B470E06E73E8F60BCE2AC0D4D32C59C9`; rollback
+`paige-desktop.pre-20261228-001839.exe` verified as combined58 `DB8CA689FA700BA14929E300535060101CB5861660AB19E1F777E68F11A0F8D2`.
+Review patch `combined59.patch`, 2,018 lines,
+`e078530608ca75cb757ff53625feb52a427c79ae63b8c44a35900858dbed20c8`. Per-file delta hashes vs Main50:
+`project.rs 5f8fe0459e608b1f` · `ask.rs 9948799d13a66515` · `lib.rs 023b8e3c1c22edb1` ·
+`build.rs 4435e88efa42da5b` · `AskPaige.tsx 8e2e755b3b8c271f` · `AskPaige.css 58e501f5a7d4dbf4`.
+Branch `opencode/combined59` continues the reconciled lineage from `5894660`; only `ask.rs` and
+`AskPaige.tsx` changed relative to combined58, matching the intended change set.
+
+Verification: cargo test --lib **314/314** · tsc 0 · vite clean (278 modules) · release warnings 8
+(= Build 50 baseline) · static security **45/45** · Impeccable detector zero findings on the three
+touched surfaces. Safe checkpoint: 0 in-flight checkpoints, app not running, PAIGE's
+`work\paige-dev-01` (`paige/inventory-exercise`) untouched including its untracked assignment file.
+
+What combined59 adds, and what it deliberately does not:
+
+- `discover_projects` (read-only) and `attach_project` on the agent surface. `attach_project` requires
+  a path **and** a one-sentence reason, confirms natively through the existing
+  `chat_pin_workspace`/`confirm_project_binding` path for saved chats (or `native_confirm` for an
+  unsaved turn), and only then calls `broker_grant_root` - which itself enforces
+  `scope::is_authorized_root`, so a folder outside the owner's Computer Access scope cannot be
+  granted regardless of request. Verified beforehand: `broker_grant_root` performs **no** confirmation
+  of its own, which is why the confirmation was placed ahead of it rather than assumed.
+- The `wants_files` classification field was **removed**, on owner instruction, and the classifier is
+  advisory: `missing()` never blocks a send. Tests assert both that ordinary conversation reports no
+  prerequisites and that file-changing tools (`write_file`, `run_command`, `git_commit`,
+  `provision_worktree`) never survive a cleared surface, while the escape-hatch tools do.
+- Not claimed: runtime qualification. That she actually discovers, attaches and proceeds was proven
+  only at source and test level. The ECaaS catering journey (ten stages) is the qualification, and it
+  belongs to PAIGE.
+
+
 ## Still unqualified
 
 Runtime behaviour of a pinned Go turn in Build with the switch enabled; whether OpenCode accepts

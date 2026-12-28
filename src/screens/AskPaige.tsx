@@ -2412,7 +2412,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     : displayedMode === "plan"
       ? scopedModel ? "Ask questions or inspect a named file in an authorized project. No edits."
         : "Ask questions or inspect available information without editing files."
-      : !scopedWorkspace ? "Build is on, but no project is attached, so there is nothing for her to change. Pick a folder in the project control above to let her edit files and run tests."
+      : !scopedWorkspace ? "Build is on, but no project is attached yet. Just ask her \u2014 \u201cwork in the ask-paige repo\u201d or \u201cset up a folder for this\u201d \u2014 and she will find it and ask you to approve it. You can also pick a folder above."
       : scopedModel ? "Ask questions or propose changes. Applying edits and running commands require approved tools."
         : "Ask questions or prepare changes within the selected model’s permissions.";
   const switchMode = (next: AskMode) => {

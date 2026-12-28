@@ -685,7 +685,13 @@ fn sovereign_build_unlock(f: &SessionFacts) -> bool {
 /// workspace, connector, write or execution capability stays absent until the
 /// session-property gate (SessionFacts) is genuinely satisfied.
 fn chat_only_retained(name: &str, aware: bool) -> bool {
-    aware && matches!(name, "capabilities_status" | "read_acceptance_register")
+    // Owner direction 2026-12-28: PAIGE must resolve missing prerequisites rather than
+    // report them back. `discover_projects` is read-only awareness; `attach_project` asks
+    // the owner for a folder through the same native Windows confirmation the UI uses, so
+    // it establishes nothing on her authority alone. Everything that actually changes a
+    // file still requires the session-property gate (SessionFacts) to be satisfied.
+    aware && matches!(name, "capabilities_status" | "read_acceptance_register"
+        | "discover_projects" | "attach_project")
 }
 
 fn engineering_tool(name:&str)->bool {
@@ -2046,7 +2052,7 @@ pub(crate) fn dispatch_saved_visual_test(
 ) -> Result<serde_json::Value, String> {
     let call = ToolCall { id: call_id, name: "run_command".into(), args_json: arguments.to_string() };
     dispatch_tool(app, "build", &call, &AtomicBool::new(false), Some(&workflow.workspace_root),
-        None, Some(workflow), None, record_approval)
+        None, Some(workflow), None, None, record_approval)
 }
 
 // A positive native decision is not releasable if its review can no
@@ -2156,6 +2162,72 @@ pub fn ask_project_routes() -> Vec<String> {
     GatewayConfig::load().project_tool_routes
 }
 
+/// The workspace facts she can act on: what is already authorized, what state each root is
+/// in, and what is remembered from earlier Work. Read-only, and deliberately worded so a
+/// primary checkout reads as "offer an isolated worktree" rather than as a refusal.
+fn operating_context_projects(app: &AppHandle) -> serde_json::Value {
+    let proj = app.state::<Mutex<crate::project::ProjectState>>();
+    let broker = crate::broker::broker_status(app.state::<Mutex<BrokerState>>());
+    let (authorized, remembered) = {
+        let s = proj.lock().unwrap();
+        let entries: Vec<serde_json::Value> = crate::project::grant_entries(&s).into_iter().map(|(name, root, workflow_only)| {
+            let worktrees = crate::project::git_worktree_list(&s, &root).map(|w| w.len()).unwrap_or(0);
+            let branch = crate::project::git_branch_info(&s, &root).map(|(b, _, _, _)| b).unwrap_or_default();
+            let linked = crate::project::linked_worktree_identity(&s, &root).is_ok();
+            serde_json::json!({
+                "name": name, "path": root, "workflow_only": workflow_only, "branch": branch,
+                "linked_worktree": linked,
+                // The dead end this exists to remove: a primary checkout is usable, but she
+                // should offer isolation instead of failing on it.
+                "shape": if linked { "isolated worktree" } else { "primary checkout (offer an isolated worktree)" },
+                "linked_worktrees": worktrees,
+                "active": broker.root.as_deref() == Some(root.as_str()),
+            })
+        }).collect();
+        (entries, broker.allowed_roots.clone())
+    };
+    serde_json::json!({
+        "authorized_projects": authorized,
+        "in_computer_access_scope": remembered,
+        "active_project": broker.root,
+        "active_access": { "read": broker.read, "write": broker.write },
+        "how_to_use": "If a project exists and fits the assignment, work in it. If none fits and the work needs files, call attach_project with the folder and one sentence of reason; the owner is asked natively and nothing is granted by this call.",
+    })
+}
+
+/// Point this conversation at a folder the owner has already placed in the Computer Access
+/// scope, using the same native confirmation the composer uses, then activate the grant.
+/// Two guarantees are load-bearing here: the owner always sees the path and the conversation
+/// before anything changes, and a folder outside the owner's scope is refused by the broker
+/// no matter what she asks for.
+fn attach_requested_workspace(app: &AppHandle, chat_id: Option<&str>, path: &str, reason: &str, write: bool) -> Result<serde_json::Value, String> {
+    let window = app.get_webview_window("main").ok_or("No application window for the owner confirmation.")?;
+    let canon = std::fs::canonicalize(path).map_err(|_| "That folder is not reachable on this machine.".to_string())?;
+    if !canon.is_dir() { return Err("That path is not a folder.".into()); }
+    let root = canon.display().to_string();
+
+    // Association first: this is the step that asks the owner, naming folder and conversation.
+    if let Some(id) = chat_id.filter(|id| !id.is_empty()) {
+        crate::chats::chat_pin_workspace(app.clone(), window.clone(), Some(id.to_string()),
+            root.clone(), None, Some(false))?;
+    } else {
+        if !crate::broker::uses_test_confirmation() && !crate::broker::native_confirm(
+            &format!("PAIGE needs a folder to do this work.\n\n{root}\n\nWhy: {reason}\n\nShe is asking for {} access. Files stay on this computer, every change is receipted, and choosing No leaves the conversation unchanged.", if write { "read and write" } else { "read-only" }),
+            "Ask PAIGE - Connect project") {
+            return Err("You declined. Nothing was connected and the conversation is unchanged.".into());
+        }
+    }
+
+    // Then the actual grant, which still enforces the owner's Computer Access scope.
+    let state = app.state::<Mutex<BrokerState>>();
+    let status = crate::broker::broker_grant_root(state, root.clone(), true, write)?;
+    Ok(serde_json::json!({
+        "path": root,
+        "read": status.read, "write": status.write,
+        "note": format!("Authorized after the owner's confirmation, for: {reason}. Isolate before changing files if this is the primary checkout."),
+    }))
+}
+
 /// What the owner has currently permitted for connector writes on Sovereign.
 #[tauri::command]
 pub fn ask_provider_writes() -> Vec<String> {
@@ -2216,6 +2288,18 @@ fn capabilities_snapshot(app: &AppHandle, mode: &str, workspace: Option<&str>) -
         "models": g.catalog_count, "detail": g.detail })).collect();
     let skills = serde_json::from_str::<Vec<serde_json::Value>>(include_str!("../../src/skills.json"))
         .map(|v| v.len()).unwrap_or(0);
+    // What this turn needs, from facts the platform already holds. A missing project is
+    // reported only for work that actually needs files, so grounding and conversation are
+    // never gated behind setup.
+    let context_facts = ContextFacts {
+        mode,
+        workspace_pinned: workspace.is_some(),
+        workspace_authorized: broker.granted && broker.read && broker.write,
+        linked_worktree: linked_now,
+        primary_checkout: workspace.is_some() && !linked_now,
+        connectors: connectors.len(),
+        has_repositories: !repositories.is_empty(),
+    };
     serde_json::json!({
         "mode": mode,
         "workspace": { "granted": broker.granted, "root": broker.root, "read": broker.read,
@@ -2225,6 +2309,11 @@ fn capabilities_snapshot(app: &AppHandle, mode: &str, workspace: Option<&str>) -
         "connected_tools": connectors,
         "sovereign_write_allowlist": GatewayConfig::load().provider_write_allowlist,
         "project_tool_routes": GatewayConfig::load().project_tool_routes,
+        "operating_context": {
+            "environment": format!("{:?}", context_facts.environment()),
+            "ready": context_facts.missing().is_empty(),
+            "next": context_facts.missing(),
+        },
         "write_allowlist_note": "Sovereign may use only these named connector write tools, and only in Build mode with native approval; everything else from a connector is read-only.",
         "gateways": gateways, "catalog_models": catalog.len(),
         "workflows": ["engineering_v1", "research_v1", "visual_qa_v1"], "skills_installed": skills,
@@ -2244,6 +2333,7 @@ fn dispatch_tool(
     write: Option<PreparedWrite>,
     workflow: Option<&WorkflowRequest>,
     confirmed_source: Option<(&str,&str)>,
+    chat_id: Option<&str>,
     mut record_approval: impl FnMut(&str, &str, &str, &str) -> Result<(), String>,
 ) -> Result<serde_json::Value, String> {
     let args: serde_json::Value =
@@ -2548,6 +2638,15 @@ fn dispatch_tool(
         }
         "capabilities_status" => Ok(capabilities_snapshot(app, mode, workspace)),
         "read_acceptance_register" => Ok(acceptance_register_digest()),
+        "discover_projects" => Ok(operating_context_projects(app)),
+        "attach_project" => {
+            let path = args.get("path").and_then(|p| p.as_str()).map(str::trim)
+                .filter(|p| !p.is_empty()).ok_or("an absolute folder path is required")?;
+            let reason = args.get("reason").and_then(|r| r.as_str()).map(str::trim)
+                .filter(|r| !r.is_empty()).ok_or("say what the assignment needs from this folder")?;
+            let write = args.get("access").and_then(|a| a.as_str()) == Some("read_write");
+            attach_requested_workspace(app, chat_id, path, reason, write)
+        }
         "provision_worktree" => {
             if mode != "build" {
                 return Err("PLAN mode does not provision worktrees".to_string());
@@ -4973,6 +5072,67 @@ fn route_trusted_for_work(gateway_key: &str) -> bool {
     GatewayConfig::load().project_tool_routes.iter().any(|route| route == gateway_key)
 }
 
+/// What this turn looks like from the platform's side. Advisory only: PAIGE forms her own
+/// view of the assignment, acts on it, and revises it as she investigates. Nothing here
+/// blocks a send, because a classification gate that refuses a customer's ordinary request
+/// is the failure mode this increment exists to remove (Owner direction 2026-12-28:
+/// "Do not introduce another rigid classification gate ... PAIGE must be capable of revising
+/// her understanding as she investigates and develops an assignment.")
+/// The operating environment an assignment actually needs. Ordinary conversation,
+/// enterprise grounding and project execution are different requirements, and collapsing
+/// them is what made a missing folder block unrelated productivity (Owner direction
+/// 2026-12-28: "A project is not a prerequisite for conversation, enterprise grounding,
+/// research, connected application utilization or ordinary business productivity.")
+#[derive(Debug, PartialEq, Eq)]
+enum TaskEnvironment {
+    Conversation,
+    Grounded,
+    Project,
+}
+
+/// Everything the platform already knows about this turn. Deliberately plain values so the
+/// judgement is unit-testable and cannot reach a store, broker, network or provider.
+struct ContextFacts<'a> {
+    mode: &'a str,
+    workspace_pinned: bool,
+    workspace_authorized: bool,
+    linked_worktree: bool,
+    primary_checkout: bool,
+    connectors: usize,
+    has_repositories: bool,
+}
+
+impl<'a> ContextFacts<'a> {
+    fn environment(&self) -> TaskEnvironment {
+        if self.mode == "build" {
+            TaskEnvironment::Project
+        } else if self.connectors > 0 || self.has_repositories {
+            TaskEnvironment::Grounded
+        } else {
+            TaskEnvironment::Conversation
+        }
+    }
+
+    /// Least-intrusive governed options she can take next, phrased as possibilities. She is
+    /// free to ignore them, to act in a different order, or to decide the assignment needed
+    /// none of this. A missing project is never mentioned for conversation or grounding.
+    fn missing(&self) -> Vec<&'static str> {
+        match self.environment() {
+            TaskEnvironment::Conversation => Vec::new(),
+            TaskEnvironment::Grounded if self.connectors == 0 =>
+                Vec::from(["No connected applications are available for grounding; answer from the conversation and state what you could not see."]),
+            TaskEnvironment::Grounded => Vec::new(),
+            TaskEnvironment::Project if !self.workspace_pinned =>
+                Vec::from(["Ask which folder this work belongs to, or offer to create an isolated workspace for it."]),
+            TaskEnvironment::Project if !self.workspace_authorized =>
+                Vec::from(["Request read and write access to the pinned project; the owner confirms natively."]),
+            TaskEnvironment::Project if self.primary_checkout && !self.linked_worktree =>
+                Vec::from(["This is the repository's primary checkout. Offer to provision an isolated linked worktree so the assignment cannot disturb the owner's working copy."]),
+            TaskEnvironment::Project => Vec::new(),
+        }
+    }
+}
+
 /// A model may run project work when its capabilities were verified on a project route,
 /// or when the owner asserted them for a route that cannot be verified.
 fn project_qualified(model: &ModelCandidate) -> bool {
@@ -5522,6 +5682,30 @@ fn tool_definitions() -> Vec<serde_json::Value> {
                         "branch": { "type": "string", "description": "New branch name for the worktree" }
                     },
                     "required": ["branch"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "discover_projects",
+                "description": "List the repositories already authorized on this workstation, each with its branch, whether it is the repository's primary checkout or an isolated worktree, and how many linked worktrees it has, plus folders remembered from earlier Work. Read-only. Use this before asking the owner for a path.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "attach_project",
+                "description": "Ask the owner to authorize a folder for this chat so work that needs files can proceed. Call it when the assignment genuinely needs a workspace and none is attached. It never grants anything by itself: Windows shows the owner exactly which folder and which access you are requesting, and you must say why in one sentence.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Absolute path of the folder to authorize" },
+                        "reason": { "type": "string", "description": "One sentence stating what this assignment needs from this folder" },
+                        "access": { "type": "string", "enum": ["read", "read_write"], "description": "Least access that lets you proceed. Omit unless you must change files." }
+                    },
+                    "required": ["path", "reason"]
                 }
             }
         }),
@@ -7880,7 +8064,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 dispatch_provider_tool(app, route, provider_mode, tool, tc, cancel, record_approval)
             } else {
                 let confirmed_source=private_job.as_ref().zip(approved_hash.as_deref()).map(|(j,h)|(j.path.as_str(),h));
-                prepared_write.and_then(|write| dispatch_tool(app, &mode, tc, cancel, workspace.as_deref(), write, request.workflow.as_ref(), confirmed_source, record_approval))
+                prepared_write.and_then(|write| dispatch_tool(app, &mode, tc, cancel, workspace.as_deref(), write, request.workflow.as_ref(), confirmed_source, chat_id, record_approval))
             };
             if result.as_ref().is_err_and(|error| error == crate::chats::REVIEW_CHANGED) {
                 return Err(crate::chats::REVIEW_CHANGED.into());
@@ -9417,6 +9601,71 @@ mod go48 {
         r.context_refs.push("note".into());
         assert!(!go_scope(&r,true,false,true) && !go_scope(&r,false,false,true));
     }
+    #[test]
+    fn she_can_always_see_and_ask_for_a_workspace() {
+        // A cleared surface must still let her resolve the missing prerequisite, or the
+        // customer is handed the problem back. Awareness of the escape hatch is the point.
+        for tool in ["discover_projects", "attach_project", "capabilities_status", "read_acceptance_register"] {
+            assert!(chat_only_retained(tool, true), "{tool} must survive on an aware session");
+            assert!(!chat_only_retained(tool, false), "{tool} must not survive without awareness");
+        }
+        // Anything that actually changes a file stays absent until SessionFacts is satisfied.
+        for tool in ["write_file", "run_command", "git_commit", "provision_worktree"] {
+            assert!(!chat_only_retained(tool, true), "{tool} must never survive a cleared surface");
+        }
+    }
+
+    #[test]
+    fn ordinary_productivity_is_never_gated_behind_a_project() {
+        let plain = ContextFacts { mode: "plan", workspace_pinned: false, workspace_authorized: false,
+            linked_worktree: false, primary_checkout: false, connectors: 0,
+            has_repositories: false };
+        assert_eq!(plain.environment(), TaskEnvironment::Conversation);
+        // The single rule the owner wrote down: nothing to do, nothing to demand.
+        assert!(plain.missing().is_empty());
+    }
+
+    #[test]
+    fn grounding_without_connectors_says_so_instead_of_failing_silently() {
+        let grounded = ContextFacts { connectors: 1, has_repositories: true, ..conversation() };
+        assert_eq!(grounded.environment(), TaskEnvironment::Grounded);
+        assert!(grounded.missing().is_empty());
+        let blind = ContextFacts { connectors: 0, has_repositories: true, ..conversation() };
+        assert_eq!(blind.missing().len(), 1);
+        assert!(blind.missing()[0].contains("could not see"));
+    }
+
+    #[test]
+    fn a_file_bearing_turn_needs_an_authorized_isolated_workspace() {
+        let unattached = ContextFacts { mode: "build", ..conversation() };
+        assert_eq!(unattached.environment(), TaskEnvironment::Project);
+        assert!(unattached.missing()[0].contains("folder"));
+
+        let unauthorized = ContextFacts { mode: "build", workspace_pinned: true, ..conversation() };
+        assert!(unauthorized.missing()[0].contains("read and write access"));
+
+        // Primary checkout is the dead end this programme exists to remove: it must be
+        // offered as a provisioning step, not returned to the customer as an error.
+        let primary = ContextFacts { mode: "build", workspace_pinned: true, workspace_authorized: true,
+            primary_checkout: true, ..conversation() };
+        assert!(primary.missing()[0].contains("worktree"));
+
+        let ready = ContextFacts { mode: "build", workspace_pinned: true, workspace_authorized: true,
+            primary_checkout: false, linked_worktree: true, ..conversation() };
+        assert!(ready.missing().is_empty());
+
+        // Advisory, never a precondition: a Plan turn with connectors is simply ready.
+        let grounded_plan = ContextFacts { mode: "plan", connectors: 3, ..conversation() };
+        assert_eq!(grounded_plan.environment(), TaskEnvironment::Grounded);
+        assert!(grounded_plan.missing().is_empty());
+    }
+
+    fn conversation() -> ContextFacts<'static> {
+        ContextFacts { mode: "plan", workspace_pinned: false, workspace_authorized: false,
+            linked_worktree: false, primary_checkout: false, connectors: 0,
+            has_repositories: false }
+    }
+
     #[test]
     fn batches_keep_changes_alone() {
         let call=|id:&str, name:&str| ToolCall{id:id.into(),name:name.into(),args_json:"{}".into()};
