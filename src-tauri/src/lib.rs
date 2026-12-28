@@ -9,6 +9,7 @@ mod notion_lookup;
 mod supabase_logs;
 mod broker;
 mod chats;
+mod compaction;
 mod chat_images;
 mod connected_tools;
 mod gateway;
