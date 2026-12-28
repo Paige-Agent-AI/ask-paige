@@ -17,16 +17,54 @@ reviewable changes, reproducible build instructions and verified recovery.
 - **Working tree:** `C:\Users\tonig\paige\work\combined52\source` (Main50 plus all increments).
 - **Parent commit of this branch:** `3165641` (`recovery/desktop-20261225`).
 
-### Copy method — stated plainly so it is not mistaken for a merge
+### Copy method and lineage reconciliation — verified, not assumed
 
 Candidate files were copied **additively** (`robocopy /E`, excluding `node_modules`, `dist`,
-`src-tauri/target`, `.git`, `gen`) over the checked-out lineage. Deliberately **not** `/MIR`:
-a dry run showed 300 repository files outside the candidate's scope — including `.agents/skills`,
-`AGENTS.md`, `.gitignore`, `evidence/`, `recovery/` and `worktrees/` — which a mirror would have
-purged. Consequence: this branch asserts the *presence* of every candidate file and every modified
-file, and does **not** assert deletions relative to the parent. Any file the parent had that the
-candidate intentionally removed therefore still appears here; that must be reconciled per-file
-before this lineage is relied on for a release decision.
+`src-tauri/target`, `.git`, `gen`) over the checked-out lineage. `/MIR` was rejected after a dry run
+showed 300 repository files outside the candidate's scope, which a mirror would have purged.
+
+The resulting branch tree is therefore **parent ∪ candidate, candidate winning on conflict**. That
+union was then reconciled file-by-file against the parent commit:
+
+- Files tracked at parent `3165641`: **544**
+- Parent files absent from the candidate directory: **300**
+- Of those, files inside `src/` or `src-tauri/`: **0**
+
+So the increments removed **no application source**. Every residue entry is non-source repository
+content that the Main50 snapshot never carried — `recovery/` (133), `website/` (95), `docs/` (30),
+`evidence/` (25), `.agents/skills` (4), plus `README.md`, `AGENTS.md`, `PRODUCT.md`, `.gitignore`,
+`.github`, `RELEASE-CANDIDATE.md`, `RECOVERY-MANIFEST.md`, `OWNER-WALKTHROUGH.md`, `ANT-168.md`,
+`CONTINUATION.md`, `ant-176-ack.md`, `worktrees/` and `.vscode`. Because the copy was additive, all
+of them **remain present in this branch**; none were destroyed.
+
+Conversely, the branch adds the Main50-lineage source that no repository ref previously contained
+(`outputs.rs`, `qa_profile.rs`, `WorkbenchOutputs.tsx/.css`, `DocumentCopy.tsx`, `answerTable.ts`,
+`desktopReading.ts`, `outputReview.ts`, `AnswerParagraph.tsx`, `AnswerFile.css`).
+
+Integration posture: this branch is reviewable and non-destructive by evidence, not by
+assumption. Reconciling intent of individual docs/evidence files against the increments remains an
+ordinary review activity, not an unresolved custody risk.
+
+## Environment qualification for the connector write journey (F6)
+
+Verified against the bundled GitHub MCP Server 2.2.0 binary that ships with the app, by static
+inspection of `target/release/providers/github-mcp-server.exe` (no credentials used, no spend):
+
+| Requirement | Result |
+|---|---|
+| `create_pull_request` advertised | **yes** |
+| `pull_request_read`, `list_pull_requests` | **yes** |
+| `issue_write`, `issue_read`, `list_issues`, `search_issues`, `add_issue_comment`, `create_issue` | **yes** |
+| Policy names in `connected_tools.rs` match live tool names | **yes** (`issue_write` and `pull_request_read` are the server's real names, so allowlist entries bind to something) |
+| `merge_pull_request` present in server but **not** in the write allowlist | correct — merging stays unauthorised |
+| Default allowlist in live config | `github::create_pull_request`, `github::issue_write` |
+| Head branch on origin | `opencode/combined58` @ `45f6699d8aec…` |
+| Base branch on origin | `recovery/desktop-20261225` @ `3165641f41…` |
+
+Conclusion: F6 is not blocked by capability absence, name mismatch, missing allowlist entry or a
+missing remote branch. The pull request is to be created by **PAIGE through her governed GitHub
+connection** as an engineering acceptance exercise (Owner direction 2026-12-28); OpenCode supports
+by resolving environmental defects only and does not substitute its own execution for hers.
 
 ## Increment chain and review artifacts
 
