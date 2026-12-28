@@ -419,11 +419,6 @@ pub fn qualified_sovereign(id: &str, roster: &[String]) -> bool {
     roster.iter().any(|entry| entry == id)
 }
 
-/// The model among her own that is qualified for tool use and engineering work: the first
-/// entry of the owner's roster, by preference order.
-pub fn sovereign_tool_model(roster: &[String]) -> Option<&str> {
-    roster.first().map(String::as_str)
-}
 
 pub fn is_sovereign_qualified(id: &str) -> bool {
     SOVEREIGN_CHAT.contains(&id)

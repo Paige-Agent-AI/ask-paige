@@ -628,8 +628,6 @@ impl GatewayConfig {
         if out.is_empty() { default_sovereign_models() } else { out }
     }
 
-    /// True when PAIGE Auto must stay on her own intelligence only.
-    pub fn auto_is_paige_only(&self) -> bool { true }
 
     /// The live roster of her own models, never empty: an emptied config falls back to the
     /// built-in list so a bad edit cannot leave PAIGE with no intelligence of her own.
