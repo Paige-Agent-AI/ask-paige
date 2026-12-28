@@ -401,6 +401,17 @@ fn require_provider_connection() -> Result<(), String> {
     Ok(())
 }
 
+/// An account without a third-party entitlement must not reach an external model, and the
+/// refusal is enforced here rather than only hidden in the picker: guessing a pin string is not
+/// a way through. Nothing is discovered and nothing is sent externally.
+fn external_pin_denied(pin: Option<&str>, cfg: &GatewayConfig) -> Option<String> {
+    if cfg.external_intelligence_permitted() { return None; }
+    let gateway = pin.and_then(|p| p.split_once("::").map(|(g, _)| g))?;
+    matches!(gateway, "openrouter-direct" | "opencode-go" | "omniroute").then(||
+        "This account is not entitled to third-party intelligence, so nothing was sent to an external provider. PAIGE uses her own models for every turn here; an entitlement issued by PAIGE Accounts is required before an external model can be selected on this workstation."
+            .to_string())
+}
+
 fn effective_pin<'a>(choice: Option<&'a str>, cfg: &'a GatewayConfig) -> Option<&'a str> {
     match choice {
         Some("auto") => None,
@@ -2239,6 +2250,59 @@ fn attach_requested_workspace(app: &AppHandle, chat_id: Option<&str>, path: &str
     }))
 }
 
+/// The owner's Model Fabric roster: which served models count as PAIGE's own intelligence and
+/// which are qualified for tool and Build work. Qualification is not authorization: it never
+/// grants file, connector or spending access, and never routes a turn to a third party.
+#[tauri::command]
+pub fn ask_sovereign_roster() -> serde_json::Value {
+    let cfg = GatewayConfig::load();
+    serde_json::json!({
+        "models": cfg.sovereign_roster(),
+        "tool_models": cfg.sovereign_tool_models(),
+        "external_intelligence_permitted": cfg.external_intelligence_permitted(),
+    })
+}
+
+/// Persist the roster. Engineering qualification must be a subset of the roster; tool_models is
+/// capped at the roster rather than the reverse, so no model is treated as capable that the
+/// owner has not listed as her own.
+#[tauri::command]
+pub fn ask_set_sovereign_roster(models: Vec<String>, tool_models: Vec<String>) -> Result<serde_json::Value, String> {
+    require_provider_connection()?;
+    let roster = GatewayConfig::normalized_roster(&models);
+    let tools: Vec<String> = GatewayConfig::normalized_roster(&tool_models).into_iter()
+        .filter(|id| roster.iter().any(|m| m == id)).collect();
+    let tools = if tools.is_empty() { vec![roster[0].clone()] } else { tools };
+    let approved = crate::broker::uses_test_confirmation() || crate::broker::native_confirm(
+        &format!("Change which models count as PAIGE's own intelligence?\n\nOwn models:\n{}\n\nQualified for tool and Build work:\n{}\n\nThis tells PAIGE which of her own served models exist and what they may be asked to do. It grants no file, connector or spending access, and it never sends a turn to a third-party provider.", roster.join("\n"), tools.join("\n")),
+        "Ask PAIGE - Model Fabric roster");
+    if !approved { return Err("The roster was not changed.".into()); }
+    let mut cfg = GatewayConfig::load();
+    cfg.sovereign_models = roster.clone();
+    cfg.sovereign_tool_models = tools.clone();
+    cfg.save()?;
+    Ok(serde_json::json!({ "models": roster, "tool_models": tools }))
+}
+
+/// Provisional entitlement switch. Default closed; a fresh commercial install therefore exposes
+/// no third-party model selection, and the authoritative control remains PAIGE Accounts.
+#[tauri::command]
+pub fn ask_set_third_party_intelligence(enabled: bool) -> Result<bool, String> {
+    require_provider_connection()?;
+    let approved = crate::broker::uses_test_confirmation() || crate::broker::native_confirm(
+        if enabled {
+            "Allow this account to select third-party intelligence models?\n\nPAIGE Auto still uses only her own intelligence. External models become hand-selectable in the picker, only for routes already connected here. This is an internal-account setting: commercial customers should not have it, and the authoritative control is the entitlement issued by PAIGE Accounts."
+        } else {
+            "Return this account to PAIGE intelligence only?\n\nThird-party models stop being selectable here. Existing conversations, Work and receipts are preserved."
+        },
+        "Ask PAIGE - Third-party intelligence entitlement");
+    if !approved { return Err("The entitlement was not changed.".into()); }
+    let mut cfg = GatewayConfig::load();
+    cfg.third_party_intelligence_enabled = enabled;
+    cfg.save()?;
+    Ok(enabled)
+}
+
 /// What the owner has currently permitted for connector writes on Sovereign.
 #[tauri::command]
 pub fn ask_provider_writes() -> Vec<String> {
@@ -3274,6 +3338,9 @@ const HISTORY_BLOCKED: &str = "I couldn’t verify which earlier messages I can 
 fn select_ask_model(request: &AskSendRequest, handoff: bool, has_root: bool, cfg: &GatewayConfig,
                     checked_history: &mut Option<Vec<serde_json::Value>>) -> ModelSelection {
     let pin = effective_pin(request.model_choice.as_deref(), cfg);
+    if let Some(denial) = external_pin_denied(pin, cfg) {
+        return ModelSelection { selected: None, rationale: denial, manual_pin_honored: false, considered: 0 };
+    }
     let include_test = isolated_harness();
     let private_pin = probe_scope(pin) == ProbeScope::Sovereign;
     let protected = private_or_auto(pin);

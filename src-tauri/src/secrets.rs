@@ -235,6 +235,12 @@ pub sovereign_key_protected: Option<String>,
 /// artifact, verified by the runs recorded in Evals - it is not inferred from protocol.
 #[serde(default, skip_serializing_if = "Vec::is_empty")]
 pub sovereign_tool_models: Vec<String>,
+/// Provisional third-party intelligence entitlement (combined60). PAIGE Accounts is the
+/// authoritative source; until that reconciliation lands the desktop fails closed on a fresh
+/// install with no owner-connected external provider, so a commercial customer exposes no
+/// third-party model selection without an issued entitlement.
+#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+pub third_party_intelligence_enabled: bool,
 /// The chat models that count as PAIGE's own intelligence, in preference order. The first
 /// entry is also the one qualified for engineering work. Configurable so a newly trained
 /// Qwen becomes available to Auto without rebuilding the app.
@@ -309,6 +315,7 @@ sovereign_key_protected: None,
             project_tool_routes: Vec::new(),
             sovereign_models: default_sovereign_models(),
             sovereign_tool_models: vec![crate::gateway::SOVEREIGN_CHAT[0].to_string()],
+            third_party_intelligence_enabled: false,
 reasoning_level: None,
             provider_write_allowlist: default_provider_write_allowlist(),
             openrouter_key_protected: None,
@@ -598,6 +605,30 @@ impl GatewayConfig {
     /// 2026-12-28). This is a policy constant, not a setting: no configuration, entitlement or
     /// UI state may make Auto choose a third-party model or incur external spend. External
     /// providers remain available only as an explicit manual selection by an entitled account.
+    /// May this account select third-party intelligence at all? The authoritative answer belongs
+    /// to PAIGE Accounts; this is the provisional desktop seam. A provider key the owner already
+    /// connected counts as internal-account evidence, so the Founder Workstation is not blocked
+    /// by unfinished commercial account work, while a fresh install fails closed.
+    pub fn external_intelligence_permitted(&self) -> bool {
+        self.third_party_intelligence_enabled
+            || self.openrouter_key_protected.as_deref().is_some_and(|k| !k.is_empty())
+            || self.opencode_go_key_protected.as_deref().is_some_and(|k| !k.is_empty())
+    }
+
+    /// A usable roster: trimmed, validated, de-duplicated, capped, never empty.
+    pub fn normalized_roster(ids: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for id in ids {
+            let id = id.trim();
+            if id.is_empty() || id.len() > 240 || id.chars().any(|c| c.is_control())
+                || !id.chars().all(|c| c.is_ascii_alphanumeric() || "._- /".contains(c)) { continue; }
+            if !out.iter().any(|existing| existing == id) { out.push(id.to_string()); }
+            if out.len() >= 12 { break; }
+        }
+        if out.is_empty() { default_sovereign_models() } else { out }
+    }
+
+    /// True when PAIGE Auto must stay on her own intelligence only.
     pub fn auto_is_paige_only(&self) -> bool { true }
 
     /// The live roster of her own models, never empty: an emptied config falls back to the

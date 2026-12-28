@@ -1,0 +1,38 @@
+[DEVELOPMENT CHECKPOINT - NOT QUALIFIED] combined60: entitlement seam + configurable Model Fabric roster
+
+Class: DEVELOPMENT. Not built, not installed, not customer-outcome qualified.
+See docs/BUILD-PROVENANCE.md "Checkpoint classes".
+
+Adds the two pieces priority 1 needed to be complete rather than implied:
+
+1. Authoritative-shaped entitlement enforcement, not UI hiding.
+   external_pin_denied() refuses a third-party pin inside select_ask_model, before discovery, so
+   guessing a pin string is not a way through; the refusal is returned as the selection rationale
+   so the conversation states it honestly instead of failing opaquely. Permission comes from
+   GatewayConfig::external_intelligence_permitted(): an explicit stored switch, OR evidence of a
+   provider key the owner already connected. A fresh commercial install has neither and therefore
+   fails closed - no third-party model selection - while the Founder Workstation keeps working and
+   is not blocked by unfinished commercial account reconciliation. Recorded as provisional: PAIGE
+   Accounts must issue the authoritative entitlement; this seam is deliberately shaped so that
+   issuer can replace it without touching call sites.
+
+2. Configurable roster through the existing Model Fabric surface.
+   ask_sovereign_roster / ask_set_sovereign_roster let the owner list her own served models and
+   mark which are qualified for tool and Build work, natively confirmed, with normalized_roster()
+   validation: trimmed, control-character-free, capped, de-duplicated, and never empty (a bad or
+   empty edit falls back to the built-in list so PAIGE can never be left with no intelligence).
+   Engineering qualification is constrained to a subset of the roster - no model can be treated as
+   capable that the owner has not declared as her own. ask_set_third_party_intelligence exposes the
+   entitlement switch with the same confirmation discipline.
+   Qualification is not authorization: these commands grant no file, connector or spending access
+   and never route a turn to a third party.
+
+Registration: lib.rs invoke_handler plus the build.rs command manifest (three commands in both).
+
+Verification: cargo test --lib 316/316, npx tsc 0. No build, install or runtime outcome claimed.
+Live application remains combined59 A77A350BA6DC56D5CC731929486615C5B470E06E73E8F60BCE2AC0D4D32C59C9.
+
+Remaining before combined60 can be a release candidate: the roster editor UI on the Model
+Connections surface, provider-independent research capability, governed new-workspace creation,
+conversational Plan-to-Build, skill selection by intent, Anthropic messages and OpenAI responses
+transports, and the live customer journey qualification.
