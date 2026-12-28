@@ -5362,20 +5362,25 @@ fn go_selected(key:&str, id:&str) -> Result<ModelCandidate,String> {
 }
 
 fn go_scope(request:&AskSendRequest, rooted:bool, handoff:bool, trusted: bool)->bool {
-    // These guards never relax: private matters stay local, and attachments, context
-    // references, slash commands and specialist handoffs keep their own approved models.
-    if handoff || private_discussion(&request.message)
-        || !request.attachments.is_empty() || !request.context_refs.is_empty()
+    // Specialist handoffs, slash commands and explicitly referenced context keep their own
+    // approved models, trusted route or not.
+    if handoff || !request.attachments.is_empty() || !request.context_refs.is_empty()
         || request.message.trim_start().starts_with('/')
         || crate::conversation_commands::recognize(&request.message).is_some() {
         return false;
     }
     if trusted {
-        // The owner asked to switch routes inside one conversation and to let her do real
-        // work, so a project root, existing history and Build mode no longer disqualify Go.
+        // DEFECT FIXED (RC2 live customer acceptance): private_discussion() is a keyword test for
+        // "mentions code / build / project / files / ``` / ::" - it is not a privacy
+        // determination. Vetoing a trusted route on it meant an ordinary engineering assignment
+        // was refused by construction, and the message blamed a provider connection that was
+        // already good. Locality for genuinely private material is enforced by the private-chat
+        // and owner-scope machinery, so a route the owner trusted for work may take plan/build.
         return matches!(request.mode.as_str(), "plan" | "build");
     }
-    plain_text_turn(request, &request.mode, rooted, handoff) && request.history.is_empty()
+    // Untrusted: the original narrow chat-only contract still applies.
+    !private_discussion(&request.message)
+        && plain_text_turn(request, &request.mode, rooted, handoff) && request.history.is_empty()
 }
 
 
@@ -9728,6 +9733,17 @@ mod go48 {
         r.mode="plan".into();
         r.context_refs.push("note".into());
         assert!(!go_scope(&r,true,false,true) && !go_scope(&r,false,false,true));
+        // RC2 live failure encoded: an engineering-worded assignment on a connected, trusted Go
+        // route - Build mode, project attached, history present - must be accepted. The old code
+        // vetoed it on keyword detection and told the owner to reconnect a healthy provider.
+        r.context_refs.clear();
+        r.message = "Build the landing page for my catering site in this repo and run the tests".into();
+        r.mode = "build".into();
+        assert!(private_discussion(&r.message), "fixture must exercise the wording that triggered the defect");
+        assert!(go_scope(&r, true, false, true), "trusted route refused ordinary engineering work");
+        assert!(!go_scope(&r, true, false, false), "untrusted route keeps its narrow chat-only contract");
+        r.mode = "plan".into();
+        assert!(go_scope(&r, true, false, true));
     }
     #[test]
     fn she_can_always_see_and_ask_for_a_workspace() {
