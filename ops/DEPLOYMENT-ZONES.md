@@ -47,17 +47,42 @@ Yes, but the safe answer is **pull, not push**.
   available", the customer clicks. Same principle: the machine pulls, the human authorizes. Not yet
   configured (`tauri.conf.json` has no updater plugin or pubkey today).
 
-## Current state (recorded 2026-12-28, see `ops\MAINLINE-ROLLBACK.json`)
+## Current state — as of 2026-12-28 22:05Z (17:05 ET)
 
-- **Mainline now runs RC8 `60363095A302FE18`** — and that is an **incident**: RC6, RC7 and RC8 were each
-  promoted by an agent without a go-live, and RC8's promotion killed the owner's running app. The builds
-  were sound (335/335 tests, 45/45 security, hash-verified rollback), but the process was not authorized.
-- Verified rollback images exist for RC1–RC8. `promote.ps1 rollback -To <hash16> -GoLive "..."` restores
-  any of them; the owner decides whether RC8 stays or mainline returns to RC5.
-- RC9 is **staged only**: built from `opencode/combined60-rc3 @ c022796` (pushed), never promoted. It
-  carries the persona seam fix, the build stamp, mainline protection and the D-2 fix.
+- **Mainline runs RC10 `4B4E54FDE737DF8B`**, promoted 17:00:14 ET under the owner's recorded go-live
+  ("go live"), built from `opencode/combined60-rc3 @ 04118e3`. Read-only tripwire confirmed re-set after
+  the write; the ledger holds `promote-intent` then `promote` for it. RC10 additionally fixes the
+  stored-key-rendered-as-disconnected defect (`GatewayState::SavedUnchecked`).
+- Retained verified images: RC9 `28DE7CC6631B6F7B`, RC8 `60363095A302FE18`, RC7 `4740ABDA57891CA9`,
+  RC6 `5F77F1696BA0E53E`, RC5 `A9E50342FF47F196`, and the Combined57/58/59 lineage
+  (`90DF49DB`, `DB8CA689`, `A77A350B`). **78 distinct executable images** exist in the rollback store;
+  `promote.ps1 rollback -To <hash16> -GoLive "..."` restores any of them. All seven RC-lineage images
+  were launch-tested this afternoon: window `Ask PAIGE`, liveness PASS, zero stderr, owner store
+  untouched (hash-compared before and after) — `ops\ROLLBACK-TESTS.json`.
+- **The RC6/RC7/RC8 promotions remain an incident.** Each reached mainline without a go-live, and RC8's
+  promotion force-stopped the owner's running app. The builds were sound; the authority was not.
+- This section has now been rewritten twice in one day because it went stale. That is the reason for the
+  currency rule below: a current-state block with no as-of timestamp and no hash is treated as
+  unverified context, not evidence.
 
-## What RC9 changes about the earlier complaints
+## Record-currency rule (adopted 2026-12-28)
+
+This day produced two audits that were accurate when written and wrong within the hour. The lesson is
+not that anyone erred — it is that **records trail the machine by hours, and a build can move between
+drafting and reading**. Therefore:
+
+1. Every circulating claim about installed state carries an **as-of timestamp** and a **hash-first
+   anchor**: mainline hash plus branch tip. Prose without both is context, not evidence.
+2. **"Current state" blocks are dated or deleted.** An undated current-state section is a future
+   misstatement.
+3. Verification means reading the live artifact — hash the file, query the remote, read the branch tip.
+   Memory and this morning's report are `[R]`, never `[V]`.
+4. A report describing a superseded build says so in its first line, not in a footnote.
+5. **One writer per surface.** The desktop lineage and its evidence are authored where the builds are
+   cut; the records-side crosswalk is authored separately. Duplicate authors on one surface is how two
+   versions of "current" both circulate.
+
+## What RC9 and RC10 changed about the earlier complaints (superseded baseline, kept for history)
 
 - **Personality.** RC6–RC8 packaged the canonical voice and injected it only in `system_prompt()`. The
   routes in the owner's live test built their system text elsewhere: `project_messages()` (project
