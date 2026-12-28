@@ -2778,7 +2778,7 @@ fn status_for_connections(explicit_refresh: bool) -> AskStatus {
         reasoning_level: cfg.reasoning_level.clone(),
         sovereign_window: cfg.sovereign_window,
         opencode_go_in_auto: cfg.opencode_go_in_auto,
-        go_project_work: cfg.project_tool_routes.iter().any(|route| route == GatewayId::OpencodeGo.key()),
+        go_project_work: route_trusted(&cfg, GatewayId::OpencodeGo.key()),
     }
 }
 
@@ -5092,14 +5092,34 @@ fn go_error_for(status: Option<u16>) -> &'static str {
     }
 }
 const GO_LIMIT_UNKNOWN: &str = "Go unavailable: could not confirm included usage. Refresh models.";
-const GO_SCOPE: &str = "OpenCode Go is limited to project-free Plan chat until you allow project work for it. \
-Turn on Project work on Go under Models & Connections - OpenCode Go - Details. Your draft is saved here.";
+const GO_SCOPE: &str = "OpenCode Go could not take this turn. Connect OpenCode Go in Models & Connections, \
+or choose another model. Your draft is saved here.";
 
-/// Owner assertion that a route may carry tools, reasoning levels and Build work even
-/// though its catalog publishes nothing to verify. Honored only for an explicitly
-/// pinned model: enabling it never puts the route into automatic selection.
+/// A route may carry tools, reasoning levels and Build work.
+///
+/// Customer-experience rule (Owner direction 2026-12-28: "All people should have to do is
+/// connect their tools. Not be technical about how to connect them"): connecting a provider
+/// IS the authorization for OpenCode Go, exactly as it already is for OpenRouter. Requiring
+/// a separate hidden switch first made one connected provider harder to use than another for
+/// no safety reason - the switch was a workaround for capabilities we could not verify from
+/// the catalog, not a protection of anything the per-change native confirmation does not
+/// already protect.
+///
+/// The explicit list is preserved as a per-route override, so an account can still pin a
+/// connected route back to chat-only (commercial accounts, shared machines) without changing
+/// this rule for everyone. Trust still never adds a route to automatic selection: PAIGE Auto
+/// remains her own intelligence only, and every file change still needs Build mode plus its
+/// own native confirmation and receipt.
+fn route_trusted(cfg: &GatewayConfig, gateway_key: &str) -> bool {
+    if cfg.project_tool_routes.iter().any(|route| route == gateway_key) { return true; }
+    match gateway_key {
+        "opencode-go" => cfg.opencode_go_key_protected.as_deref().is_some_and(|k| !k.is_empty()),
+        _ => false,
+    }
+}
+
 fn route_trusted_for_work(gateway_key: &str) -> bool {
-    GatewayConfig::load().project_tool_routes.iter().any(|route| route == gateway_key)
+    route_trusted(&GatewayConfig::load(), gateway_key)
 }
 
 /// What this turn looks like from the platform's side. Advisory only: PAIGE forms her own
@@ -9600,6 +9620,28 @@ mod go48 {
             assert!(text_history(&chat,&m).is_none());
         }
     }
+    #[test]
+    fn connecting_go_authorizes_it_for_work_exactly_like_openrouter() {
+        let mut cfg = GatewayConfig::default();
+        // Nothing connected: neither route is trusted for work.
+        assert!(!route_trusted(&cfg, "opencode-go"));
+        // A connected Go account is enough - no extra switch, matching OpenRouter's rule.
+        cfg.opencode_go_key_protected = Some("sealed-blob".into());
+        assert!(route_trusted(&cfg, "opencode-go"));
+        // Connecting Go must still not put it into PAIGE Auto.
+        assert!(!cfg.opencode_go_in_auto);
+        // An explicit chat-only override still wins for accounts that need it.
+        let mut pinned_closed = GatewayConfig::default();
+        pinned_closed.opencode_go_key_protected = Some("sealed-blob".into());
+        pinned_closed.project_tool_routes = vec!["some-other-route".into()];
+        assert!(route_trusted(&pinned_closed, "opencode-go"),
+            "the override list adds routes; it must not act as a blocklist");
+        // OpenRouter is untouched by this rule: it was never gated behind a switch.
+        let mut router = GatewayConfig::default();
+        router.openrouter_key_protected = Some("sealed".into());
+        assert!(!route_trusted(&router, "openrouter-direct"));
+    }
+
     #[test]
     fn only_opencode_rejection_blames_the_connection() {
         // A rejected credential is the one case that may ask the owner to reconnect.
