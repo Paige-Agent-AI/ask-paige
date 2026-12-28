@@ -474,6 +474,93 @@ pub(crate) fn linked_worktree_identity(state: &ProjectState, root: &str) -> Resu
     Ok(WorktreeIdentity { git_dir, common_dir, head: (*head).into() })
 }
 
+
+fn sanitize_worktree_branch(branch: &str) -> Result<String, String> {
+    let b = branch.trim();
+    if b.is_empty() || b.len() > 64 {
+        return Err("Name the worktree branch with 1-64 characters.".into());
+    }
+    if b.starts_with('-') || b.starts_with('/') || b.ends_with('/')
+        || b.ends_with(".lock") || b.contains("..") || b.contains("//") || b.contains('@') {
+        return Err("That branch name cannot be used safely for a worktree folder.".into());
+    }
+    if !b.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')) {
+        return Err("Branch names may use letters, digits, dot, underscore, dash and slash.".into());
+    }
+    Ok(b.to_string())
+}
+
+/// Governed transition from an authorized PRIMARY checkout to an isolated
+/// linked worktree (Owner Customer Zero 2026-12-27): the Engineering gate
+/// requires a linked worktree, and a dirty primary must not dead-end the
+/// customer. The primary working tree is never touched; the new folder is
+/// created from HEAD, then held, natively confirmed, activated and granted
+/// through the existing project mechanisms. Declining removes the folder.
+#[tauri::command]
+pub async fn project_provision_worktree(
+    app: AppHandle, window: tauri::WebviewWindow, root: String, branch: String,
+) -> Result<String, String> {
+    let owner = window.hwnd().map_err(|error| error.to_string())?.0 as usize;
+    tauri::async_runtime::spawn_blocking(move || provision_worktree_sync(&app, owner, &root, &branch))
+        .await.map_err(|_| "Creating the worktree was interrupted.".to_string())?
+}
+
+/// Provisioning core shared by the command and the conversational tool.
+pub(crate) fn provision_worktree_sync(app: &AppHandle, owner: usize, root: &str, branch: &str) -> Result<String, String> {
+    let branch = sanitize_worktree_branch(branch)?;
+    let _turn = crate::chats::ChatsStore::lock_turn()?;
+    let state = app.state::<Mutex<ProjectState>>();
+    let cwd = validate_workflow_git_root(&state.lock().unwrap(), root)?;
+        let probe = run_workflow_git(&cwd, &[
+            "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir",
+        ])?;
+        let fields: Vec<String> = probe.lines().map(str::to_string).collect();
+        let [top, git_dir, common_dir] = fields.as_slice() else {
+            return Err("Could not identify the Git repository in this folder.".into());
+        };
+        let canon = std::fs::canonicalize(top).map_err(|error| error.to_string())?;
+        if canon != cwd {
+            return Err("Select the repository root before creating a worktree.".into());
+        }
+        let g = std::fs::canonicalize(git_dir).map_err(|error| error.to_string())?;
+        let c = std::fs::canonicalize(common_dir).map_err(|error| error.to_string())?;
+        if g != c {
+            return Err("This folder is already a linked Git worktree. Choose it directly for Engineering.".into());
+        }
+        let slug = branch.replace('/', "-");
+        let target = cwd.join(".paige-worktrees").join(&slug);
+        if target.exists() {
+            return Err(format!(
+                ".paige-worktrees\\{slug} already exists. Remove it in Git first, or choose another branch name."
+            ));
+        }
+        std::fs::create_dir_all(cwd.join(".paige-worktrees"))
+            .map_err(|error| format!("Cannot create the worktrees folder: {error}"))?;
+        let display = display_path(&target);
+        run_workflow_git(&cwd, &["worktree", "add", "-b", branch.as_str(), "--", display.as_str()])
+            .map_err(|error| format!("Git could not create the worktree: {error}"))?;
+        let wt = std::fs::canonicalize(&target).map_err(|error| error.to_string())?;
+        let path = display_path(&wt);
+        let hold = crate::broker::hold_project_directory(&wt)?;
+        if !crate::broker::uses_test_confirmation() {
+            let approved = confirm_project_access(owner, &path)?;
+            if !approved {
+                let _ = run_workflow_git(&cwd, &["worktree", "remove", path.as_str()]);
+                return Err("Worktree access was declined. Your original folder is unchanged.".into());
+            }
+        }
+        let broker = app.state::<Mutex<crate::broker::BrokerState>>();
+        crate::broker::activate_project_folder(broker, wt.clone(), hold, true)?;
+        {
+            let mut s = state.lock().unwrap();
+            if s.grants.values().any(|grant| grant.revoked && grant.root.eq_ignore_ascii_case(&path)) {
+                return Err("This worktree path was previously revoked. Restore it in Projects first.".into());
+            }
+            register_project(&mut s, format!("{slug} worktree"), path.clone(), false);
+            s.persist()?;
+        }
+    Ok(path)
+}
 pub fn git_worktree_list(state: &ProjectState, root: &str) -> Result<Vec<GitWorktreeInfo>, String> {
     let cwd = validate_git_read_root(state, root)?;
     let out = run_git(&cwd, &["worktree", "list", "--porcelain"])?;
@@ -631,12 +718,8 @@ pub fn project_grant(
     state: tauri::State<std::sync::Mutex<ProjectState>>,
     request: ProjectGrantRequest,
 ) -> Result<ProjectGrant, String> {
-    let root = PathBuf::from(&request.root);
-    let canon = std::fs::canonicalize(&root)
-        .map_err(|e| format!("path is inaccessible: {e}"))?;
-    if !canon.is_dir() {
-        return Err("path is not a directory".to_string());
-    }
+    // A navigation bookmark must never become a Git grant, even if Home contains .git.
+    let canon = selected_project_path(&request.root)?;
     // Check if it's a git repository.
     let is_git = canon.join(".git").exists() || run_git(&canon, &["rev-parse", "--git-dir"]).is_ok();
     if !is_git {
@@ -680,22 +763,39 @@ fn register_project(state: &mut ProjectState, name: String, root: String, workfl
 }
 
 #[tauri::command]
-pub async fn project_pick_folder(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
+pub async fn project_pick_folder(
+    window: tauri::WebviewWindow, start_in_home: Option<bool>,
+) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
         let owner = window.hwnd().map_err(|error| error.to_string())?.0 as usize;
-        tauri::async_runtime::spawn_blocking(move || pick_local_paths(owner, true, false).map(|paths| paths.into_iter().next())).await
-            .map_err(|_| "The folder picker was interrupted.".to_string())?
+        tauri::async_runtime::spawn_blocking(move || {
+            if start_in_home != Some(true) {
+                return pick_local_paths(owner, true, false).map(|paths| paths.into_iter().next());
+            }
+            // Only Windows browses this location. No listing, grant, Git lookup or pin.
+            let home = project_home()?;
+            let paths = pick_local_paths_at(owner, true, false, Some(&home))?;
+            let Some(path) = paths.into_iter().next() else { return Ok(None) };
+            let child = selected_project_path(&path)?;
+            require_home_child(&child, &home)?;
+            Ok(Some(display_path(&child)))
+        }).await.map_err(|_| "The folder picker was interrupted.".to_string())?
     }
     #[cfg(not(windows))]
     {
-        let _ = window;
+        let _ = (window, start_in_home);
         Err("The native project folder picker is available on Windows.".into())
     }
 }
 
 #[cfg(windows)]
 pub(crate) fn pick_local_paths(owner: usize, folders: bool, attachments: bool) -> Result<Vec<String>, String> {
+    pick_local_paths_at(owner, folders, attachments, None)
+}
+
+#[cfg(windows)]
+fn pick_local_paths_at(owner: usize, folders: bool, attachments: bool, home: Option<&Path>) -> Result<Vec<String>, String> {
     use windows::Win32::{
         Foundation::{ERROR_CANCELLED, HWND},
         System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize},
@@ -724,7 +824,17 @@ pub(crate) fn pick_local_paths(owner: usize, folders: bool, attachments: bool) -
             if folders { options |= FOS_PICKFOLDERS; }
             if attachments && !folders { options |= FOS_ALLOWMULTISELECT; }
             dialog.SetOptions(options)?;
-            dialog.SetTitle(if attachments { w!("Choose attachments") } else { w!("Choose a PAIGE project folder") })?;
+            if let Some(home) = home {
+                use std::os::windows::ffi::OsStrExt;
+                use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
+                let path: Vec<u16> = std::ffi::OsStr::new(&display_path(home)).encode_wide()
+                    .chain(std::iter::once(0)).collect();
+                let item: IShellItem = SHCreateItemFromParsingName(windows::core::PCWSTR(path.as_ptr()), None)?;
+                dialog.SetFolder(&item)?;
+                dialog.SetTitle(w!("Choose a project folder inside Home"))?;
+            } else {
+                dialog.SetTitle(if attachments { w!("Choose attachments") } else { w!("Choose a PAIGE project folder") })?;
+            }
             dialog.SetOkButtonLabel(if attachments { w!("Attach") } else { w!("Select folder") })?;
             match dialog.Show(Some(HWND(owner as *mut _))) {
                 Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(Vec::new()),
@@ -744,6 +854,31 @@ pub(crate) fn pick_local_paths(owner: usize, folders: bool, attachments: bool) -
     choose().map_err(|error| format!("Could not open the Windows picker. {error}"))
 }
 
+fn project_home() -> Result<PathBuf, String> {
+    let profile = std::env::var_os("USERPROFILE").ok_or("The Windows home folder is unavailable.")?;
+    let home = std::fs::canonicalize(profile).map_err(|_| "The Windows home folder is unavailable.")?;
+    if !home.is_dir() || home.parent().is_none() || display_path(&home).starts_with("UNC\\") {
+        return Err("Choose a local Windows home folder.".into());
+    }
+    Ok(home)
+}
+
+// Inputs are canonical. Compare components, never a textual path prefix.
+fn require_specific_project(path: &Path, home: &Path) -> Result<(), String> {
+    if path.parent().is_none() || home.starts_with(path) {
+        return Err("Choose a specific project folder inside the drive or user profile.".into());
+    }
+    Ok(())
+}
+
+fn require_home_child(path: &Path, home: &Path) -> Result<(), String> {
+    require_specific_project(path, home)?;
+    if !path.starts_with(home) {
+        return Err("Choose a project inside Home. Use Browse to choose another location.".into());
+    }
+    Ok(())
+}
+
 fn selected_project_path(path: &str) -> Result<PathBuf, String> {
     let path = Path::new(path);
     if !path.is_absolute() {
@@ -759,10 +894,7 @@ fn selected_project_path(path: &str) -> Result<PathBuf, String> {
     if display.starts_with("UNC\\") || display.starts_with("\\\\") {
         return Err("Choose a local project folder.".into());
     }
-    if canonical.parent().is_none() || std::env::var_os("USERPROFILE").and_then(|profile|
-        std::fs::canonicalize(profile).ok()).is_some_and(|profile| profile.starts_with(&canonical)) {
-        return Err("Choose a specific project folder inside the drive or user profile.".into());
-    }
+    require_specific_project(&canonical, &project_home()?)?;
     if display.encode_utf16().count() > 650 || display.chars().any(|ch|
         ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
         return Err("This folder path cannot be displayed safely in the approval dialog.".into());
@@ -797,7 +929,7 @@ fn confirm_project_access(owner: usize, path: &str) -> Result<bool, String> {
         hwndParent: HWND(owner as *mut _),
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
         dwCommonButtons: TDCBF_CANCEL_BUTTON,
-        pszWindowTitle: w!("PAIGE Desktop - Authorize project folder"),
+        pszWindowTitle: w!("Ask PAIGE - Authorize project folder"),
         pszMainInstruction: w!("Allow access to this project?"),
         pszContent: PCWSTR(content.as_ptr()),
         cButtons: 1,
@@ -832,6 +964,20 @@ pub(crate) fn register_open_folder(app: &AppHandle, canonical: &Path, path: &str
         }
         register_project(&mut state, name, path.into(), true);
     }
+}
+
+// Resolve and hold the original picker target before asking to bind a chat.
+// No project is activated by these checks or the permission dialog.
+pub(crate) fn chat_folder(input:&str) -> Result<(PathBuf,String,std::fs::File),String> {
+    let root = selected_project_path(input)?;
+    let folder = crate::broker::hold_project_directory(&root)?;
+    let path = display_path(&root);
+    Ok((root,path,folder))
+}
+
+pub(crate) fn chat_folder_access(window:&tauri::WebviewWindow, path:&str) -> Result<bool,String> {
+    let owner=window.hwnd().map_err(|error|error.to_string())?.0 as usize;
+    confirm_project_access(owner,path)
 }
 
 #[tauri::command]
@@ -903,6 +1049,11 @@ pub fn project_remove(
     // folder, broker grants and saved conversations are deliberately untouched.
     s.remove(&id)?;
     s.persist()
+}
+
+pub(crate) fn grant_entries(state: &ProjectState) -> Vec<(String, String, bool)> {
+    state.grants.values().filter(|g| !g.revoked)
+        .map(|g| (g.name.clone(), g.root.clone(), g.workflow_only)).collect()
 }
 
 #[tauri::command]
@@ -1074,6 +1225,29 @@ pub fn git_commit_cmd(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn home_is_navigation_only_and_never_a_project() {
+        let home = Path::new(r"\\?\C:\Users\Fictional");
+        for denied in [r"\\?\C:\", r"\\?\C:\Users", r"\\?\C:\Users\Fictional", r"\\?\D:\"] {
+            assert!(require_specific_project(Path::new(denied), home).is_err());
+            assert!(require_home_child(Path::new(denied), home).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn home_picker_requires_a_real_component_boundary() {
+        let home = Path::new(r"\\?\C:\Users\Fictional");
+        for outside in [r"\\?\C:\Users\Fictional2\work", r"\\?\D:\work"] {
+            assert!(require_home_child(Path::new(outside), home).is_err());
+            assert!(require_specific_project(Path::new(outside), home).is_ok());
+        }
+        for child in [r"\\?\C:\Users\Fictional\work", r"\\?\C:\Users\Fictional\work\repo"] {
+            assert!(require_home_child(Path::new(child), home).is_ok());
+        }
+    }
+
     #[test]
     fn project_state_is_authorized_rejects_unauthorized() {
         let _scope = crate::secrets::scope_test_config_dir("project_state_is_authorized_rejects_unauthorized");
@@ -1100,6 +1274,17 @@ mod tests {
             workflow_only: false,
         });
         assert!(!state.is_authorized(&base.join("paige-boundary-project-other")));
+    }
+
+#[test]
+    fn worktree_branch_sanitizer_rejects_unsafe_names() {
+        assert!(sanitize_worktree_branch("feature/paige-run-1").is_ok());
+        assert!(sanitize_worktree_branch("").is_err());
+        assert!(sanitize_worktree_branch("../escape").is_err());
+        assert!(sanitize_worktree_branch("-credential-helper").is_err());
+        assert!(sanitize_worktree_branch("bad name").is_err());
+        assert!(sanitize_worktree_branch("a".repeat(80).as_str()).is_err());
+        assert_eq!(sanitize_worktree_branch("  fix/login  ").unwrap(), "fix/login");
     }
 
     #[test]
@@ -1234,5 +1419,729 @@ mod tests {
         let preserved = std::fs::read_to_string(&path).unwrap();
         assert_eq!(preserved, "not a projects store at all", "the unreadable store is never modified by loading");
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// One approved operation on one linked worktree, one branch and one destination.
+/// No renderer command. Only the native Build approval path consumes a Plan.
+pub(crate) mod git_sync {
+    use super::{ProjectState, WorktreeIdentity, display_path};
+    use std::{
+        io::Read,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Plan {
+        root: PathBuf,
+        identity: WorktreeIdentity,
+        action: String,
+        alias: String,
+        url: String,
+        branch: String,
+    }
+
+    fn command(root: &Path) -> Command {
+        #[cfg(windows)]
+        let mut cmd = Command::new(r"C:\Program Files\Git\cmd\git.exe");
+        #[cfg(not(windows))]
+        let mut cmd = Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                cmd.env_remove(k);
+            }
+        }
+        // Do not inherit model-facing shell settings, user rewrites or
+        // automatically authenticate through interactive credential prompts.
+        cmd.current_dir(root)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env(
+                "GIT_ALLOW_PROTOCOL",
+                if cfg!(test) { "file" } else { "https" },
+            )
+            .args([
+                "--no-pager",
+                "--no-optional-locks",
+                "--no-lazy-fetch",
+                "--no-replace-objects",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "credential.interactive=false",
+                "-c",
+                "fetch.prune=false",
+                "-c",
+                "fetch.pruneTags=false",
+                "-c",
+                "push.followTags=false",
+                "-c",
+                "push.gpgSign=false",
+                "-c",
+                "commit.gpgSign=false",
+            ]);
+        #[cfg(all(windows, not(test)))]
+        cmd.args([
+            "-c",
+            "credential.helper=manager",
+            "-c",
+            "http.sslBackend=schannel",
+        ]);
+        cmd
+    }
+
+    const STOP: &str = "Git did not finish. Check local and remote refs before retrying.";
+    fn git(root: &Path, args: &[&str], cancel: &AtomicBool) -> Result<String, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(STOP.into());
+        }
+        let mut child = command(root)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|_| "Could not start Git for this worktree.")?;
+        let mut stream = child.stdout.take().ok_or(STOP)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if stream.by_ref().take(65537).read_to_end(&mut bytes).is_ok() && bytes.len() <= 65536 {
+                let _ = tx.send(bytes);
+            }
+        });
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(s)) if s.success() => break,
+                Ok(Some(_)) => return Err(STOP.into()),
+                Ok(None)
+                    if !cancel.load(Ordering::Acquire)
+                        && start.elapsed() < Duration::from_secs(45) =>
+                {
+                    thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                _ => {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let _ = Command::new(r"C:\Windows\System32\taskkill.exe")
+                            .creation_flags(0x08000000)
+                            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                            .output();
+                    }
+                    let _ = child.kill();
+                    let _ = child.try_wait();
+                    return Err(STOP.into());
+                }
+            }
+        }
+        let bytes = rx.recv_timeout(Duration::from_secs(1)).map_err(|_| STOP)?;
+        String::from_utf8(bytes)
+            .map(|v| v.trim_end_matches(['\r', '\n']).to_owned())
+            .map_err(|_| STOP.into())
+    }
+
+    fn safe(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 128
+            && !name.starts_with(['-', '.'])
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }
+    pub(crate) fn valid_branch(name: &str) -> bool {
+        name.len() <= 200 && !name.eq_ignore_ascii_case("HEAD") && !oid(name)
+            && name.split('/').all(|part| safe(part) && !part.contains("..")
+                && !part.ends_with('.') && !part.to_ascii_lowercase().ends_with(".lock"))
+    }
+    fn approved_url(url: &str) -> bool {
+        #[cfg(test)]
+        if Path::new(url).is_absolute() && Path::new(url).is_dir() {
+            return true;
+        }
+        let Some(path) = url.strip_prefix("https://github.com/") else {
+            return false;
+        };
+        path.split('/').count() == 2 && path.split('/').all(safe)
+    }
+    fn oid(s: &str) -> bool {
+        matches!(s.len(), 40 | 64) && s.bytes().all(|c| c.is_ascii_hexdigit())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare(
+        state: &ProjectState,
+        root: &str,
+        action: &str,
+        remote: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<Plan, String> {
+        inspect(state, root, action, remote, branch, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn inspect(
+        state: &ProjectState,
+        root: &str,
+        action: &str,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<Plan, String> {
+        let alias = remote.unwrap_or("origin");
+        if !matches!(action, "git_fetch" | "git_pull" | "git_push" | "git_create_branch" | "check_branch") || !safe(alias) {
+            return Err("Select a configured remote.".into());
+        }
+        let cwd = super::validate_git_root(state, root).map_err(|_|
+            "Use Add project to authorize this linked worktree, then select it in the chat.")?;
+        let read = |args: &[&str]| git(&cwd, args, cancel);
+        // Verify exact top-level and linked identity with bounded, isolated processes.
+        let fields = read(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+            "HEAD",
+        ])?;
+        let fields: Vec<_> = fields.lines().collect();
+        let [top, dir, common, head] = fields.as_slice() else {
+            return Err("Select a linked worktree.".into());
+        };
+        let canon =
+            |p: &str| std::fs::canonicalize(p).map_err(|_| "Worktree identity is unavailable.");
+        let identity = WorktreeIdentity {
+            git_dir: canon(dir)?,
+            common_dir: canon(common)?,
+            head: head.to_string(),
+        };
+        if canon(top)? != cwd
+            || !identity
+                .git_dir
+                .starts_with(identity.common_dir.join("worktrees"))
+            || !oid(head)
+            || display_path(&cwd).chars().any(char::is_control)
+        {
+            return Err("Select the root of an authorized linked worktree.".into());
+        }
+        let keys = read(&["config", "--show-scope", "--name-only", "--list"])?;
+        if keys
+            .lines()
+            .filter(|line| !line.starts_with("command\t"))
+            .map(|line| line.split_once('\t').map_or(line, |(_, k)| k))
+            .any(|key| {
+                [
+                    "url.",
+                    "filter.",
+                    "include.",
+                    "includeif.",
+                    "remote.pushdefault",
+                    "http.",
+                    "credential.",
+                    "core.sshcommand",
+                    "core.gitproxy",
+                    "core.hookspath",
+                    "core.fsmonitor",
+                    "core.attributesfile",
+                    "core.askpass",
+                    "core.alternaterefscommand",
+                    "merge.",
+                    "submodule.",
+                    "push.",
+                    "fetch.",
+                    "gpg.",
+                    "protocol.",
+                    "maintenance.",
+                ]
+                .iter()
+                .any(|prefix| key.to_ascii_lowercase().starts_with(prefix))
+            })
+        {
+            return Err(
+                "This repository uses custom Git configuration. Review it before synchronizing."
+                    .into(),
+            );
+        }
+        let name = read(&["symbolic-ref", "--quiet", "HEAD"])?;
+        let current = name
+            .strip_prefix("refs/heads/")
+            .ok_or("Choose a checked-out branch.")?;
+        if current.len() > 200
+            || !current.split('/').all(safe)
+            || branch.is_some_and(|b| b != current)
+        {
+            return Err("Only the currently checked-out branch can be synchronized.".into());
+        }
+        let url = if matches!(action,"git_create_branch"|"check_branch") {
+            String::new()
+        } else {
+            let url = read(&["config", "--get-all", &format!("remote.{alias}.url")])?;
+            if !approved_url(&url)
+                || read(&["remote", "get-url", "--all", alias])? != url
+                || read(&["remote", "get-url", "--push", "--all", alias])? != url
+            {
+                return Err(
+                    "Select one configured HTTPS GitHub repository with matching fetch and push URLs."
+                        .into(),
+                );
+            }
+            url
+        };
+        if matches!(action, "git_pull" | "git_create_branch")
+            && (!read(&[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ])?
+            .is_empty()
+                || [
+                    "MERGE_HEAD",
+                    "REBASE_HEAD",
+                    "CHERRY_PICK_HEAD",
+                    "REVERT_HEAD",
+                    "rebase-merge",
+                    "rebase-apply",
+                    "sequencer",
+                    "index.lock",
+                ]
+                .iter()
+                .any(|f| identity.git_dir.join(f).exists()))
+        {
+            return Err(
+                "Finish pending Git operations and preserve local changes before changing branches or pulling.".into(),
+            );
+        }
+        Ok(Plan {
+            root: cwd,
+            identity,
+            action: action.into(),
+            alias: alias.into(),
+            url,
+            branch: current.into(),
+        })
+    }
+
+    impl Plan {
+        pub(crate) fn local_status(&self, cancel: &AtomicBool) -> Result<String, String> {
+            let dirty = !git(
+                &self.root,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=normal",
+                    "--ignore-submodules=none",
+                ],
+                cancel,
+            )?
+            .is_empty();
+            let track = format!("refs/remotes/{}/{}", self.alias, self.branch);
+            // A missing ref is normal before the first fetch. A failed or cancelled
+            // command must never masquerade as a completed inspection.
+            let refs = git(&self.root, &["for-each-ref", "--format=%(refname) %(objectname)", &track], cancel)?;
+            let recent = refs.lines().filter_map(|row|row.split_once(' '))
+                .find_map(|(name, hash)| (name == track && oid(hash)).then_some(hash))
+                .unwrap_or("unavailable");
+            if cancel.load(Ordering::Acquire) { return Err(STOP.into()); }
+            Ok(format!(
+                "Branch {} · {}\nLocal HEAD: {}\nLast local record of {}: {}",
+                self.branch,
+                if dirty { "changes present" } else { "clean" },
+                self.identity.head,
+                track,
+                recent
+            ))
+        }
+
+        pub(crate) fn summary(&self) -> String {
+            let effect = match self.action.as_str() {
+                "git_push" => "Publish this commit and its history to the remote branch",
+                "git_pull" => "Fetch the remote branch and fast-forward this clean worktree",
+                _ => "Download the remote branch and update its tracking ref",
+            };
+            format!(
+                "{effect}\nWorktree: {}\nRemote: {} ({})\nBranch: {}\nLocal HEAD: {}",
+                display_path(&self.root),
+                self.url,
+                self.alias,
+                self.branch,
+                self.identity.head
+            )
+        }
+        pub(crate) fn branch_summary(&self, name: &str) -> String {
+            format!(
+                "Create and switch to a new local branch. Nothing will be published.\nWorktree: {}\nFrom: {}\nAt: {}\nNew branch: {}",
+                display_path(&self.root), self.branch, self.identity.head, name
+            )
+        }
+
+        fn recheck(&self, state: &ProjectState, cancel: &AtomicBool) -> Result<(), String> {
+            let now = inspect(
+                state, &display_path(&self.root), &self.action,
+                Some(&self.alias), Some(&self.branch), cancel,
+            )?;
+            if now != *self {
+                return Err("Git state changed. Review it again before continuing.".into());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn create(
+            &self, state: &ProjectState, name: &str, cancel: &AtomicBool,
+        ) -> Result<String, String> {
+            if self.action != "git_create_branch" || !valid_branch(name) {
+                return Err("Choose a valid new local branch name.".into());
+            }
+            self.recheck(state, cancel)?;
+            git(&self.root, &["check-ref-format", "--branch", name], cancel)?;
+            // -b refuses an existing branch. Never reset, discard or stash a user's work.
+            git(&self.root, &["checkout", "--no-track", "--no-recurse-submodules",
+                "--no-overwrite-ignore", "-b", name, &self.identity.head], cancel)
+                .map_err(|_| "Branch switch unconfirmed. Inspect local Git status before retrying.")?;
+            self.check_created(state, name, cancel)?;
+            Ok(format!("Verified local branch {name} at {}.", self.identity.head))
+        }
+
+        pub(crate) fn check_created(
+            &self, state: &ProjectState, name: &str, cancel: &AtomicBool,
+        ) -> Result<(), String> {
+            if self.action != "git_create_branch" || !valid_branch(name) || name == self.branch {
+                return Err("The requested branch does not match this operation.".into());
+            }
+            let mut expected = self.clone();
+            expected.branch = name.to_owned();
+            expected.recheck(state, cancel)
+        }
+        pub(crate) fn check_after_edit(&self,state:&ProjectState,name:&str,cancel:&AtomicBool)->Result<(),String>{
+            let mut expected=self.clone();
+            expected.action="check_branch".into();
+            expected.branch=name.into();
+            expected.recheck(state,cancel)
+        }
+
+        pub(crate) fn execute(
+            &self,
+            state: &ProjectState,
+            cancel: &AtomicBool,
+        ) -> Result<String, String> {
+            if matches!(self.action.as_str(),"git_create_branch"|"check_branch") {
+                return Err("Branch creation requires a reviewed branch name.".into());
+            }
+            let check = || self.recheck(state, cancel);
+            check()?;
+            let run = |args: &[&str]| git(&self.root, args, cancel);
+            let reference = format!("refs/heads/{}", self.branch);
+            let track = format!("refs/remotes/{}/{}", self.alias, self.branch);
+            let head = &self.identity.head;
+            if self.action == "git_push" {
+                run(&[
+                    "push",
+                    "--porcelain",
+                    "--no-recurse-submodules",
+                    "--",
+                    &self.url,
+                    &format!("{head}:{reference}"),
+                ])?;
+                let after = run(&[
+                    "ls-remote",
+                    "--exit-code",
+                    "--refs",
+                    "--",
+                    &self.url,
+                    &reference,
+                ])?;
+                if after != format!("{head}\t{reference}") {
+                    return Err(STOP.into());
+                }
+                return Ok(format!("Verified remote branch {} at {head}.", self.branch));
+            }
+            run(&[
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                "--no-prune",
+                "--",
+                &self.url,
+                &format!("{reference}:{track}"),
+            ])?;
+            let target = run(&["rev-parse", "--verify", &track])?;
+            if !oid(&target) {
+                return Err(STOP.into());
+            }
+            if self.action == "git_fetch" {
+                return Ok(format!("Verified {track} at {target}."));
+            }
+            check().map_err(
+                |_| "Tracking ref updated. Worktree changed before fast-forward. Check Git status.",
+            )?;
+            run(&["merge-base","--is-ancestor",head,&target])
+                .map_err(|_|"Tracking ref updated. Cannot fast-forward without replacing local history. Inspect Git status.")?;
+            run(&[
+                "merge",
+                "--ff-only",
+                "--no-autostash",
+                "--no-overwrite-ignore",
+                "--no-edit",
+                &target,
+            ])?;
+            if run(&["rev-parse", "HEAD"])? != target
+                || run(&["symbolic-ref", "HEAD"])? != reference
+            {
+                return Err(STOP.into());
+            }
+            Ok(format!(
+                "Verified fast-forward of {} from {head} to {target}.",
+                self.branch
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::ProjectGrant;
+        use super::*;
+        struct Fixture {
+            dir: PathBuf,
+            state: ProjectState,
+            root: String,
+            remote: String,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        fn run(path: &Path, args: &[&str]) -> String {
+            let output = command(path)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().into()
+        }
+        fn commit(path: &Path, value: &str) -> String {
+            std::fs::write(path.join("fixture.txt"), value).unwrap();
+            run(path, &["add", "fixture.txt"]);
+            run(path, &["commit", "-qm", value]);
+            run(path, &["rev-parse", "HEAD"])
+        }
+        impl Fixture {
+            fn new() -> Self {
+                let dir = std::env::temp_dir().join(format!(
+                    "paige-gitsync-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                std::fs::create_dir(&dir).unwrap();
+                run(
+                    &dir,
+                    &["init", "-q", "--bare", "-b", "feature", "remote.git"],
+                );
+                run(&dir, &["init", "-q", "-b", "main", "parent"]);
+                let parent = dir.join("parent");
+                let remote = display_path(&dir.join("remote.git"));
+                let root = display_path(&dir.join("linked"));
+                run(&parent, &["remote", "add", "origin", &remote]);
+                commit(&parent, "one");
+                run(&parent, &["worktree", "add", "-q", "-b", "feature", &root]);
+                run(&parent, &["push", "origin", "main:feature"]);
+                let grant = ProjectGrant {
+                    id: "scope".into(),
+                    name: "Fixture".into(),
+                    root: root.clone(),
+                    granted_at: 1,
+                    revoked: false,
+                    workflow_only: false,
+                };
+                let state = ProjectState {
+                    grants: [("scope".into(), grant)].into(),
+                    next_id: 2,
+                    store_unsupported: false,
+                };
+                Self {
+                    dir,
+                    state,
+                    root,
+                    remote,
+                }
+            }
+            fn plan(&self, name: &str) -> Result<Plan, String> {
+                prepare(&self.state, &self.root, name, None, Some("feature"))
+            }
+            fn advance(&self) -> String {
+                let parent = self.dir.join("parent");
+                let sha = commit(&parent, "two");
+                run(&parent, &["push", "origin", "main:feature"]);
+                sha
+            }
+        }
+
+        #[test]
+        fn linked_sync_round_trip() {
+            let f = Fixture::new();
+            let cancel = AtomicBool::new(false);
+            let root = Path::new(&f.root);
+            let old = run(root, &["rev-parse", "HEAD"]);
+            run(root, &["tag", "feature"]);
+            assert!(inspect(&f.state,&f.root,"git_fetch",None,None,&AtomicBool::new(true)).is_err());
+            let status = f.plan("git_fetch").unwrap();
+            assert!(status.local_status(&AtomicBool::new(true)).is_err());
+            assert!(status.local_status(&cancel).unwrap().contains(&old));
+            let next = f.advance();
+            f.plan("git_fetch")
+                .unwrap()
+                .execute(&f.state, &cancel)
+                .unwrap();
+            assert_eq!(
+                run(root, &["rev-parse", "refs/remotes/origin/feature"]),
+                next
+            );
+            assert_eq!(run(root, &["rev-parse", "HEAD"]), old);
+            f.plan("git_pull")
+                .unwrap()
+                .execute(&f.state, &cancel)
+                .unwrap();
+            assert_eq!(run(root, &["rev-parse", "HEAD"]), next);
+            assert_eq!(
+                std::fs::read_to_string(root.join("fixture.txt")).unwrap(),
+                "two"
+            );
+            let head = commit(root, "three");
+            let plan = prepare(&f.state, &f.root, "git_push", None, None).unwrap();
+            assert!(plan.summary().contains(&head));
+            plan.execute(&f.state, &cancel).unwrap();
+            assert_eq!(
+                run(Path::new(&f.remote), &["rev-parse", "refs/heads/feature"]),
+                head
+            );
+            assert_eq!(run(root, &["rev-parse", "refs/tags/feature"]), old);
+
+            // Local branching must also work without a remote or a fixed namespace.
+            run(root, &["remote", "remove", "origin"]);
+            for bad in ["HEAD", "", "-B", "topic/../new", "foo..bar", "topic/.hidden", "a.lock", "foo.", "a b"] {
+                assert!(!valid_branch(bad));
+            }
+            assert!(f.plan("check_branch").unwrap().local_status(&cancel).unwrap().contains(&head));
+            let first = f.plan("git_create_branch").unwrap();
+            assert!(first.branch_summary("fix/vision").contains(&head));
+            assert!(first.execute(&f.state, &cancel).is_err());
+            assert!(first.create(&f.state, "cancelled", &AtomicBool::new(true)).is_err());
+            first.create(&f.state, "fix/vision", &cancel).unwrap();
+            first.check_created(&f.state, "fix/vision", &cancel).unwrap();
+            assert!(first.create(&f.state, "stale", &cancel).is_err());
+            let second = prepare(&f.state, &f.root, "git_create_branch", None, None).unwrap();
+            assert!(second.create(&f.state, "feature", &cancel).is_err());
+            second.create(&f.state, "experiment", &cancel).unwrap();
+            assert!(first.check_created(&f.state, "fix/vision", &cancel).is_err());
+            let third = prepare(&f.state, &f.root, "git_create_branch", None, None).unwrap();
+            std::fs::write(root.join("draft.txt"), "keep").unwrap();
+            assert!(third.create(&f.state, "dirty", &cancel).is_err());
+            assert_eq!(std::fs::read_to_string(root.join("draft.txt")).unwrap(), "keep");
+            assert_eq!(run(root, &["symbolic-ref", "HEAD"]), "refs/heads/experiment");
+            assert_eq!(run(root, &["rev-parse", "HEAD"]), head);
+        }
+
+        #[test]
+        fn reject_scope_drift_and_divergence() {
+            let mut f = Fixture::new();
+            let root = Path::new(&f.root);
+            assert!(approved_url("https://github.com/fixture/example.git"));
+            for url in [
+                "https://x@github.com/a/b",
+                "https://github.com.other/a/b",
+                "https://github.com/a/b?x",
+                "ssh://github.com/a/b",
+            ] {
+                assert!(!approved_url(url));
+            }
+            let cancel = AtomicBool::new(false);
+            let plan = f.plan("git_push").unwrap();
+            assert!(plan.execute(&f.state, &AtomicBool::new(true)).is_err());
+            assert!(prepare(&f.state, &f.root, "git_fetch", Some("unknown"), None).is_err());
+            assert!(prepare(&f.state, &f.root, "git_push", None, Some("main")).is_err());
+            run(
+                root,
+                &[
+                    "remote",
+                    "set-url",
+                    "--push",
+                    "origin",
+                    "https://github.com/other/repo",
+                ],
+            );
+            assert!(plan.execute(&f.state, &cancel).is_err());
+            run(root, &["config", "--unset", "remote.origin.pushurl"]);
+            let next = f.advance();
+            std::fs::write(root.join("draft.txt"), "draft").unwrap();
+            assert!(f.plan("git_pull").is_err());
+            std::fs::remove_file(root.join("draft.txt")).unwrap();
+            let local = commit(root, "other");
+            assert!(plan.execute(&f.state, &cancel).is_err());
+            assert!(
+                f.plan("git_pull")
+                    .unwrap()
+                    .execute(&f.state, &cancel)
+                    .is_err()
+            );
+            assert!(
+                f.plan("git_push")
+                    .unwrap()
+                    .execute(&f.state, &cancel)
+                    .is_err()
+            );
+            assert_eq!(run(root, &["rev-parse", "HEAD"]), local);
+            assert_eq!(
+                run(Path::new(&f.remote), &["rev-parse", "refs/heads/feature"]),
+                next
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("fixture.txt")).unwrap(),
+                "other"
+            );
+            f.state.grants.get_mut("scope").unwrap().revoked = true;
+            assert!(f.plan("git_fetch").is_err());
+        }
     }
 }

@@ -569,6 +569,21 @@ pub(crate) fn active_grant_root(state: &Mutex<BrokerState>) -> Option<(PathBuf, 
     s.grant.as_ref().map(|g| (g.root.clone(), g.write))
 }
 
+// Changing conversations must never silently cancel a reviewed or queued write.
+// Leave a busy workspace untouched and stop the send before model selection.
+pub(crate) fn park_idle_project(state: &Mutex<BrokerState>) -> Result<(), String> {
+    let mut state = state.lock().unwrap();
+    if state.grant.is_none() { return Ok(()); }
+    can_switch(&state)?;
+    if state.proposals.values().any(|p| matches!(p.status, ProposalStatus::Pending | ProposalStatus::Approved)) {
+        return Err("Finish or dismiss the pending project edit before starting a separate chat.".into());
+    }
+    if let Some(active) = state.grant.take() {
+        state.session_projects.insert(project_key(&active.root), active);
+    }
+    Ok(())
+}
+
 pub(crate) fn suspend_session_project(state: tauri::State<Mutex<BrokerState>>) -> Result<(), String> {
     let mut state = state.lock().unwrap();
     can_switch(&state)?;
@@ -597,7 +612,7 @@ pub(crate) fn select_session_project(
         return Ok(true);
     }
     if s.session_projects.get(key).is_some_and(usable) {
-        can_switch(&s)?;
+        idle_chat_binding(&s)?;
         let cached = s.session_projects.remove(key).expect("checked session project");
         activate_root(&mut s, cached)?;
         return Ok(true);
@@ -625,6 +640,7 @@ pub(crate) fn select_session_project(
         return Ok(false);
     }
 
+    idle_chat_binding(&s)?;
     activate_root(&mut s, Grant {
         root: canonical.clone(), _directory: Some(directory), remembered: Some(identity.clone()),
         read: scope_read, write: scope_write,
@@ -634,11 +650,66 @@ pub(crate) fn select_session_project(
     Ok(true)
 }
 
+fn idle_chat_binding(state: &BrokerState) -> Result<(), String> {
+    can_switch(state)?;
+    if state.proposals.values().any(|p| matches!(p.status, ProposalStatus::Pending | ProposalStatus::Approved)) {
+        return Err("Finish or dismiss the pending edit before changing this conversation's project.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight_chat_binding(state: &Mutex<BrokerState>) -> Result<Option<PathBuf>,String> {
+    let s=state.lock().unwrap();
+    idle_chat_binding(&s)?;
+    Ok(s.grant.as_ref().map(|g|g.root.clone()))
+}
+
+// Root, idle check and transition share one lock. Do not park a different
+// grant or cancel reviewed writes. A previously revoked grant is not needed.
+pub(crate) fn park_chat_binding(state:&Mutex<BrokerState>, expected:&str, previous:Option<&PathBuf>) -> Result<(),String> {
+    let mut s = state.lock().unwrap();
+    idle_chat_binding(&s)?;
+    if s.grant.as_ref().map(|g| &g.root)!=previous {
+        return Err("The active folder changed. Reopen the conversation before disconnecting.".into());
+    }
+    // Opening a chat whose original folder no longer exists may have left
+    // another idle grant active. It does not belong to this conversation.
+    if previous.is_some_and(|p| display_path(p)!=expected) {return Ok(());}
+    if let Some(active)=s.grant.take() {
+        s.session_projects.insert(project_key(&active.root),active);
+    }
+    Ok(())
+}
+
+// Recheck under the same lock as publication after the native prompts.
+// Reuse an exact live grant without changing remembered or session access.
+pub(crate) fn activate_chat_binding(
+    state:&Mutex<BrokerState>, previous:Option<PathBuf>, root:PathBuf, folder:fs::File, remember:Option<bool>,
+) -> Result<(),String> {
+    let mut s=state.lock().unwrap();
+    idle_chat_binding(&s)?;
+    if s.grant.as_ref().map(|g| &g.root)!=previous.as_ref() {
+        return Err("The active folder changed. Review the project again.".into());
+    }
+    if let Some(remember)=remember {
+        activate_folder_locked(&mut s,root,folder,remember)?;
+    } else if require_grant(&s,false)? != root {
+        return Err("The authorized folder changed.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn activate_project_folder(
     state: tauri::State<Mutex<BrokerState>>, root: PathBuf, directory: fs::File, remember: bool,
 ) -> Result<BrokerStatus, String> {
     let mut s = state.lock().unwrap();
-    can_switch(&s)?;
+    activate_folder_locked(&mut s,root,directory,remember)
+}
+
+fn activate_folder_locked(
+    s:&mut BrokerState, root:PathBuf, directory:fs::File, remember:bool,
+) -> Result<BrokerStatus,String> {
+    idle_chat_binding(s)?;
     // Computer Access is the only authority that can open a project session.
     let (read, write) = crate::scope::effective_access(&root);
     if !read {
@@ -652,7 +723,7 @@ pub(crate) fn activate_project_folder(
     } else {
         None
     };
-    activate_root(&mut s, Grant { root, _directory: Some(directory), remembered, read, write })
+    activate_root(s, Grant { root, _directory: Some(directory), remembered, read, write })
 }
 
 #[tauri::command]
@@ -1180,14 +1251,14 @@ pub fn broker_approve(
     if !uses_test_confirmation() {
         let proposed_hash = sha256_hex(&p.new_content);
         let msg = format!(
-            "PAIGE Desktop - approve file write?\\n\\nTarget: {}\\nSession: {}\\n\\nSHA-256 before: {}\\nSHA-256 after : {}\\nBytes: {}\\n\\nApprove this write?",
+            "Ask PAIGE - approve file write?\\n\\nTarget: {}\\nSession: {}\\n\\nSHA-256 before: {}\\nSHA-256 after : {}\\nBytes: {}\\n\\nApprove this write?",
             display_path(&p.path),
             session_id,
             p.before_sha256,
             proposed_hash,
             p.new_content.len()
         );
-        if !native_confirm(&msg, "PAIGE Desktop - Owner Approval") {
+        if !native_confirm(&msg, "Ask PAIGE - Owner Approval") {
             return Err("owner declined the native confirmation dialog".to_string());
         }
     }
@@ -1406,6 +1477,58 @@ pub(crate) fn write_temp_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chat_scope_fixture() -> Mutex<BrokerState> {
+        let mut s = BrokerState::new();
+        s.grant = Some(Grant { root: PathBuf::from(r"C:\Fixture\Workshop"), _directory: None,
+            remembered: None, read: true, write: false });
+        Mutex::new(s)
+    }
+
+    #[test]
+    fn unbound_chat_parks_once_without_changing_access() {
+        let state = chat_scope_fixture();
+        let (root, _) = active_grant_root(&state).unwrap();
+        park_idle_project(&state).unwrap();
+        park_idle_project(&state).unwrap();
+        assert!(active_grant_root(&state).is_none());
+        let s=state.lock().unwrap();
+        assert_eq!(s.session_projects.len(), 1);
+        let preserved = s.session_projects.get(&project_key(&root)).unwrap();
+        assert!(preserved.read && !preserved.write);
+        assert_eq!(preserved.root, root);
+    }
+
+    #[test]
+    fn unbound_chat_preserves_unfinished_edits() {
+        use ProposalStatus::*;
+        for status in [Pending, Approved, Applying, Applied, Denied, Cancelled, Failed, Expired] {
+            let state = chat_scope_fixture();
+            let before = active_grant_root(&state);
+            let p = Proposal {
+                id: "sample".into(), path: PathBuf::from(r"C:\Fixture\Workshop\example.txt"),
+                rel_path: "example.txt".into(), new_content: vec![], expected_sha256: String::new(),
+                before_sha256: String::new(), proposed_sha256: String::new(), status,
+                created_at: now_secs(), approved_at: None, approval_token: String::new(), force_readback_failure: false,
+            };
+            state.lock().unwrap().proposals.insert(p.id.clone(), p);
+            let busy = matches!(status, Pending | Approved | Applying);
+            assert_eq!(preflight_chat_binding(&state).is_err(), busy);
+            assert!(park_chat_binding(&state,r"C:\Wrong",None).is_err());
+            let root=before.as_ref().map(|(root,_)| root);
+            assert_eq!(park_chat_binding(&state,r"C:\Missing",root).is_err(),busy);
+            if busy {
+                assert!(park_chat_binding(&state,r"C:\Fixture\Workshop",root).is_err());
+            }
+            assert_eq!(active_grant_root(&state),before);
+            assert_eq!(state.lock().unwrap().proposals["sample"].status,status);
+            assert_eq!(park_idle_project(&state).is_err(), busy);
+            assert_eq!(active_grant_root(&state), if busy { before } else { None });
+            let s=state.lock().unwrap();
+            assert_eq!(s.proposals["sample"].status, status);
+            assert_eq!(s.session_projects.is_empty(), busy);
+        }
+    }
 
     fn tmp_root() -> PathBuf {
         let d = std::env::temp_dir().join("paige-broker-test-root");

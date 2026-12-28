@@ -1,5 +1,10 @@
 {
   "bundle": {
+    "windows": {
+      "nsis": {
+        "template": "./windows/installer.nsi"
+      }
+    },
     "resources": {
       "target/provider-deps/github-mcp-server.exe": "providers/github-mcp-server.exe",
       "target/provider-deps/LICENSE": "providers/LICENSE-GitHub-MCP.txt"

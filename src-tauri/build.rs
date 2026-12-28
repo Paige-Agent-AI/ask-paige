@@ -18,6 +18,8 @@ fn main() {
         "broker_cancel",
         "broker_apply",
         "broker_operations",
+        #[cfg(feature = "insecure-test-bypass")]
+        "broker_test_force_readback_failure",
         "broker_reconcile",
         "terminal_execute",
         "terminal_execute_approved",
@@ -33,8 +35,16 @@ fn main() {
         "ask_set_model_selection",
         "ask_send",
         "ask_resume",
+        "ask_provider_writes",
+        "ask_set_provider_writes",
+        "ask_project_routes",
+        "ask_set_project_routes",
         "ask_end_task",
         "workflow_accept_artifact",
+        "workflow_outputs",
+        "workflow_read_output",
+        "workflow_reveal_output",
+        "workflow_decide_output",
         "workflow_read_word",
         "workflow_read_visual",
         "chat_read_image",
@@ -45,6 +55,9 @@ fn main() {
         "ask_receipts",
         "ask_connect_omniroute",
         "ask_disconnect_omniroute",
+        "ask_connect_opencode_go",
+        "ask_disconnect_opencode_go",
+        "ask_set_opencode_go_auto",
         "ask_connect_sovereign",
         "ask_disconnect_sovereign",
         "ask_set_reasoning_level",
@@ -85,10 +98,12 @@ fn main() {
         "mcp_revoke",
         "mcp_call_tool",
         "mcp_receipts",
+        "mcp_server_icon",
         "project_grant",
         "project_rename",
         "project_remove",
         "project_open_folder",
+        "project_provision_worktree",
         "project_pick_folder",
         "attachment_pick",
         "attachment_inspect",
@@ -113,5 +128,19 @@ fn main() {
         "scope_revoke_all",
     ]);
     let attributes = tauri_build::Attributes::new().app_manifest(app_manifest);
+    // Package only the disposable QA window's readback fault. Never write
+    // a capability into the shared source directory or customer manifest.
+    #[cfg(feature = "insecure-test-bypass")]
+    let attributes = {
+        println!("cargo:rerun-if-changed=capabilities");
+        let base = include_str!("capabilities/default.json");
+        let qa = r#"{"identifier":"qa-readback","local":true,"windows":["main"],"permissions":["allow-broker-test-force-readback-failure"]}"#;
+        let file = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
+            .join("qa-readback.json");
+        std::fs::write(&file, format!("[{base},{qa}]")).expect("QA capability");
+        let path = file.to_str().expect("UTF-8 build directory").replace('\\', "/");
+        assert!(!path.contains(['*', '?', '[', ']']), "Expected a literal path");
+        attributes.capabilities_path_pattern(path.leak())
+    };
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

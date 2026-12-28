@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import ts from "typescript";
+import { compileFixture } from "./fixture-compiler.mjs";
 
 const source = readFileSync(new URL("../src/ask/draftVersions.ts", import.meta.url), "utf8");
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-});
+const outputText = await compileFixture(source);
 const exports = {};
 new Function("exports", outputText)(exports);
 const { readDraftVersions } = exports;

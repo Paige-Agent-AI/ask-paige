@@ -19,16 +19,17 @@ import type { WorkflowRequest } from "../types/chats";
 
 const hostedReplyErrors: Record<HostedConversationEvent["state"], string | null> = {
   FINAL: null,
-  REFUSED: "PAIGE Cloud declined this request. Your message is saved — retry or rephrase.",
-  WITHHELD: "PAIGE Cloud held this response pending confirmation. Your message is saved — reload to see the confirmed reply.",
+  REFUSED: "PAIGE Cloud declined this request. Your message is saved â€” retry or rephrase.",
+  WITHHELD: "PAIGE Cloud held this response pending confirmation. Your message is saved â€” reload to see the confirmed reply.",
   INTERRUPTED: "The PAIGE response was interrupted.",
-  LIMIT_REACHED: "PAIGE’s free model capacity is temporarily exhausted. Your message is saved — try again shortly.",
+  LIMIT_REACHED: "PAIGEâ€™s free model capacity is temporarily exhausted. Your message is saved â€” try again shortly.",
   disconnected: "Reply updates disconnected. Refresh to check for a saved reply.",
 };
 
 export type AskMode = "plan" | "build";
 
 export interface ComposerState {
+  explicitBuild?: boolean;
   mode: AskMode;
   /** Hosted-only Temporary selection. Never the plan/build mode. */
   temporary?: boolean;
@@ -42,6 +43,7 @@ export interface ComposerState {
 
 export interface UseAskResult {
   status: AskStatus | null;
+  refreshingModels: boolean;
   statusFailure: "access" | "unavailable" | null;
   busy: boolean;
   error: string | null;
@@ -55,21 +57,24 @@ export interface UseAskResult {
   settledTurn: string | null;
   hostedReply: HostedReply | null;
   activeTurnId: string | null;
+  phase: {turn_id: string; summary: string} | null;
+  stopping: boolean;
   send: (message: string, composer: ComposerState, chatId: string | null, expectedHostedScope?: string) => Promise<AskTurnStarted | null>;
-  resume: (chatId: string, workspaceRoot?: string, useOpenrouterFree?: boolean, afterRestart?: boolean) => Promise<AskTurnStarted | null>;
+  resume: (chatId: string, workspaceRoot?: string, useOpenrouterFree?: boolean, afterRestart?: boolean, toModel?: string) => Promise<AskTurnStarted | null>;
   observeHostedReply: (turn: AcceptedTurn) => boolean;
   cancel: () => Promise<void>;
-  refresh: () => Promise<void>;
+  refresh: (allConnections?: boolean) => Promise<void>;
   connectOpenrouter: (key: string) => Promise<boolean>;
   disconnectOpenrouter: () => Promise<void>;
   connectOmniroute: (key: string) => Promise<void>;
   disconnectOmniroute: () => Promise<void>;
+  sovereignError: string | null;
   connectSovereign: (url: string, key: string | null) => Promise<boolean>;
   disconnectSovereign: () => Promise<void>;
   setReasoningLevel: (level: string) => Promise<void>;
   connectOpencodeGo: (key: string) => Promise<boolean>;
   disconnectOpencodeGo: () => Promise<void>;
-  setOpencodeGoAuto: (enabled: boolean) => Promise<void>;
+  setOpencodeGoAuto: (enabled: false) => Promise<void>;
   setSovereignWindow: (enabled: boolean, startHour: number, endHour: number) => Promise<void>;
   setModelSelection: (selection: "auto" | "manual", pin: string | null) => Promise<void>;
 }
@@ -90,27 +95,72 @@ export function useAsk(): UseAskResult {
   const [hostedReply, setHostedReply] = useState<HostedReply | null>(null);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const turnRef = useRef<string | null>(null);
+  const [phase, setPhase] = useState<UseAskResult["phase"]>(null);
+  const [stopping, setStopping] = useState(false);
+  const pendingSend = useRef<{request: string; preparing?: string; stop: boolean; signalled?: string} | null>(null);
+  const signalStop = useCallback(async (id: string) => {
+    const pending = pendingSend.current;
+    if (pending?.signalled === id) return;
+    if (pending) pending.signalled = id;
+    const current = () => pending ? pendingSend.current === pending : turnRef.current === id;
+    try {
+      const result = await invoke<{cancelled?: boolean}>("ask_cancel", {turnId: id});
+      if (current() && result?.cancelled === false) {
+        setStopping(false);
+        setCancelNotice("The reply already finished.");
+      }
+    } catch {
+      if (current()) {
+        if (pending) pending.signalled = undefined;
+        setStopping(false);
+        setCancelNotice("Couldn’t confirm cancellation. You can try again.");
+      }
+    }
+  }, []);
   const earlyEvents = useRef<Array<(turnId: string) => void> | null>(null);
   const listenersReady = useRef<Promise<void> | null>(null);
 
-  const refresh = useCallback(async () => {
+  const [sovereignError, setSovereignError] = useState<string | null>(null);
+  const refreshId = useRef(0);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  // Ignore probes started before a settings update. A preference response
+  // changes only that value, never the previously verified catalog.
+  const acceptModelChange = useCallback((change: AskStatus | Partial<Pick<AskStatus, "opencode_go_in_auto" | "reasoning_level">>) => {
+    ++refreshId.current;
+    setRefreshingModels(false);
+    if ("gateways" in change) {
+      setStatus(change);
+      setStatusFailure(null);
+    } else {
+      setStatus(current => current && { ...current, ...change });
+    }
+  }, []);
+  const refresh = useCallback(async (allConnections = false) => {
+    const id = ++refreshId.current;
+    setRefreshingModels(allConnections && hostAdapter.isNative);
     try {
-      const s = await invoke<AskStatus>("ask_status");
+      const s = await invoke<AskStatus>(allConnections && hostAdapter.isNative ? "ask_probe" : "ask_status");
+      if (id !== refreshId.current) return;
       if (!hasRenderableModelStatus(s)) throw new Error("Invalid model status.");
       if (!hostAdapter.isNative && (!s.gateways.some((gateway) => gateway.gateway === "paige_cloud"
         && gateway.reachable === true && gateway.authenticated === true)
         || !s.catalog.some((model) => model.gateway === "paige_cloud" && model.id.trim()))) {
         throw new Error("The PAIGE Cloud model route is unavailable.");
       }
+      if (allConnections && hostAdapter.isNative) setSovereignError(null);
       setStatus(s);
       setStatusFailure(null);
     } catch (e) {
+      if (id !== refreshId.current) return;
       if (hostAdapter.isNative) {
-        setError("Gateway probe failed: " + String(e));
+        // Preserve the last explicit pin. A status failure is not a failed chat turn.
+        setStatusFailure("unavailable");
       } else {
         setStatus(null);
         setStatusFailure(e instanceof HostAdapterError && e.code === "UNAUTHORIZED" ? "access" : "unavailable");
       }
+    } finally {
+      if (id === refreshId.current) setRefreshingModels(false);
     }
   }, []);
 
@@ -131,26 +181,46 @@ export function useAsk(): UseAskResult {
     }
     const settle = (id: string) => {
       setSettledTurn(id);
+      pendingSend.current = null;
+      setPhase(null);
+      setStopping(false);
       setBusy(false);
       turnRef.current = null;
       setActiveTurnId(null);
     };
+    async function registerPreparation() {
+      const off = await listen<{request_id:string; turn_id:string}>("ask-preparing", ({payload}) => {
+        const pending = pendingSend.current;
+        if (!mounted || !pending || turnRef.current || pending.request !== payload?.request_id || !payload.turn_id) return;
+        pending.preparing = payload.turn_id;
+        if (pending.stop) void signalStop(payload.turn_id);
+      });
+      if (mounted) subs.push(off); else off();
+    }
     const subscriptions = [
       subscribe<{ turn_id: string; text: string }>("ask-delta", (payload) => {
+        setPhase(null);
         if (typeof payload.text === "string") setLiveText((previous) => previous + payload.text);
       }),
       subscribe<{ turn_id: string; tool: string }>("ask-tool-start", (payload) => {
+        setPhase(null);
         setToolEvents((prev) => [...prev, { tool: payload.tool, ok: true, summary: "Started", timestamp: Date.now() }]);
       }),
       subscribe<ToolResultEvent>("ask-tool-result", (payload) => {
+        setPhase(null);
         setToolEvents((prev) => [...prev, { tool: payload.tool, ok: payload.ok, summary: payload.summary, timestamp: Date.now() }]);
       }),
       subscribe<AskReceipt>("ask-activity", (payload) => {
+        setPhase(null);
         setLiveActivity((previous) => [...previous, payload]);
       }),
     ];
     if (hostAdapter.isNative) {
       subscriptions.push(
+        registerPreparation(),
+        subscribe<{turn_id:string; summary:string}>("ask-progress", payload => {
+          if (typeof payload.summary === "string" && payload.summary.length <= 120) setPhase(payload);
+        }),
         subscribe<{ turn_id: string }>("ask-done", (payload) => settle(payload.turn_id)),
         subscribe<{ turn_id: string; message: string; reply_saved?: boolean }>("ask-error", (payload) => {
           setError(payload.reply_saved ? null : payload.message);
@@ -181,9 +251,13 @@ export function useAsk(): UseAskResult {
   }, [refresh]);
 
   const start = useCallback(
-    async (invokeTurn: () => Promise<AskTurnStarted>): Promise<AskTurnStarted | null> => {
+    async (invokeTurn: (requestId: string) => Promise<AskTurnStarted>): Promise<AskTurnStarted | null> => {
       if (turnRef.current || earlyEvents.current) return null;
+      const pending = {request: hostAdapter.isNative ? crypto.randomUUID() : "", stop: false};
+      pendingSend.current = pending;
       earlyEvents.current = [];
+      setPhase(null);
+      setStopping(false);
       setBusy(true);
       setError(null);
       setCancelNotice(null);
@@ -194,7 +268,8 @@ export function useAsk(): UseAskResult {
       setLiveText("");
       try {
         await listenersReady.current;
-        const started = await invokeTurn();
+        if (pending.stop) throw new Error("Cancelled before sending. Your draft is still here.");
+        const started = await invokeTurn(pending.request);
         if (!hostAdapter.isNative && started.chat_id) {
           guardHostedReply({ chat_id: started.chat_id, turn_id: started.turn_id });
         }
@@ -202,8 +277,12 @@ export function useAsk(): UseAskResult {
         setActiveTurnId(started.turn_id);
         setSelection(started.selection ?? null);
         earlyEvents.current.forEach((replay) => replay(started.turn_id));
+        if (pending.stop && turnRef.current === started.turn_id) void signalStop(started.turn_id);
         return started;
       } catch (e) {
+        pendingSend.current = null;
+        setPhase(null);
+        setStopping(false);
         setBusy(false);
         setError(String(e));
         return null;
@@ -211,13 +290,14 @@ export function useAsk(): UseAskResult {
         earlyEvents.current = null;
       }
     },
-    [],
+    [signalStop],
   );
 
   const send = useCallback(
-    (message: string, composer: ComposerState, chatId: string | null, expectedHostedScope?: string) => start(() => invoke<AskTurnStarted>("ask_send", {
+    (message: string, composer: ComposerState, chatId: string | null, expectedHostedScope?: string) => start(requestId => invoke<AskTurnStarted>("ask_send", {
       ...(expectedHostedScope === undefined ? {} : { expectedHostedScope }),
       request: {
+        ...(hostAdapter.isNative ? {request_id: requestId, explicit_build: composer.explicitBuild === true} : {}),
         message, mode: composer.mode, attachments: composer.attachments.map((path) => ({ path })),
         context_refs: composer.contextRefs, chat_id: chatId, persist_chat: true, model_choice: composer.modelChoice,
         workflow: composer.workflow, skill_id: composer.skillId, specialist_handle: composer.specialistHandle,
@@ -230,22 +310,20 @@ export function useAsk(): UseAskResult {
   );
 
   const resume = useCallback(
-    (chatId: string, workspaceRoot?: string, useOpenrouterFree?: boolean, afterRestart?: boolean) => start(() =>
-      invoke<AskTurnStarted>("ask_resume", { chatId, workspaceRoot, useOpenrouterFree, afterRestart })),
+    (chatId: string, workspaceRoot?: string, useOpenrouterFree?: boolean, afterRestart?: boolean, toModel?: string) => start(() =>
+      invoke<AskTurnStarted>("ask_resume", { chatId, workspaceRoot, useOpenrouterFree, afterRestart, toModel: toModel ?? null })),
     [start],
   );
 
   const cancel = useCallback(async () => {
-    if (!turnRef.current) return;
-    try {
-      const out = await invoke<{ cancelled?: boolean }>("ask_cancel", { turnId: turnRef.current });
-      // Completion already won the atomic race: report cancellation as too late.
-      setCancelNotice(out && out.cancelled === false
-        ? "The reply had already completed — cancellation was too late." : null);
-    } catch {
-      /* non-fatal */
-    }
-  }, []);
+    const pending = pendingSend.current;
+    if (!turnRef.current && !pending) return;
+    if (pending) pending.stop = true;
+    setStopping(true);
+    setCancelNotice(null);
+    const id = turnRef.current ?? pending?.preparing;
+    if (id) await signalStop(id);
+  }, [signalStop]);
 
   const observeHostedReply = useCallback((turn: AcceptedTurn) => {
     if (hostAdapter.isNative || turnRef.current || earlyEvents.current) return false;
@@ -270,6 +348,7 @@ export function useAsk(): UseAskResult {
       try {
         const s = (await invoke("ask_connect_openrouter", { key })) as AskStatus;
         setStatus(s);
+        setStatusFailure(null);
         return true;
       } catch (e) {
         setError(String(e));
@@ -283,6 +362,7 @@ export function useAsk(): UseAskResult {
     try {
       const s = (await invoke("ask_disconnect_openrouter")) as AskStatus;
       setStatus(s);
+      setStatusFailure(null);
     } catch (e) {
       setError(String(e));
     }
@@ -293,6 +373,7 @@ export function useAsk(): UseAskResult {
       try {
         const s = (await invoke("ask_connect_omniroute", { key })) as AskStatus;
         setStatus(s);
+        setStatusFailure(null);
       } catch (e) {
         setError(String(e));
         throw e;
@@ -305,6 +386,7 @@ export function useAsk(): UseAskResult {
     try {
       const s = (await invoke("ask_disconnect_omniroute")) as AskStatus;
       setStatus(s);
+      setStatusFailure(null);
     } catch (e) {
       setError(String(e));
     }
@@ -313,79 +395,80 @@ export function useAsk(): UseAskResult {
   const connectSovereign = useCallback(
     async (url: string, key: string | null) => {
       try {
+        setSovereignError(null);
         // Verify-before-store is enforced backend-side; a rejection throws and
         // nothing is saved. Resolves true when the endpoint was accepted.
-        const s = (await invoke("ask_connect_sovereign", { url, key })) as AskStatus;
-        setStatus(s);
+        await invoke("ask_connect_sovereign", { url, key });
+        await refresh(true);
         return true;
       } catch (e) {
-        setError(String(e));
+        setSovereignError(String(e));
         return false;
       }
     },
-    [],
+    [refresh],
   );
 
   const disconnectSovereign = useCallback(async () => {
     try {
-      const s = (await invoke("ask_disconnect_sovereign")) as AskStatus;
-      setStatus(s);
+      setSovereignError(null);
+      await invoke("ask_disconnect_sovereign");
+      await refresh(true);
     } catch (e) {
-      setError(String(e));
+      setSovereignError(String(e));
     }
-  }, []);
+  }, [refresh]);
 
   const setReasoningLevel = useCallback(async (level: string) => {
     try {
-      await invoke("ask_set_reasoning_level", { level });
-      const s = (await invoke("ask_status")) as AskStatus;
-      setStatus(s);
+      const { reasoning_level } = await invoke<{ reasoning_level: string | null }>("ask_set_reasoning_level", { level });
+      acceptModelChange({ reasoning_level });
     } catch (e) {
       setError(String(e));
     }
-  }, []);
+  }, [acceptModelChange]);
 
   const setSovereignWindow = useCallback(async (enabled: boolean, startHour: number, endHour: number) => {
+    setSovereignError(null);
     try {
       await invoke("ask_set_sovereign_window", { enabled, startHour, endHour });
-      const s = (await invoke("ask_status")) as AskStatus;
-      setStatus(s);
+      await refresh();
     } catch (e) {
-      setError(String(e));
+      setSovereignError(String(e));
     }
-  }, []);
+  }, [refresh]);
 
   const connectOpencodeGo = useCallback(async (key: string) => {
     try {
       // Verify-before-store runs backend-side; rejection throws and stores
       // nothing. Resolves true only when the Go subscription was confirmed.
       const s = (await invoke("ask_connect_opencode_go", { key })) as AskStatus;
-      setStatus(s);
+      acceptModelChange(s);
       return true;
     } catch (e) {
       setError(String(e));
       return false;
     }
-  }, []);
+  }, [acceptModelChange]);
 
   const disconnectOpencodeGo = useCallback(async () => {
     try {
       const s = (await invoke("ask_disconnect_opencode_go")) as AskStatus;
-      setStatus(s);
+      acceptModelChange(s);
     } catch (e) {
       setError(String(e));
     }
-  }, []);
+  }, [acceptModelChange]);
 
-  const setOpencodeGoAuto = useCallback(async (enabled: boolean) => {
+  const setOpencodeGoAuto = useCallback(async (enabled: false) => {
+    if (enabled !== false) return;
     try {
-      await invoke("ask_set_opencode_go_auto", { enabled });
-      const s = (await invoke("ask_status")) as AskStatus;
-      setStatus(s);
+      const { opencode_go_in_auto } = await invoke<{ opencode_go_in_auto: boolean }>("ask_set_opencode_go_auto", { enabled });
+      acceptModelChange({ opencode_go_in_auto });
     } catch (e) {
       setError(String(e));
     }
-  }, []);
+  }, [acceptModelChange]);
 
 
   const setModelSelection = useCallback(
@@ -393,15 +476,17 @@ export function useAsk(): UseAskResult {
       try {
         await invoke("ask_set_model_selection", { selection: sel, manualPin: pin });
         setStatus((current) => current && { ...current, selection: sel, manual_pin: pin });
+        await refresh();
       } catch (e) {
         setError(String(e));
       }
     },
-    [],
+    [refresh],
   );
 
   return {
     status,
+    refreshingModels,
     statusFailure,
     busy,
     error,
@@ -415,6 +500,8 @@ export function useAsk(): UseAskResult {
     settledTurn,
     hostedReply,
     activeTurnId,
+    phase,
+    stopping,
     send,
     resume,
     observeHostedReply,
@@ -423,6 +510,7 @@ export function useAsk(): UseAskResult {
     connectOpenrouter,
     disconnectOpenrouter,
     connectOmniroute,
+    sovereignError,
     connectSovereign,
     disconnectSovereign,
     setReasoningLevel,

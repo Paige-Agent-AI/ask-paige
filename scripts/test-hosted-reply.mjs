@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import ts from "typescript";
+import { compileSources } from "./fixture-compiler.mjs";
 
 const chatId = "11111111-1111-4111-8111-111111111111";
 const newerChat = "22222222-2222-4222-8222-222222222222";
@@ -19,11 +18,13 @@ const rows = [{ id: userId, role: "user", content: "Hello, PAIGE.", seq: 1 }, as
 const summary = { id: chatId, title: "Saved conversation", updated_at: "2026-12-11T18:00:00.000Z",
   is_archived: false, message_count: 2 };
 
+const compiled = await compileSources([
+  "../src/adapter/web.ts",
+  "../src/ask/hostedHistory.ts",
+]);
+
 function load(path, globals = {}) {
-  const source = readFileSync(new URL(path, import.meta.url), "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  });
+  const outputText = compiled(path);
   const exports = {};
   new Function("exports", ...Object.keys(globals), outputText)(exports, ...Object.values(globals));
   return exports;

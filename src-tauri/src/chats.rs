@@ -23,6 +23,98 @@ use std::collections::HashMap;
 
 pub const STORE_VERSION: u32 = 1;
 
+pub(crate) const REVIEW_CHANGED: &str =
+    "The saved task or file proposal changed. Check the current task and review the change again.";
+
+// Called under the existing chat-store lock before advancing the plan-bound file
+// review. The broker still owns authorization, scope, cancellation and commit.
+fn check_write_review(
+    chat: &Chat, prior: Option<&Checkpoint>, candidate: Option<&Checkpoint>, receipt: &AskReceipt,
+) -> Result<(), String> {
+    if receipt.tool != "write_file" || !matches!(receipt.kind.as_str(), "tool_start" | "approval")
+        || ![prior, candidate].iter().flatten().any(|s| s.workbench_plan.is_some()) {
+        return Ok(());
+    }
+    let (Some(old), Some(next)) = (prior, candidate) else { return Err(REVIEW_CHANGED.into()) };
+    let id = receipt.turn_id.as_str();
+    if id.is_empty() || old.turn_id != id || next.turn_id != id || chat.archived
+        || chat.recorded_turn_ids.contains(&receipt.turn_id)
+        || chat.messages.iter().filter(|m| m.role == "user" && m.turn_id.as_deref() == Some(id)).count() != 1
+        || old.root != next.root || old.workspace_access != next.workspace_access || chat.no_project
+        || (!chat.project_roots.is_empty() && !matches!(chat.project_roots.as_slice(), [p] if Some(p) == old.root.as_ref()))
+        || old.model != next.model || old.messages != next.messages || old.pending != next.pending
+        || old.rounds != next.rounds || old.seen_calls != next.seen_calls
+        || old.verified_edits != next.verified_edits || old.verified_effects != next.verified_effects
+        || old.waiting_for_workspace != next.waiting_for_workspace
+        || old.provider_registrations != next.provider_registrations
+        || serde_json::to_value((&old.restart_test, &old.specialist)).map_err(|_| REVIEW_CHANGED)?
+            != serde_json::to_value((&next.restart_test, &next.specialist)).map_err(|_| REVIEW_CHANGED)?
+        || old.blocked.is_some() || next.blocked.is_some() || old.workbench_plan != next.workbench_plan {
+        return Err(REVIEW_CHANGED.into());
+    }
+    let mut runs = chat.workflow_runs.iter().filter(|r| r.turn_id == id);
+    let flow = runs.next().map(|r| &r.request);
+    if runs.next().is_some() || flow.is_some_and(|f| Some(&f.workspace_root) != old.root.as_ref()
+        || (f.worktree.is_some() && chat.project_roots.len() != 1)) {
+        return Err(REVIEW_CHANGED.into());
+    }
+    // Only the private engineering path stores the original user text
+    // without prompt enrichment. Other routes may add scoped context.
+    if old.model.gateway == "sovereign" {
+        let text = chat.messages.iter().find(|m| m.role == "user" && m.turn_id.as_deref() == Some(id))
+            .ok_or(REVIEW_CHANGED)?.text.as_str();
+        let user = old.messages.get(1).ok_or(REVIEW_CHANGED)?;
+        if !flow.is_some_and(|f| f.template == WorkflowTemplate::EngineeringV1 && f.worktree.is_some()
+            && !f.restart_before_tests && f.file_scope.is_none() && f.visual.is_none() && !f.word_report)
+            || user["role"] != "user" || user["content"].as_str() != Some(text) {
+            return Err(REVIEW_CHANGED.into());
+        }
+    }
+    let details: serde_json::Value = serde_json::from_str(&receipt.details).map_err(|_| REVIEW_CHANGED)?;
+    // A failed file preparation can have no edit. Never replace an open call.
+    if receipt.kind == "tool_start" {
+        let call = next.in_flight.as_ref().ok_or(REVIEW_CHANGED)?;
+        if old.in_flight.is_some() || call.tool != "write_file" || call.approved || call.apply_started
+            || next.pending.first() != Some(&call.id) || call.id.is_empty()
+            || details["call_id"].as_str() != Some(call.id.as_str()) || receipt.outcome != "started" {
+            return Err(REVIEW_CHANGED.into());
+        }
+        return Ok(());
+    }
+    let (Some(a), Some(b)) = (old.in_flight.as_ref(), next.in_flight.as_ref())
+        else { return Err(REVIEW_CHANGED.into()) };
+    let Some(edit) = a.edit.as_ref() else { return Err(REVIEW_CHANGED.into()) };
+    if a.tool != "write_file" || a.tool != b.tool || a.id.is_empty() || a.id != b.id
+        || next.pending.first() != Some(&a.id) || a.relative_path != b.relative_path
+        || a.edit != b.edit || a.apply_started != (receipt.outcome == "cancelled_before_apply") {
+        return Err(REVIEW_CHANGED.into());
+    }
+    let proposal = details["proposal_id"].as_str().filter(|s| !s.is_empty()).ok_or(REVIEW_CHANGED)?;
+    if details["call_id"].as_str() != Some(a.id.as_str())
+        || details["path"].as_str() != Some(edit.path.as_str()) {
+        return Err(REVIEW_CHANGED.into());
+    }
+    // Only events from this exact turn can advance the review. Side turns
+    // are independent, even if they were the last activity in this chat.
+    let last = chat.execution.iter().rev().find(|e| e.turn_id.as_deref() == Some(id)).ok_or(REVIEW_CHANGED)?;
+    let previous: serde_json::Value = serde_json::from_str(&last.details).map_err(|_| REVIEW_CHANGED)?;
+    let stage = match (last.kind.as_str(), last.outcome.as_str(), receipt.outcome.as_str()) {
+        ("tool_start", "started", "awaiting_review") => !a.approved && !b.approved && !b.apply_started,
+        ("tool_start", "started", "test_bypass") => !a.approved && b.approved && !b.apply_started,
+        ("approval", "awaiting_review", "awaiting_confirmation") => !a.approved && !b.approved && !b.apply_started,
+        ("approval", "awaiting_confirmation", "confirmed") => !a.approved && b.approved && !b.apply_started,
+        ("approval", "confirmed" | "test_bypass", "applying") => a.approved && b.approved && b.apply_started,
+        ("approval", "applying", "cancelled_before_apply") => a.approved && b.approved && !b.apply_started,
+        (_, _, "declined" | "failed" | "review_closed") => !a.approved && !b.approved && !b.apply_started,
+        _ => false,
+    };
+    if !stage || last.tool != a.tool || previous["call_id"] != details["call_id"]
+        || (last.kind == "approval" && previous["proposal_id"].as_str() != Some(proposal)) {
+        return Err(REVIEW_CHANGED.into());
+    }
+    Ok(())
+}
+
 fn can_retry_openrouter_free(chat: &Chat, saved: &Checkpoint) -> bool {
     if chat.archived || saved.blocked.is_some() || saved.root.is_none() || !saved.workspace_access.0
         || saved.model.gateway != "omniroute" || saved.model.id != "auto/best-free"
@@ -145,6 +237,12 @@ pub struct ResumeStatus {
     pub restart_waiting: bool,
     #[serde(default)]
     pub can_retry_openrouter_free: bool,
+    /// Which route this saved task currently continues on (transparency for
+    /// the owner's same-conversation model choice, Owner directive 2026-12-28).
+    #[serde(default)]
+    pub model_gateway: String,
+    #[serde(default)]
+    pub model_id: String,
     pub read: bool,
     pub write: bool,
 }
@@ -335,6 +433,7 @@ impl ChatsStore {
                 restart_waiting: checkpoint.restart_test.as_ref().is_some_and(|test| !test.started),
                 can_retry_openrouter_free: can_retry_openrouter_free(chat, checkpoint),
                 read: checkpoint.workspace_access.0, write: checkpoint.workspace_access.1,
+                model_gateway: checkpoint.model.gateway.clone(), model_id: checkpoint.model.id.clone(),
             });
         }
         chats.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
@@ -379,7 +478,8 @@ impl ChatsStore {
     ) -> Result<(), String> {
         Self::access(true, |store| {
             {
-                let chat = store.find_mut(id).ok_or("Conversation was not found.")?;
+                let chat = store.find(id).ok_or("Conversation was not found.")?;
+                check_write_review(chat, store.checkpoints.get(id), checkpoint, receipt)?;
                 if chat.recorded_turn_ids.contains(&receipt.turn_id) {
                     return Ok(());
                 }
@@ -390,9 +490,10 @@ impl ChatsStore {
                 }
                 store.put_checkpoint(id, checkpoint)?;
             }
+            let side_turn = store.checkpoints.get(id).is_some_and(|s| s.turn_id != receipt.turn_id);
             let chat = store.find_mut(id).ok_or("Conversation was not found.")?;
             let r = receipt;
-            chat.update_linear_title(r);
+            if !side_turn { chat.update_linear_title(r); }
             chat.execution.push(ExecutionEvent {
                 timestamp: r.timestamp,
                 kind: r.kind.clone(),
@@ -513,6 +614,29 @@ impl ChatsStore {
         })
     }
 
+    fn output_chat(&self, id: &str) -> Result<&Chat, String> {
+        self.find(id).filter(|chat| !chat.archived && self.active_id.as_deref() == Some(id))
+            .ok_or_else(|| "Open this conversation to review its outputs.".into())
+    }
+
+    pub(crate) fn read_outputs<R>(id: &str, read: impl FnOnce(&Chat) -> Result<R, String>) -> Result<R, String> {
+        Self::access(false, |store| read(store.output_chat(id)?))
+    }
+
+    pub(crate) fn record_output_decision(
+        id: &str, revalidate: impl FnOnce(&Chat) -> Result<ExecutionEvent, String>,
+    ) -> Result<(), String> {
+        Self::access(true, |store| {
+            // The active chat can change even while a native prompt holds the turn lock.
+            let mut event = revalidate(store.output_chat(id)?)?;
+            let chat = store.find_mut(id).ok_or("The conversation is unavailable.")?;
+            event.timestamp = now_ms();
+            chat.updated_at = event.timestamp;
+            chat.execution.push(event);
+            Ok(())
+        })
+    }
+
     pub(crate) fn image_receipt(id: &str, turn_id: &str) -> Result<crate::visual_qa::Image, String> {
         Self::access(false, |store| {
             let chat = store.find(id).ok_or("Conversation was not found.")?;
@@ -613,6 +737,9 @@ impl ChatsStore {
                 return Err("Wait for the workflow to finish before reviewing the artifact.".into());
             }
             let artifact = research_artifact(chat, turn_id).ok_or("This run has no verified artifact preview.")?;
+            if crate::outputs::already_decided(chat, turn_id, &artifact.path, &artifact.sha256) {
+                return Err("This version already has a decision in Outputs.".into());
+            }
             Ok(Some((run.clone(), artifact)))
         })
     }
@@ -634,13 +761,53 @@ impl ChatsStore {
         id: Option<&str>, turn_id: &str, text: String, may_send_while_paused: bool,
         workflow: Option<WorkflowRequest>,
     ) -> Result<(String, Vec<serde_json::Value>), String> {
+        Self::begin_checked_turn(id, turn_id, text, may_send_while_paused, workflow, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_build_fixture(root: &str) -> String {
+        Self::access(true, |store| Ok(store.new_chat(vec![root.into()],1).id)).unwrap()
+    }
+
+    pub(crate) fn begin_checked_turn(
+        id: Option<&str>, turn_id: &str, text: String, may_send_while_paused: bool,
+        workflow: Option<WorkflowRequest>, checked_root: Option<&str>,
+    ) -> Result<(String, Vec<serde_json::Value>), String> {
         Self::access(true, |store| {
+            // A model probe can outlast a workspace switch. Never reactivate
+            // the earlier conversation or apply a stale approval on completion.
+            if let Some(root) = checked_root {
+                let id = id.ok_or("Reopen the project conversation before sending.")?;
+                let chat = store.output_chat(id)?;
+                if root.is_empty() || chat.no_project || !matches!(chat.project_roots.as_slice(), [p] if p == root)
+                    || chat.team.is_some() || !chat.specialists.is_empty() || store.checkpoints.contains_key(id)
+                    || workflow.as_ref().is_some_and(|flow| {
+                        flow.template != crate::workflows::WorkflowTemplate::EngineeringV1
+                            || flow.workspace_root!=root || flow.worktree.is_none()
+                            || flow.restart_before_tests || flow.file_scope.is_some()
+                            || flow.word_report || flow.visual.is_some()
+                    }) || may_send_while_paused {
+                    return Err("The project or task changed. Review it before sending your draft.".into());
+                }
+            }
             let at = now_ms();
             let id = match id {
                 Some(id) => id.to_string(),
                 None => store.new_chat(vec![], at).id,
             };
-            if store.checkpoints.contains_key(&id) && !may_send_while_paused {
+            // Existing side routes keep their separate turn. They cannot
+            // reuse a saved task ID, replace its workflow or replay its history.
+            let side_turn = store.checkpoints.contains_key(&id);
+            if side_turn && may_send_while_paused {
+                let chat = store.find(&id).ok_or("Conversation was not found.")?;
+                if workflow.is_some() || turn_id.is_empty()
+                    || store.checkpoints[&id].turn_id == turn_id
+                    || chat.messages.iter().any(|m| m.turn_id.as_deref() == Some(turn_id))
+                    || chat.recorded_turn_ids.iter().any(|t| t == turn_id) {
+                    return Err("This side request needs a separate turn without a workflow.".into());
+                }
+            }
+            if side_turn && !may_send_while_paused {
                 return Err("This task is paused. You can check workspace access, look up a Linear or GitHub issue, or read the selected Notion page here. To start other work in this conversation, resume or end the saved task first.".into());
             }
             let chat = store.find_mut(&id).ok_or("Conversation was not found.")?;
@@ -657,11 +824,12 @@ impl ChatsStore {
                 .filter(|turn| !failed.contains(turn))
                 .collect();
             let local_or_handoff_turns: std::collections::HashSet<_> = chat.execution.iter()
-                .filter(|event| matches!(event.gateway.as_str(), "notion-mcp" | "github-mcp" | crate::web_search::ROUTE) || event.kind == "team_turn"
+                .filter(|event| matches!(event.gateway.as_str(), "notion-mcp" | "github-mcp" | "git-sync" | crate::web_search::ROUTE) || event.kind == "team_turn"
                     || (event.kind == "handoff" && event.tool != crate::team::DESKTOP_DELEGATE))
                 .filter_map(|event| event.turn_id.as_deref())
                 .collect();
             let history = chat.messages.iter()
+                .filter(|_| !side_turn)
                 .filter(|m| !m.turn_id.as_deref().is_some_and(|turn| local_or_handoff_turns.contains(turn)))
                 .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
                 .filter(|m| m.turn_id.as_deref().is_none_or(|turn| completed.contains(turn)))
@@ -672,7 +840,7 @@ impl ChatsStore {
                     serde_json::json!({ "role": m.role, "content": text })
                 })
                 .collect();
-            chat.title_from_request(&text);
+            if !side_turn { chat.title_from_request(&text); }
             if let Some(request) = workflow {
                 chat.workflow_runs.push(WorkflowRun {
                     turn_id: turn_id.into(), requested_at: at, request,
@@ -908,7 +1076,7 @@ pub(crate) fn chat_read_image(chat_id: String, turn_id: String) -> Result<tauri:
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_list() -> Result<ChatListResult, String> {
     ChatsStore::access(false, |store| Ok(ChatListResult {
         chats: store.list_sorted(),
@@ -916,7 +1084,7 @@ pub fn chat_list() -> Result<ChatListResult, String> {
     }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_search(query: String) -> Result<Vec<Chat>, String> {
     ChatsStore::access(false, |store| Ok(store.search(&query)))
 }
@@ -936,7 +1104,7 @@ pub fn chat_new(app: AppHandle, no_project: Option<bool>) -> Result<Chat, String
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_select(app: AppHandle, id: Option<String>) -> Result<(), String> {
     // A view may still change during a running turn. Restore the workspace only
     // while the turn lock is held and inside the same chat-store transaction.
@@ -970,33 +1138,133 @@ pub fn chat_select(app: AppHandle, id: Option<String>) -> Result<(), String> {
     })
 }
 
-#[tauri::command]
-pub fn chat_pin_workspace(app: AppHandle, id: Option<String>, root: String) -> Result<Chat, String> {
-    let _turn = ChatsStore::lock_turn()?;
-    let active = broker::broker_status(app.state::<Mutex<BrokerState>>());
-    if !active.read || active.root.as_deref() != Some(root.as_str()) {
+const PROJECT_CHANGED: &str = "This conversation or project changed. Open it again and review the folder.";
+const KEEP_WORK: &str = "This chat has project work. Keep it connected and start a separate chat without a project.";
+
+// A folder picked by mistake is reversible. Project tools, paused tasks,
+// reviews, checkpointed or completed workflows must retain their binding.
+fn detachable(chat: &Chat, expected: &str, has_checkpoint: bool) -> Result<(), String> {
+    if expected.is_empty() || chat.archived || chat.no_project
+        || !matches!(chat.project_roots.as_slice(), [root] if root == expected) {
+        return Err(PROJECT_CHANGED.into());
+    }
+    if chat.project_bound_from != Some(chat.messages.len())
+        || has_checkpoint || chat.resume.is_some() || !chat.workflow_runs.is_empty()
+        || chat.team.is_some() || !chat.specialists.is_empty()
+        || chat.messages.iter().any(|m| !m.tool_events.is_empty())
+        || chat.execution.iter().any(|e| !matches!((e.kind.as_str(), e.tool.as_str()),
+            ("model_turn", "select_model" | "model_round" | "final_answer" | "turn_ended" | "model_recovery")
+            | ("conversation", "final_answer"))) {
+        return Err(KEEP_WORK.into());
+    }
+    Ok(())
+}
+
+impl ChatsStore {
+    fn detach_project(&mut self, id: &str, root: &str, park: impl FnOnce() -> Result<(),String>) -> Result<Chat,String> {
+        let chat = self.output_chat(id)?;
+        detachable(chat, root, self.checkpoints.contains_key(id))?;
+        // Do not revoke remembered access or cancel an approved/queued write.
+        park()?;
+        let chat = self.find_mut(id).ok_or(PROJECT_CHANGED)?;
+        chat.project_roots.clear();
+        chat.project_bound_from = None;
+        chat.no_project = true;
+        chat.updated_at = now_ms();
+        Ok(chat.clone())
+    }
+}
+
+fn confirm_project_binding(
+    id: &str, root: &str, detach: bool, confirm: impl FnOnce(&str,&str) -> bool,
+) -> Result<(), String> {
+    if id.is_empty() || root.is_empty() || [id, root].iter().any(|s| s.chars().any(|c|
+        c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))) {
+        return Err(PROJECT_CHANGED.into());
+    }
+    let (title, action, note) = if detach {
+        ("Ask PAIGE · No project", "Disconnect this folder from the open conversation?",
+         "Messages, files, folder permissions and other conversations will stay intact.")
+    } else {
+        ("Ask PAIGE · Connect project", "Connect this folder to the open conversation?",
+         "Future requests in this conversation can use this project's authorized files. Choosing No keeps the conversation separate.")
+    };
+    let message = format!("{action}\n\n{root}\n\nConversation: {id}\n\n{note}");
+    if !confirm(&message,title) {
+        return Err("Project selection cancelled. The conversation is unchanged.".into());
+    }
+    Ok(())
+}
+
+fn check_chat_binding(store:&ChatsStore,id:&str,root:&str) -> Result<(),String> {
+    if !store.output_chat(id)?.project_roots.is_empty() { return Err(PROJECT_CHANGED.into()); }
+    if let Some(saved)=store.checkpoints.get(id) {
+        match saved.root.as_deref() {
+            Some(workspace) if workspace!=root => return Err("This task uses a different project.".into()),
+            None if !saved.needs_workspace() => return Err("Resume or end the paused task first.".into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn chat_pin_workspace(
+    app:AppHandle, window:tauri::WebviewWindow, id:Option<String>, root:String,
+    detach:Option<bool>, open_folder:Option<bool>,
+) -> Result<Chat,String> {
+    let _turn=ChatsStore::lock_turn()?;
+    let state=app.state::<Mutex<BrokerState>>();
+    let detach=detach.unwrap_or(false);
+    let open=open_folder.unwrap_or(false);
+    if detach {
+        let id=id.as_deref().filter(|_|!open).ok_or(PROJECT_CHANGED)?;
+        ChatsStore::access(false, |store| {
+            detachable(store.output_chat(id)?, &root,store.checkpoints.contains_key(id))
+        })?;
+        let previous=broker::preflight_chat_binding(state.inner())?;
+        confirm_project_binding(id,&root,true,broker::native_confirm)?;
+        return ChatsStore::access(true, |store| {
+            store.detach_project(id,&root, || broker::park_chat_binding(state.inner(),&root,previous.as_ref()))
+        });
+    }
+    if let Some(id)=id.as_deref() {
+        let chat=ChatsStore::read_outputs(id,|chat|Ok(chat.clone()))?;
+        if !chat.project_roots.is_empty() {
+            let active=broker::broker_status(state.clone());
+            return if matches!(chat.project_roots.as_slice(), [bound] if bound==&root)
+                && !chat.no_project && active.read && active.root.as_deref()==Some(root.as_str()) {
+                Ok(chat)
+            } else { Err("This chat already has a project. Review its access first.".into()) }
+        }
+        let previous=broker::preflight_chat_binding(state.inner())?;
+        let (canonical,path,folder)=crate::project::chat_folder(&root)?;
+        let needs_access=previous.as_ref()!=Some(&canonical);
+        if !open && needs_access {return Err("Authorize this project first.".into());}
+        ChatsStore::access(false,|store|check_chat_binding(store,id,&path))?;
+        confirm_project_binding(id,&path,false,broker::native_confirm)?;
+        let remember=if needs_access {
+            Some(crate::project::chat_folder_access(&window,&path)?)
+        } else { None };
+        let chat=ChatsStore::access(true,|store| {
+            // Recheck the active conversation after both prompts. No selected
+            // grant is changed by a stale selection or declined confirmation.
+            check_chat_binding(store,id,&path)?;
+            let chat=store.find_mut(id).ok_or(PROJECT_CHANGED)?;
+            chat.bind_project(path.clone())?;
+            broker::activate_chat_binding(state.inner(),previous,canonical.clone(),folder,remember)?;
+            Ok(chat.clone())
+        })?;
+        crate::project::register_open_folder(&app,&canonical,&path);
+        return Ok(chat);
+    }
+    if open {return Err(PROJECT_CHANGED.into());}
+    // An unpersisted draft is still pinned on its first send only.
+    let active=broker::broker_status(state);
+    if !active.read || active.root.as_deref()!=Some(root.as_str()) {
         return Err("Authorize the project before pinning it to this chat.".into());
     }
-    ChatsStore::access(true, |store| {
-        let id = id.unwrap_or_else(|| store.new_chat(vec![], now_ms()).id);
-        if let Some(saved) = store.checkpoints.get(&id) {
-            match saved.root.as_deref() {
-                Some(workspace) if workspace != root =>
-                    return Err("This chat has a saved task in a different project.".into()),
-                None if !saved.needs_workspace() =>
-                    return Err("Resume or end this paused task before pinning a project.".into()),
-                _ => {}
-            }
-        }
-        let chat = store.find_mut(&id).ok_or("Conversation was not found.")?;
-        if chat.archived {
-            return Err("Unarchive the chat before pinning a project.".into());
-        }
-        chat.bind_project(root)?;
-        let chat = chat.clone();
-        store.active_id = Some(id);
-        Ok(chat)
-    })
+    ChatsStore::access(true,|store| Ok(store.new_chat(vec![root],now_ms())))
 }
 
 #[tauri::command]
@@ -1023,7 +1291,7 @@ pub fn chat_delete(id: String) -> Result<(), String> {
         .map_err(|error| format!("The chat was deleted. {error}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_export(id: String) -> Result<String, String> {
     ChatsStore::access(false, |store| {
         let chat = store.find(&id).ok_or("Conversation was not found.")?;
@@ -1037,6 +1305,23 @@ pub fn chat_export(id: String) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn project_append_rechecks_the_active_conversation_under_the_lock() {
+        let _scope = crate::secrets::scope_test_config_dir("history28_switch");
+        let first = super::ChatsStore::access(true, |s| Ok(s.new_chat(vec!["work".into()], 1).id)).unwrap();
+        let second = super::ChatsStore::access(true, |s| Ok(s.new_chat(vec!["work".into()], 2).id)).unwrap();
+        let send = |id: &str, root: &str| super::ChatsStore::begin_checked_turn(
+            Some(id), "follow", "hello".into(), false, None, Some(root));
+        assert!(send(&first, "work").is_err());
+        assert!(send(&second, "wrong").is_err());
+        super::ChatsStore::access(false, |s| {
+            assert_eq!(s.active_id.as_ref(), Some(&second));
+            assert!(s.chats.iter().all(|chat| chat.messages.is_empty()));
+            Ok(())
+        }).unwrap();
+        assert_eq!(send(&second, "work").unwrap().0, second);
+    }
+
     use super::*;
 
     #[test]
@@ -1079,6 +1364,101 @@ mod tests {
         assert_eq!(a.id != b.id, true);
         assert_eq!(s.active_id.as_deref(), Some(b.id.as_str()));
         s
+    }
+
+
+    #[test]
+    fn detach_only_active_expected_project_and_preserve_every_message() {
+        let mut store=fresh_store();
+        let other=store.chats[1].clone();
+        let id=store.active_id.clone().unwrap();
+        let root=r"C:\work";
+        let chat=store.find_mut(&id).unwrap();
+        chat.messages.push(serde_json::from_value(serde_json::json!({
+            "role":"assistant","turn_id":"saved","text":"Keep my 480 minute brief."
+        })).unwrap());
+        chat.recorded_turn_ids.push("saved".into());
+        chat.bind_project(root.into()).unwrap();
+        let before=chat.clone();
+        assert!(store.detach_project(&other.id,r"C:\repo",|| panic!()).is_err());
+        assert!(store.detach_project(&id,r"C:\wrong",|| panic!()).is_err());
+        assert!(store.detach_project(&id,root,||Err("Pending write".into())).is_err());
+        assert_eq!(store.find(&id).unwrap().project_roots,before.project_roots);
+        let detached=store.detach_project(&id,root,||Ok(())).unwrap();
+        assert_eq!(detached.id,id);
+        assert_eq!(detached.recorded_turn_ids,before.recorded_turn_ids);
+        assert_eq!(detached.messages,before.messages);
+        assert_eq!(detached.execution,before.execution);
+        assert!(detached.project_roots.is_empty() && detached.no_project && detached.project_bound_from.is_none());
+        assert_eq!(serde_json::to_value(&other).unwrap(),serde_json::to_value(store.find(&other.id).unwrap()).unwrap());
+        assert!(store.detach_project(&id,root,||panic!()).is_err());
+        let reloaded: Chat=serde_json::from_slice(&serde_json::to_vec(&detached).unwrap()).unwrap();
+        assert_eq!(reloaded.messages,before.messages);
+        assert!(reloaded.no_project && reloaded.project_roots.is_empty());
+    }
+
+    #[test]
+    fn reject_detach_of_saved_work_and_project_activity() {
+        let mut store=fresh_store();
+        let root=r"C:\work";
+        let id=store.active_id.clone().unwrap();
+        store.find_mut(&id).unwrap().bind_project(root.into()).unwrap();
+        let checkpoint = Checkpoint::new("pending", crate::gateway::ModelCandidate {
+            id:"auto/best-free".into(),gateway:"omniroute".into(),coding_tier:4,tools:true,
+            context_bytes:128_000,reasoning_supported:false,reasoning_levels:Vec::new(),vision_supported:false,
+        },Some(root.into()),vec![]);
+        store.checkpoints.insert(id.clone(),checkpoint);
+        assert!(store.detach_project(&id,root,||panic!()).is_err());
+        assert!(store.checkpoints.remove(&id).is_some());
+        let mut chat = store.find(&id).unwrap().clone();
+        chat.execution.push(ExecutionEvent {
+            timestamp:1,kind:"model_turn".into(),tool:"final_answer".into(),gateway:"sovereign".into(),
+            model:"test".into(),summary:"Done".into(),outcome:"complete".into(),details:String::new(),
+            actor:"agent".into(),turn_id:Some("t".into()),
+        });
+        assert!(detachable(&chat,root,false).is_ok());
+        let mut post_pin = chat.clone();
+        post_pin.messages.push(serde_json::from_value(serde_json::json!({"role":"user","text":"After pin"})).unwrap());
+        assert!(detachable(&post_pin,root,false).is_err());
+        let mut legacy=chat.clone();
+        legacy.project_bound_from=None;
+        assert!(detachable(&legacy,root,false).is_err());
+        for (kind,tool) in [("tool","read_file"),("context","project_memory"),("approval","write_file"),
+            ("workflow","final_answer"),("tool_start","run_command")] {
+            let mut used=chat.clone();
+            used.execution[0].kind=kind.into();
+            used.execution[0].tool=tool.into();
+            assert!(detachable(&used,root,false).is_err());
+        }
+        chat.archived=true;
+        assert!(detachable(&chat,root,false).is_err());
+    }
+
+    #[test]
+    fn exact_folder_approval_can_be_declined_without_changing_scope() {
+        for detach in [false,true] {
+            let root=r"C:\work\Saturday";
+            assert!(confirm_project_binding("chat-1",root,detach,|msg,_|{
+                assert!(msg.contains(root) && msg.contains("chat-1"));
+                assert_eq!(msg.contains("Disconnect"),detach);
+                false
+            }).is_err());
+            assert!(confirm_project_binding("chat-1",root,detach,|_,_|true).is_ok());
+            assert!(confirm_project_binding("chat-1","wrong\nroot",detach,|_,_|panic!()).is_err());
+        }
+    }
+
+    #[test]
+    fn outputs_require_an_active_unarchived_conversation() {
+        let mut store = fresh_store();
+        let current = store.active_id.clone().unwrap();
+        assert!(store.output_chat(&current).is_ok());
+        let other = store.chats.iter().find(|chat| chat.id != current).unwrap();
+        assert!(store.output_chat(&other.id).is_err());
+        store.find_mut(&current).unwrap().archived = true;
+        assert!(store.output_chat(&current).is_err());
+        store.active_id = None;
+        assert!(store.output_chat(&current).is_err());
     }
 
     #[test]

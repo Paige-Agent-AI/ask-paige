@@ -1,11 +1,13 @@
 import { useId, useRef, useState } from "react";
-import type { AskStatus, ModelCandidate } from "../types/ask";
+import { ChevronRightIcon } from "../components/Icons";
+import { gatewayStateLabels, type AskStatus, type ModelCandidate } from "../types/ask";
 
 const gatewayNames: Record<string, string> = {
   omniroute: "OmniRoute",
   "openrouter-direct": "OpenRouter",
   "opencode-go": "OpenCode Go",
   sovereign: "PAIGE Sovereign",
+  magnitude: "PAIGE Native",
   "test-harness": "Test gateway",
 };
 
@@ -13,14 +15,87 @@ const routeLabels: Record<string, string> = {
   "omniroute::auto/best-free": "OmniRoute · Free Models Auto",
   "openrouter-direct::openrouter/auto": "OpenRouter · Auto",
   "openrouter-direct::openrouter/free": "OpenRouter · Free",
+  "magnitude::hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf": "PAIGE Native · Essential 0.8B",
+};
+
+// Display only. Keep the exact catalog ID for selection, search and receipts.
+const privateLabels: Record<string, string> = {
+  "sovereign::/models/qwen3.8-gguf/Qwen3.8-27B-UD-Q4_K_XL.gguf": "Qwen 3.8 27B",
+  "sovereign::/models/qwen3.5-9b": "Qwen 3.5 9B",
+  "sovereign::/models/qwen3.5-4b": "Qwen 3.5 4B",
 };
 
 function modelKey(model: ModelCandidate) {
   return `${model.gateway}::${model.id}`;
 }
 
+// A verified subscription can still be paused. Only display the short,
+// sanitized native availability messages, never an arbitrary provider error.
+export function goAvailability(status: AskStatus | null) {
+  if (!status) return null;
+  const gateway = status.gateways.find(item => item.gateway === "opencode-go");
+  if (!gateway) return { label: "Not checked", detail: "OpenCode Go hasn’t been checked yet." };
+  if (gateway.detail?.startsWith("Go paused:")) return { label: "Paused", detail: gateway.detail };
+  if (gateway.detail?.startsWith("Go unavailable:")) return { label: "Unavailable", detail: gateway.detail };
+  if (gateway.reachable && gateway.authenticated &&
+      !status.catalog.some(model => model.gateway === "opencode-go" && model.id.trim())) {
+    return { label: "No models", detail: "OpenCode Go returned no compatible models." };
+  }
+  return null;
+}
+
+export function goSelectionBlock(status: AskStatus | null, choice: string | null, override: string | null,
+  canPinGo: boolean, refreshing: boolean): string | null {
+  if (!choice?.startsWith("opencode-go::")) return null;
+  if (choice !== override) return "Choose a model for this chat. OpenCode Go requires a manual selection.";
+  if (!canPinGo) return "OpenCode Go does the chat-only work it can be verified for. For tools, Build mode or a project chat, turn on \u201cProject work on Go\u201d in Models & Connections \u2192 OpenCode Go \u2192 Details, or choose another model.";
+  if (refreshing) return "Checking OpenCode Go…";
+  const go = goAvailability(status);
+  if (go?.label === "Paused") return "Go is paused. Open the model picker for details or choose another model.";
+  if (!status || go ||
+      !status.gateways.some(g => g.gateway === "opencode-go" && g.reachable && g.authenticated) ||
+      !status.catalog.some(m => m.gateway === "opencode-go" && m.id.trim() && modelKey(m) === choice)) {
+    return "Open the model picker to refresh Go or choose another model.";
+  }
+  return null;
+}
+
+// A saved address alone says nothing about current access or model availability.
+export function privateChatStatus(status: AskStatus | null) {
+  const route = status?.gateways.find(item => item.gateway === "sovereign");
+  if (!route) return { label: "Not checked", help: "Refresh status to check private chat.", tone: "" };
+  if (route.state === "connected" && route.reachable && route.authenticated && route.catalog_count > 0
+    && status?.catalog.some(model => model.gateway === "sovereign" && model.id.trim())) {
+    return { label: "Available", help: "In Plan, try 'Read src/main.rs and explain it' with Qwen 3.8. PAIGE Auto may use other connected models in chats without a project.", tone: "connection-ready" };
+  }
+  if (route.state === "needs_sign_in" || route.state === "online_unauthenticated") {
+    return { label: "Access needed", help: "PAIGE couldn’t verify access. Refresh status to try again.", tone: "connection-attention" };
+  }
+  if (route.state === "no_models") {
+    return { label: "No models", help: "Refresh status in a moment to check for available models.", tone: "connection-attention" };
+  }
+  if (route.detail?.startsWith("Configured. Outside local availability.")) {
+    return { label: "Closed", help: "Private chat is outside its available hours.", tone: "connection-offline" };
+  }
+  return { label: "Unavailable", help: "Check your connection and try again.", tone: "connection-offline" };
+}
+
+export function connectionMessage(message: string) {
+  if (/No gateway is both reachable|No qualified model|No model qualified/i.test(message)) {
+    return "No suitable model is available. Refresh status or choose another model.";
+  }
+  if (/\bHTTP (401|403)\b|unauthorized|forbidden|api[ _-]?key/i.test(message)) {
+    return "PAIGE couldn’t verify access. Check the connection and try again.";
+  }
+  if (/gateway request failed|gateway returned|sovereign endpoint|\bHTTP \d{3}\b|127\.0\.0\.1|connect(?:ion)? refused|timed out|\b(?:SSM|AWS|DPAPI)\b/i.test(message)) {
+    return "PAIGE couldn’t reach the model. Check your connection and try again.";
+  }
+  return message;
+}
+
 export function modelLabel(choice: string | null) {
   if (!choice || choice === "auto") return "PAIGE Auto";
+  if (Object.prototype.hasOwnProperty.call(privateLabels, choice)) return privateLabels[choice];
   if (Object.prototype.hasOwnProperty.call(routeLabels, choice)) return routeLabels[choice];
   return choice.includes("::") ? choice.split("::", 2)[1] : choice;
 }
@@ -29,30 +104,54 @@ interface ModelPickerProps {
   status: AskStatus | null;
   choice: string | null;
   disabled: boolean;
+  onConnections?: () => void;
+  onRefresh?: () => Promise<void>;
+  refreshing?: boolean;
+  refreshFailed?: boolean;
+  canPinGo?: boolean;
+  inheritedGo?: boolean;
   onChange: (value: string) => Promise<void>;
 }
 
-export function ModelPicker({ status, choice, disabled, onChange }: ModelPickerProps) {
+export function ModelPicker({ status, choice, disabled, onChange, onConnections,
+  onRefresh, refreshing = false, refreshFailed = false, canPinGo = false, inheritedGo = false }: ModelPickerProps) {
   const panelId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const options = useRef<HTMLDivElement>(null);
+
   const ready = new Set(status?.gateways.filter((gateway) => gateway.reachable && gateway.authenticated)
     .map((gateway) => gateway.gateway));
-  const catalog = new Map(status?.catalog.filter((model) => ready.has(model.gateway))
+  const catalog = new Map(status?.catalog.filter((model) => model.id.trim() && ready.has(model.gateway))
     .map((model) => [modelKey(model), model]));
   const gateway = choice?.includes("::") ? choice.split("::", 1)[0] : null;
-  const label = gateway && choice && !(choice in routeLabels)
+  const selectedLabel = gateway && choice && !(choice in routeLabels)
     ? `${modelLabel(choice)} · ${gatewayNames[gateway] ?? gateway}`
     : modelLabel(choice);
   const terms = query.trim().toLowerCase().split(/\s+/);
   const matchesQuery = (value: string) => terms.every((term) => value.toLowerCase().includes(term));
   const matches = [...catalog].filter(([key, model]) =>
-    matchesQuery(`${modelLabel(key)} ${model.id} ${gatewayNames[model.gateway] ?? model.gateway}`));
+    matchesQuery(`${modelLabel(key)} ${model.id} ${model.gateway} ${gatewayNames[model.gateway] ?? model.gateway}`));
   const showPaigeAuto = matchesQuery("PAIGE Auto");
   const autoChoices = matches.filter(([key]) => key in routeLabels);
   const models = matches.filter(([key]) => !(key in routeLabels));
+
+  const go = goAvailability(status);
+  const pinState = gateway === "opencode-go" && choice
+    ? go?.label ?? (inheritedGo ? "Select in chat" : !catalog.has(choice) ? "Unavailable" : null)
+    : null;
+  const label = pinState ? pinState + " · " + selectedLabel : selectedLabel;
+  const goReasonId = panelId + "-go-status";
+  const goNotice = go && (gateway === "opencode-go" || models.some(([, m]) => m.gateway === "opencode-go")
+    || matchesQuery("OpenCode Go opencode-go") && (go.label !== "Not checked" || query.trim()))
+    ? go.detail : !canPinGo && models.some(([, model]) => model.gateway === "opencode-go")
+      ? "Choose Go manually in a Plan chat without a project." : "";
+  const notice = refreshing ? "Checking model connections…"
+    : refreshFailed ? "Couldn’t check models. Try Refresh models again."
+    : onRefresh && !status ? "Checking model status…"
+    : goNotice ? goNotice
+    : onRefresh && !catalog.size ? "No models available. Refresh models or check Models & Connections."
+    : !showPaigeAuto && !matches.length ? "No models match your search." : "";
 
   function close() {
     setOpen(false);
@@ -60,6 +159,7 @@ export function ModelPicker({ status, choice, disabled, onChange }: ModelPickerP
   }
 
   function pick(key: string) {
+    if (refreshing || (key.startsWith("opencode-go::") && (!canPinGo || go || !catalog.has(key)))) return;
     close();
     trigger.current?.focus();
     void onChange(key);
@@ -78,7 +178,7 @@ export function ModelPicker({ status, choice, disabled, onChange }: ModelPickerP
           trigger.current?.focus();
         }
       }}>
-      <span className="ask-model-label" aria-hidden="true">Model</span>
+      {!onConnections && <span className="ask-model-label" aria-hidden="true">Model</span>}
       <button ref={trigger} type="button" className="ask-model-trigger" disabled={disabled}
         aria-expanded={open && !disabled} aria-controls={open && !disabled ? panelId : undefined}
         aria-label={`Model: ${label}`} title={label}
@@ -88,37 +188,65 @@ export function ModelPicker({ status, choice, disabled, onChange }: ModelPickerP
       </button>
       {open && !disabled && (
         <div className="ask-model-panel" id={panelId} role="region" aria-label="Choose a model">
-          <input className="ask-model-search" type="search" aria-label="Search models"
-            placeholder="Search models or providers" autoFocus value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "ArrowDown") {
-                event.preventDefault();
-                options.current?.querySelector("button")?.focus();
-              }
-            }} />
-          <div className="ask-model-options" ref={options}>
+          <div className="ask-model-search-row">
+            <input className="ask-model-search" type="search" aria-label="Search models"
+              placeholder={onRefresh ? "Search models" : "Search models or providers"} autoFocus value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  event.currentTarget.closest(".ask-model-panel")?.querySelector<HTMLButtonElement>(".ask-model-options button:enabled")?.focus();
+                }
+              }} />
+            {onRefresh && <button type="button" className="ask-refresh-models"
+              aria-disabled={refreshing} onClick={() => { if (!refreshing) void onRefresh(); }}>
+              Refresh models
+            </button>}
+          </div>
+          {notice && <p className="ask-model-notice" id={goReasonId} role="status">{notice}</p>}
+          <div className="ask-model-options" aria-busy={refreshing}>
             {showPaigeAuto && (
-              <button type="button" aria-pressed={!choice || choice === "auto"} onClick={() => pick("auto")}>
+              <button type="button" disabled={!status || refreshing} aria-pressed={!choice || choice === "auto"} onClick={() => pick("auto")}>
                 <strong>PAIGE Auto</strong>
-                <small>OmniRoute preferred · OpenRouter alternate</small>
+                <small>May use other connected models outside projects. Project chats stay on PAIGE Sovereign.</small>
               </button>
             )}
             {autoChoices.map(([key]) => (
-              <button key={key} type="button" aria-pressed={choice === key} onClick={() => pick(key)}>
+              <button key={key} type="button" disabled={refreshing} aria-pressed={choice === key} onClick={() => pick(key)}>
                 <strong>{routeLabels[key]}</strong>
                 <small>{key === "openrouter-direct::openrouter/auto" ? "May use paid models"
-                  : key === "openrouter-direct::openrouter/free" ? "Free model pool" : "OmniRoute routes within your configured pool"}</small>
+                  : key === "openrouter-direct::openrouter/free" ? "Free model pool"
+                  : key.startsWith("magnitude::") ? "On this computer · connected services off"
+                  : "OmniRoute routes within your configured pool"}</small>
               </button>
             ))}
-            {models.map(([key, model]) => (
-              <button key={key} type="button" aria-pressed={choice === key} onClick={() => pick(key)}>
-                <strong>{model.id}</strong>
-                <small>{gatewayNames[model.gateway] ?? model.gateway}</small>
-              </button>
-            ))}
-            {!showPaigeAuto && matches.length === 0 && <p role="status">No models match your search.</p>}
+            {models.map(([key, model]) => {
+              const isGo = model.gateway === "opencode-go";
+              const blocked = isGo && (!!go || !canPinGo);
+              return (
+                <button key={key} type="button" disabled={refreshing || blocked}
+                  aria-describedby={blocked ? goReasonId : undefined} aria-pressed={!inheritedGo && choice === key}
+                  onClick={() => pick(key)}>
+                  <strong>{privateLabels[key] ?? model.id}</strong>
+                  <small>{gatewayNames[model.gateway] ?? model.gateway}
+                    {isGo ? " · " + (go?.label ?? "Plan · no project")
+                      : privateLabels[key] === "Qwen 3.8 27B" ? " · Chat and source review" : ""}</small>
+                </button>
+              );
+            })}
           </div>
+          {onConnections && <div className="ask-model-connections">
+            {status?.gateways.length ? <dl aria-label="Connection status">
+              {status.gateways.map(item => <div key={item.gateway}>
+                <dt>{gatewayNames[item.gateway] ?? item.label}</dt>
+                <dd>{item.gateway === "sovereign" ? privateChatStatus(status).label
+                  : item.gateway === "opencode-go" && go ? go.label : gatewayStateLabels[item.state] ?? "Status unavailable"}</dd>
+              </div>)}
+            </dl> : null}
+            <button type="button" onClick={() => { close(); onConnections(); }}>
+              Models &amp; Connections <ChevronRightIcon width={15} height={15} aria-hidden />
+            </button>
+          </div>}
         </div>
       )}
     </div>

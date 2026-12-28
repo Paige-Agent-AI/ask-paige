@@ -3,8 +3,8 @@
 //
 // This is a fixed, compile-time gateway table inside the Ask PAIGE session
 // layer — NOT a general provider registry or a second orchestration engine.
-// Exactly two production gateways exist (OmniRoute preferred, direct OpenRouter
-// alternate) plus an explicitly-labeled local test-harness route that is only
+// The fixed table includes a manual-only on-device lane and a separate
+// explicitly labeled local test-harness route that is only
 // enabled by the `insecure-test-bypass` cargo feature for automated tests.
 //
 // The model-selection policy is implemented here and unit-tested: PAIGE
@@ -23,6 +23,8 @@ pub enum GatewayId {
     Sovereign,
     Omniroute,
     OpenrouterDirect,
+    Magnitude,
+    OpencodeGo,
     TestHarness,
 }
 
@@ -32,6 +34,8 @@ impl GatewayId {
 GatewayId::Sovereign => "sovereign",
             GatewayId::Omniroute => "omniroute",
             GatewayId::OpenrouterDirect => "openrouter-direct",
+            GatewayId::Magnitude => "magnitude",
+            GatewayId::OpencodeGo => "opencode-go",
             GatewayId::TestHarness => "test-harness",
         }
     }
@@ -41,6 +45,8 @@ GatewayId::Sovereign => "sovereign",
 GatewayId::Sovereign => "PAIGE Sovereign",
             GatewayId::Omniroute => "OmniRoute (preferred)",
             GatewayId::OpenrouterDirect => "OpenRouter (direct alternate)",
+            GatewayId::Magnitude => "PAIGE Native (on-device)",
+            GatewayId::OpencodeGo => "OpenCode Go",
             GatewayId::TestHarness => "Local Test Harness (tests only)",
         }
     }
@@ -55,6 +61,11 @@ GatewayId::Sovereign => "PAIGE Sovereign",
 GatewayId::Sovereign => "",
             GatewayId::Omniroute => "http://127.0.0.1:20128/v1",
             GatewayId::OpenrouterDirect => "https://openrouter.ai/api/v1",
+            GatewayId::Magnitude => "http://127.0.0.1:10100/inference/v1",
+            // OpenCode Go: official Go inference base (verified 2026-12-26).
+            // The catalog is live and filtered by transport; a Go key is
+            // required for inference.
+            GatewayId::OpencodeGo => "https://opencode.ai/inference/go/openai/v1",
             // OpenAI-compatible local harness; only reachable when the test
             // feature is enabled and the harness process is running.
             GatewayId::TestHarness => "http://127.0.0.1:41011/v1",
@@ -63,6 +74,13 @@ GatewayId::Sovereign => "",
 
     pub fn is_test_only(&self) -> bool {
         matches!(self, GatewayId::TestHarness)
+    }
+
+    /// On-device lanes are pinned explicitly by the owner and are never
+    /// eligible for PAIGE Auto. A pinned local lane that is unhealthy
+    /// reports "unavailable" instead of silently falling back to hosted.
+    pub fn is_local_only(&self) -> bool {
+        matches!(self, GatewayId::Magnitude)
     }
 
     /// True for the owner-configured sovereign inference gateway.
@@ -85,17 +103,27 @@ GatewayId::Sovereign => "",
 
     fn auto_model(&self) -> Option<&'static str> {
         match self {
-// Manual-pin only: sovereign is never auto-selected (Owner routing decision).
+// Sovereign has no router alias. Resolve an exact qualified ID from its live catalog.
 GatewayId::Sovereign => None,
             GatewayId::Omniroute => Some("auto/best-free"),
             GatewayId::OpenrouterDirect => Some("openrouter/auto"),
+            GatewayId::Magnitude => None,
+            // PAIGE Auto participation for OpenCode Go requires the owner's
+            // explicit opt-in (external cloud); manual pin always works.
+            GatewayId::OpencodeGo => {
+                if crate::secrets::GatewayConfig::load().opencode_go_in_auto {
+                    Some("auto")
+                } else {
+                    None
+                }
+            }
             GatewayId::TestHarness => None,
         }
     }
 }
 
-/// Production gateways in owner-declared preference order.
-pub const PRODUCTION_GATEWAYS: &[GatewayId] = &[GatewayId::Omniroute, GatewayId::Sovereign, GatewayId::OpenrouterDirect];
+/// Explicit connection discovery order. Auto probes Sovereign separately.
+pub const PRODUCTION_GATEWAYS: &[GatewayId] = &[GatewayId::Omniroute, GatewayId::Sovereign, GatewayId::OpenrouterDirect, GatewayId::Magnitude, GatewayId::OpencodeGo];
 
 // ---------------------------------------------------------------------------
 // Model catalog + qualification
@@ -185,6 +213,9 @@ impl GatewayState {
 
 impl GatewayHealth {
     pub fn state(&self) -> GatewayState {
+        // The local probe also knows whether the catalog authorized but
+        // lacked the exact baseline. Both cases have authenticated=false.
+        if self.gateway == GatewayId::Magnitude.key() { return self.state; }
         GatewayState::derive(self.configured, self.reachable, self.authenticated, self.catalog_count)
     }
 }
@@ -210,6 +241,15 @@ pub const TEST_HARNESS_KNOWN_MODELS: &[(&str, u8, bool, u64)] = &[
     ("harness/beta-analyst", 4, true, 128_000),
     ("harness/gamma-mini", 2, false, 8_192),
 ];
+
+// A manual Essential pin requires this exact model in the live catalog.
+// No reasoning, vision or broader coding qualification is inferred from a name.
+pub const MAGNITUDE_KNOWN_MODELS: &[(&str, u8, bool, u64)] = &[
+    (MAGNITUDE_BASELINE_MODEL, 1, true, 131_072),
+];
+
+pub const MAGNITUDE_BASELINE_MODEL: &str =
+    "hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf";
 
 // ---------------------------------------------------------------------------
 // Selection policy
@@ -282,9 +322,18 @@ pub fn select_model(
             };
         };
         let selected = catalog.iter()
-            .find(|c| c.id == id && c.gateway == gateway && healthy.iter().any(|h| h.gateway == gateway))
+            .find(|c| c.id == id && c.gateway == gateway
+                && (gateway != GatewayId::Magnitude.key() || id == MAGNITUDE_BASELINE_MODEL)
+                && (gateway != GatewayId::Sovereign.key() ||
+                    (is_sovereign_qualified(id) && !task.needs_tools && task.mode == "plan"
+                        && c.context_bytes >= required_context_bytes(task)))
+                && healthy.iter().any(|h| h.gateway == gateway))
             .cloned();
         let rationale = match &selected {
+            Some(model) if model.gateway == GatewayId::Magnitude.key() =>
+                "Using PAIGE Native · Essential 0.8B on this computer.".into(),
+            None if gateway == GatewayId::Magnitude.key() =>
+                "PAIGE Native is unavailable. Check Essential 0.8B in Connections and try again. No hosted model was used.".into(),
             Some(model) => format!("Manual override honored: {} on {}.", model.id, model.gateway),
             None => format!("{id} on {gateway} is unavailable. Select another model or PAIGE Auto."),
         };
@@ -312,7 +361,9 @@ pub fn is_free_route(id: &str) -> bool {
 /// its documented free route; OpenRouter for the free router or :free models.
 pub fn free_only_route(gateway_key: &str, id: &str) -> bool {
     match gateway_key {
+        "sovereign" => is_sovereign_qualified(id),
         "openrouter-direct" => is_free_route(id),
+        "magnitude" => id == MAGNITUDE_BASELINE_MODEL,
         "omniroute" => id == "auto/best-free" || id.ends_with(":free"),
         _ => true,
     }
@@ -349,48 +400,18 @@ fn required_context_bytes(task: &AskTask) -> u64 {
         .saturating_add(8_192)
 }
 
-/// PAIGE Auto qualification roster (Tier D-R rebuild of the recorded ledger):
-/// availability resolves ONLY from live catalogs; ids are matched on
-/// family+size tokens, never on packaging noise (gguf/ud/q4/xl/fp8...).
-/// primary: qwen 3.8 @ 27b; fallbacks: qwen 3.5 @ 9b / 4b.
-pub fn normalize_model_tokens(id: &str) -> (Option<String>, Option<String>) {
-    const NOISE: &[&str] = &["gguf", "ud", "xl", "fp8", "instruct", "models", "it", "sl", "chat", "base"];
-    let mut family = String::new();
-    let mut size: Option<String> = None;
-    let mut absorb = false;
-    for token in id.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()) {
-        if token.is_empty() || NOISE.contains(&token) { absorb = false; continue; }
-        let all_digits = token.chars().all(|c| c.is_ascii_digit());
-        let ends_b = token.ends_with('b') && token[..token.len() - 1].chars().all(|c| c.is_ascii_digit())
-            && token.len() > 1;
-        if size.is_none() && ends_b {
-            size = Some(token.to_string());
-            absorb = false;
-            continue;
-        }
-        if family.is_empty() && token.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
-            family = token.to_string();
-            absorb = true;
-            continue;
-        }
-        if absorb && !family.is_empty() && size.is_none() && all_digits {
-            // version continuation: "qwen3" + "8" -> "qwen38"
-            family.push_str(&token);
-        } else {
-            absorb = false;
-        }
-    }
-    (if family.is_empty() { None } else { Some(family) }, size)
-}
+/// Historical text-completion identities, in preference order. A live,
+// authenticated catalog must still advertise the exact ID. This list confers
+// no tool, work, or deployment authorization.
+pub(crate) const SOVEREIGN_CHAT: [&str; 3] = [
+    "/models/qwen3.8-gguf/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+    "/models/qwen3.5-9b",
+    "/models/qwen3.5-4b",
+];
 
 pub fn is_sovereign_qualified(id: &str) -> bool {
-    let (family, size) = normalize_model_tokens(id);
-    match (family.as_deref(), size.as_deref()) {
-        (Some(f), Some(s)) => (f == "qwen38" && s == "27b") || (f == "qwen35" && (s == "9b" || s == "4b")),
-        _ => false,
-    }
+    SOVEREIGN_CHAT.contains(&id)
 }
-
 
 fn auto_select(task: &AskTask, catalog: &[ModelCandidate], healthy: &[&GatewayHealth]) -> ModelSelection {
     if healthy.is_empty() {
@@ -403,8 +424,16 @@ fn auto_select(task: &AskTask, catalog: &[ModelCandidate], healthy: &[&GatewayHe
     }
 
     // Rank gateways by owner preference.
-    let mut ranked_gateways: Vec<&GatewayHealth> = healthy.to_vec();
-    ranked_gateways.sort_by_key(|h| h.rank);
+    let mut ranked_gateways: Vec<&GatewayHealth> = healthy.iter().copied()
+        .filter(|h| match GatewayId::from_key(&h.gateway) {
+            // External paid provider: never eligible for PAIGE Auto unless
+            // the owner explicitly opted it in. Manual pin bypasses this.
+            Some(GatewayId::OpencodeGo) => crate::secrets::GatewayConfig::load().opencode_go_in_auto,
+            Some(gateway) => !gateway.is_local_only(),
+            None => false,
+        })
+        .collect();
+    ranked_gateways.sort_by_key(|h| (h.gateway != "sovereign", h.rank));
 
     let needed_bytes = required_context_bytes(task);
 
@@ -412,7 +441,18 @@ fn auto_select(task: &AskTask, catalog: &[ModelCandidate], healthy: &[&GatewayHe
     for gw in &ranked_gateways {
         let mut candidates: Vec<&ModelCandidate> = catalog.iter().filter(|c| c.gateway == gw.gateway).collect();
         if gw.gateway == "sovereign" {
-            candidates.retain(|c| is_sovereign_qualified(&c.id));
+            if task.needs_tools || task.mode != "plan" { continue; }
+            candidates.retain(|c| is_sovereign_qualified(&c.id) && c.context_bytes >= needed_bytes);
+            if let Some(model) = candidates.into_iter()
+                .min_by_key(|c| SOVEREIGN_CHAT.iter().position(|id| *id == c.id)) {
+                return ModelSelection {
+                    selected: Some(model.clone()),
+                    rationale: format!("PAIGE Auto selected {} on Sovereign for text chat.", model.id),
+                    manual_pin_honored: false,
+                    considered: catalog.len(),
+                };
+            }
+            continue;
         }
         if candidates.is_empty() {
             continue;
@@ -487,7 +527,9 @@ impl GatewayId {
         match key {
             "omniroute" => Some(GatewayId::Omniroute),
             "openrouter-direct" => Some(GatewayId::OpenrouterDirect),
+            "magnitude" => Some(GatewayId::Magnitude),
 "sovereign" => Some(GatewayId::Sovereign),
+            "opencode-go" => Some(GatewayId::OpencodeGo),
             "test-harness" => Some(GatewayId::TestHarness),
             _ => None,
         }
@@ -499,6 +541,8 @@ impl GatewayId {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn gateway_state_derivation_is_exhaustive_and_honest() {
         use GatewayState::*;
@@ -511,29 +555,13 @@ mod tests {
     }
 
     #[test]
-    fn ledger_normalization_matches_family_and_size_only() {
-        assert_eq!(normalize_model_tokens("/models/qwen3.8-gguf/Qwen3.8-27B-UD-Q4_K_XL.gguf"),
-            (Some("qwen38".into()), Some("27b".into())));
-        assert_eq!(normalize_model_tokens("/models/qwen3.8-27b-fp8"),
-            (Some("qwen38".into()), Some("27b".into())));
-        assert_eq!(normalize_model_tokens("Qwen3.5-9B-Instruct"),
-            (Some("qwen35".into()), Some("9b".into())));
-        assert!(is_sovereign_qualified("/models/qwen3.8-gguf/Qwen3.8-27B-UD-Q4_K_XL.gguf"));
-        assert!(is_sovereign_qualified("/models/qwen3.8-27b-fp8"));
-        assert!(!is_sovereign_qualified("someother/LLaMA-3-70B"));
-        assert!(!is_sovereign_qualified("qwen39-120b"));
+    fn sovereign_roster_requires_the_exact_qualified_artifact() {
+        for id in SOVEREIGN_CHAT { assert!(is_sovereign_qualified(id)); }
+        for id in ["/models/qwen3.8-27b-fp8", "Qwen3.5-9B-Instruct",
+                   "/models/qwen3.5-4b-extra", "/models/qwen4-27b", "qwen39-120b", ""] {
+            assert!(!is_sovereign_qualified(id));
+        }
     }
-
-    #[test]
-    fn sovereign_roster_membership_is_families_and_sizes_only() {
-        assert!(is_sovereign_qualified("/models/qwen3.8-gguf/Qwen3.8-27B-UD-Q4_K_XL.gguf"));
-        assert!(is_sovereign_qualified("/models/qwen3.8-27b-fp8"));
-        assert!(is_sovereign_qualified("Qwen3.5-9B-Instruct"));
-        assert!(!is_sovereign_qualified("someother/LLaMA-3-70B"));
-        assert!(!is_sovereign_qualified("qwen39-120b"));
-        assert!(!is_sovereign_qualified("qwen3.8-70b"), "wrong size for family is not on roster");
-    }
-    use super::*;
 
     fn health(gateway: &str, reachable: bool, authenticated: bool, rank: usize) -> GatewayHealth {
         GatewayHealth {
@@ -745,8 +773,86 @@ mod tests {
     }
 
     #[test]
+    fn baseline_anchor_constant_matches_qualified_catalog() {
+        // The probe identity anchor and the known table must reference the
+        // same artifact; drift here would silently disable the native lane.
+        assert_eq!(MAGNITUDE_KNOWN_MODELS[0].0, MAGNITUDE_BASELINE_MODEL);
+    }
+
+    #[test]
     fn estimate_tokens_sane() {
         assert_eq!(estimate_tokens(400), 100);
+    }
+
+    // ---- Native (Magnitude) lane policy ----
+
+    fn native_health(reachable: bool, authenticated: bool) -> GatewayHealth {
+        health("magnitude", reachable, authenticated, 2)
+    }
+
+    fn native_candidate() -> ModelCandidate {
+        candidate(MAGNITUDE_KNOWN_MODELS[0].0, "magnitude", 1, true, 131_072)
+    }
+
+    #[test]
+    fn native_never_selected_by_auto_even_when_only_healthy_gateway() {
+        let catalog = vec![native_candidate()];
+        let hs = vec![native_health(true, true)];
+        let task = AskTask { mode: "plan".into(), message: "hello".into(),
+            attachment_bytes: 0, needs_tools: false };
+        let sel = select_model(&task, &catalog, &hs, None, false);
+        assert!(sel.selected.is_none(), "Auto must never route to the local lane");
+    }
+
+    #[test]
+    fn native_never_selected_by_auto_alongside_healthy_hosted() {
+        let catalog = vec![
+            candidate("auto/best-free", "omniroute", 3, true, 128_000),
+            native_candidate(),
+        ];
+        let hs = vec![health("omniroute", true, true, 0), native_health(true, true)];
+        let task = AskTask { mode: "plan".into(), message: "x".into(),
+            attachment_bytes: 0, needs_tools: false };
+        let sel = select_model(&task, &catalog, &hs, None, false);
+        assert_eq!(sel.selected.unwrap().gateway, "omniroute");
+    }
+
+    #[test]
+    fn native_pin_is_honored_when_healthy() {
+        let catalog = vec![native_candidate()];
+        let hs = vec![
+            health("omniroute", false, false, 0),
+            health("openrouter-direct", false, false, 1),
+            native_health(true, true),
+        ];
+        let pin = format!("magnitude::{}", MAGNITUDE_KNOWN_MODELS[0].0);
+        let task = AskTask { mode: "plan".into(), message: "hello".into(),
+            attachment_bytes: 0, needs_tools: false };
+        let sel = select_model(&task, &catalog, &hs, Some(&pin), false);
+        assert!(sel.manual_pin_honored);
+        assert_eq!(sel.selected.unwrap().gateway, "magnitude");
+    }
+
+    #[test]
+    fn native_pin_down_reports_unavailable_without_hosted_fallback() {
+        // Hosted gateways are fully healthy, but a pinned local lane that is
+        // down must report unavailability, not silently escape to hosted.
+        let catalog = vec![
+            native_candidate(),
+            candidate("openai/gpt-5.4", "openrouter-direct", 5, true, 400_000),
+        ];
+        let hs = vec![
+            health("omniroute", true, true, 0),
+            health("openrouter-direct", true, true, 1),
+            native_health(true, false),
+        ];
+        let pin = format!("magnitude::{}", MAGNITUDE_KNOWN_MODELS[0].0);
+        let task = AskTask { mode: "plan".into(), message: "x".into(),
+            attachment_bytes: 0, needs_tools: false };
+        let sel = select_model(&task, &catalog, &hs, Some(&pin), false);
+        assert!(!sel.manual_pin_honored);
+        assert!(sel.selected.is_none(), "pinned local lane must not fall back to hosted");
+        assert!(sel.rationale.contains("is unavailable"));
     }
 
     #[test]
@@ -763,5 +869,37 @@ mod tests {
         assert!(!free_only_route("omniroute", "openrouter/openai/gpt-5.4"));
         assert!(free_only_route("test-harness", "harness/alpha-coder"),
             "the local harness is not a production inference route");
+    }
+
+    #[test]
+    fn opencode_go_identity_and_owner_gated_auto_participation() {
+        use crate::secrets::scope_test_config_dir;
+        let gw = GatewayId::OpencodeGo;
+        assert_eq!(gw.key(), "opencode-go");
+        assert_eq!(gw.label(), "OpenCode Go");
+        assert_eq!(gw.base_url(), "https://opencode.ai/inference/go/openai/v1");
+        assert_eq!(GatewayId::from_key("opencode-go"), Some(GatewayId::OpencodeGo));
+        assert!(!gw.is_local_only());
+        assert!(gw.effective_base_url().is_ok());
+        let _scope = scope_test_config_dir("opencode_go_auto");
+        let mut cfg = crate::secrets::GatewayConfig::default();
+        cfg.save().unwrap();
+        let catalog = vec![candidate("opencode-go/auto", "opencode-go", 4, true, 200_000)];
+        let hs = vec![health("opencode-go", true, true, 0)];
+        let task = AskTask { mode: "plan".into(), message: "x".into(), attachment_bytes: 0, needs_tools: false };
+        let off = select_model(&task, &catalog, &hs, None, false);
+        assert!(off.selected.is_none(), "explicit opt-in is required before PAIGE Auto may use OpenCode Go");
+        let manual = select_model(&task, &catalog, &hs, Some("opencode-go::opencode-go/auto"), false);
+        assert!(manual.manual_pin_honored, "manual pin works regardless of Auto participation");
+        assert_eq!(manual.selected.unwrap().gateway, "opencode-go");
+        cfg.set_opencode_go_in_auto(true).unwrap();
+        let on = select_model(&task, &catalog, &hs, None, false);
+        assert_eq!(on.selected.unwrap().gateway, "opencode-go");
+    }
+
+    #[test]
+    fn opencode_go_present_in_production_order_without_displacing_existing_lanes() {
+        let keys: Vec<&str> = PRODUCTION_GATEWAYS.iter().map(|g| g.key()).collect();
+        assert_eq!(keys, vec!["omniroute", "sovereign", "openrouter-direct", "magnitude", "opencode-go"]);
     }
 }

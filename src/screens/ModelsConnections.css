@@ -313,6 +313,8 @@
   z-index: 12;
 }
 .connection-catalog-controls { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.models-connections .connection-field input,
+.sovereign-schedule select,
 .connection-catalog-controls :is(input, select) {
   min-height: 36px;
   padding: 6px 10px;
@@ -344,8 +346,27 @@
 }
 
 
+.models-connections .connection-field {
+  display: grid;
+  width: min(100%, 30rem);
+  min-width: 0;
+  gap: var(--pd-space-1);
+  font-size: var(--pd-text-sm);
+}
+
+.models-connections .connection-field input {
+  min-width: 0;
+  width: 100%;
+  font: inherit;
+}
+
+.sovereign-actions {
+  display: flex;
+  gap: var(--pd-space-2);
+  flex-wrap: wrap;
+}
+
 .sovereign-schedule {
-  margin-top: 10px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -359,12 +380,13 @@
   gap: 6px;
 }
 
-.sovereign-schedule input[type="number"] {
-  width: 52px;
-}
+.sovereign-schedule select { font: inherit; }
+.sovereign-schedule label:first-of-type { flex-basis: 100%; }
 
 .sovereign-schedule small {
-  color: var(--pd-text-dim, #6b7280);
+  color: var(--pd-text-muted);
+  font-size: var(--pd-text-sm);
+  max-width: 65ch;
   flex-basis: 100%;
 }
 
@@ -505,4 +527,56 @@
 
 @media (prefers-reduced-motion: reduce) {
   .gc-panel .pd-button:active { transform: none; }
+}
+/* Owner grant rows follow the app's consent grammar (memory-consent-check), not the
+   text-field rule, which would render checkboxes as bordered boxes. */
+.connection-permissions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pd-space-1);
+  margin-block-start: var(--pd-space-2);
+  padding-block-start: var(--pd-space-2);
+  border-block-start: 1px solid var(--pd-border);
+}
+.connection-permissions-title {
+  margin: 0;
+  color: var(--pd-text);
+  font-size: var(--pd-text-sm);
+  font-weight: 600;
+}
+.connection-permission-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pd-space-3);
+  min-block-size: 36px;
+  padding-block: var(--pd-space-1);
+  border-block-end: 1px solid var(--pd-border);
+}
+.connection-permission-row span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--pd-text);
+  font-size: var(--pd-text-sm);
+}
+.connection-permission-row small { color: var(--pd-text-muted); font-size: var(--pd-text-xs); }
+.connection-permission-row input {
+  flex: none;
+  inline-size: 1.1rem;
+  block-size: 1.1rem;
+  margin: 0;
+  accent-color: var(--pd-accent);
+}
+.connection-permission-row input:disabled { accent-color: var(--pd-text-muted); cursor: not-allowed; }
+.connection-permission-row:has(input:disabled) { color: var(--pd-text-muted); }
+.connection-permissions-state {
+  margin: 0;
+  color: var(--pd-text-muted);
+  font-size: var(--pd-text-xs);
+}
+
+@media (pointer: coarse) {
+  .connection-permission-row { min-block-size: var(--pd-touch-target); }
+  .connection-permission-row input { inline-size: 1.25rem; block-size: 1.25rem; }
 }

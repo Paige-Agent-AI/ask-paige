@@ -4,7 +4,7 @@ import { readOwnerAccount } from "./ownerSession";
 export type Screen = "ask" | "projects" | "library" | "models" | "settings";
 export const settingsSections = ["appearance", "general", "voice", "skills", "trust", "personal", "memory", "account", "about"] as const;
 export type SettingsSection = typeof settingsSections[number];
-export const workbenchSections = ["Plan", "Changes", "Versions", "Files", "Terminal", "Activity"] as const;
+export const workbenchSections = ["Plan", "Changes", "Versions", "Outputs", "Files", "Terminal", "Activity"] as const;
 export type WorkbenchSection = typeof workbenchSections[number];
 
 export type WorkspaceRoute =
@@ -20,7 +20,7 @@ const documentId = (value: string | undefined) => {
   if (!value) return undefined;
   try {
     const decoded = decodeURIComponent(value);
-    return /^(markdown|text|website):[a-f0-9]{64}$/.test(decoded) ? decoded : undefined;
+    return /^(?:(?:markdown|text|website):[a-f0-9]{64}|reply:turn-[a-zA-Z0-9-]{1,100})$/.test(decoded) ? decoded : undefined;
   } catch { return undefined; }
 };
 const namespace = "askWorkspaceNavigation";

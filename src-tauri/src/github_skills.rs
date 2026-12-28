@@ -640,7 +640,7 @@ pub(crate) async fn skills_install(app: AppHandle, state: State<'_, SkillInstall
         if let Some(receipt) = previous_install(&root, &package)? { return Ok(receipt); }
         let message = format!("Install {} from {}?\n\nCommit: {}\nManifest: {}\nFiles: {}\n\nThe files will be saved to PAIGE’s Skills folder. Downloaded scripts will not run during installation.",
             package.skill.name, package.skill.repository, package.skill.commit, package.skill.manifest, package.files.len());
-        if !crate::broker::native_confirm(&message, "PAIGE Desktop - Install GitHub skill") {
+        if !crate::broker::native_confirm(&message, "Ask PAIGE - Install GitHub skill") {
             return Err("Skill installation was declined in Windows. Reopen the preview to try again.".into());
         }
         persist(&root, package)

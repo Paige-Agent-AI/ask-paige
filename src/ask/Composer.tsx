@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ArrowUpIcon, MicIcon, PaperclipIcon, PhoneIcon } from "../components/Icons";
 import "./composer.css";
 
@@ -9,8 +9,7 @@ import "./composer.css";
  * stay in contextual menus.
  *
  * Honest capability mapping (owner rule: every label reflects real behavior):
- * - Working style = the existing plan/build execution modes, renamed for
- *   humans. No "automatic" option is presented because none is implemented.
+ * - The mode control switches between Plan and Build independently of the model.
  * - Conversation type, dictation and bulk input are Stage 2C/2D/2B contracts;
  *   the architecture leaves room for their controls without rendering them.
  *
@@ -26,7 +25,6 @@ export function Composer({
   menuNode,
   modelNode,
   menuTriggerNode,
-  healthNode,
   routeLine,
   input,
   inputRef,
@@ -42,6 +40,7 @@ export function Composer({
   mode,
   onSetMode,
   modeLocked,
+  modeHint,
   workspaceLabel,
   onWorkspaceOpen,
   projectPickerOpen,
@@ -58,7 +57,6 @@ export function Composer({
   menuNode?: ReactNode;
   modelNode?: ReactNode;
   menuTriggerNode?: ReactNode;
-  healthNode?: ReactNode;
   routeLine?: ReactNode;
   input: string;
   inputRef: RefObject<HTMLTextAreaElement | null>;
@@ -74,6 +72,7 @@ export function Composer({
   mode: "plan" | "build";
   onSetMode: (mode: "plan" | "build") => void;
   modeLocked: boolean;
+  modeHint: string;
   workspaceLabel: string;
   onWorkspaceOpen: () => void;
   projectPickerOpen: boolean;
@@ -83,8 +82,8 @@ export function Composer({
   accessFull: boolean;
   accessTitle: string;
 }) {
-  const [styleOpen, setStyleOpen] = useState(false);
-  const styleRef = useRef<HTMLDivElement>(null);
+  const modeHintId = useId();
+  const modeButtons = useRef<Partial<Record<"plan" | "build", HTMLButtonElement | null>>>({});
   const [listening, setListening] = useState(false);
   const recRef = useRef<{ stop: () => void } | null>(null);
 
@@ -116,22 +115,6 @@ export function Composer({
     rec.start();
   };
   useEffect(() => () => { recRef.current?.stop(); }, []);
-
-  useEffect(() => {
-    if (!styleOpen) return;
-    const onDocClick = (event: MouseEvent) => {
-      if (!styleRef.current?.contains(event.target as Node)) setStyleOpen(false);
-    };
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setStyleOpen(false); };
-    document.addEventListener("mousedown", onDocClick);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDocClick);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [styleOpen]);
-
-  const styleLabel = mode === "plan" ? "Plan first" : "Build directly";
 
   return (
     <div className="ap-composer">
@@ -185,27 +168,30 @@ export function Composer({
             </button>
           )}
         </>}
-        {!hosted && <div className="ap-menu-anchor" ref={styleRef}>
-          <button type="button" className="ap-btn icon" title="Working style — how Ask PAIGE executes"
-            aria-label="Working style" aria-haspopup="menu" aria-expanded={styleOpen}
-            onClick={() => setStyleOpen((open) => !open)}>⚙</button>
-          {styleOpen && (
-            <div className="ap-menu" role="menu" aria-label="Working style">
-              <button type="button" role="menuitemradio" aria-checked={mode === "plan"} disabled={modeLocked}
-                className={`ap-menu-item ${mode === "plan" ? "on" : ""}`}
-                onClick={() => { onSetMode("plan"); setStyleOpen(false); }}>
-                Plan first<small>research and inspect, read-only</small>
-              </button>
-              <button type="button" role="menuitemradio" aria-checked={mode === "build"} disabled={modeLocked}
-                className={`ap-menu-item ${mode === "build" ? "on" : ""}`}
-                onClick={() => { onSetMode("build"); setStyleOpen(false); }}>
-                Build directly<small>changes with broker approval</small>
-              </button>
-            </div>
-          )}
+        {!hosted && <div className="ask-segmented" role="radiogroup" aria-label="Conversation mode"
+          aria-describedby={busy ? undefined : modeHintId}>
+          {(["plan", "build"] as const).map((option) => (
+            <button key={option} type="button" role="radio" aria-checked={mode === option}
+              ref={(node) => { modeButtons.current[option] = node; }}
+              className={`ask-segment${mode === option ? " active" : ""}`}
+              tabIndex={mode === option ? 0 : -1} disabled={modeLocked || inputDisabled || busy}
+              onClick={() => { if (option !== mode) onSetMode(option); }}
+              onKeyDown={(event) => {
+                if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                const next = event.key === "Home" ? "plan" : event.key === "End" ? "build"
+                  : ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)
+                    ? option === "plan" ? "build" : "plan" : null;
+                if (!next) return;
+                event.preventDefault();
+                if (next !== mode) onSetMode(next);
+                modeButtons.current[next]?.focus();
+              }}>
+              {mode === option && <span aria-hidden="true">✓ </span>}
+              {option === "plan" ? "Plan" : "Build"}
+            </button>
+          ))}
         </div>}
         {modelNode}
-        {healthNode}
         {busy ? (
           <button type="button" className="ap-btn" onClick={onCancel}>{cancelLabel}</button>
         ) : (
@@ -215,11 +201,7 @@ export function Composer({
           </button>
         )}
       </div>
-      <span className="ap-controls ap-controls-status">
-        {modeLocked && <span className="ap-status-line">
-          Working style: {styleLabel} · a workflow locks this for the run
-        </span>}
-      </span>
+      {!hosted && !busy && <span className="ap-status-line" id={modeHintId}>{modeHint}</span>}
       {routeLine}
     </div>
   );

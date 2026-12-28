@@ -3,15 +3,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import ts from "typescript";
+import { compileFixture } from "./fixture-compiler.mjs";
 import { createReviewedContextReader } from "../website/inference/reviewed-context.mjs";
 const path = process.argv[2];
 if (!path) throw new Error("Pass the pinned enterprise reviewed Memory source file.");
 const bytes = await readFile(path);
 assert.equal(createHash("sha256").update(bytes).digest("hex"), "b261e8d88d5211075cea144a3f084ed9a2d5bed8afa9ce53c2b3197e8fe7bb4b");
-const { outputText } = ts.transpileModule(bytes.toString(), { compilerOptions: {
-  target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022,
-} });
+const outputText = await compileFixture(bytes.toString(), "esm");
 const { saveReviewedPaigeMemory: save, inspectReviewedPaigeMemory: inspect,
   forgetReviewedPaigeMemory: forget } = await import("data:text/javascript;base64," + Buffer.from(outputText).toString("base64"));
 

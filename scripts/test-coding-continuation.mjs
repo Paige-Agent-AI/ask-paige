@@ -1,24 +1,23 @@
 #!/usr/bin/env node
 // Runs only against the test-feature Windows executable and a disposable project.
 import assert from "node:assert/strict";
+import { qualifyToolchain } from "../toolchain/qualify.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
-import net from "node:net";
+
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const exe = process.env.PAIGE_CONTINUATION_TEST_EXE ?? path.join(repo, "src-tauri/target-test/release/paige-desktop.exe");
-const dir = fs.mkdtempSync(path.join(repo, "src-tauri/target-test/continuation-"));
-const project = path.join(dir, "project");
-const settings = path.join(dir, "settings");
-const reservation = net.createServer();
-await new Promise(resolve => reservation.listen(0, "127.0.0.1", resolve));
-const port = reservation.address().port;
-await new Promise(resolve => reservation.close(resolve));
+import { startHarness, packagedPage, testImage, isolatedFixture, runtimeProject, requireGrant, ownPagePort, requireFixture, passedEngineeringTest } from "./packaged-test-fixture.mjs";
+const exe = testImage(repo, process.env.PAIGE_CONTINUATION_TEST_EXE);
+const dir = runtimeProject(true);
+const fixture = isolatedFixture(dir,true);
+fixture.env = await qualifyToolchain(fixture.env, process.execPath, process.env.PAIGE_QA_RUST_BIN);
+const project = fixture.project;
+const settings = fixture.env.PAIGE_TEST_CONFIG_DIR;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-fs.mkdirSync(project);
-fs.mkdirSync(settings);
+
 for (let index = 1; index <= 20; index++) {
   fs.writeFileSync(path.join(project, `continuation-progress-${index}.txt`), `Independent input ${index}.\n`);
 }
@@ -32,31 +31,31 @@ async function until(read, label, attempts = 160) {
   throw Error(`Timed out waiting for ${label}`);
 }
 
-const identity = await fetch("http://127.0.0.1:41011/v1/models").catch(() => null);
-assert.equal(identity, null, "The isolated test gateway port must be unused");
-const harness = spawn(process.execPath, [path.join(repo, "scripts/test-harness-gateway.mjs")], { stdio: "ignore", windowsHide: true });
+const harness = await startHarness(repo, fixture.env);
 let app;
+let port;
 let socket;
 
 async function launch() {
-  assert.equal(await fetch(`http://127.0.0.1:${port}/json/list`).catch(() => null), null,
-    "The isolated WebView debug port must be unused");
+  const profile = fs.mkdtempSync(path.join(fixture.root, "continuation-view-"));
   app = spawn(exe, [], {
     env: {
-      ...process.env,
+      ...fixture.env,
       PAIGE_TEST_CONFIG_DIR: settings,
       PAIGE_TEST_REMEMBER_FIXTURE: "1",
       PAIGE_TEST_GATEWAY: "1",
       PAIGE_BROKER_TEST_MODE: "1",
-      WEBVIEW2_USER_DATA_FOLDER: path.join(dir, "webview"),
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
+      WEBVIEW2_USER_DATA_FOLDER: profile,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=0`,
     },
     stdio: "ignore",
   });
   const page = await until(async () => {
     try {
+      port = ownPagePort(app, profile);
+      if (!port) return null;
       const response = await fetch(`http://127.0.0.1:${port}/json/list`);
-      return (await response.json()).find(entry => entry.url === "http://tauri.localhost/");
+      return packagedPage(await response.json());
     } catch {
       return null;
     }
@@ -111,7 +110,9 @@ try {
     const status = await invoke("ask_status");
     return status?.value?.gateways.some(gateway => gateway.gateway === "test-harness" && gateway.authenticated);
   }, "the new WebView to initialize its isolated test gateway");
-  assert.equal((await invoke("broker_grant_root", { root: project, read: true, write: true })).value?.granted, true);
+  requireFixture((await invoke("ask_status")).value);
+  assert.equal((await invoke("broker_status")).value?.granted, false);
+  requireGrant((await invoke("broker_grant_root", { root: project, read: true, write: true })).value, project);
   async function startBuildFixture(message) {
     return until(async () => {
       const result = await invoke("ask_send", { request: {
@@ -192,7 +193,9 @@ try {
   assert.equal(saved.resume.turn_id, started.turn_id);
   assert.equal(saved?.resume?.rounds, 11);
   assert.match((await invoke("ask_resume", { chatId: started.chat_id })).error ?? "", /Authorize the saved workspace/);
-  assert.equal((await invoke("broker_grant_root", { root: project, read: true, write: true })).value?.granted, true);
+  requireFixture((await invoke("ask_status")).value);
+  assert.equal((await invoke("broker_status")).value?.granted, false);
+  requireGrant((await invoke("broker_grant_root", { root: project, read: true, write: true })).value, project);
   const resumed = (await invoke("ask_resume", { chatId: started.chat_id })).value;
   assert.equal(resumed?.turn_id, started.turn_id);
   const completed = await until(() => {
@@ -333,7 +336,7 @@ try {
   fs.writeFileSync(path.join(origin, "Cargo.toml"), '[package]\nname = "engineering-fixture"\nversion = "0.1.0"\nedition = "2021"\n');
   const code = "pub fn fixture_value() -> u32 {\n    41\n}\n#[test]\nfn expected_value() { assert_eq!(fixture_value(), 42); }\n";
   fs.writeFileSync(path.join(origin, "src", "lib.rs"), code);
-  const git = (...args) => execFileSync("git", args, { cwd: origin, stdio: "pipe", windowsHide: true });
+  const git = (...args) => execFileSync("git", args, { cwd: origin, env: {...fixture.env, GIT_CONFIG_NOSYSTEM:"1", GIT_CONFIG_GLOBAL:"NUL", GIT_TERMINAL_PROMPT:"0"}, stdio: "pipe", windowsHide: true });
   git("init", "-b", "main");
   git("add", ".");
   git("-c", "user.name=PAIGE fixture", "-c", "user.email=fixture@example.invalid",
@@ -342,6 +345,7 @@ try {
   const opened = await until(async () => {
     const result = await invoke("project_open_folder", { root: worktree, rememberAccess: true });
     if (result.error?.startsWith("Could not acquire the active turn lock:")) return null;
+    assert.equal(result.value?.root,worktree);
     assert.ok(result.value?.remembered_roots?.includes(worktree), result.error ?? JSON.stringify(result));
     return result.value;
   }, "isolated remembered Engineering worktree");
@@ -385,8 +389,7 @@ try {
   assert.equal(afterEvents.filter(event => event.tool === "workflow_restart_test").length, 1);
   assert.equal(afterEvents.filter(event => event.outcome === "committed_verified").length, 1);
   assert.equal(tests.length, 1);
-  assert.equal(JSON.parse(tests[0].details).exit_code, 0);
-  assert.match(JSON.parse(tests[0].details).stdout, /1 passed; 0 failed/);
+  assert.ok(passedEngineeringTest(tests[0],opened.root,engineeringTurn));
   assert.equal(fs.statSync(path.join(worktree, "src", "lib.rs")).mtimeMs, engineeringFileTime);
   assert.equal(store().checkpoints?.[engineeringChat.id], undefined);
   console.log("PASS: Engineering crossed rounds 32 and 64, wrote once, relaunched, and ran one passing Cargo test in the same chat and turn without Resume.");
@@ -410,9 +413,7 @@ try {
   assert.equal(testOnlyEvents.some(event => ["model_round", "write_file"].includes(event.tool)), false);
   const testOnlyResults = testOnlyEvents.filter(event => event.tool === "run_command" && event.kind === "tool");
   assert.equal(testOnlyResults.length, 1);
-  assert.equal(JSON.parse(testOnlyResults[0].details).exit_code, 0);
-  assert.equal(JSON.parse(testOnlyResults[0].details).cwd, opened.root);
-  assert.equal(JSON.parse(testOnlyResults[0].details).command, "cargo test --offline --manifest-path Cargo.toml");
+  assert.ok(passedEngineeringTest(testOnlyResults[0],opened.root,testOnly.turn_id));
   assert.equal(fs.statSync(path.join(worktree, "src", "lib.rs")).mtimeMs, engineeringFileTime);
   console.log("PASS: a test-only Engineering turn used the exact owner arguments and saved one passing native receipt without rewriting the file.");
 } finally {

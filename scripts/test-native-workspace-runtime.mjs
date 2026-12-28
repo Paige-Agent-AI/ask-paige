@@ -4,15 +4,14 @@
 // and reads what the owner would see. No stubbing, no broker bypass needed.
 //
 // Run: node scripts/test-native-workspace-runtime.mjs
+import { connectionsOpen, packagedPage, isolatedFixture, ownPagePort, testImage } from "./packaged-test-fixture.mjs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const exe = process.env.PAIGE_EXE
-  ? path.resolve(process.env.PAIGE_EXE)
-  : path.join(root, "src-tauri/target/release/paige-desktop.exe");
-const PORT = 9236;
+const exe = testImage(root, process.env.PAIGE_EXE || path.join(root, "src-tauri/target/release/paige-desktop.exe"), "release");
+const fixture = isolatedFixture();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const results = [];
 const check = (name, pass, detail = "") => {
@@ -21,7 +20,7 @@ const check = (name, pass, detail = "") => {
 };
 
 const child = spawn(exe, [], {
-  env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}` },
+  env: { ...fixture.env, PAIGE_OFFLINE_FIXTURE: fixture.root, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=0` },
   stdio: "ignore",
 });
 
@@ -31,13 +30,13 @@ try {
   let target = null;
   for (let attempt = 0; attempt < 120; attempt++) {
     await sleep(500);
+    const PORT = ownPagePort(child, fixture.env.WEBVIEW2_USER_DATA_FOLDER);
+    if (!PORT) continue;
     try {
       const response = await fetch(`http://127.0.0.1:${PORT}/json/list`);
       if (response.ok) {
         const list = await response.json();
-        const pages = list.filter((entry) => entry.type === "page" && entry.webSocketDebuggerUrl);
-        const page = pages.find((entry) => /tauri\.localhost/.test(entry.url))
-          ?? pages.find((entry) => entry.url && entry.url !== "about:blank" && !entry.url.startsWith("devtools://"));
+        const page = packagedPage(list);
         if (page) { target = page; break; }
       }
     } catch { /* not up yet */ }
@@ -81,10 +80,13 @@ try {
   const projects = await mainText();
   check("Projects destination opens", /Projects/.test(projects), projects.split("\n")[0]);
 
-  await click("Models & Connections");
-  await sleep(300);
-  const models = await mainText();
-  check("Models & Connections destination opens", /Models & Connections/.test(models), models.split("\n")[0]);
+  const opened = await click("Models & Connections");
+  let ready = false;
+  for (let i = 0; opened === "clicked" && !ready && i < 30; i++) {
+    await sleep(100);
+    ready = (await evaluate(`(${connectionsOpen.toString()})()`)) === true;
+  }
+  check("Models & Connections destination opens", ready, "Connections route, heading, current destination and views");
 
   await click("Account options");
   await sleep(250);
@@ -98,7 +100,7 @@ try {
   await click("Workbench");
   await sleep(300);
   const tabs = await evaluate("[...document.querySelectorAll('[role=tab]')].map(t=>t.textContent.trim())");
-  check("Workbench exposes its views", Array.isArray(tabs) && ["Plan", "Changes", "Versions", "Files", "Terminal", "Activity"].every((t) => tabs.includes(t)), (tabs ?? []).join(", "));
+  check("Workbench exposes its views", Array.isArray(tabs) && ["Plan", "Changes", "Versions", "Outputs", "Files", "Terminal", "Activity"].every((t) => tabs.includes(t)), (tabs ?? []).join(", "));
   const versionsTab = await evaluate("(()=>{ const t=[...document.querySelectorAll('[role=tab]')].find(t=>t.textContent.trim()==='Versions'); t?.click(); return !!t; })()");
   await sleep(250);
   const panel = await evaluate("document.getElementById('workbench-view-Versions')?.innerText?.slice(0,200) ?? ''");

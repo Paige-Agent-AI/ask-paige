@@ -41,6 +41,18 @@ pub struct WorkflowRun {
 }
 
 impl WorkflowRequest {
+    // Pre-edit workspace preparation, separate from model-dispatched tools.
+    // Only a fresh, bound engineering task can present this local approval.
+    pub(crate) fn validate_new_branch(&self,root:&str,name:&str)->Result<(),String>{
+        if self.template!=WorkflowTemplate::EngineeringV1 || self.worktree.is_none()
+            || root.is_empty() || root!=self.workspace_root || self.restart_before_tests
+            || self.file_scope.is_some() || self.visual.is_some() || self.word_report
+            || !crate::project::git_sync::valid_branch(name) {
+            return Err("Select an authorized engineering worktree and a valid new branch.".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn word_report(&self) -> bool {
         self.template == WorkflowTemplate::ResearchV1 && self.word_report
     }
@@ -226,8 +238,11 @@ pub(crate) fn research_artifact(chat: &Chat, turn_id: &str) -> Option<ResearchAr
     let events = || chat.execution.iter().filter(|event| event.turn_id.as_deref() == Some(turn_id));
     if chat.workflow_runs.iter().any(|run| run.turn_id == turn_id && run.request.word_report()) {
         let write = events().rev().find(|event| event.kind == "tool"
-            && event.tool == crate::word_report::CREATE
+            && matches!(event.tool.as_str(), crate::word_report::CREATE | crate::spreadsheet::CREATE | crate::pdf_report::CREATE)
             && matches!(event.outcome.as_str(), "committed_verified" | "target_verified"))?;
+        // Never search past the displayed artifact to find a different Word file.
+        // Spreadsheet and PDF decisions use the version-bound Outputs commands.
+        if write.tool != crate::word_report::CREATE { return None; }
         let receipt: serde_json::Value = serde_json::from_str(&write.details).ok()?;
         if receipt["readback_verified"] != true || !receipt["report"].is_object() {
             return None;
@@ -279,8 +294,108 @@ fn verify_artifact(app: &AppHandle, run: &WorkflowRun, artifact: &ResearchArtifa
     Ok(())
 }
 
+// Local read of an existing saved response. This is neither a write proposal
+// nor a source-backed Research run. Never select a different turn on failure.
+fn answer_copy(chat: &Chat, turn: &str, sha: &str) -> Result<Vec<u8>, String> {
+    use sha2::{Digest, Sha256};
+    const STALE: &str = "Select the completed PAIGE Sovereign answer again.";
+    if chat.archived || turn.is_empty()
+        || chat.recorded_turn_ids.iter().filter(|id| id.as_str() == turn).count() != 1
+        || chat.workflow_runs.iter().any(|run| run.turn_id == turn) {
+        return Err(STALE.into());
+    }
+    let mut pair = chat.messages.iter().filter(|m| m.turn_id.as_deref() == Some(turn));
+    let user = pair.next().ok_or(STALE)?;
+    let reply = pair.next().ok_or(STALE)?;
+    let model = reply.model.as_deref().ok_or(STALE)?;
+    let text = crate::ask::repeated_answer(&reply.text).unwrap_or(&reply.text);
+    if pair.next().is_some() || user.role != "user" || reply.role != "assistant"
+        || reply.gateway.as_deref() != Some("sovereign")
+        || !crate::gateway::is_sovereign_qualified(model)
+        || text.trim().is_empty() || hex::encode(Sha256::digest(text.as_bytes())) != sha {
+        return Err(STALE.into());
+    }
+    let mut answered = false;
+    let mut finished = false;
+    for e in chat.execution.iter().filter(|e| e.turn_id.as_deref() == Some(turn)) {
+        if finished || e.gateway != "sovereign" || e.model != model || e.tool == "turn_ended" {
+            return Err(STALE.into());
+        }
+        if e.tool == "model_round" { answered = e.kind == "model_turn" && e.outcome == "answered"; }
+        if e.tool == "final_answer" {
+            if !answered || e.kind != "model_turn" || e.outcome != "complete" || e.actor != "agent" {
+                return Err(STALE.into());
+            }
+            finished = true;
+        }
+    }
+    if !finished { return Err(STALE.into()); }
+    crate::word_report::answer_docx(text)
+}
+
+#[cfg(test)]
+mod answer_copy_tests {
+    use super::*;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    fn sample() -> (Chat, String) {
+        let model = crate::gateway::SOVEREIGN_CHAT[0];
+        let text = "## Capacity\n\n| Item | Minutes |\n|---|---:|\n| **Total** | **480** |";
+        let event = |tool:&str, outcome:&str| json!({
+            "turn_id":"t","timestamp":3,"kind":"model_turn","tool":tool,"outcome":outcome,
+            "actor":"agent","summary":"","details":"","gateway":"sovereign","model":model
+        });
+        let chat=serde_json::from_value(json!({
+            "id":"chat","title":"Notes","archived":false,"created_at":1,"updated_at":2,
+            "no_project":true,"project_roots":[],"recorded_turn_ids":["t"],
+            "messages":[{"turn_id":"t","role":"user","text":"What fits?"},
+            {"turn_id":"t","role":"assistant","text":text,"gateway":"sovereign","model":model}],
+            "execution":[event("model_round","answered"),event("final_answer","complete")]
+        })).unwrap();
+        (chat, hex::encode(Sha256::digest(text.as_bytes())))
+    }
+
+    #[test]
+    fn no_project_returns_editable_table_without_source_or_chat_mutation() {
+        let (chat,sha) = sample();
+        let before = serde_json::to_vec(&chat).unwrap();
+        assert!(chat.no_project && chat.project_roots.is_empty());
+        let bytes=answer_copy(&chat,"t",&sha).unwrap();
+        assert!(bytes.starts_with(b"PK"));
+        let xml=String::from_utf8_lossy(&bytes);
+        assert!(xml.contains("<w:tbl>") && xml.contains(">480</w:t>"));
+        assert!(!xml.contains("TargetMode=\"External\"") && !xml.contains(">Sources</w:t>"));
+        assert_eq!(before,serde_json::to_vec(&chat).unwrap());
+    }
+
+    #[test]
+    fn wrong_stale_mixed_or_incomplete_turn_is_rejected() {
+        let (chat,sha)=sample();
+        assert!(answer_copy(&chat,"other",&sha).is_err());
+        assert!(answer_copy(&chat,"t","").is_err());
+        let mutations: &[fn(&mut Chat)] = &[
+            |c| c.archived=true, |c| c.messages[1].text.push('!'),
+            |c| c.execution.swap(0,1), |c| c.execution[1].outcome="failed".into(),
+            |c| c.execution[0].gateway="other".into(), |c| c.execution[0].model.clear(),
+            |c| c.execution[1].actor="human".into(), |c| c.messages[1].gateway=None,
+            |c| c.messages.push(c.messages[1].clone()), |c| c.recorded_turn_ids.clear(),
+            |c| c.execution.push(c.execution[1].clone()),
+        ];
+        for mutate in mutations {
+            let mut changed=chat.clone();
+            mutate(&mut changed);
+            assert!(answer_copy(&changed,"t",&sha).is_err());
+        }
+    }
+}
+
 #[tauri::command]
-pub fn workflow_read_word(app: AppHandle, chat_id: String, turn_id: String) -> Result<tauri::ipc::Response, String> {
+pub fn workflow_read_word(app: AppHandle, chat_id: String, turn_id: String, answer_sha256: Option<String>) -> Result<tauri::ipc::Response, String> {
+    if let Some(sha) = answer_sha256 {
+        return ChatsStore::read_outputs(&chat_id, |chat| answer_copy(chat, &turn_id, &sha))
+            .map(tauri::ipc::Response::new);
+    }
     let (run, artifact) = ChatsStore::word_report_for_open(&chat_id, &turn_id)?;
     if Path::new(&artifact.path).extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("docx")) {
         return Err("This receipt does not identify a Word document.".into());
@@ -303,7 +418,7 @@ pub async fn workflow_accept_artifact(app: AppHandle, chat_id: String, turn_id: 
         verify_artifact(&app, &run, &artifact)?;
         let accepted = broker::native_confirm(
             &format!("Accept this research deliverable?\n\n{}\n\nSHA-256: {}", artifact.path, artifact.sha256),
-            "PAIGE Desktop - Accept research artifact",
+            "Ask PAIGE - Accept research artifact",
         );
         if accepted {
             verify_artifact(&app, &run, &artifact)?;
@@ -419,6 +534,14 @@ mod tests {
         chat.execution.push(record("turn-word", "committed_verified", receipt));
         assert_eq!(research_artifact(&chat, "turn-word"),
             Some(ResearchArtifact { path: path.into(), sha256: "verified".into() }));
+        for tool in [crate::spreadsheet::CREATE, crate::pdf_report::CREATE] {
+            chat.execution.push(event("turn-word", tool, "committed_verified", json!({
+                "path":"newer", "after_sha256":"newer", "readback_verified":true,
+                "workbook":{}, "pdf":{}
+            })));
+            assert_eq!(research_artifact(&chat, "turn-word"), None);
+            chat.execution.pop();
+        }
     }
 
     #[test]

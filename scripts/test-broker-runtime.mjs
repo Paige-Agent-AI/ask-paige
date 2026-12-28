@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Increment 1B - functional broker tests against the REAL release executable.
+// Increment 1B - functional broker tests against the isolated test-feature executable.
 // Return values from Rust are snake_case (serde default); invoke ARGUMENTS must
 // be camelCase (Tauri converts to the snake_case Rust parameter names).
 import { spawn, execSync } from "node:child_process";
@@ -7,11 +7,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const exe = process.env.PAIGE_EXE
-  ? path.resolve(process.env.PAIGE_EXE)
-  : path.join(root, "src-tauri/target/release/paige-desktop.exe");
-const PORT = 9227;
-const LAB = "C:\\Users\\tonig\\paige-desktop-lab";
+import { startHarness, requireFixture, packagedPage, testImage, isolatedFixture, ownPagePort, requireGrant, runtimeProject } from "./packaged-test-fixture.mjs";
+const exe = testImage(root, process.env.PAIGE_EXE);
+const fixture = isolatedFixture(runtimeProject());
+const LAB = fixture.project;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
 const check = (name, pass, detail = "") => {
@@ -19,10 +18,12 @@ const check = (name, pass, detail = "") => {
   console.log(`${pass ? "PASS" : "FAIL"}  ${name}${detail ? `   [${String(detail).slice(0, 200)}]` : ""}`);
 };
 
+const harness = await startHarness(root, fixture.env);
 const child = spawn(exe, [], {
   env: {
-    ...process.env,
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}`,
+    ...fixture.env,
+    PAIGE_TEST_GATEWAY: "1",
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=0`,
     PAIGE_BROKER_TEST_MODE: "1", // test-only: skips the native owner dialog
   },
   stdio: "ignore",
@@ -34,11 +35,13 @@ try {
   let target = null;
   for (let i = 0; i < 60; i++) {
     await sleep(500);
+    const PORT = ownPagePort(child, fixture.env.WEBVIEW2_USER_DATA_FOLDER);
+    if (!PORT) continue;
     try {
       const r = await fetch(`http://127.0.0.1:${PORT}/json/list`);
       if (r.ok) {
         const list = await r.json();
-        const page = list.find((t) => t.type === "page" && t.url && !t.url.startsWith("devtools://") && t.url !== "about:blank");
+        const page = packagedPage(list);
         if (page) { target = page; break; }
       }
     } catch {}
@@ -67,10 +70,13 @@ try {
   await send("Runtime.enable");
   await sleep(1000);
 
+  requireFixture(await invoke("ask_status"));
   const s0 = await invoke("broker_status");
+  if (s0?.granted !== false) throw Error("Expected a fresh test session");
   check("1. initial status: not granted", s0.granted === false, JSON.stringify(s0));
 
   const g = await invoke("broker_grant_root", { root: LAB, read: true, write: true });
+  requireGrant(g,LAB);
   check("2. grant root succeeds", g.granted === true && g.read === true && g.write === true && g.root === LAB, JSON.stringify(g));
 
   const list = await invoke("broker_list_files");
@@ -78,13 +84,16 @@ try {
 
   const read = await invoke("broker_read_file", { path: "README.md" });
   check("4. read succeeds with content and sha256", typeof read.content === "string" && typeof read.sha256 === "string" && read.sha256.length === 64, `size=${read.size}`);
+  if (read.content !== "Winter survey fixture\n") throw Error("Fixture content mismatch");
   const originalContent = read.content;
   const originalSha = read.sha256;
 
   // --- forced readback-failure path ---
   const propFail = await invoke("broker_propose_write", { path: "README.md", newContent: "FAIL TEST\n", expectedSha256: originalSha });
-  await invoke("broker_approve", { proposalId: propFail.proposal_id, approvalToken: propFail.approval_token });
-  await invoke("broker_test_force_readback_failure", { proposalId: propFail.proposal_id, fail: true });
+  if (await invoke("broker_approve", { proposalId: propFail.proposal_id, approvalToken: propFail.approval_token }) !== "approved")
+    throw Error("Fixture approval failed");
+  const armed = await invoke("broker_test_force_readback_failure", { proposalId: propFail.proposal_id, fail: true });
+  if (armed !== "force_readback_failure set to true") throw Error("Test readback fixture was not armed. Stopping before apply.");
   const failReceipt = await invoke("broker_apply", { proposalId: propFail.proposal_id });
   check("5a. committed-but-unverified returns a receipt (not an opaque error)", failReceipt?.readback_verified === false && failReceipt?.outcome === "committed_unverified", JSON.stringify(failReceipt));
   check("5b. file was actually committed despite readback failure", (await invoke("broker_read_file", { path: "README.md" })).content === "FAIL TEST\n", "content mismatch");
@@ -123,7 +132,7 @@ try {
   const readAfter = await invoke("broker_read_file", { path: "README.md" });
   check("14. read denied after revoke", readAfter?.__err, JSON.stringify(readAfter));
 
-  await invoke("broker_grant_root", { root: LAB, read: true, write: true });
+  requireGrant(await invoke("broker_grant_root", { root: LAB, read: true, write: true }),LAB);
   for (const bad of ["../secret.txt", "C:\\Windows\\System32\\drivers\\etc\\hosts", "\\\\server\\share\\x.txt", "sub/../../etc/passwd", "README.md:stream"]) {
     const r = await invoke("broker_read_file", { path: bad });
     check(`15. unauthorized path denied: ${bad}`, r?.__err, r?.__err ?? "NO ERROR (BAD)");
@@ -163,5 +172,6 @@ try {
 } finally {
   try { ws?.close(); } catch {}
   try { execSync(`taskkill /PID ${child.pid} /T /F`, { stdio: "ignore" }); } catch {}
+  harness.kill();
   process.exit(exitCode);
 }

@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import ts from "typescript";
+import { compileFixture } from "./fixture-compiler.mjs";
 import { createReviewedPostgresClient } from "../website/owner-auth/reviewed-postgres.mjs";
 import { createReviewedContextReader } from "../website/inference/reviewed-context.mjs";
 
@@ -23,7 +23,7 @@ const [sourcePath, cloudSql] = process.argv.slice(2);
 const source = readFileSync(sourcePath);
 const sha = text => createHash("sha256").update(text).digest("hex");
 assert.equal(sha(source), "b261e8d88d5211075cea144a3f084ed9a2d5bed8afa9ce53c2b3197e8fe7bb4b");
-const { outputText } = ts.transpileModule(source.toString(), { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } });
+const outputText = await compileFixture(source.toString(), "esm");
 const reviewed = await import("data:text/javascript;base64," + Buffer.from(outputText).toString("base64"));
 query("CREATE ROLE paige_cloud_account_runtime NOLOGIN;");
 for (const name of ["001-accounts.sql", "002-registry.sql"]) query(readFileSync(join(cloudSql, name), "utf8"));

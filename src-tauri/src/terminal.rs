@@ -726,6 +726,39 @@ fn run_to_completion_at(command: &str, args: &[String], workdir: &Path, approved
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
 
+    // Scoped offline Tauri tests must never inherit the live Ask PAIGE profile.
+    // This isolates configuration and credentials, not arbitrary repository code.
+    if command.eq_ignore_ascii_case("cargo") && args.starts_with(&[
+        "test".into(),"--offline".into(),"--locked".into(),"--manifest-path".into(),
+        "src-tauri/Cargo.toml".into(),"--lib".into()
+    ]) {
+        let manifest=workdir.join("src-tauri").join("Cargo.toml");
+        let root=std::fs::canonicalize(workdir).map_err(|_|"Test workspace unavailable.")?;
+        if std::fs::canonicalize(&manifest).ok()!=Some(root.join("src-tauri").join("Cargo.toml")){
+            return Err("Check the project manifest location before testing.".into());
+        }
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_|"Clock unavailable.")?.as_nanos();
+        let scratch=std::env::temp_dir().join(format!("paige-cargo-{}-{stamp}",std::process::id()));
+        std::fs::create_dir(&scratch).map_err(|_|"Cannot isolate the test profile.")?;
+        cmd.env_clear();
+        for key in ["SystemRoot","SystemDrive","WINDIR","PATH","PATHEXT","COMSPEC","PROGRAMFILES",
+            "PROGRAMFILES(X86)","PROGRAMW6432","PROGRAMDATA","NUMBER_OF_PROCESSORS","PROCESSOR_ARCHITECTURE",
+            "RUSTUP_HOME","CARGO_HOME"] {
+            if let Some(value)=std::env::var_os(key){cmd.env(key,value);}
+        }
+        if let Some(user)=std::env::var_os("USERPROFILE") {
+            let home=PathBuf::from(user);
+            if std::env::var_os("RUSTUP_HOME").is_none(){cmd.env("RUSTUP_HOME",home.join(".rustup"));}
+            if std::env::var_os("CARGO_HOME").is_none(){cmd.env("CARGO_HOME",home.join(".cargo"));}
+        }
+        for key in ["PAIGE_TEST_CONFIG_DIR","APPDATA","LOCALAPPDATA","USERPROFILE","HOME","TMP","TEMP"] {
+            cmd.env(key,&scratch);
+        }
+        cmd.env("CARGO_NET_OFFLINE","true").env("CARGO_BUILD_JOBS","3")
+            .env("CARGO_INCREMENTAL","0").env("CARGO_PROFILE_TEST_DEBUG","0")
+            .env("CARGO_PROFILE_DEV_DEBUG","0").env("RUST_TEST_THREADS","2");
+    }
     let mut child = cmd.spawn().map_err(|e| format!("{SPAWN_FAILED}{e}"))?;
     let pid = child.id();
     let mut stdout_pipe = child.stdout.take().ok_or("failed to capture stdout")?;
@@ -735,7 +768,10 @@ fn run_to_completion_at(command: &str, args: &[String], workdir: &Path, approved
     let (tx_err, rx_err) = mpsc::channel::<Vec<u8>>();
     thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout_pipe, &mut buf);
+        if std::io::Read::read_to_end(&mut stdout_pipe, &mut buf).is_err() {
+            // A partial stream may end with a complete-looking test summary.
+            buf.extend_from_slice(b"\n[stdout read interrupted]\n");
+        }
         let _ = tx_out.send(buf);
     });
     thread::spawn(move || {

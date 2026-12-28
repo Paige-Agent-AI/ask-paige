@@ -9,18 +9,13 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createRequire } from "node:module";
-
-const require = createRequire(import.meta.url);
-const ts = require("typescript");
+import { compileFixture } from "./fixture-compiler.mjs";
 const root = join(new URL(".", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"), "..");
 
 async function loadWebAdapter() {
   const sourcePath = join(root, "src", "adapter", "web.ts");
   const source = await readFile(sourcePath, "utf8");
-  const output = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022, verbatimModuleSyntax: false },
-  }).outputText;
+  const output = await compileFixture(source, "esm");
   const tmp = await mkdtemp(join(tmpdir(), "paige-web-adapter-"));
   const outputPath = join(tmp, "web.mjs");
   await writeFile(outputPath, output, "utf8");

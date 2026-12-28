@@ -55,6 +55,8 @@ impl RestartTest {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Checkpoint {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(crate) engineering_state: Option<EngineeringState>,
     pub(crate) turn_id: String,
     pub(crate) model: ModelCandidate,
     pub(crate) root: Option<String>,
@@ -81,10 +83,20 @@ pub(crate) struct Checkpoint {
     pub(crate) restart_test: Option<RestartTest>,
 }
 
+// Per-turn recovery metadata. The workspace, model and permissions are checked
+// independently on resume. A prior pass is never inferred from this state.
+#[derive(Default,Clone,Serialize,Deserialize)]
+pub(crate) struct EngineeringState {
+    pub(crate) branch:String,
+    pub(crate) proposed:Option<String>,
+    pub(crate) created:bool,
+    pub(crate) targets:std::collections::BTreeMap<String,String>,
+}
+
 impl Checkpoint {
     pub(crate) fn new(turn_id: &str, model: ModelCandidate, root: Option<String>, messages: Vec<Value>) -> Self {
         Self {
-            turn_id: turn_id.into(), model, root, messages, rounds: 0, seen_calls: HashSet::new(),
+            engineering_state:None, turn_id: turn_id.into(), model, root, messages, rounds: 0, seen_calls: HashSet::new(),
             verified_edits: HashSet::new(), pending: Vec::new(), in_flight: None, blocked: None,
             provider_registrations: HashMap::new(), verified_effects: HashSet::new(), workspace_access: (false, false),
             waiting_for_workspace: false, specialist: None, workbench_plan: None, restart_test: None,

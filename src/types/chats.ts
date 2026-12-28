@@ -73,6 +73,8 @@ export interface Chat {
     restart_ready?: boolean;
     restart_waiting?: boolean;
     can_retry_openrouter_free?: boolean;
+    model_gateway?: string;
+    model_id?: string;
     read: boolean;
     write: boolean;
   };

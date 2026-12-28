@@ -50,14 +50,14 @@ pub(crate) fn tools() -> [Value; 2] {
     ]
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Source {
     pub(crate) title: String,
     pub(crate) url: String,
     pub(crate) sha256: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Proposal {
     goal: String,
@@ -69,7 +69,7 @@ struct Proposal {
     research_note: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct PlanState {
     inspected: Vec<(String, String)>,
     sources: BTreeMap<String, Source>,
@@ -135,6 +135,11 @@ impl PlanState {
     pub(crate) fn submit(&mut self, args: Value, root: &str) -> Result<Value, String> {
         let proposed: Proposal = serde_json::from_value(args)
             .map_err(|_| "Provide the plan fields, exact paths, and test command.")?;
+        // A model may revise its approach, but a different assignment
+        // requires the operator to end the saved task and start another.
+        if self.accepted.as_ref().is_some_and(|plan| plan.goal != proposed.goal) {
+            return Err("The goal changed. Keep the current goal or end the task before starting another.".into());
+        }
         for text in [&proposed.goal, &proposed.approach, &proposed.test_command, &proposed.expected_result, &proposed.research_note] {
             if text.trim().is_empty() || text.len() > 1_000 {
                 return Err("Each plan field must contain between 1 and 1,000 bytes.".into());

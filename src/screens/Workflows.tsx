@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "../adapter/core";
+import { outputReview } from "../ask/outputReview";
 import { Button } from "../components/Button";
 import type { Chat, ExecutionEvent, WorkflowRun, WorkflowTemplate } from "../types/chats";
 
@@ -131,8 +132,10 @@ function researchPreview(events: ExecutionEvent[]) {
   return { path: write.path, sha: write.after_sha256, content: read.content };
 }
 
-function artifactAccepted(events: ExecutionEvent[]) {
-  return events.some((event) => event.tool === "workflow_acceptance" && event.outcome === "accepted");
+function artifactReview(run: WorkflowRun, events: ExecutionEvent[]) {
+  if (run.template !== "research_v1") return null;
+  const artifact = run.word_report ? artifactPreview(events) : researchPreview(events);
+  return outputReview(events, run.turn_id, artifact);
 }
 
 function visualTestVerified(events: ExecutionEvent[]) {
@@ -168,11 +171,21 @@ function runStatus(chat: Chat, run: WorkflowRun, running: boolean, events: Execu
   }
   if (events.some((event) => event.tool === "turn_ended" && event.outcome === "failed")) return "Failed";
   if (events.some((event) => event.tool === "turn_ended" && event.outcome === "cancelled")) return "Cancelled";
-  if (artifactAccepted(events)) return "Artifact accepted";
-  if (events.some((event) => event.tool === "final_answer" && event.outcome === "test_failed")) return "Tests failed";
-  if (run.template === "engineering_v1" && events.some((event) =>
-    event.kind === "workflow" && event.tool === "final_answer" && event.outcome === "complete")) {
-    return "Tests passed · Independent review pending";
+  const decision = artifactReview(run, events);
+  if (decision === "accepted") return "Artifact accepted";
+  if (decision === "discarded") return "Artifact discarded · File kept";
+  if (events.some((event) => event.tool === "final_answer" && event.outcome === "test_failed")) return run.template === "engineering_v1" ? "Verification failed" : "Tests failed";
+  if (run.template === "engineering_v1") {
+    const final = [...events].reverse().find(event => event.kind === "workflow" && event.tool === "final_answer");
+    if (final?.outcome === "test_unverified") return "Test result unconfirmed · Check output";
+    if (final?.outcome === "complete") {
+      const result = receiptDetails(final);
+      const count = result.observed_test_passes;
+      return result.verified === true && result.file_readback_verified === true && result.exit_code === 0 &&
+        typeof count === "number" && Number.isSafeInteger(count) && count > 0
+        ? `${count} ${count === 1 ? "test" : "tests"} passed · Review pending`
+        : "Command finished · Check test output";
+    }
   }
   if (events.some((event) => event.tool === "final_answer" && event.outcome === "complete")) {
     if (run.template === "research_v1") return (run.word_report ? artifactPreview(events) : researchPreview(events))
@@ -313,13 +326,15 @@ function VisualEvidence({ chat, run, events, deciding, onCompare, onRetry }: {
   </>;
 }
 
-export function WorkflowDetails({ chat, run, running, events, deciding, onAccept, onSaveWord, onCompareVisual, onRetryVisualTest }: {
+export function WorkflowDetails({ chat, run, running, events, deciding, onAccept, onReviewOutput, downloadNote, onSaveWord, onCompareVisual, onRetryVisualTest }: {
   chat: Chat;
   run: WorkflowRun;
   running: boolean;
   events: ExecutionEvent[];
   deciding: boolean;
   onAccept: () => void;
+  onReviewOutput?: (file: { turn: string; path: string; sha: string }) => void;
+  downloadNote?: string;
   onSaveWord: (filename: string) => void;
   onCompareVisual: (path: string | null) => void;
   onRetryVisualTest: () => void;
@@ -329,7 +344,7 @@ export function WorkflowDetails({ chat, run, running, events, deciding, onAccept
   const word = run.word_report ? wordPreview(events) : null;
   const artifact = run.word_report ? artifactPreview(events) : null;
   const replied = events.some((event) => event.tool === "final_answer" && event.outcome === "complete");
-  const canAccept = replied && !artifactAccepted(events);
+  const canAccept = replied && !artifactReview(run, events);
   return (
     <section className="ask-workflow-summary" aria-label="Workflow details">
       <div className="ask-artifact-meta"><strong>{template.name}</strong><span>{run.selected_from_chat ? "Selected from chat" : "Version 1"}</span></div>
@@ -342,13 +357,14 @@ export function WorkflowDetails({ chat, run, running, events, deciding, onAccept
       {run.template === "engineering_v1" && <small>Independent review requires a verified reviewer handoff.</small>}
       {run.visual && <VisualEvidence key={run.turn_id} chat={chat} run={run} events={events}
         deciding={deciding || running} onCompare={onCompareVisual} onRetry={onRetryVisualTest} />}
-      {word && <>
+      {word && artifact?.kind === "word" && <>
         <div className="ask-word-actions">
           <Button size="sm" variant="secondary" disabled={deciding || running}
             onClick={() => onSaveWord(word.path.split(/[\\/]/).pop() || "report.docx")}>Save Word copy</Button>
           {canAccept && <Button size="sm" variant="secondary" disabled={deciding || running || chat.archived}
             onClick={onAccept}>Accept this version</Button>}
         </div>
+        {downloadNote && <span className="ask-download-status" role="status">{downloadNote}</span>}
         <WordReportPreview report={word.report} />
         <details>
           <summary>File verification</summary>
@@ -357,10 +373,10 @@ export function WorkflowDetails({ chat, run, running, events, deciding, onAccept
         </details>
       </>}
       {artifact && artifact.kind !== "word" && <>
-        <div className="ask-word-actions">
-          {canAccept && <Button size="sm" variant="secondary" disabled={deciding || running || chat.archived}
-            onClick={onAccept}>Accept this version</Button>}
-        </div>
+        {onReviewOutput && <div className="ask-word-actions">
+          <Button size="sm" variant="secondary" disabled={deciding || running || chat.archived}
+            onClick={() => onReviewOutput({ turn: run.turn_id, path: artifact.path, sha: artifact.sha })}>Review in Outputs</Button>
+        </div>}
         {artifact.kind === "excel" && <div className="ask-workbook-preview">
           <h4>{artifact.workbook.title}</h4>
           <ul>{artifact.workbook.sheets.map((sheet) => <li key={sheet.name}>
@@ -377,7 +393,6 @@ export function WorkflowDetails({ chat, run, running, events, deciding, onAccept
           <small>{artifact.path}</small>
           <small>SHA-256 {artifact.sha}</small>
         </details>
-        <small>Use Outputs to reveal, discard or accept the saved file.</small>
       </>}
       {preview && <>
         <details>

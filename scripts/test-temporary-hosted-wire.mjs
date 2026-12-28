@@ -9,11 +9,11 @@
 //   - sidebar rows and draft intent carry the server-provided flag only.
 //
 // No network, provider or AWS call is made: fetch and EventSource are local
-// fakes, and the modules are transpiled in-process from the repository source.
+// fakes, and the modules are transpiled locally from the repository source.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import ts from "typescript";
+import { compileSources } from "./fixture-compiler.mjs";
 
 const chatId = "11111111-1111-4111-8111-111111111111";
 const otherChat = "22222222-2222-4222-8222-222222222222";
@@ -21,11 +21,14 @@ const turnId = "33333333-3333-4333-8333-333333333333";
 const scopeA = "a".repeat(64);
 const scopeB = "b".repeat(64);
 
+const compiled = await compileSources([
+  "../src/adapter/web.ts",
+  "../src/ask/hostedHistory.ts",
+  "../src/ask/composerDraft.ts",
+]);
+
 function load(relative, globals = {}) {
-  const source = readFileSync(new URL(relative, import.meta.url), "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  });
+  const outputText = compiled(relative);
   const exports = {};
   new Function("exports", ...Object.keys(globals), outputText)(exports, ...Object.values(globals));
   return exports;

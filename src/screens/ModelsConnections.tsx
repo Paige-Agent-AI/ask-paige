@@ -6,7 +6,7 @@ import { Button } from "../components/Button";
 import { useAsk } from "../hooks/useAsk";
 import { useMcp, type UseMcpResult } from "../hooks/useMcp";
 import { ModelRoundFacts } from "./WorkbenchReview";
-import { ModelPicker } from "./ModelPicker";
+import { ModelPicker, goAvailability, modelLabel, privateChatStatus, connectionMessage } from "./ModelPicker";
 import { PaigeCommandMark } from "../components/brand/PaigeCommandMark";
 import type { McpServerStatus, OAuthProvider } from "../types/mcp";
 import linearMark from "../assets/providers/linear.svg";
@@ -68,7 +68,7 @@ function ConnectionRow({ name, mark, darkMark, description, status, tone = "", a
               <img className={darkMark ? "provider-mark-light" : undefined} src={mark} alt="" />
               {darkMark && <img className="provider-mark-dark" src={darkMark} alt="" />}
             </>
-          ) : name === "PAIGE Orchestrator" ? <PaigeCommandMark plated={false} label={null} />
+          ) : name === "PAIGE Orchestrator" || name === "PAIGE Sovereign" ? <PaigeCommandMark plated={false} label={null} />
             : <span className="provider-initial">{name.slice(0, 1).toUpperCase()}</span>}
         </span>
         <div className="provider-identity">
@@ -531,7 +531,7 @@ function GatewayKey({ label, onConnect }: { label: string; onConnect: (key: stri
     try {
       await onConnect(key);
     } catch (error) {
-      setError(String(error));
+      setError(connectionMessage(String(error)));
     } finally {
       setBusy(false);
     }
@@ -562,7 +562,7 @@ function HostedModelsConnections() {
           : statusFailure === "unavailable" ? "Model status is currently unavailable."
           : !status ? "Checking model status…"
           : status.catalog.length === 0 ? "No models are listed for this session." : `${status.catalog.length} model${status.catalog.length === 1 ? "" : "s"} listed`}</p>
-        <Button type="button" size="sm" variant="ghost" onClick={() => void refresh()}>Refresh status</Button>
+        <Button type="button" size="sm" variant="ghost" onClick={() => void refresh(true)}>Refresh status</Button>
       </div>
       {status && status.catalog.length > 0 && <ul className="provider-list">
         {status.catalog.map((model) => <li className="connection-record" key={`${model.gateway}:${model.id}`}>
@@ -595,34 +595,84 @@ function NativeModelsConnections() {
   const [receiptLimit, setReceiptLimit] = useState(12);
   const omniroute = ask.status?.gateways.find((gateway) => gateway.gateway === "omniroute");
   const openrouter = ask.status?.gateways.find((gateway) => gateway.gateway === "openrouter-direct");
-  const sovereign = ask.status?.gateways.find((gateway) => gateway.gateway === "sovereign");
+  const native = ask.status?.gateways.find((gateway) => gateway.gateway === "magnitude");
   const opencodeGo = ask.status?.gateways.find((gateway) => gateway.gateway === "opencode-go");
+  const go = goAvailability(ask.statusFailure ? null : ask.status);
   const [goKey, setGoKey] = useState("");
-  const [sovUrl, setSovUrl] = useState("");
-  const [sovKey, setSovKey] = useState("");
-  const catalog = ask.status?.catalog ?? [];
+  // Owner-controlled connector write allowlist for the Sovereign route (option A,
+  // Owner direction 2026-12-28). Named tools only, revocable here, persisted in
+  // protected config; every use still needs Build mode and its own confirmation.
+  const [writes, setWrites] = useState<string[]>([]);
+  const [writeSaving, setWriteSaving] = useState(false);
+  const [writeProblem, setWriteProblem] = useState("");
+  useEffect(() => {
+    if (open !== "sovereign") return;
+    invoke<string[]>("ask_provider_writes").then(setWrites).catch(() => setWrites([]));
+  }, [open]);
+  // A pull request needs a connected repository, so the choices state that instead
+  // of accepting a grant that could never run.
+  const githubReady = mcp.servers.some((server) => server.state === "ready" && serverPreset(server)?.id === "github");
+  const withWrite = (entry: string, on: boolean) => on
+    ? Array.from(new Set([...writes, entry]))
+    : writes.filter((existing) => existing !== entry);
+  const WRITE_LABELS: Record<string, string> = {
+    "github::create_pull_request": "open pull requests",
+    "github::issue_write": "create or update issues",
+  };
+  // Owner assertion that Go may do project work (option: Owner direction 2026-12-28).
+  // Go's catalog publishes no capability metadata, so this is trust, not verification.
+  const [goWork, setGoWork] = useState(false);
+  const [goWorkSaving, setGoWorkSaving] = useState(false);
+  const [goWorkProblem, setGoWorkProblem] = useState("");
+  useEffect(() => {
+    if (open !== "go") return;
+    invoke<string[]>("ask_project_routes")
+      .then((routes) => setGoWork(routes.includes("opencode-go")))
+      .catch(() => setGoWork(false));
+  }, [open]);
+  const saveGoWork = async (on: boolean) => {
+    setGoWorkSaving(true);
+    setGoWorkProblem("");
+    try {
+      const routes = await invoke<string[]>("ask_set_project_routes", { routes: on ? ["opencode-go"] : [] });
+      setGoWork(routes.includes("opencode-go"));
+    } catch (error) { setGoWorkProblem(String(error instanceof Error ? error.message : error)); }
+    finally { setGoWorkSaving(false); }
+  };
+  const saveWrites = async (next: string[]) => {
+    setWriteSaving(true);
+    setWriteProblem("");
+    try { setWrites(await invoke<string[]>("ask_set_provider_writes", { entries: next })); }
+    catch (error) { setWriteProblem(String(error instanceof Error ? error.message : error)); }
+    finally { setWriteSaving(false); }
+  };
+  const privateChat = privateChatStatus(ask.statusFailure ? null : ask.status);
+  const checkingPrivate = checking || (!ask.status && !ask.statusFailure);
+  const catalog = ask.statusFailure ? [] : ask.status?.catalog ?? [];
   const receipts = [...ask.receipts, ...mcp.receipts].sort((a, b) => receiptMillis(b.timestamp) - receiptMillis(a.timestamp));
   const registeredServers = mcp.servers.map((server) => ({ server, preset: serverPreset(server) }));
   // Single source for both the word and its tone: the derived six-state.
-  const rowStatus = (g?: GatewayHealthLike) => g ? (ask.error && !ask.status ? "Status unavailable"
+  const rowStatus = (g?: GatewayHealthLike) => ask.statusFailure ? "Status unavailable" : g ? (ask.error && !ask.status ? "Status unavailable"
     : gatewayStateLabels[g.state ?? (g.reachable ? (g.authenticated ? "connected" : "needs_sign_in") : g.configured ? "configured_offline" : "not_configured")])
     : ask.status ? "Status unavailable" : "Checking…";
   const rowTone = (g?: GatewayHealthLike) => {
-    if (!g) return "";
+    if (!g || ask.statusFailure) return "";
     const state = g.state ?? (g.reachable ? (g.authenticated ? "connected" : "needs_sign_in") : g.configured ? "configured_offline" : "not_configured");
     return `connection-${gatewayStateTones[state]}`;
   };
   type GatewayHealthLike = { state?: import("../types/ask").GatewayState; reachable: boolean; authenticated: boolean; configured?: boolean; detail: string };
 
+  const displayModel = (model: import("../types/ask").ModelCandidate) =>
+    model.gateway === "magnitude" || model.gateway === "sovereign" ? modelLabel(model.gateway + "::" + model.id) : model.id;
   const gatewayName = (id: string) => ask.status?.gateways.find((gateway) => gateway.gateway === id)?.label ?? id;
   const gatewayOptions = [...new Set(catalog.map((model) => model.gateway))];
   const filteredModels = catalog.filter((model) => (!gatewayFilter || model.gateway === gatewayFilter)
     && catalogQuery.trim().toLowerCase().split(/\s+/).every((term) =>
-      (model.id + " " + gatewayName(model.gateway)).toLowerCase().includes(term)));
+      (displayModel(model) + " " + model.id + " " + gatewayName(model.gateway)).toLowerCase().includes(term)));
   const defaultModel = ask.status?.selection === "manual" ? ask.status.manual_pin : ask.status ? "auto" : null;
   const refresh = async () => {
     setChecking(true);
-    try { await Promise.all([ask.refresh(), mcp.refresh()]); }
+    try { await Promise.all([ask.refresh(true), mcp.refresh()]); }
     finally { setChecking(false); }
   };
 
@@ -654,6 +704,7 @@ function NativeModelsConnections() {
 
   return (
     <div className="models-connections">
+      {ask.statusFailure && <p role="status" className="connection-record">Connection status is unavailable. Refresh to check again.</p>}
       <div className="connection-toolbar">
       <nav className="connection-nav" aria-label="Models and connections views">
         {views.map((name) => (
@@ -698,51 +749,91 @@ function NativeModelsConnections() {
           <section className="provider-section" aria-labelledby="gateway-providers">
             <header className="provider-section-header">
               <div>
-                <h3 id="gateway-providers">Model gateways</h3>
-                <p>Choose where PAIGE sends model requests.</p>
+                <h3 id="gateway-providers">Model connections</h3>
               </div>
             </header>
             <div className="provider-list">
-              <ConnectionRow name="OmniRoute" mark={omniMark} description="Preferred local gateway"
+              <ConnectionRow name="PAIGE Sovereign" description="Private chat and project review with Qwen 3.8."
+                status={checkingPrivate ? "Checking…" : ask.statusFailure ? "Status unavailable" : privateChat.label}
+                tone={checkingPrivate || ask.statusFailure ? "" : privateChat.tone}
+                action={disclosure("sovereign", "Details", "PAIGE Sovereign")}>
+                {open === "sovereign" && (
+                  <>
+                    <p className="connection-help" role="status">
+                      {checkingPrivate ? "Checking private chat…" : privateChat.help}
+                    </p>
+                    <div className="connection-permissions" role="group" aria-labelledby="sovereign-writes-title">
+                      <p className="connection-permissions-title" id="sovereign-writes-title">Connector writes she may use</p>
+                      <p className="connection-help">
+                        Her own route reads from connected apps by default. A write tool is
+                        offered only when you name it here and the chat is in Build mode, and it
+                        still asks you on Windows before anything changes.
+                      </p>
+                      <label className="connection-permission-row">
+                        <span>Open pull requests<small>The branch must already be pushed to the connected repository.</small></span>
+                        <input type="checkbox" checked={writes.includes("github::create_pull_request")}
+                          disabled={writeSaving || !githubReady}
+                          onChange={(event) => void saveWrites(withWrite("github::create_pull_request", event.target.checked))} />
+                      </label>
+                      <label className="connection-permission-row">
+                        <span>Create or update issues<small>Applies to the repository connected under GitHub.</small></span>
+                        <input type="checkbox" checked={writes.includes("github::issue_write")}
+                          disabled={writeSaving || !githubReady}
+                          onChange={(event) => void saveWrites(withWrite("github::issue_write", event.target.checked))} />
+                      </label>
+                      <p className="connection-permissions-state" role="status">
+                        {writeSaving ? "Saving…" : !githubReady
+                          ? "Connect GitHub first — until then every connector write stays hidden from her own route."
+                          : writes.length
+                            ? `Allowed on her route: ${writes.map((entry) => WRITE_LABELS[entry] ?? entry).join(", ")}.`
+                            : "No connector writes allowed — her own route is read-only."}
+                      </p>
+                      {writeProblem && <p className="connection-error" role="alert">{writeProblem}</p>}
+                    </div>
+                  </>
+                )}
+              </ConnectionRow>
+              <ConnectionRow name="OmniRoute" mark={omniMark} description="Optional model connection"
                 status={rowStatus(omniroute)}
                 tone={rowTone(omniroute)}
                 action={disclosure("omni", omniroute?.reachable && !omniroute.authenticated ? "Add key" : "Manage", "OmniRoute")}>
                 {open === "omni" && (
                   <>
                     <p className="provider-endpoint">http://127.0.0.1:20128/v1</p>
-                    <p className="connection-help">{omniroute?.detail ?? "Checking the gateway…"}</p>
+                    <p className="connection-help">{omniroute?.authenticated ? "OmniRoute is connected." : "Check that OmniRoute is running and verify access."}</p>
                     {omniroute?.authenticated
                       ? <Button size="sm" onClick={ask.disconnectOmniroute}>Disconnect</Button>
                       : <GatewayKey label="OmniRoute endpoint key" onConnect={ask.connectOmniroute} />}
                   </>
                 )}
               </ConnectionRow>
-              <ConnectionRow name="OpenRouter" mark={routerLightMark} darkMark={routerDarkMark} description="Alternate model gateway"
+              <ConnectionRow name="OpenRouter" mark={routerLightMark} darkMark={routerDarkMark} description="Optional external provider"
                 status={rowStatus(openrouter)}
                 tone={rowTone(openrouter)}
                 action={disclosure("router", openrouter?.reachable && !openrouter.authenticated ? "Add key" : "Manage", "OpenRouter")}>
 
                 {open === "router" && (
                   <>
-                    {openrouter?.detail && <p className="connection-help">{openrouter.detail}</p>}
+                    {!openrouter?.authenticated && <p className="connection-help">Check your OpenRouter connection before using this provider.</p>}
                     {ask.status?.openrouter_connected ? (
                       <>
                         <p className="connection-help">{openrouter?.catalog_count ?? 0} live models</p>
                         <Button size="sm" onClick={ask.disconnectOpenrouter}>Disconnect</Button>
                       </>
                     ) : <GatewayKey label="OpenRouter API key" onConnect={ask.connectOpenrouter} />}
-                    {ask.error && <p className="connection-error" role="alert">{ask.error}</p>}
+                    {ask.error && <p className="connection-error" role="alert">{connectionMessage(ask.error)}</p>}
                   </>
                 )}
+              </ConnectionRow>
               <ConnectionRow name="OpenCode Go" mark={opencodeMark}
-                description="External coding-model subscription"
-                status={rowStatus(opencodeGo)}
-                tone={rowTone(opencodeGo)}
+                description={go?.detail ?? "External coding-model subscription · Plan · no project"}
+                status={go?.label ?? rowStatus(opencodeGo)}
+                tone={go ? (opencodeGo ? "connection-attention" : "") : rowTone(opencodeGo)}
                 action={disclosure("go", opencodeGo && !opencodeGo.authenticated ? "Connect" : "Manage", "OpenCode Go")}>
                 {open === "go" && (
                   <>
-                    <p className="connection-help">{opencodeGo?.detail
-                      ?? "Go models are verified against your OpenCode console key before anything is stored."}</p>
+                    {!go && <p className="connection-help">{opencodeGo?.detail
+                      ?? "Go models are verified against your OpenCode console key before anything is stored."}</p>}
                     <label className="connection-field"><span>OpenCode API key</span>
                       <input type="password" autoComplete="off" spellCheck={false} value={goKey}
                         onChange={(event) => setGoKey(event.target.value)} />
@@ -751,57 +842,52 @@ function NativeModelsConnections() {
                       if (await ask.connectOpencodeGo(goKey.trim())) setGoKey("");
                     }}>Connect</Button>{" "}
                     {opencodeGo?.configured && <Button size="sm" onClick={ask.disconnectOpencodeGo}>Disconnect</Button>}
-                    {opencodeGo?.authenticated && (
-                      <label className="connection-field"><span>Include in PAIGE Auto (external cloud)</span>
-                        <input type="checkbox" checked={!!ask.status?.opencode_go_in_auto}
-                          onChange={(event) => void ask.setOpencodeGoAuto(event.target.checked)} />
+                    <div className="connection-permissions" role="group" aria-labelledby="go-work-title">
+                      <p className="connection-permissions-title" id="go-work-title">Project work on Go</p>
+                      <label className="connection-permission-row">
+                        <span>Let a chat you pin to Go do project work
+                          <small>Go gets Build mode, file tools and Low/Medium/High reasoning, including
+                            chats with a project, and read-only access to your connected apps. Connector
+                            writes stay on her own route only. OpenCode's catalog does not say what Go
+                            supports, so this trusts your choice instead of a check she ran. It never
+                            puts Go in Auto.</small></span>
+                        <input type="checkbox" checked={goWork} disabled={goWorkSaving || !opencodeGo?.configured}
+                          onChange={(event) => void saveGoWork(event.target.checked)} />
                       </label>
+                      <p className="connection-permissions-state" role="status">
+                        {goWorkSaving ? "Saving…" : goWork
+                          ? "Allowed on chats you pin to Go — every file it changes still needs its own confirmation."
+                          : "Off: Go stays project-free Plan chat."}
+                      </p>
+                      {!opencodeGo?.configured && (
+                        <p className="connection-help">Connect OpenCode Go first — until then this changes nothing.</p>
+                      )}
+                      {goWorkProblem && <p className="connection-error" role="alert">{goWorkProblem}</p>}
+                    </div>
+                    <p className="connection-help">
+                      {goWork
+                        ? "Choose Go in a Plan or Build chat to use it for work."
+                        : "Choose Go manually in a Plan chat without a project."}{" "}
+                      Keep balance usage off in OpenCode to avoid overage charges.
+                    </p>
+                    {ask.status?.opencode_go_in_auto && (
+                      <div className="connection-help">
+                        Your saved Auto preference is inactive.{" "}
+                        <Button type="button" size="sm" variant="ghost"
+                          onClick={() => void ask.setOpencodeGoAuto(false)}>Clear saved preference</Button>
+                      </div>
                     )}
-                    <small>Off by default: routing to an external provider is your explicit choice.
-                      Pinned models work without Auto.</small>
                   </>
                 )}
               </ConnectionRow>
-
-              </ConnectionRow>              <ConnectionRow name="PAIGE Sovereign" mark={omniMark} description="Owner-operated inference node"
-                status={rowStatus(sovereign)}
-                tone={rowTone(sovereign)}
-                action={disclosure("sovereign", sovereign && !sovereign.authenticated ? (sovereign.reachable ? "Connect" : "Retry") : "Manage", "PAIGE Sovereign")}>
-                {open === "sovereign" && (
+              <ConnectionRow name="PAIGE Native" description="Essential 0.8B on this computer"
+                status={rowStatus(native)} tone={rowTone(native)}
+                action={disclosure("native", "Details", "PAIGE Native")}>
+                {open === "native" && (
                   <>
-                    <p className="connection-help">{sovereign?.detail || "Configure the node endpoint when you are ready."}</p>
-                    <label className="connection-field"><span>Endpoint URL</span>
-                      <input type="url" placeholder="https://node.example/v1 or http://127.0.0.1:8000/v1"
-                        value={sovUrl} onChange={(event) => setSovUrl(event.target.value)} />
-                    </label>
-                    <label className="connection-field"><span>API key (optional)</span>
-                      <input type="password" autoComplete="off" value={sovKey}
-                        onChange={(event) => setSovKey(event.target.value)} />
-                    </label>
-                    <Button size="sm" disabled={!sovUrl.trim()} onClick={async () => {
-                      if (await ask.connectSovereign(sovUrl.trim(), sovKey.trim() || null)) setSovKey("");
-                    }}>Connect</Button>{" "}
-                    {sovereign?.configured && <Button size="sm" onClick={ask.disconnectSovereign}>Disconnect</Button>}
-                    <div className="sovereign-schedule">
-                      <label><span>Daily availability window</span>
-                        <input type="checkbox" checked={!!ask.status?.sovereign_window}
-                          onChange={(event) => void ask.setSovereignWindow(event.target.checked,
-                            ask.status?.sovereign_window?.start_hour ?? 10, ask.status?.sovereign_window?.end_hour ?? 22)} />
-                      </label>
-                      {ask.status?.sovereign_window && <>
-                        <label><span>From</span>
-                          <input type="number" min={0} max={23} value={ask.status.sovereign_window.start_hour}
-                            onChange={(event) => void ask.setSovereignWindow(true,
-                              Number(event.target.value) || 0, ask.status?.sovereign_window?.end_hour ?? 22)} />
-                        </label>
-                        <label><span>To</span>
-                          <input type="number" min={0} max={23} value={ask.status.sovereign_window.end_hour}
-                            onChange={(event) => void ask.setSovereignWindow(true,
-                              ask.status?.sovereign_window?.start_hour ?? 10, Number(event.target.value) || 0)} />
-                        </label>
-                        <small>ET. Outside the window the node is stopped by schedule.</small>
-                      </>}
-                    </div>
+                    {!ask.statusFailure && native?.detail && <p className="connection-help">{native.detail}</p>}
+                    <p className="connection-help">Choose PAIGE Native in the model picker for simple drafts and summaries. Web access, connected tools and hosted fallback are off for local turns.</p>
+                    <p className="provider-endpoint">http://127.0.0.1:10100/inference/v1</p>
                   </>
                 )}
               </ConnectionRow>
@@ -815,12 +901,15 @@ function NativeModelsConnections() {
           <div className="provider-section-header connection-default-model">
             <div>
               <h3>Default model</h3>
-              <p>Chats use this setting until you choose a model in that chat.</p>
+              <p>{defaultModel?.startsWith("opencode-go::")
+                ? "This saved default is inactive. Choose Go in each Plan chat without a project, or set another default."
+                : "Chats use this setting until you choose a model in that chat."}</p>
             </div>
-            <ModelPicker status={ask.status} choice={defaultModel} disabled={!ask.status}
+            <ModelPicker status={ask.statusFailure ? null : ask.status} choice={defaultModel}
+              inheritedGo={!!defaultModel?.startsWith("opencode-go::")} disabled={!ask.status || !!ask.statusFailure}
               onChange={(choice) => ask.setModelSelection(choice === "auto" ? "auto" : "manual", choice === "auto" ? null : choice)} />
           </div>
-          {ask.error && <p className="connection-error" role="alert">{ask.error}</p>}
+          {ask.error && <p className="connection-error" role="alert">{connectionMessage(ask.error)}</p>}
           <header className="provider-section-header"><h3>Qualified models</h3><span className="connection-status">{filteredModels.length} of {catalog.length}</span></header>
           {catalog.length > 0 && <div className="connection-catalog-controls">
             <input aria-label="Search models" type="search" placeholder="Search models or providers" value={catalogQuery}
@@ -833,11 +922,13 @@ function NativeModelsConnections() {
           <div className="provider-list">
             {filteredModels.map((model) => (
               <div className="connection-record" key={model.gateway + "::" + model.id}>
-                <code>{model.id}</code>
-                <span>{gatewayName(model.gateway)} · Tier {model.coding_tier}/5 · {Math.round(model.context_bytes / 1024)} KB{model.tools && " · Tools"}</span>
+                <code title={model.id}>{displayModel(model)}</code>
+                {model.gateway === "opencode-go"
+                  ? <span>{gatewayName(model.gateway)} · {go?.label ?? "Plan · no project"}</span>
+                  : <span>{gatewayName(model.gateway)} · Tier {model.coding_tier}/5 · {Math.round(model.context_bytes / 1024)} KB{model.tools && " · Tools"}</span>}
               </div>
             ))}
-            {!filteredModels.length && <p className="connection-record">{catalog.length ? "No models match these filters." : ask.status ? "Connect a model gateway to load its catalog." : ask.error ? "The model catalog is unavailable." : "Checking model gateways…"}</p>}
+            {!filteredModels.length && <p className="connection-record" role="status">{catalog.length ? "No models match these filters." : ask.statusFailure ? "The model catalog is unavailable. Refresh status to try again." : ask.status ? "No models are available. Refresh status to check again." : ask.error ? "The model catalog is unavailable." : "Checking available models…"}</p>}
           </div>
         </section>
       )}

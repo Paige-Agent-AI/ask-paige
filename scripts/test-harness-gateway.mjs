@@ -11,6 +11,7 @@
 //   GET  /v1/models           -> catalog of three scripted "models"
 //   POST /v1/chat/completions -> OpenAI streaming chat with tool-calls
 import http from "node:http";
+import {onePassingTest} from "./packaged-test-fixture.mjs";
 
 const PORT = 41011;
 let heldContinuation = false;
@@ -34,11 +35,8 @@ function textChunks(res, parts) {
 }
 
 function finish(res, finishReason, textParts) {
-  sse(res, {
-    id: "c",
-    choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
-  });
   if (textParts) textChunks(res, textParts);
+  sse(res, {id:"c", choices:[{index:0,delta:{},finish_reason:finishReason}]});
   sse(res, {
     id: "c",
     choices: [],
@@ -392,19 +390,11 @@ const server = http.createServer((req, res) => {
         } else {
           const runResult = toolsSeen[toolsSeen.length - 1];
           let passed = false;
-          let snippet = "";
-          try {
-            const parsedResult = JSON.parse(runResult);
-            passed = parsedResult.exit_code === 0;
-            snippet = String(parsedResult.stdout || "").split("\n").filter(Boolean).slice(0, 3).join(" | ");
-          } catch {
-            passed = runResult.includes('"exit_code":0');
-          }
-          finish(res, "stop", [
-            passed
-              ? `All tests passed. Command: node --test. Result: ${snippet || "exit code 0"}. The add() function's suite is green.`
-              : `The test run reported failures (or a non-zero exit). Result: ${snippet || "see output"}.`,
-          ]);
+          try { passed = onePassingTest(JSON.parse(runResult)); }
+          catch { /* No parseable result means no verified success. */ }
+          finish(res,"stop",[passed
+            ? "All tests passed. Command: node --test. One passed, none failed."
+            : "I could not verify one passing test. Check the recorded test result."]);
         }
         return;
       }
@@ -433,5 +423,6 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, "127.0.0.1", () => {
+  process.send?.({state:"fixture-listening",port:server.address().port,ids:MODELS.map(m=>m.id)});
   console.log(`test harness gateway listening on http://127.0.0.1:${PORT}`);
 });

@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import ts from "typescript";
+import { compileFixture } from "./fixture-compiler.mjs";
 
 const key = "ask-paige.public-draft.v1";
 const now = 1_800_000_000_000;
 const text = "Review the proposal.\n\nKeep the details 📋.";
 const source = readFileSync(new URL("../src/ask/websiteDraft.ts", import.meta.url), "utf8");
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-});
+const outputText = await compileFixture(source);
 
 function browser(search = "?entry=website", settings = {}) {
   const values = new Map([[key, JSON.stringify({ text, createdAt: now })], ["unrelated", "untouched"]]);

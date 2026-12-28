@@ -168,7 +168,12 @@ pub fn config_dir() -> Result<PathBuf, String> {
     TEST_DIR.with(|slot| Ok(slot.borrow().clone().expect("SEIR: unscoped config access in test build")))
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), feature = "insecure-test-bypass"))]
+pub fn config_dir() -> Result<PathBuf, String> {
+    crate::qa_profile::settings().ok_or_else(|| "An isolated QA profile is required.".to_owned())
+}
+
+#[cfg(all(not(test), not(feature = "insecure-test-bypass")))]
 pub fn config_dir() -> Result<PathBuf, String> {
     let dir = match std::env::var("PAIGE_TEST_CONFIG_DIR") {
         Ok(p) if !p.is_empty() => PathBuf::from(p),
@@ -220,21 +225,57 @@ pub sovereign_key_protected: Option<String>,
     /// inside the MCP grant stores, never here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub google_client_id: Option<String>,
+    /// PAIGE Auto may route to OpenCode Go (external cloud). OFF by
+    /// default per intelligence-sovereignty policy; the owner enables it
+    /// explicitly in Models & Connections. Manual pin works regardless.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opencode_go_in_auto: bool,
+/// Owner assertion that a route whose catalog publishes no capability metadata (OpenCode
+/// Go) may carry tools, reasoning levels and Build work for an explicitly pinned model.
+/// Empty by default; changing it needs the native Windows confirmation; it never adds the
+/// route to automatic selection, so it is honored only when the owner pins the model.
+/// (Owner direction 2026-12-28.)
+#[serde(default, skip_serializing_if = "Vec::is_empty")]
+pub project_tool_routes: Vec<String>,
 /// Owner-selected separated-reasoning level for models that VERIFIED the
 /// capability: None = auto (engine default), or off/minimal/low/medium/high.
 #[serde(default, skip_serializing_if = "Option::is_none")]
 pub reasoning_level: Option<String>,
+    /// Owner-authorized connector WRITE tools available on the PAIGE Sovereign
+    /// route (Owner option A, 2026-12-28): exact "route::tool" names only,
+    /// default-deny otherwise, persisted here and revocable by the owner. Seeded
+    /// with precisely the two entries the Owner approved. Listing a tool here
+    /// never skips Build mode, the native confirmation or the route.scope
+    /// receipt - it only stops the tool being hidden from her outright.
+    #[serde(default = "default_provider_write_allowlist")]
+    pub provider_write_allowlist: Vec<String>,
     /// DPAPI-protected OpenRouter API key (base64 of ciphertext). None if not connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openrouter_key_protected: Option<String>,
     /// DPAPI-protected OmniRoute endpoint API key (base64 of ciphertext). None if not connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omniroute_key_protected: Option<String>,
+    /// DPAPI-protected OpenCode Go API key (base64 ciphertext). None if
+    /// not connected. Provider key from the owner's OpenCode console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_go_key_protected: Option<String>,
+    /// DPAPI-protected local native runtime key (base64 of ciphertext).
+    /// The Magnitude loopback lane serves without credentials by design; this
+    /// exists only if the owner ever enables authenticated network mode.
+    /// None (the default) is the normal, correct state on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnitude_key_protected: Option<String>,
     /// "auto" by default; a manual model pin (gateway-prefixed id) if the owner set one.
     #[serde(default = "default_selection")]
     pub selection: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_pin: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_explicitly: bool,
+}
+
+fn default_provider_write_allowlist() -> Vec<String> {
+    vec!["github::create_pull_request".to_string(), "github::issue_write".to_string()]
 }
 
 fn default_selection() -> String {
@@ -249,11 +290,17 @@ sovereign_key_protected: None,
             sovereign_reasoning_verified: false,
             sovereign_window: Some(SovereignWindow { enabled: true, start_hour: 10, end_hour: 22 }),
             google_client_id: None,
+            opencode_go_in_auto: false,
+            project_tool_routes: Vec::new(),
 reasoning_level: None,
+            provider_write_allowlist: default_provider_write_allowlist(),
             openrouter_key_protected: None,
             omniroute_key_protected: None,
+            opencode_go_key_protected: None,
+            magnitude_key_protected: None,
             selection: default_selection(),
             manual_pin: None,
+            saved_explicitly: false,
         }
     }
 }
@@ -282,9 +329,14 @@ impl GatewayConfig {
         let Ok(cfg) = serde_json::from_str::<GatewayConfig>(&text) else {
             return GatewayConfig::default();
         };
-        let meaningful = cfg.sovereign_base_url.is_some()
+        // A deliberate return to Auto or last disconnect can be keyless.
+        // Never resurrect a prior pin or credential over that explicit choice.
+        let meaningful = cfg.saved_explicitly || cfg.sovereign_base_url.is_some()
             || cfg.openrouter_key_protected.is_some()
             || cfg.omniroute_key_protected.is_some()
+            || cfg.opencode_go_key_protected.is_some()
+            || cfg.opencode_go_in_auto
+            || cfg.magnitude_key_protected.is_some()
             || cfg.manual_pin.is_some();
         let bak = format!("{}.bak", p.display());
         if meaningful {
@@ -300,9 +352,12 @@ impl GatewayConfig {
         // Primary looks defaulted/corrupt; trust the backup if it is real.
         if let Ok(backup) = std::fs::read_to_string(&bak) {
             if let Ok(from_bak) = serde_json::from_str::<GatewayConfig>(&backup) {
-                let bak_meaningful = from_bak.sovereign_base_url.is_some()
+                let bak_meaningful = from_bak.saved_explicitly || from_bak.sovereign_base_url.is_some()
                     || from_bak.openrouter_key_protected.is_some()
                     || from_bak.omniroute_key_protected.is_some()
+                    || from_bak.opencode_go_key_protected.is_some()
+                    || from_bak.opencode_go_in_auto
+                    || from_bak.magnitude_key_protected.is_some()
                     || from_bak.manual_pin.is_some();
                 if bak_meaningful { return from_bak; }
             }
@@ -313,8 +368,15 @@ impl GatewayConfig {
 
     pub fn save(&self) -> Result<(), String> {
         let p = Self::path()?;
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&p, json).map_err(|e| format!("cannot write gateway config: {e}"))?;
+        let mut saved = self.clone();
+        saved.saved_explicitly = true;
+        let json = serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?;
+        std::fs::write(&p, &json).map_err(|e| format!("cannot write gateway config: {e}"))?;
+        // Keep an existing recovery copy aligned with intentional disconnects.
+        let backup = p.with_extension("json.bak");
+        if backup.is_file() {
+            std::fs::write(backup, json).map_err(|_| "The new selection was saved, but the recovery copy could not be updated. Check disk access and retry.".to_string())?;
+        }
         Ok(())
     }
 
@@ -445,6 +507,72 @@ impl GatewayConfig {
 
 
 
+    pub fn magnitude_key(&self) -> Result<Option<String>, String> {
+        match &self.magnitude_key_protected {
+            None => Ok(None),
+            Some(b64) => {
+                let cipher = base64_decode(b64)?;
+                let plain = dpapi_unprotect(&cipher)?;
+                let s = String::from_utf8(plain).map_err(|_| "stored key is not valid UTF-8".to_string())?;
+                Ok(Some(s))
+            }
+        }
+    }
+
+    // Reserved for the day network exposure is enabled on the local runtime
+    // (loopback needs no key by design). Kept per the Device contract so
+    // credential custody never changes shape; intentionally unreferenced in
+    // v1 to avoid widening the command/capability surface.
+    #[allow(dead_code)]
+    pub fn set_magnitude_key(&mut self, key: &str) -> Result<(), String> {
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            return Err("empty key".to_string());
+        }
+        let cipher = dpapi_protect(key.as_bytes())?;
+        self.magnitude_key_protected = Some(base64_encode(&cipher));
+        self.save()
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_magnitude_key(&mut self) -> Result<(), String> {
+        self.magnitude_key_protected = None;
+        self.save()
+    }
+
+    pub fn opencode_go_key(&self) -> Result<Option<String>, String> {
+        match &self.opencode_go_key_protected {
+            None => Ok(None),
+            Some(b64) => {
+                let cipher = base64_decode(b64)?;
+                let plain = dpapi_unprotect(&cipher)?;
+                let s = String::from_utf8(plain).map_err(|_| "stored key is not valid UTF-8".to_string())?;
+                Ok(Some(s))
+            }
+        }
+    }
+
+    pub fn set_opencode_go_key(&mut self, key: &str) -> Result<(), String> {
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            return Err("empty key".to_string());
+        }
+        let cipher = dpapi_protect(key.as_bytes())?;
+        self.opencode_go_key_protected = Some(base64_encode(&cipher));
+        self.save()
+    }
+
+    pub fn clear_opencode_go_key(&mut self) -> Result<(), String> {
+        self.opencode_go_key_protected = None;
+        self.save()
+    }
+
+    /// Sovereignty-gated PAIGE Auto participation for OpenCode Go (default off).
+    pub fn set_opencode_go_in_auto(&mut self, enabled: bool) -> Result<(), String> {
+        self.opencode_go_in_auto = enabled;
+        self.save()
+    }
+
     pub fn omniroute_key(&self) -> Result<Option<String>, String> {
         match &self.omniroute_key_protected {
             None => Ok(None),
@@ -574,6 +702,25 @@ mod tests {
     }
 
     #[test]
+    fn explicit_keyless_auto_survives_restart_and_recovery() {
+        let _scope = scope_test_config_dir("auto_restore");
+        let mut cfg = GatewayConfig::default();
+        cfg.selection = "manual".into();
+        cfg.manual_pin = Some("magnitude::fixture".into());
+        cfg.save().unwrap();
+        let mut loaded = GatewayConfig::load();
+        assert_eq!(loaded.manual_pin, cfg.manual_pin);
+        loaded.manual_pin = None;
+        loaded.selection = "auto".into();
+        loaded.save().unwrap();
+        assert_eq!(GatewayConfig::load().selection, "auto");
+        assert!(GatewayConfig::load().manual_pin.is_none());
+        std::fs::write(GatewayConfig::path().unwrap(), r#"{"selection":"auto"}"#).unwrap();
+        assert!(GatewayConfig::load().saved_explicitly);
+        assert!(GatewayConfig::load().manual_pin.is_none());
+    }
+
+    #[test]
     fn owner_config_shape_roundtrips() {
         let original = r#"{"openrouter_key_protected":"AAAA","selection":"auto","sovereign_base_url":"http://127.0.0.1:8000/v1","sovereign_key_protected":"BBBB","sovereign_window":{"enabled":true,"start_hour":10,"end_hour":22},"sovereign_reasoning_verified":true}"#;
         let cfg: GatewayConfig = serde_json::from_str(original).expect("owner config must load");
@@ -619,5 +766,36 @@ mod tests {
         assert_eq!(key.as_deref(), Some("sk-or-test-abc123"));
         cfg.clear_openrouter_key().unwrap();
         assert!(cfg.openrouter_key().unwrap().is_none());
+    }
+
+    #[test]
+    fn opencode_go_fields_default_closed_and_serializable() {
+        let cfg = GatewayConfig::default();
+        assert!(!cfg.opencode_go_in_auto);
+        assert!(cfg.opencode_go_key_protected.is_none());
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(!text.contains("opencode_go_in_auto"), "false must not serialize");
+        assert!(!text.contains("opencode_go_key_protected"), "none must not serialize");
+        let back: GatewayConfig = serde_json::from_str(r#"{"opencode_go_in_auto":true,"opencode_go_key_protected":"AAA"}"#).unwrap();
+        assert!(back.opencode_go_in_auto);
+        assert_eq!(back.opencode_go_key_protected.as_deref(), Some("AAA"));
+    }
+
+    #[test]
+    fn opencode_go_key_store_and_auto_preference_round_trip() {
+        let scope = scope_test_config_dir("opencode_go_key");
+        scope.allow_test_unprotect();
+        let mut cfg = GatewayConfig::default();
+        cfg.set_opencode_go_key("ocg-test-fixture-123").unwrap();
+        let stored = cfg.opencode_go_key_protected.clone().unwrap();
+        assert!(!stored.contains("ocg-test"), "ciphertext must not contain the plaintext");
+        assert_eq!(cfg.opencode_go_key().unwrap().as_deref(), Some("ocg-test-fixture-123"));
+        cfg.set_opencode_go_in_auto(true).unwrap();
+        let loaded = GatewayConfig::load();
+        assert!(loaded.opencode_go_in_auto);
+        assert_eq!(loaded.opencode_go_key().unwrap().as_deref(), Some("ocg-test-fixture-123"));
+        cfg.clear_opencode_go_key().unwrap();
+        assert!(cfg.opencode_go_key().unwrap().is_none());
+        assert!(cfg.opencode_go_in_auto, "disconnect keeps the owner's routing preference");
     }
 }

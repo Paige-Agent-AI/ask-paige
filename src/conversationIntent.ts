@@ -5,6 +5,8 @@ interface IntentContext {
   skills: ReadonlyArray<{ id: string; name: string }>;
   specialists: ReadonlyArray<Pick<TeamMember, "slug" | "name">>;
   attachments: readonly string[];
+  /** The active desktop route can turn a saved reply into an editable Word copy. */
+  chatDocuments?: boolean;
 }
 
 export type ChatIntent =
@@ -25,7 +27,7 @@ function requestText(message: string): string {
 }
 
 const recurrence = /\b(?:every (?:day|week|weekday|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|on a (?:daily|weekly|monthly) basis|on a schedule)\b/i;
-const paigeWindow = /\b(?:this screen|your own window|(?:this|the current|your) (?:PAIGE(?: Desktop)? |app )?window|(?:the )?PAIGE Desktop window)\b/i;
+const paigeWindow = /\b(?:this screen|your own window|(?:this|the current|your) (?:PAIGE(?: Desktop)? |app )?window|(?:the )?(?:Ask )?PAIGE(?: Desktop)? window)\b/i;
 const visualSubject = /\b(?:screenshots?|screen ?captures?)\b|\.png\b/i;
 const hasVisualSubject = (text: string) => visualSubject.test(text) || paigeWindow.test(text);
 const visualCorrection = /\b(?:fix(?:es|ing)?|correct(?:ion|ions|ing)?|improv(?:e|ement|ements)|refine(?:ment)?)\b/i;
@@ -109,8 +111,14 @@ export function resolveChatIntent(message: string, context: IntentContext): Chat
       : "That skill isn’t enabled in this chat. Check Skills in Settings." };
   }
 
+  // An output format alone is not a request to research sources or write to a project.
+  const inlineDocument = context.chatDocuments && !context.attachments.length
+    && /^(write|create|draft|prepare|turn)\b/i.test(text)
+    && !/\b(research|investigate|look up|search|find|verify|browse|sources?|citations?|web|https?)\b/i.test(
+      text.replace(/\b(?:without|no)\s+(?:(?:external|web|online)\s+)?(?:research|sources?|citations?)\b/gi,""));
   const templates = workflows.filter(({ template, matches }) =>
-    (!isReviewOnly || template === "visual_qa_v1") && matches(text)).map(({ template }) => template);
+    !(inlineDocument && template === "research_v1")
+    && (!isReviewOnly || template === "visual_qa_v1") && matches(text)).map(({ template }) => template);
   if (templates.length > 1) return { kind: "choose_workflow", templates };
   if (templates[0] === "visual_qa_v1") {
     const before = proposedFile(message, context.attachments, "png");

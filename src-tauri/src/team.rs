@@ -506,7 +506,7 @@ pub(crate) fn run(
                 "Send this message to @{} through {}?\n\nModel: {} via {}\n\n{}",
                 member.slug, connection_name, model.id, model.gateway, message
             ),
-            "PAIGE Desktop - Approve team handoff",
+            "Ask PAIGE - Approve team handoff",
         );
         if !approved || cancel.load(Ordering::Relaxed) {
             let outcome = if approved { "cancelled" } else { "declined" };

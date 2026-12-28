@@ -119,6 +119,17 @@ const GITHUB: &[Tool] = &[
         "add_issue_comment",
         "Add a GitHub issue comment in the connected repository.",
     ),
+    // Option A (Owner 2026-12-28): pull-request work for the connected repo.
+    // These only reach the model when the live server advertises the exact name
+    // AND the owner's persisted allowlist lists them (see ask.rs gate).
+    Tool::read(
+        "pull_request_read",
+        "Read a pull request in the connected repository.",
+    ),
+    Tool::write(
+        "create_pull_request",
+        "Open a pull request from an already-pushed branch in the connected repository.",
+    ),
 ];
 
 const NOTION: &[Tool] = &[

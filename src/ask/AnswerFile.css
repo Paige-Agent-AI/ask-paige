@@ -1,0 +1,12 @@
+.ask-answer-table{max-width:100%;overflow-x:auto;margin-block:var(--pd-space-2);font-variant-numeric:tabular-nums}
+.ask-answer-table table{border-collapse:collapse;width:100%;font-size:.93em;line-height:1.42}
+.ask-answer-table :is(th,td){padding:.5em .7em;vertical-align:top;border-bottom:1px solid var(--pd-border);text-align:left;overflow-wrap:anywhere}
+.ask-answer-table th{text-transform:none;letter-spacing:normal;font-size:inherit;color:inherit}
+.ask-answer-table thead th{border-color:var(--pd-border-strong);font-weight:650;word-break:normal;overflow-wrap:normal}
+.ask-answer-table [data-align=right]{min-width:5.6em}
+@media(max-width:540px){.ask-answer-table :is(th,td){padding:.5em .36em}}
+.ask-answer-table tbody th{font-weight:500}
+.ask-answer-table [data-align=right]{text-align:right}
+.ask-answer-table [data-align=center]{text-align:center}
+.ask-answer-file{font-size:14px;overflow-wrap:anywhere}
+.ask-answer-file [role=status]{margin-inline-start:.6rem;color:var(--pd-text-muted)}

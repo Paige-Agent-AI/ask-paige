@@ -135,35 +135,179 @@ impl Report {
                 xml(&source.url),
             ));
         }
-        let document = format!(
-            r#"<w:document xmlns:w="{WORD}" xmlns:r="{REL_TYPES}"><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1080" w:right="1260" w:bottom="1080" w:left="1260" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#,
-        );
-        let document_rels =
-            format!(r#"<Relationships xmlns="{PACKAGE_RELS}">{relations}</Relationships>"#);
-        let root_rels = format!(
-            r#"<Relationships xmlns="{PACKAGE_RELS}"><Relationship Id="document" Type="{REL_TYPES}/officeDocument" Target="word/document.xml"/></Relationships>"#
-        );
-        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-        for (name, part) in [
-            ("[Content_Types].xml", CONTENT_TYPES),
-            ("_rels/.rels", &root_rels),
-            ("word/document.xml", &document),
-            ("word/styles.xml", STYLES),
-            ("word/_rels/document.xml.rels", &document_rels),
-        ] {
-            archive
-                .start_file(name, options)
-                .map_err(|error| error.to_string())?;
-            archive
-                .write_all(part.as_bytes())
-                .map_err(|error| error.to_string())?;
-        }
-        archive
-            .finish()
-            .map(|archive| archive.into_inner())
-            .map_err(|error| error.to_string())
+        word_package(body, relations)
     }
+}
+
+// In-memory chat copies use the existing Word package writer. No citations,
+// links, active fields or external relationships are inferred from prose.
+fn answer_runs(text: &str) -> String {
+    let mut rest = text;
+    let mut out = String::new();
+    let mut run = |text: &str, bold: bool| {
+        if !text.is_empty() {
+            let style = if bold { "<w:rPr><w:b/></w:rPr>" } else { "" };
+            out.push_str(&format!(r#"<w:r>{style}<w:t xml:space="preserve">{}</w:t></w:r>"#,xml(text)));
+        }
+    };
+    while let Some((plain, tail)) = rest.split_once("**") {
+        let Some((strong, after)) = tail.split_once("**") else { break };
+        if strong.is_empty() { break; }
+        run(plain,false);
+        run(strong,true);
+        rest = after;
+    }
+    run(rest,false);
+    out
+}
+
+// Only convert a complete, simple pipe table. Preserve unsupported Markdown
+// as literal paragraphs rather than deleting a malformed or untrusted row.
+fn answer_table(lines: &[&str]) -> Option<String> {
+    if !(3..=102).contains(&lines.len()) { return None; }
+    let mut rows = Vec::new();
+    for line in lines {
+        if line.contains(['\\',char::from(96),'<','>','[',']']) { return None; }
+        let cells: Vec<_> = line.trim().strip_prefix('|')?.strip_suffix('|')?.split('|').map(str::trim).collect();
+        if !(2..=10).contains(&cells.len()) { return None; }
+        rows.push(cells);
+    }
+    let width = rows[0].len();
+    if rows[0].iter().any(|s| s.is_empty()) || rows.iter().any(|r| r.len()!=width) { return None; }
+    let mut align = Vec::new();
+    for rule in &rows[1] {
+        let dashes = rule.strip_prefix(':').unwrap_or(rule);
+        let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+        if dashes.len()<3 || !dashes.bytes().all(|b| b==b'-') {return None;}
+        align.push(match (rule.starts_with(':'),rule.ends_with(':')) {
+            (true,true) => "center", (_,true) => "right", _ => "left"
+        });
+    }
+    let mut out = String::from(r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders><w:bottom w:val="single" w:sz="6" w:color="B9A5B4"/><w:insideH w:val="single" w:sz="4" w:color="E4DDE2"/></w:tblBorders><w:tblCellMar><w:top w:w="70" w:type="dxa"/><w:left w:w="95" w:type="dxa"/><w:bottom w:w="70" w:type="dxa"/><w:right w:w="95" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>"#);
+    let cell_width = 9720 / width;
+    for _ in 0..width { out.push_str(&format!(r#"<w:gridCol w:w="{cell_width}"/>"#)); }
+    out.push_str("</w:tblGrid>");
+    for (i,row) in rows.iter().enumerate() {
+        if i==1 { continue; }
+        out.push_str("<w:tr><w:trPr><w:cantSplit/>");
+        if i==0 { out.push_str("<w:tblHeader/>"); }
+        out.push_str("</w:trPr>");
+        let fill=if i==0 {"EEDDE7"} else if i%2==0 {"FFFFFF"} else {"FBF8FA"};
+        for (cell,alignment) in row.iter().zip(&align) {
+            let runs=answer_runs(cell);
+            out.push_str(&format!(r#"<w:tc><w:tcPr><w:tcW w:w="{cell_width}" w:type="dxa"/><w:shd w:fill="{fill}"/></w:tcPr><w:p><w:pPr><w:spacing w:after="0"/><w:jc w:val="{alignment}"/></w:pPr>{runs}</w:p></w:tc>"#));
+        }
+        out.push_str("</w:tr>");
+    }
+    out.push_str("</w:tbl>");
+    Some(out)
+}
+
+fn answer_body(text: &str) -> Result<String,String> {
+    if text.trim().is_empty() || text.len()>24_000 || text.lines().count()>500
+        || text.replace("\r\n","\n").chars().any(|c| (c.is_control() && c!='\n' && c!='\t')
+            || matches!(c,'\u{fffe}'|'\u{ffff}')) {
+        return Err("Choose a plain-text answer under 24,000 bytes and 500 lines.".into());
+    }
+    let lines:Vec<_>=text.lines().collect();
+    let mut out=String::new();
+    let mut fence:Option<&str>=None;
+    let mut skip_to=0;
+    for (i,raw) in lines.iter().enumerate() {
+        if i<skip_to {continue;}
+        let line=raw.trim_end();
+        if let Some(marker) = fence {
+            out.push_str(&paragraph("Normal",raw));
+            if line.trim_start().starts_with(marker) {fence=None;}
+            continue;
+        }
+        if let Some(marker)=["\u{60}\u{60}\u{60}","~~~"].into_iter().find(|m| line.trim_start().starts_with(*m)) {
+            fence=Some(marker);
+            out.push_str(&paragraph("Normal",raw));
+            continue;
+        }
+        if line.is_empty() {continue;}
+        if line.starts_with('|') && (i==0 || lines[i-1].trim().is_empty()) {
+            let n=lines[i..].iter().take_while(|s| !s.trim().is_empty()).count();
+            if let Some(table)=answer_table(&lines[i..i+n]) {
+                out.push_str(&table);
+                skip_to=i+n;
+                continue;
+            }
+        }
+        if line.trim().starts_with('|') {
+            out.push_str(&paragraph("Normal",raw));
+            continue;
+        }
+        let (style,content) = if i==0 && (line.starts_with("# ") ||
+            (line.starts_with("**") && line.ends_with("**") && line.len()<=180)) {
+            ("Title",line.strip_prefix("# ").unwrap_or(line).to_owned())
+        } else if let Some(heading)=line.strip_prefix("## ") {
+            ("Heading1",heading.to_owned())
+        } else if let Some(item)=line.trim_start().strip_prefix("- ") {
+            ("Bullet", format!("{}•  {item}", if line.starts_with(' ') {"    "} else {""}))
+        } else { ("Normal",line.to_owned()) };
+        let runs=answer_runs(&content);
+        out.push_str(&format!(r#"<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr>{runs}</w:p>"#));
+    }
+    out.push_str(&paragraph("Normal","Ask PAIGE conversation draft. Verify before sharing."));
+    Ok(out)
+}
+
+pub(crate) fn answer_docx(text:&str) -> Result<Vec<u8>,String> {
+    word_package(answer_body(text)?, STYLES_RELATIONSHIP.into())
+}
+
+#[cfg(test)]
+mod answer_table_tests {
+    use super::*;
+    #[test]
+    fn header_and_numeric_cells_are_editable() {
+        let body=answer_body("| Item | Minutes |\n|---|---:|\n| **Total** | **480** |").unwrap();
+        assert!(body.contains("<w:tblHeader/>"));
+        assert_eq!(body.matches("<w:tr>").count(),2);
+        assert_eq!(body.matches("<w:tc>").count(),4);
+        assert!(body.contains("w:val=\"right\"") && body.contains(">480</w:t>"));
+    }
+    #[test]
+    fn invalid_or_fenced_tables_remain_literal() {
+        for text in ["| A | B |\n|---|---|\n| <unsafe> | x |","| A | B |\n|---|---|\n| x |",
+                     "~~~\n\n| A | B |\n|---|---|\n| x | y |\n~~~"] {
+            let body=answer_body(text).unwrap();
+            assert!(!body.contains("<w:tbl>") && !body.contains("<unsafe>") && body.contains("x"));
+        }
+    }
+}
+
+fn word_package(body: String, relations: String) -> Result<Vec<u8>, String> {
+    let document = format!(
+        r#"<w:document xmlns:w="{WORD}" xmlns:r="{REL_TYPES}"><w:body>{body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1080" w:right="1260" w:bottom="1080" w:left="1260" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#,
+    );
+    let document_rels =
+        format!(r#"<Relationships xmlns="{PACKAGE_RELS}">{relations}</Relationships>"#);
+    let root_rels = format!(
+        r#"<Relationships xmlns="{PACKAGE_RELS}"><Relationship Id="document" Type="{REL_TYPES}/officeDocument" Target="word/document.xml"/></Relationships>"#
+    );
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (name, part) in [
+        ("[Content_Types].xml", CONTENT_TYPES),
+        ("_rels/.rels", &root_rels),
+        ("word/document.xml", &document),
+        ("word/styles.xml", STYLES),
+        ("word/_rels/document.xml.rels", &document_rels),
+    ] {
+        archive
+            .start_file(name, options)
+            .map_err(|error| error.to_string())?;
+        archive
+            .write_all(part.as_bytes())
+            .map_err(|error| error.to_string())?;
+    }
+    archive
+        .finish()
+        .map(|archive| archive.into_inner())
+        .map_err(|error| error.to_string())
 }
 
 fn xml(text: &str) -> String {

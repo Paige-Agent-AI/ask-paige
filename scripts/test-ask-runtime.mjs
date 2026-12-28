@@ -4,18 +4,19 @@
 // Exercises the complete machinery: probe, auto model selection, streaming,
 // tool loop (list files, real `node --test` execution), receipts, manual pin,
 // PLAN-mode write refusal, unknown-pin rejection, cancellation, and the
-// truthful (non-harness) production gateway states.
+// isolation. Treat provider qualification as separate and still open.
 import { spawn, execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const exe = process.env.PAIGE_EXE
-  ? path.resolve(process.env.PAIGE_EXE)
-  : path.join(root, "src-tauri/target-test/release/paige-desktop.exe");
-const PORT = 9231;
-const LAB = "C:\\Users\\tonig\\paige-desktop-lab";
+import { startHarness, packagedPage, testImage, isolatedFixture, ownPagePort, requireGrant, runtimeProject, cancelledTurn, successfulTest, requireFixture, verifiedAnswer } from "./packaged-test-fixture.mjs";
+const exe = testImage(root, process.env.PAIGE_EXE);
+import {qualifyToolchain} from "../toolchain/qualify.mjs";
+const fixture = isolatedFixture(runtimeProject());
+fixture.env = qualifyToolchain(fixture.env, process.execPath, process.env.PAIGE_QA_RUST_BIN);
+const LAB = fixture.project;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
 const check = (name, pass, detail = "") => {
@@ -32,15 +33,13 @@ fs.writeFileSync(
 );
 
 // ---- Start the harness gateway ----
-const harness = spawn("node", [path.join(root, "scripts", "test-harness-gateway.mjs")], { stdio: "ignore" });
-await sleep(600);
+const harness = await startHarness(root, fixture.env);
 
 // ---- Launch the app with the test gateway enabled ----
 const child = spawn(exe, [], {
   env: {
-    ...process.env,
-    PATH: `${process.env.USERPROFILE}\\.cargo\\bin;${process.env.PATH}`,
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}`,
+    ...fixture.env,
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=0`,
     PAIGE_TEST_GATEWAY: "1",
     PAIGE_BROKER_TEST_MODE: "1",
   },
@@ -54,11 +53,13 @@ try {
   let target = null;
   for (let i = 0; i < 60; i++) {
     await sleep(500);
+    const PORT = ownPagePort(child, fixture.env.WEBVIEW2_USER_DATA_FOLDER);
+    if (!PORT) continue;
     try {
       const r = await fetch(`http://127.0.0.1:${PORT}/json/list`);
       if (r.ok) {
         const list = await r.json();
-        const page = list.find((t) => t.type === "page" && t.url && !t.url.startsWith("devtools://") && t.url !== "about:blank");
+        const page = packagedPage(list);
         if (page) { target = page; break; }
       }
     } catch {}
@@ -86,26 +87,22 @@ try {
   // The test drives via invoke() and polls ask_receipts/status; the streaming
   // path itself is additionally verified by the frontend listeners in the app.
 
-  // 1. Grant the broker root (tools need it).
+  requireFixture(await invoke("ask_status"));
+  // 1. Confirm this is the disposable session before using any tools.
+  if ((await invoke("broker_status"))?.granted !== false) throw Error("Expected a fresh test session");
   const g = await invoke("broker_grant_root", { root: LAB, read: true, write: true });
+  requireGrant(g,LAB);
   check("1. broker grant succeeds", g?.granted === true, JSON.stringify(g));
 
-  // 2. Gateway probe: harness healthy, production gateways truthful.
+  // 2. Verify the isolated gateway. No live provider assertions in this suite.
   const status = await invoke("ask_status");
+  requireFixture(status);
   const harnessHealth = status?.gateways?.find((h) => h.gateway === "test-harness");
-  const omnirouteHealth = status?.gateways?.find((h) => h.gateway === "omniroute");
   check("2a. test-harness gateway is healthy", harnessHealth?.reachable === true && harnessHealth?.authenticated === true, JSON.stringify(harnessHealth));
   check("2b. harness catalog present", (status?.catalog ?? []).some((c) => c.id === "harness/alpha-coder" && c.gateway === "test-harness"), JSON.stringify(status?.catalog?.slice(0, 4)));
-  check("2c. omniroute state is truthful (not falsely ready)", !omnirouteHealth || omnirouteHealth.authenticated === false || omnirouteHealth.reachable === false, JSON.stringify(omnirouteHealth));
-
-  // Detect whether a real production gateway is connected. The harness-specific
-  // assertions below pin harness/alpha-coder so they are not affected by an
-  // owner-connected OpenRouter key; a separate auto-selection assertion verifies
-  // the live gateway state.
-  const statusBefore = await invoke("ask_status");
-  const openrouterConnected = statusBefore?.openrouter_connected === true;
-
-  // 3. Auto-selection sanity check (adapts to environment).
+  check("2c. only fixture routes are present", status.gateways.length === 1 && status.catalog.every(m=>m.gateway === "test-harness"));
+  // Only the fixture qualifies for automatic selection in an isolated test.
+  requireFixture(await invoke("ask_status"));
   const autoRes = await invoke("ask_send", {
     request: {
       message: "Inspect the project files.",
@@ -116,7 +113,7 @@ try {
       model_choice: "auto",
     },
   });
-  const expectedAutoGateway = openrouterConnected ? "openrouter-direct" : "test-harness";
+  const expectedAutoGateway = "test-harness";
   check("3. auto selection chooses a healthy gateway", autoRes?.selection?.selected?.gateway === expectedAutoGateway, JSON.stringify(autoRes?.selection?.selected));
 
   // Wait for the auto turn to settle before starting the pinned harness turn.
@@ -147,7 +144,7 @@ try {
       model_choice: "test-harness::harness/alpha-coder",
     },
   });
-  check("3a. ask_send starts a pinned harness turn", sendRes?.turn_id && sendRes?.selection?.selected?.id === "harness/alpha-coder", JSON.stringify(sendRes?.selection?.selected ?? sendRes));
+  check("3a. ask_send starts a pinned harness turn", sendRes?.turn_id && sendRes?.selection?.manual_pin_honored === true && sendRes.selection.selected?.id === "harness/alpha-coder", JSON.stringify(sendRes?.selection?.selected ?? sendRes));
   check("3b. pinned harness rationale mentions selected model", String(sendRes?.selection?.rationale ?? "").includes("harness/alpha-coder"), String(sendRes?.selection?.rationale));
 
   const turn1 = sendRes.turn_id;
@@ -168,8 +165,9 @@ try {
   check("3d. model selection receipt recorded", !!selectReceipt && selectReceipt.model === "harness/alpha-coder", JSON.stringify(selectReceipt));
   check("3e. list_files tool executed", !!listReceipt && listReceipt.outcome === "ok", JSON.stringify(listReceipt));
   check("3f. run_command executed a real test run", !!runReceipt && runReceipt.outcome === "ok", JSON.stringify(runReceipt?.details ?? "").slice(0, 200));
-  check("3g. real node --test output captured", String(runReceipt?.details ?? "").includes("pass") || String(runReceipt?.details ?? "").includes("exit_code"), String(runReceipt?.details ?? "").slice(0, 120));
-  check("3h. final answer reports verified result", String(finalReceipt?.details ?? "") + String(finalReceipt?.summary ?? "") !== "" && /test|pass|exit/i.test(String(finalReceipt?.summary ?? "") + String(finalReceipt?.details ?? "")), String(finalReceipt?.summary));
+  check("3g. node --test passed with no failures", successfulTest(runReceipt,LAB));
+  check("3h. complete ordered test receipts agree with the final answer",
+    verifiedAnswer(receipts1,turn1,LAB));
 
   // 4. Manual pin: beta-analyst for a research-style question.
   const sendRes2 = await invoke("ask_send", {
@@ -242,34 +240,25 @@ try {
       model_choice: "test-harness::harness/alpha-coder",
     },
   });
-  const turn5 = sendRes5.turn_id;
+  const turn5 = sendRes5?.turn_id;
+  if (!turn5) throw Error("Slow fixture turn never started");
   await sleep(1500); // let the slow stream start
-  await invoke("ask_cancel", { turnId: turn5 });
+  if (await invoke("ask_cancel", { turnId: turn5 }) !== null) throw Error("Cancellation failed");
   let cancelled = false;
   for (let i = 0; i < 30 && !cancelled; i++) {
     await sleep(400);
     const receipts = await invoke("ask_receipts");
-    cancelled = !Array.isArray(receipts) || !receipts.some((r) => r.turn_id === turn5 && r.tool === "final_answer");
+    cancelled = cancelledTurn(receipts,turn5);
     if (cancelled) break;
   }
   // Also confirm no final receipt appears shortly after.
   await sleep(2000);
   const receipts5 = (await invoke("ask_receipts")).filter((r) => r.turn_id === turn5);
-  check("7a. cancelled turn produced no final answer", !receipts5.some((r) => r.tool === "final_answer"), receipts5.map((r) => r.tool).join(","));
-  check("7b. cancel flag cleared (second cancel is a no-op)", (await invoke("ask_cancel", { turnId: turn5 })) !== undefined);
+  check("7a. cancellation recorded and no final answer", cancelled && cancelledTurn(receipts5,turn5));
+  check("7b. a second cancellation is a no-op", (await invoke("ask_cancel", { turnId: turn5 })) === null);
 
-  // 8. Bogus OpenRouter key is refused and does not overwrite a valid key.
-  const before = await invoke("ask_status");
-  const hadValidKey = before?.openrouter_connected === true;
-  const bogus = await invoke("ask_connect_openrouter", { key: "sk-or-v1-bogus-key-for-negative-test" });
-  const after = await invoke("ask_status");
-  check("8a. bogus OpenRouter key rejected", !!bogus?.__err, JSON.stringify(bogus).slice(0, 140));
-  if (hadValidKey) {
-    check("8b. valid owner key remains connected after bogus attempt", after?.openrouter_connected === true, JSON.stringify(after?.openrouter_connected));
-  } else {
-    check("8b. no key retained after rejection", after?.openrouter_connected === false, JSON.stringify(after?.openrouter_connected));
-  }
-
+  // Live connection checks 8a/8b remain separate release prerequisites.
+  console.log("HELD 8a/8b. External provider rejection and retention require separate qualification.");
   const failed = results.filter((r) => !r.pass).length;
   console.log(`\n${results.length - failed}/${results.length} ask runtime checks passed`);
   exitCode = failed === 0 ? 0 : 1;
@@ -282,3 +271,4 @@ try {
   try { harness.kill(); } catch {}
   process.exit(exitCode);
 }
+

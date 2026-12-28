@@ -17,7 +17,7 @@ pub(crate) fn composer_skill(id: &str) -> Result<ComposerSkill, String> {
     serde_json::from_str::<Vec<ComposerSkill>>(include_str!("../../src/skills.json"))
         .map_err(|_| "Could not load the built-in skills.")?
         .into_iter().find(|skill| skill.id == id)
-        .ok_or_else(|| "That skill is not available in PAIGE Desktop.".into())
+        .ok_or_else(|| "That skill is not available in Ask PAIGE.".into())
 }
 
 pub(crate) fn resolve(app: &tauri::AppHandle, id: &str) -> Result<ComposerSkill, String> {

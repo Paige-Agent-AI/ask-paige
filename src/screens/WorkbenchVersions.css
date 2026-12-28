@@ -78,3 +78,31 @@
 @media (pointer: coarse) {
   .draft-review .pd-button { min-block-size: 2.75rem; }
 }
+
+.draft-review { grid-template-columns: minmax(0, 1fr); }
+.draft-review-actions { align-items: center; max-inline-size: 100%; }
+.draft-review-actions .pd-button {
+  min-block-size: 2.25rem;
+  block-size: auto;
+  padding-block: var(--pd-space-1);
+  white-space: normal;
+}
+.draft-review-actions .ask-answer-file { min-inline-size: 0; }
+.draft-review-import {
+  border-block-start: 1px solid var(--pd-border);
+  padding-block-start: var(--pd-space-2);
+  inline-size: 100%;
+}
+.draft-review-import p { margin-block-start: var(--pd-space-1); font-size: var(--pd-text-sm); }
+.draft-review-previews figcaption { font-size: var(--pd-text-sm); color: var(--pd-text-muted); }
+.draft-review .draft-document-preview { background: var(--pd-bg-input); line-height: 1.55; }
+.draft-review :is(button,select,[tabindex="0"]):focus-visible {
+  outline: 2px solid var(--pd-focus);
+  outline-offset: 2px;
+}
+@media (pointer: coarse) {
+  .draft-review-actions :is(.pd-button, .ask-file-link) { min-block-size: 2.75rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .draft-review .pd-button { transition: none; }
+}

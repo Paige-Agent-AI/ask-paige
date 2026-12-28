@@ -71,7 +71,9 @@ export function ReasoningPill({ status, choice, disabled, onSet }: ReasoningPill
               {TITLES[level]}
             </button>
           ))}
-          <p><small>Levels appear only for models with verified reasoning support.</small></p>
+          <p><small>{model.gateway === "opencode-go"
+            ? "You allowed project work on OpenCode Go. Its levels are your choice, not a check PAIGE ran \u2014 leave Auto if a reply comes back empty."
+            : "Levels appear only for models with verified reasoning support."}</small></p>
         </div>
       )}
     </div>

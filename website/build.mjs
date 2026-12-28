@@ -422,8 +422,20 @@ async function build(configPath, options) {
     members.push({ path, bytes: bytes.length, sha256: sha256(bytes) });
   }
   const windows = process.platform === 'win32';
+  // Direct Windows bsdtar input also stores wall-clock creation times.
+  // Specify the same stable release metadata for each entry with mtree.
   const result = windows
-    ? spawnSync('tar', ['-a', '-cf', fileURLToPath(archive), '-C', fileURLToPath(dist), ...files])
+    ? spawnSync('tar', ['--format', 'zip', '-cf', fileURLToPath(archive), '@-'], {
+        cwd: fileURLToPath(dist),
+        env: { ...process.env, TZ: 'UTC' },
+        input: '#mtree\n' + members.map(({ path, bytes }) => {
+          if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/.test(path)) {
+            throw new Error('Unexpected release path for Windows packaging.');
+          }
+          return path + ' type=file mode=0644 uid=0 gid=0 time=' + stableFileTime.getTime() / 1000
+            + ' size=' + bytes + ' content=' + path + '\n';
+        }).join(''),
+      })
     : spawnSync('zip', ['-q', '-X', '-', ...files], { cwd: fileURLToPath(dist) });
   if (result.error || result.status !== 0) {
     throw new Error(result.stderr?.toString().trim() || result.error?.message || 'Could not package the landing site.');

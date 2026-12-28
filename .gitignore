@@ -45,3 +45,5 @@ target-test/
 # Exclude all evidence screenshots from publication
 docs/evidence/*.png
 
+
+src-tauri/target/

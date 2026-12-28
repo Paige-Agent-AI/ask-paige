@@ -69,6 +69,7 @@ export interface AskStatus {
   reasoning_level?: string | null;
   sovereign_window?: SovereignWindow | null;
   opencode_go_in_auto?: boolean;
+  go_project_work?: boolean;
 }
 
 export interface SovereignWindow {

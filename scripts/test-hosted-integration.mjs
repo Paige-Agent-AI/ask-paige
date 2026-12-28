@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import ts from "typescript";
+import { compileFixture } from "./fixture-compiler.mjs";
 import { createInferenceHandler } from "../website/inference/handler.mjs";
 import { createConversationStore } from "../website/inference/store.mjs";
 
@@ -25,9 +25,10 @@ async function waitFor(predicate, timeout = 6000) {
   return false;
 }
 
+const source = readFileSync(new URL("../src/adapter/web.ts", import.meta.url), "utf8");
+const outputText = await compileFixture(source);
+
 function loadWeb(fetchImpl, sessionStorage) {
-  const source = readFileSync(new URL("../src/adapter/web.ts", import.meta.url), "utf8");
-  const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
   const exports = {};
   const EventSource = class { constructor() {} close() {} };
   new Function("exports", "fetch", "sessionStorage", "EventSource", outputText)(exports, fetchImpl, sessionStorage, EventSource);

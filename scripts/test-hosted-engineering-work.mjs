@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import ts from "typescript";
+import { compileSources } from "./fixture-compiler.mjs";
 
 const operationId = "34950f76-4ec8-4ee1-8f60-b74ca9157619";
 const workId = "86be59bf-274e-4cbf-b485-ed87f05743b9";
@@ -17,11 +16,13 @@ const result = {
 const evidence = { diff: "+sample change", stdout: "runner output", stderr: "" };
 const settled = { ...identity, status: "succeeded", dispatchMarked: true, result, evidence };
 
+const compiled = await compileSources([
+  "../src/adapter/web.ts",
+  "../src/ask/hostedEngineeringWork.ts",
+]);
+
 function load(path, globals) {
-  const source = readFileSync(new URL(path, import.meta.url), "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  });
+  const outputText = compiled(path);
   const exports = {};
   new Function("exports", ...Object.keys(globals), outputText)(exports, ...Object.values(globals));
   return exports;
