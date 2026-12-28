@@ -64,6 +64,7 @@ export interface UseAskResult {
   observeHostedReply: (turn: AcceptedTurn) => boolean;
   cancel: () => Promise<void>;
   refresh: (allConnections?: boolean) => Promise<void>;
+  refreshIfStale: (maxAgeMs?: number) => Promise<void>;
   connectOpenrouter: (key: string) => Promise<boolean>;
   disconnectOpenrouter: () => Promise<void>;
   connectOmniroute: (key: string) => Promise<void>;
@@ -135,7 +136,11 @@ export function useAsk(): UseAskResult {
       setStatus(current => current && { ...current, ...change });
     }
   }, []);
-  const refresh = useCallback(async (allConnections = false) => {
+  // Freshness, not re-dialling: opening or switching chats must not churn healthy connections, so
+     // callers ask for status only when the cached copy has actually aged out (Owner direction
+     // 2026-12-28, connection lifecycle S-2).
+     const statusAt = useRef(0);
+     const refresh = useCallback(async (allConnections = false) => {
     const id = ++refreshId.current;
     setRefreshingModels(allConnections && hostAdapter.isNative);
     try {
@@ -150,6 +155,7 @@ export function useAsk(): UseAskResult {
       if (allConnections && hostAdapter.isNative) setSovereignError(null);
       setStatus(s);
       setStatusFailure(null);
+      statusAt.current = Date.now();
     } catch (e) {
       if (id !== refreshId.current) return;
       if (hostAdapter.isNative) {
@@ -163,6 +169,11 @@ export function useAsk(): UseAskResult {
       if (id === refreshId.current) setRefreshingModels(false);
     }
   }, []);
+
+  const refreshIfStale = useCallback(async (maxAgeMs = 120_000) => {
+    // A missing status is not merely an old one: always probe when we have never had one.
+    if (statusAt.current === 0 || Date.now() - statusAt.current > maxAgeMs) await refresh();
+  }, [refresh]);
 
   useEffect(() => {
     let mounted = true;
@@ -519,6 +530,7 @@ export function useAsk(): UseAskResult {
     observeHostedReply,
     cancel,
     refresh,
+    refreshIfStale,
     connectOpenrouter,
     disconnectOpenrouter,
     connectOmniroute,

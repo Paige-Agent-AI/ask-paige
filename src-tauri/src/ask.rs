@@ -474,6 +474,13 @@ fn sovereign_window_at(window: Option<crate::secrets::SovereignWindow>, now: jif
 mod founder_session {
     use std::ffi::c_void;
     const ENDPOINT:&str="http://127.0.0.1:8000/v1";
+    // The connection helper parks on this event between checks. Signalling it lets launch, a send
+    // that needs her, or an owner "check now" wake the tunnel immediately instead of waiting out the
+    // helper's own 30-second timer (Owner direction 2026-12-28: connection lifecycle is foundational).
+    pub(super) const RECONNECT_EVENT:&str="Local\\AskPaigeFounderReconnect25";
+    // One wake per window, so a page of status calls cannot hammer the supervisor.
+    const WAKE_INTERVAL:u64=20;
+    static LAST_WAKE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Session { pid:u32, created:u64 }
@@ -487,6 +494,8 @@ mod founder_session {
         fn GetProcessTimes(h:*mut c_void, created:*mut u64, end:*mut u64, kernel:*mut u64, user:*mut u64)->i32;
         fn QueryFullProcessImageNameW(h:*mut c_void, flags:u32, name:*mut u16, len:*mut u32)->i32;
         fn CloseHandle(h:*mut c_void)->i32;
+        fn OpenEventW(access:u32, inherit:i32, name:*const u16)->*mut c_void;
+        fn SetEvent(h:*mut c_void)->i32;
     }
     fn listener(table:&[u32], pid:u32)->bool {
         let Some((&count,rows))=table.split_first() else {return false};
@@ -521,12 +530,72 @@ mod founder_session {
         String::from_utf16_lossy(name).eq_ignore_ascii_case(r"C:\Program Files\Amazon\SessionManagerPlugin\bin\session-manager-plugin.exe")
             && listener(data,session.pid)
     }
+    pub(super) enum Wake { Signalled, NoHelper, Blocked }
+
+    /// Ask the supervisor to reconnect now. Signals only: it never launches a process, never starts a
+    /// cloud resource, and never widens authority. The supervisor owns the process; the owner owns any
+    /// protective stop it has deliberately taken.
+    pub(super) fn wake() -> Wake {
+        let wide: Vec<u16> = RECONNECT_EVENT.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: null-terminated UTF-16 name built above, EVENT_MODIFY_STATE only, handle closed on
+        // every path. SetEvent releases a wait; nothing is written.
+        unsafe {
+            let h = OpenEventW(0x2, 0, wide.as_ptr());
+            if h.is_null() { return Wake::NoHelper }
+            let ok = SetEvent(h) != 0;
+            CloseHandle(h);
+            if ok { Wake::Signalled } else { Wake::Blocked }
+        }
+    }
+
+    fn session_file() -> Option<std::path::PathBuf> {
+        std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+            .map(|d| d.join(r"PaigeFounderConnection\active.json"))
+    }
+
+    pub(super) fn session_file_present() -> bool {
+        session_file().is_some_and(|p| p.exists())
+    }
+
+    fn current_session_valid() -> bool {
+        session_file().and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<Session>(&b).ok())
+            .is_some_and(active)
+    }
+
+    pub(super) fn wake_budget_spent() -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or_default();
+        let previous = LAST_WAKE.swap(now, std::sync::atomic::Ordering::Relaxed);
+        // Also treats a clock rollback as "fresh", so the app cannot be locked out of ever waking.
+        now < previous || now.saturating_sub(previous) >= WAKE_INTERVAL
+    }
+
     pub(super) fn require(url:&str)->Result<(),String>{
         if url.trim_end_matches('/')!=ENDPOINT {return Ok(())}
-        let valid=std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
-            .and_then(|d|std::fs::read(d.join(r"PaigeFounderConnection\active.json")).ok())
-            .and_then(|b|serde_json::from_slice::<Session>(&b).ok()).is_some_and(active);
-        if valid {Ok(())} else {Err("PAIGE Sovereign is offline. Refresh status when your private connection returns.".into())}
+        if current_session_valid() {return Ok(())}
+        // Fail closed, but not passively. The verification above still has to pass before anything is
+        // sent, so this can only shorten the wait for a check that was already mandatory.
+        if wake_budget_spent() {
+            match wake() {
+                Wake::Signalled => {
+                    for _ in 0..8 {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        if current_session_valid() { return Ok(()) }
+                    }
+                    return Err("Still waking your private connection. Nothing was sent and your draft is here.".into());
+                }
+                Wake::NoHelper if session_file_present() =>
+                    return Err("Your private connection helper has stopped. Nothing was sent and your draft is here. It restarts at sign-in; you can also wake it from Connections.".into()),
+                Wake::NoHelper =>
+                    return Err("No private connection is set up on this computer, so PAIGE Sovereign stays offline. Nothing was sent.".into()),
+                Wake::Blocked =>
+                    return Err("PAIGE Sovereign is offline and the private connection could not be woken. Your draft is here and nothing was sent.".into()),
+            }
+        }
+        // Deliberately does not promise automatic recovery: if the sovereign controller stopped itself
+        // for an integrity fault, that stop is a human decision and the app must not undo it.
+        Err("PAIGE Sovereign is offline. Nothing was sent and your draft is here - your words stay on this computer unless you choose a model that leaves it. If the connection was stopped for safety, it stays stopped until you say otherwise.".into())
     }
     #[test]
     fn only_exact_forwarder_owns_private_port(){
@@ -6032,6 +6101,31 @@ mod voice_tests {
         // External routes stay minimal: personality yes, named company facts no.
         assert!(!go[0]["content"].as_str().unwrap().contains("Alijah"),
             "named company facts must not ride a third-party transport by default");
+    }
+
+    #[test]
+    fn waking_the_private_connection_stays_failsafe_and_honest() {
+        // 1. Any endpoint that is not the founder loopback is unaffected: the wake path exists only
+        //    for the private connection, so no other route can be pushed into it.
+        founder_session::require("http://127.0.0.1:9999/v1").expect("non-loopback endpoint must not be gated");
+        founder_session::require("https://api.openrouter.example/v1").expect("external route must not be gated");
+
+        // 2. The wake budget actually throttles: a second attempt immediately after a spend must not
+        //    signal the helper again, so a page of status calls cannot hammer the supervisor.
+        let first = founder_session::wake_budget_spent();
+        let second = founder_session::wake_budget_spent();
+        assert!(first, "the first attempt in a fresh process may wake");
+        assert!(!second, "an immediate second attempt must be suppressed");
+
+        // 3. Every refusal on this path states that nothing was sent. The owner's words must never be
+        //    quietly forwarded to another provider to keep a conversation moving.
+        if let Err(reason) = founder_session::require("http://127.0.0.1:8000/v1") {
+            assert!(reason.contains("nothing was sent") || reason.contains("Nothing was sent"),
+                "a sovereign refusal must confirm nothing left the machine: {reason}");
+            let lower = reason.to_lowercase();
+            assert!(!lower.contains("switched to") && !lower.contains("fell back"),
+                "no automatic provider substitution may be implied: {reason}");
+        }
     }
 
     #[test]

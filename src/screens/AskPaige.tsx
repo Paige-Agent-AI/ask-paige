@@ -779,7 +779,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const wasVisible = useRef(visible);
 
   useEffect(() => {
-    if (visible && !wasVisible.current) void ask.refresh();
+    // Returning to the window is a real staleness boundary, but rapid alt-tabs must not each start a
+    // provider probe.
+    if (visible && !wasVisible.current) void ask.refreshIfStale(60_000);
     wasVisible.current = visible;
   }, [visible, ask.refresh]);
 
@@ -1300,7 +1302,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     setChatError(null);
     setHistoryLoaded(false);
     setHistoryAttempt((attempt) => attempt + 1);
-    void ask.refresh();
+    // Chat switching is navigation. It keeps the cached connection state, the catalog and any running
+    // Work untouched; it only refreshes if that cache has genuinely aged out.
+    void ask.refreshIfStale();
   };
 
   const reloadConversations = () => {

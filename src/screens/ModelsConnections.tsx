@@ -603,9 +603,19 @@ function NativeModelsConnections() {
   const [writes, setWrites] = useState<string[]>([]);
   const [writeSaving, setWriteSaving] = useState(false);
   const [writeProblem, setWriteProblem] = useState("");
+  // Model Fabric roster surface (Owner priority 2026-12-28): the commands already existed
+  // (ask_sovereign_roster / ask_set_sovereign_roster, both registered) with no caller in the UI, which
+  // is why sovereign Build stayed locked even after a model proved tool-capable. This wires them.
+  const [roster, setRoster] = useState<string[]>([]);
+  const [toolRoster, setToolRoster] = useState<string[]>([]);
+  const [rosterSaving, setRosterSaving] = useState(false);
+  const [rosterProblem, setRosterProblem] = useState("");
   useEffect(() => {
     if (open !== "sovereign") return;
     invoke<string[]>("ask_provider_writes").then(setWrites).catch(() => setWrites([]));
+    invoke<{ models: string[]; tool_models: string[] }>("ask_sovereign_roster")
+      .then((value) => { setRoster(value.models ?? []); setToolRoster(value.tool_models ?? []); })
+      .catch(() => { setRoster([]); setToolRoster([]); });
   }, [open]);
   // A pull request needs a connected repository, so the choices state that instead
   // of accepting a grant that could never run.
@@ -644,6 +654,29 @@ function NativeModelsConnections() {
     catch (error) { setWriteProblem(String(error instanceof Error ? error.message : error)); }
     finally { setWriteSaving(false); }
   };
+  const saveRoster = async (models: string[], toolModels: string[]) => {
+    setRosterSaving(true);
+    setRosterProblem("");
+    try {
+      const value = await invoke<{ models: string[]; tool_models: string[] }>("ask_set_sovereign_roster",
+        { models, tool_models: toolModels });
+      setRoster(value.models ?? []);
+      setToolRoster(value.tool_models ?? []);
+    } catch (error) {
+      // A declined Windows confirmation is an outcome, not a failure: report it without retrying.
+      setRosterProblem(String(error instanceof Error ? error.message : error));
+    } finally {
+      setRosterSaving(false);
+    }
+  };
+  // Only models the private connection reports right now can be qualified for tools. A configured
+  // model that is not being served stays visible and unchecked rather than selectable - the roster is
+  // an intent, the live catalog is a fact, and the product must not blur them.
+  const servedSovereign = (ask.statusFailure ? [] : ask.status?.catalog ?? [])
+    .filter((model) => model.gateway === "sovereign").map((model) => model.id);
+  const withTool = (id: string, on: boolean) => on
+    ? Array.from(new Set([...toolRoster, id]))
+    : toolRoster.filter((existing) => existing !== id);
   const privateChat = privateChatStatus(ask.statusFailure ? null : ask.status);
   const checkingPrivate = checking || (!ask.status && !ask.statusFailure);
   const catalog = ask.statusFailure ? [] : ask.status?.catalog ?? [];
@@ -787,6 +820,47 @@ function NativeModelsConnections() {
                             : "No connector writes allowed — her own route is read-only."}
                       </p>
                       {writeProblem && <p className="connection-error" role="alert">{writeProblem}</p>}
+                    </div>
+                    <div className="connection-permissions" role="group" aria-labelledby="roster-title">
+                      <p className="connection-permissions-title" id="roster-title">Her own intelligence</p>
+                      <p className="connection-help">
+                        Which models count as PAIGE&rsquo;s own, and which of them may use tools and Build.
+                        Auto only ever chooses from this list, and a change asks you on Windows first.
+                      </p>
+                      {roster.length === 0 && (
+                        <p className="connection-help">No models listed yet. Connect the private
+                          connection, then refresh to see what it reports.</p>
+                      )}
+                      {roster.map((id) => {
+                        const served = servedSovereign.includes(id);
+                        return (
+                          <label className="connection-permission-row" key={id}>
+                            <span>{modelLabel(`sovereign::${id}`)}
+                              <small>{served
+                                ? "reported by your private connection right now"
+                                : "not reported by the connection right now"}</small>
+                            </span>
+                            <input type="checkbox" checked={toolRoster.includes(id)}
+                              disabled={rosterSaving || !served}
+                              onChange={(event) => void saveRoster(roster, withTool(id, event.target.checked))} />
+                          </label>
+                        );
+                      })}
+                      <p className="connection-permissions-state" role="status">
+                        {rosterSaving ? "Saving…" : toolRoster.length
+                          ? `Qualified for tools and Build: ${toolRoster.map((id) => modelLabel(`sovereign::${id}`)).join(", ")}.`
+                          : roster.length
+                            ? "None qualified yet — she can talk on her own intelligence but not do Build work with it."
+                            : ""}
+                      </p>
+                      {roster.filter((id) => !servedSovereign.includes(id)).length > 0 && !rosterSaving && (
+                        <p className="connection-help">
+                          {roster.filter((id) => !servedSovereign.includes(id)).length} listed model(s)
+                          aren&rsquo;t being served at the moment. They stay unqualified rather than
+                          selectable, so nothing can promise a model that isn&rsquo;t there.
+                        </p>
+                      )}
+                      {rosterProblem && <p className="connection-error" role="alert">{rosterProblem}</p>}
                     </div>
                   </>
                 )}
