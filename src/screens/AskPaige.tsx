@@ -3355,8 +3355,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 sendDisabled={!!goBlock || !canSubmit || !input.trim() || !historyLoaded || preparingTurn || chatPending || !!runningChatId || projectPicker || !!activeChat?.archived || staged.pending || staged.entries.length > 0}
                 mode={displayedMode}
                 onSetMode={switchMode}
-                modeLocked={!!workflowDraft || !!savedTask}
-                modeHint={goBlock ?? modeHint}
+                modeLocked={!!workflowDraft}
+                modeHint={goBlock ?? (savedTask ? "This paused task keeps the mode it was saved with. Your choice here applies to the next turn." : modeHint)}
                 onOpenVoice={hosted ? () => setVoiceOpen(true) : undefined}
                 onPickFiles={hosted ? () => void staged.pickWeb() : undefined}
                 workspaceLabel={(pinnedWorkspace ?? pendingWorkspace) ? "▦ " + folderName((pinnedWorkspace ?? pendingWorkspace) as string) : "◇ No project"}

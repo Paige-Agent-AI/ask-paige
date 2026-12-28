@@ -787,7 +787,9 @@ impl ChatsStore {
                             || flow.restart_before_tests || flow.file_scope.is_some()
                             || flow.word_report || flow.visual.is_some()
                     }) || may_send_while_paused {
-                    return Err("The project or task changed. Review it before sending your draft.".into());
+                    return Err("This paused task was saved against a different project or workflow, so it was \
+not sent. Resume the task to continue it as saved, or send a new instruction to start fresh. Your draft \
+is still here.".into());
                 }
             }
             let at = now_ms();
