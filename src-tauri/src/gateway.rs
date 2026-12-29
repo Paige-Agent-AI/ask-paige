@@ -436,9 +436,12 @@ pub fn qualified_sovereign(id: &str, roster: &[String]) -> bool {
 // (secrets::default_sovereign_models); at runtime the stored roster decides.
 // ---------------------------------------------------------------------------
 
-/// Where a capability claim comes from. Advertised strength must never exceed
-/// provenance strength: Declared (owner assertion about a served artifact) may
-/// carry plan-lane reads; BUILD advertisement requires Probed evidence.
+/// Where a capability claim comes from. Owner ruling 2026-12-29 (parity plan A2): the
+/// stored roster IS the runtime authority - a Declared roster entry (owner assertion about
+/// the served artifact) qualifies the lanes, and Probed is the stronger, expiry-bound
+/// evidence tier kept for diagnostics and any future tightening; production decisions read
+/// provenance presence, not its strength (round-4 LOW-1 reconciliation: the former "BUILD
+/// advertisement requires Probed" wording overclaimed against the roster-authority ruling).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolProvenance {
     /// Owner listed the model as tool-qualified (Models & Connections assertion).
@@ -474,8 +477,10 @@ pub fn sovereign_tool_provenance(id: &str, cfg: &crate::secrets::GatewayConfig) 
     cfg.sovereign_tool_models().iter().any(|m| m == id).then_some(ToolProvenance::Declared)
 }
 
-/// True only when the model's tool qualification is Probed - the strength BUILD work
-/// requires. Declared alone stays honest as plan-lane scoped reads until Phase A2 probes run.
+/// True only when the model's tool qualification is Probed. No production lane branches on
+/// it today (roster authority above); the qualification tests pin the ladder so any future
+/// strength-gated decision has a verified predicate.
+#[cfg(test)]
 pub fn sovereign_tools_probed(id: &str, cfg: &crate::secrets::GatewayConfig) -> bool {
     matches!(sovereign_tool_provenance(id, cfg), Some(ToolProvenance::Probed))
 }
