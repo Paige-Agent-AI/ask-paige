@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {createHash} from "node:crypto";
-import {prepareDiscovery,assessDiscovery,comparisonPrompt,assessComparison} from "./eval-paige-routing.mjs";
+import {prepareDiscovery,assessDiscovery,comparisonPrompt,assessComparison,
+  matchedPrompt,assessMatchedDiscovery} from "./eval-paige-routing.mjs";
 
 test("comparison grader needs round-trip evidence on one route, not a plausible reply",()=>{
   const meta={turn_id:"one",gateway:"test-harness",model:"fixture"};
@@ -82,4 +83,39 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
     assert.equal(grade(changed).matched,false);
   }
   assert.throws(()=>grade({...chat,project_roots:[dir.path]}),/project mismatch/);
+  // Same fixture, two independently executed read sequences after an existing conversation.
+  const sequence = (turn_id,base)=>{
+    const events=structuredClone(execution);
+    const bytes=Buffer.byteLength(content);
+    events[6].details=JSON.stringify({...JSON.parse(events[6].details),total_bytes:bytes,
+      delivered_bytes:bytes,next_offset_bytes:null});
+    events.splice(2,0,event("list_files","started",{call_id:"list"},"tool_start"),
+      event("list_files","ok",{files:[{rel_path:target,size:bytes}]},"tool"),
+      event("model_round","tools_returned"));
+    return events.map((e,i)=>({...e,turn_id,timestamp:base+i}));
+  };
+  const messages=turn_id=>[{role:"user",turn_id,text:matchedPrompt},
+    {...meta,role:"assistant",turn_id,text:code+" "+target+" Validate meal counts before export."}];
+  const paired={project_roots:[project],messages:[...chat.messages,...messages("p"),...messages("b")],
+    execution:[...execution,...sequence("p",10),...sequence("b",40)]};
+  const assess=(chats,p="p",b="b")=>assessMatchedDiscovery(key,{chats},p,b,meta.gateway,meta.model).read_trace_match;
+  assert.equal(assess([paired]),true);
+  const fresh = {...paired,messages:paired.messages.slice(2),execution:paired.execution.slice(execution.length)};
+  assert.equal(assess([fresh]),true);
+  assert.throws(()=>assess([{...fresh,project_roots:[dir.path]}]),/project mismatch/);
+  assert.equal(assess([{...fresh,execution:fresh.execution.filter(e=>e.turn_id==="p")}]),false);
+  assert.equal(assess([paired],"b","p"),false);
+  assert.throws(()=>assess([paired],"p","p"),/distinct/);
+  const half=id=>({...paired,messages:paired.messages.filter(m=>m.turn_id===id),
+    execution:paired.execution.filter(e=>e.turn_id===id)});
+  assert.equal(assess([half("p"),half("b")]),false);
+  for (const mutate of [
+    e=>e.splice(2,2), e=>e[6].model="different", e=>e[9].details="{}",
+    e=>e.splice(5,0,event("run_command","ok",{},"tool")),
+    e=>e[9].details=JSON.stringify({...JSON.parse(e[9].details),offset_bytes:1})
+  ]) {
+    const changed=sequence("b",40);
+    mutate(changed);
+    assert.equal(assess([{...paired,execution:[...sequence("p",10),...changed.map(e=>({...e,turn_id:"b"}))]}]),false);
+  }
 });
