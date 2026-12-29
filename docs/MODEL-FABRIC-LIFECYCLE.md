@@ -152,3 +152,14 @@ binding + grant present, capability absent. Single-source-ifying these is direct
 - Whether `saved.pending` non-empty with `blocked:null` can dead-end the resume card (timing).
 - Any budget test for Go work-lane payloads — none exists.
 - The UI control behind `cfg.selection=="manual"` (`manual_pin`) — not located.
+
+## Post-trace live discovery (20:38Z): silent 12,000-byte read truncation
+
+Observed while PAIGE scoped-read this very document: the `read_file` grant delivers content but
+**caps at 12,000 bytes, with no continuation mechanism and no truncation marker in the delivered
+slice** — she detected it only because the metadata size (12,109) disagreed with the mid-sentence
+ending. Consequences: (a) agents silently receive partial evidence; any summary they then write
+of a large doc is *unknowingly* incomplete — a correctness hazard for §3/§7 document work;
+(b) adds to Phase B: delivered-content boundaries (truncation, read caps) must be surfaced as
+explicit receipt fields (`truncated_at`, `delivered_bytes/total_bytes`), never inferred from
+mid-sentence clues. Evidence: `custody\ZONES\RC13\LIVE-LIFECYCLE-READ.json`.
