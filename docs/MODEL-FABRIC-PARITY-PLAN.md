@@ -145,6 +145,27 @@ Integration rules (both sides):
    gateway.rs registry, broker.rs grant/status are OpenCode-owned until explicit handback;
    Codex tool implementations live in their modules plus tool-schema additions.
 
+## Independent verification record (parity implementation)
+
+| Round | Verdict | Key finding | Resolution |
+|---|---|---|---|
+| 1 (`f43a1da..ce753c8`) | NEEDS-CHANGES | B1: new lane unsendable (send/round/dispatch still one-read_file+const); B2: clear-then-retain = dead; H1 delegate leak; H2 stale resume flag; H3 transient-as-revoked; H4 prompt lies | all closed `e4eac9d` |
+| 2 (`e4eac9d`) | STILL NEEDS-CHANGES | **the fix repeated the class**: awareness array retained but unsendable → ordinary sovereign text hard-fails (N1); provenance branch broke private-Build empty-array invariant (N2); non-project turns advertise undispatchable reads (N3) | single `SovereignLane` model, all three layers consume one decision `eb95abc` |
+| 3 (`eb95abc`) | **SAFE TO STAGE** (independent cargo re-run 349/349 ×2) | N1/N2/N3/B2 CLOSED; caller-audit refuted smuggling; only LOW-1 (retry prompt coherence) + LOW-2 (send predicate duplicates name-sets, benign-unreachable) + L3 seam (units can't run run_turn) | LOW-1 fixed `e3df1b9`; LOW-2 accepted as design debt with rationale |
+
+**Standing lesson recorded**: a fix at one layer of a multi-layer gate system is not a fix. The lane model (one decision, three consumers, cross-layer tests) is the structural remedy, and the L3 pass must keep testing the assembled turn end-to-end, never the predicate alone.
+
+## L3 behavioural qualification scenarios (run on the RC14 test-lane + live mainline after promotion)
+
+These are the reviewer's item-7 integration cases — the unit tier cannot reach them:
+1. **Plain sovereign text turn** (non-conversation-class, unqualified/no pin): answers normally AND can execute `capabilities_status` with a receipt (N1 regression guard).
+2. **Mid-conversation bound read**: `what did we change? show me the diff` (project=true, history present) → ReadSurface lane → `git_diff`/`read_file` execute; a `Read src/x.ts` prose-without-prefix still reads.
+3. **Private Build card completes rounds 0–3** (read→propose→write+native approval→test) with the empty-array invariant intact (N2 guard).
+4. **Resumed non-engineering checkpoint** answers text-only, no over-advertised tools (N3 guard).
+5. **Advertise==dispatch**: on every lane, a model call for a non-advertised tool yields a named `refused` receipt, never silent execution or silent drop.
+6. **Awareness honesty**: on an awareness turn, the model can name its four tools and its limits, and `attach_project` yields a native confirmation, not a silent grant.
+7. **PAIGE's own demonstration (owner item 3/4, closes ANT-194 only when done by HER)**: bound `desktop-recovery`, plain-language request → she reads, then writes `paige-live/` file → native per-edit approval → applied with readback receipt + commit, all through her sovereign intelligence.
+
 ## Deliberately NOT proposed (conflicts with fixed constraints)
 
 - Silent fallback chains across providers (only opt-in, receipted, announced).
