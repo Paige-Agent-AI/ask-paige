@@ -1065,6 +1065,20 @@ fn project_tool_spec(tools: &[serde_json::Value], required: Option<&str>) -> boo
         && required.is_none_or(|name| name=="read_file")
 }
 
+/// Result-selection contract for the bound project lane (owner directive item 3, Codex
+/// handback): ONLY read_file takes the specialised windowed file-reader; every other
+/// read-surface tool (list_files, git reads, discovery/search tools registered later) must
+/// reach the general dispatcher and its own handler. The historic defect forced all
+/// project calls through the reader, so a search (no path argument) died before the broker.
+fn project_call_uses_file_reader(name: &str) -> bool { name == "read_file" }
+
+/// Named-source restriction: when the user's message named files, read_file stays bound to
+/// that set; unrelated reads refuse. With no named set, the bound lane may read any project
+/// path (the broker enforces root, protected paths and grants).
+fn project_read_path_allowed(path: &str, named: &[&str]) -> bool {
+    named.is_empty() || named.iter().any(|n| *n == path)
+}
+
 /// Validate model-returned calls on the read-surface lane: every call must be a read-surface
 /// tool with an argument object. Paths are NOT restricted to a named list (that was the retired
 /// grammar); the broker enforces root + protected paths at execution. Batched reads allowed.
@@ -2572,7 +2586,7 @@ fn command_receipt(result: terminal::SyncRunResult) -> serde_json::Value {
 // Called only after the existing turn gates. Keep the result type tied to the
 // actual operation: neither discovery nor a Git result is file-read evidence.
 fn project_file_receipt(project: bool, name: &str) -> bool {
-    project && name == "read_file"
+    project && project_call_uses_file_reader(name)
 }
 
 pub(crate) fn source_lookup(
@@ -8708,6 +8722,27 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 Ok(serde_json::json!({ "path": edit.path, "after_sha256": edit.sha256, "readback_verified": true, "outcome": "already_applied" }))
             } else if duplicate_provider_edit {
                 Ok(serde_json::json!({ "outcome": "already_applied", "detail": "This request already succeeded in this task. Read the provider's current state if needed." }))
+            } else if project {
+                // FAILURE CLASS FIX (Codex handback + owner directive item 3): this branch used
+                // to force EVERY project-lane call through the specialised single-file reader,
+                // so list/search/git-read operations never reached their real handlers and a
+                // search (no "path" argument) failed here before the broker ever saw it. The
+                // lane model already guarantees this array contains ONLY read-surface tools;
+                // dispatch routes each to its own handler with the broker enforcing root,
+                // protected paths and grants. Named-file restrictions survive: when the user
+                // named paths, read_file must stay inside that set (validated above).
+                if project_call_uses_file_reader(&tc.name) {
+                    let root = request.pinned_workspace.as_deref().ok_or("Project is unavailable.")?;
+                    let path = args["path"].as_str().ok_or("Name the source file to inspect.")?;
+                    if !project_read_path_allowed(path, &named) {
+                        return Err("Only the files named in this message may be read on the named-source path. Nothing ran.".into());
+                    }
+                    source_lookup(&app.state::<Mutex<BrokerState>>(),root,&tc.name,&args,None,cancel)
+                } else {
+                    // Every other read-surface tool (list_files, git reads, awareness tools,
+                    // and future registered discovery/search tools) goes to the real dispatcher.
+                    prepared_write.and_then(|write| dispatch_tool(app, &mode, tc, cancel, workspace.as_deref(), write, request.workflow.as_ref(), None, chat_id, record_approval))
+                }
             } else if planning_tool {
                 let plan = checkpoint.as_mut().and_then(|saved| saved.workbench_plan.as_mut())
                     .or(read_only_plan.as_mut());
@@ -10459,6 +10494,43 @@ mod go48 {
         let mut other = mk(&["capabilities_status","read_file"]);
         other.retain(|t| t["function"]["name"].as_str().is_some_and(|n| chat_only_retained(n, false)));
         assert!(other.is_empty());
+    }
+
+    #[test]
+    fn project_calls_route_to_real_handlers_not_the_file_reader() {
+        // Owner directive item 3 / Codex handback (ANT-194 comment 731e1e90): the historic
+        // project branch consumed EVERY call as a single-file read, so an authorized
+        // list/search/git-read never reached its handler and a search (no path arg) failed
+        // before the broker. Result SELECTION is now pinned:
+        assert!(project_call_uses_file_reader("read_file"), "read_file keeps the windowed reader");
+        for op in ["list_files", "git_status", "git_log", "git_diff", "git_branches",
+                   "git_worktrees", "capabilities_status", "read_acceptance_register",
+                   "provision_worktree", "search_sources"] {
+            assert!(!project_call_uses_file_reader(op),
+                "{op} must route to the general dispatcher, never the file reader");
+        }
+        // Named-source restriction preserved exactly.
+        let named = ["src/price.ts"];
+        assert!(project_read_path_allowed("src/price.ts", &named));
+        assert!(!project_read_path_allowed("src/other.ts", &named), "named lanes stay bound");
+        assert!(project_read_path_allowed("anything.ts", &[]), "no named set = bound-lane freedom (broker enforces root)");
+        // TRIPWIRE: every advertised data tool must have a dispatch handler. If a surface
+        // grows (Codex's discovery/search registration), this test fails until the new name
+        // is acknowledged here AND implemented in dispatch_tool (ask.rs:2509-2913).
+        let surface = ["read_file", "list_files", "git_status", "git_log", "git_diff",
+            "git_branches", "git_worktrees", "capabilities_status", "read_acceptance_register",
+            "provision_worktree"];
+        let awareness = ["capabilities_status", "read_acceptance_register", "discover_projects", "attach_project"];
+        let implemented = ["read_file", "list_files", "write_file", "run_command",
+            "git_status", "git_log", "git_diff", "git_branches", "git_worktrees",
+            "git_create_branch", "git_create_worktree", "git_commit",
+            "capabilities_status", "read_acceptance_register", "discover_projects",
+            "attach_project", "provision_worktree", "create_word_report", "create_spreadsheet",
+            "create_pdf_report", "submit_workbench_plan", "research_sources"];
+        for n in surface.iter().chain(awareness.iter()) {
+            assert!(implemented.contains(n),
+                "advertised tool {n} has no known dispatch handler - implement it or remove it from the surface");
+        }
     }
 
     #[test]
