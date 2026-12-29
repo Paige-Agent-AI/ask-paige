@@ -153,13 +153,18 @@ binding + grant present, capability absent. Single-source-ifying these is direct
 - Any budget test for Go work-lane payloads — none exists.
 - The UI control behind `cfg.selection=="manual"` (`manual_pin`) — not located.
 
-## Post-trace live discovery (20:38Z): silent 12,000-byte read truncation
+## Post-trace live discovery (20:38Z): silent 12,000-byte read truncation — source-anchored
 
-Observed while PAIGE scoped-read this very document: the `read_file` grant delivers content but
-**caps at 12,000 bytes, with no continuation mechanism and no truncation marker in the delivered
-slice** — she detected it only because the metadata size (12,109) disagreed with the mid-sentence
-ending. Consequences: (a) agents silently receive partial evidence; any summary they then write
-of a large doc is *unknowingly* incomplete — a correctness hazard for §3/§7 document work;
-(b) adds to Phase B: delivered-content boundaries (truncation, read caps) must be surfaced as
-explicit receipt fields (`truncated_at`, `delivered_bytes/total_bytes`), never inferred from
-mid-sentence clues. Evidence: `custody\ZONES\RC13\LIVE-LIFECYCLE-READ.json`.
+Observed while PAIGE scoped-read this very document: the `read_file` grant delivered a slice that
+ended mid-sentence while reporting the true size — she detected it from metadata/content
+disagreement. Code confirms the mechanism: the tool schema caps `max_bytes` at
+**12,000** (ask.rs:5660) so even an explicit larger request is impossible; read paths enforce
+the same 12,000 ceiling (:923, :7599; `MAX_WINDOW_BYTES` :1892; `MAX_MESSAGE_CHARS=24_000` :58).
+There is **no continuation/offset parameter** and no truncation marker in the delivered slice.
+Consequences: (a) agents silently receive partial evidence on any file > 12 KB — summaries of
+large docs are *unknowingly* incomplete (her 12,109-byte doc lost its final two bullets);
+(b) Phase B requirement: delivered-content boundaries become explicit receipt fields
+(`delivered_bytes/total_bytes/truncated_at`), and the tool result should carry a visible
+`[truncated at N of M]` marker the model can see; (c) her read remains valid evidence for
+99.1% of the document, and the missing tail was pasted and is committed.
+Evidence: `custody\ZONES\RC13\LIVE-LIFECYCLE-READ.json`.
