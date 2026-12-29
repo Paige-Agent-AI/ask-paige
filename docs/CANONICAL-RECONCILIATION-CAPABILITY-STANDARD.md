@@ -85,3 +85,16 @@ independent review, protected mainline, existing schedules/budgets/holds, and pe
 consent are unchanged and binding. The standard sets priority and outcome; **execution authority
 still flows only through the established approval paths** (§links). No claim in this document
 asserts live acceptance that has not been demonstrated on the packaged app with receipts.
+
+## 6. Addendum (same day) — canonical bytes stable; per-domain evidence gaps adopted
+
+The owner-adopted standard SHA-256 (4DB3F45DD1DA0F3F...DE708492, 32,090 bytes) was re-verified
+byte-exact after the Codex lane cited a 21:35 UTC revision of the Linear document record: the
+record was revised, the adopted canonical bytes were not. The Codex twenty-domain table of
+*missing customer evidence* (their OPERATIONAL-DISCOVERY-EVIDENCE.md, crosswalk section) is
+adopted here as the per-domain live-journey backlog feeding L3 scenario authoring and
+J-174/J-175 extension — each row stays under its original Alpha acceptance identifier, no new
+denominators. Notable near-term rows owned by this lane: domain 11 (interrupt-a-command proof
+with partial-output disclosure — covered by the RC15 terminal.rs review scope), domain 12
+(denied+revoked scoped window — L3 scenarios 5/6), domain 14 (PAIGE locates unknown code,
+reproduces, edits, reruns, delivers a verifiable diff — J-174 proper).
