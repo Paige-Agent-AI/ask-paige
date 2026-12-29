@@ -98,3 +98,54 @@ denominators. Notable near-term rows owned by this lane: domain 11 (interrupt-a-
 with partial-output disclosure — covered by the RC15 terminal.rs review scope), domain 12
 (denied+revoked scoped window — L3 scenarios 5/6), domain 14 (PAIGE locates unknown code,
 reproduces, edits, reruns, delivers a verifiable diff — J-174 proper).
+
+## 7. Owner amendment (Dec 29 ET, second wave) - expanded Codex authority + matched Plan/Build criteria
+
+Owner decisions recorded here as controlling coordination facts:
+
+1. **Codex authority expanded** to deliver the operational-capabilities assignment END TO END -
+   including live qualification and PAIGE's demonstrated execution - while the engineering-lead
+   (OpenCode) lane retains overall integrated-application leadership and release integration.
+   Neither assignment completes until PAIGE demonstrates the capabilities inside the INSTALLED
+   application; the J-174/J-175 journeys in paige-live are the shared proving ground both lanes
+   feed and neither can self-certify.
+2. **Newly adopted acceptance clarification** (Linear, Dec 29 22:50 ET): project-bound
+   conversations plus MATCHED Plan/Build traces in the same saved conversation. Codex's third
+   increment (9fba800 lineage) implements the machine check for exactly this
+   (eval-paige-routing check-matched-discovery; 30/30 Node tests on synthetic receipts with
+   negative controls for missing second-turn receipts, mismatched root, reversed order,
+   incomplete read, unexpected command). Synthetic-pass is explicitly NOT live acceptance - their
+   own handback says so; live L3/L5 remains open on the promoted artifact.
+3. **Progressive delivery is directed**: qualified candidates come forward for owner-authorized
+   promotion without waiting for unrelated future increments (RC16 now; RC17 when its own
+   qualification completes).
+
+### Increment-3 reconciliation against the RC16 lineage (8adde0f)
+
+| Capability (Codex commits) | In RC16? | Lands in |
+|---|---|---|
+| paged scoped discovery, literal search, line evidence (increment 1) | YES (595eee8 ancestors) | RC16 |
+| terminal cancellation + output_complete truthfulness (increment 1) | YES | RC16 |
+| credential-bearing-diagnostic withholding (increment 2, 595eee8) | YES | RC16 |
+| atomic a11y snapshots + ordered-history requirement (increment 2) | YES | RC16 |
+| bundled quality guidance composition (increment 2, b6384d4) | YES | RC16 |
+| round-4 closures: construction tripwire, named-bound predicate, completeness gates, live-scope git reads, unlock threading | YES (8adde0f) | RC16 |
+| matched Plan/Build trace grader + affordance negative controls (9fba800, ada1fc3 tests) | NO | RC17 |
+| research recovery + checkpoint-to-Word recovery qualification (67503f6) | NO | RC17 |
+| named team request routing to a saved outcome-lead (ada1fc3 team.rs +95) | NO | RC17 |
+| dependency-evidence inspection in read receipts (ada1fc3 discovery +67, source_lookup hunk) | NO | RC17 |
+| official-reference comparison + public evidence binding (67503f6) | NO | RC17 |
+
+RC17 lineage is ALREADY PRE-ALIGNED: Codex's opencode/codex-operational-journeys-1229 tip
+df50651 consumed 8adde0f, and merge-tree 8adde0f + df50651 is CLEAN. One integration branch
+(opencode/combined60-rc3), one capability registry, one release process - per owner directive 3.
+
+### Round-6 (RC17 gate) review focus, from the boundary scan
+- team.rs selection sets `specialist` on PLAN-mode turns: must be proven NOT to widen the
+  advertised tool array or bypass SovereignLane retain/delegate-suppression (the lane model's
+  guard `!awareness_lane` is in their gate, but the read-surface interaction must be verified
+  empirically, per the standing lesson).
+- dependency_review injection into read receipts: completeness/size semantics stay truthful
+  (removal-on-budget must not flip a partial window to appearing whole).
+- matched-mode grader: confirm it runs against REAL receipts on the promoted artifact during
+  the idle window (L3 extension), not only synthetic fixtures.
