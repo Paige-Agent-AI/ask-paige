@@ -1,0 +1,44 @@
+﻿[
+    {
+        "id":  "J1",
+        "name":  "startup renders composer, send, mode and model controls",
+        "pass":  true,
+        "detail":  "nodes=65"
+    },
+    {
+        "id":  "J2",
+        "name":  "a sent message renders assistant content with model attribution",
+        "pass":  true,
+        "detail":  "harness/alpha-coder (test-harness) :: Inspection complete. The project contains its sources inside the authorized lab root; use them as the working set. (alpha-coder scripted route.)"
+    },
+    {
+        "id":  "J5",
+        "name":  "no document export control under a plain reply, while reply actions do render",
+        "pass":  true,
+        "detail":  "nodes=75"
+    },
+    {
+        "id":  "J3a",
+        "name":  "model surface is reachable from the app chrome",
+        "pass":  true,
+        "detail":  "nav=True page=True"
+    },
+    {
+        "id":  "J3b",
+        "name":  "model control reports the active route",
+        "pass":  true,
+        "detail":  "Model: PAIGE Auto"
+    },
+    {
+        "id":  "J6",
+        "name":  "conversation survives a new chat and reopening it (context preserved)",
+        "pass":  true,
+        "detail":  "new=True composer=True reopen=True persisted=True"
+    },
+    {
+        "id":  "J7",
+        "name":  "turn activity is surfaced to the user as an expandable receipt",
+        "pass":  true,
+        "detail":  ""
+    }
+]
