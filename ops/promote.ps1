@@ -35,7 +35,16 @@ function Assert-NotTestImage($path) {
                'insecure-test-bypass skips native owner confirmation - it must never be promoted.') -f ($hit -join ', ')
     }
     # Authoritative cross-check when the cargo build lane is present beside the executable.
-    $vp = Join-Path (Split-Path (Split-Path $path -Parent) -Parent) 'scripts/verify-packaging.mjs'
+    $vp = $null
+    $dir = Split-Path $path -Parent
+    for ($i = 0; $i -lt 8 -and -not $vp; $i++) {
+        $cand = Join-Path $dir 'scripts/verify-packaging.mjs'
+        if (Test-Path $cand) { $vp = $cand } else {
+            $parent = Split-Path $dir -Parent
+            if (-not $parent -or $parent -eq $dir) { break }
+            $dir = $parent
+        }
+    }
     if (Test-Path $vp) {
         $ev = & node -e ("import('" + ($vp -replace '\', '/') + "').then(async m=>{const p=await import('node:path');console.log(JSON.stringify(m.packagingEvidence(p.resolve('" + ($path -replace '\', '/') + "'))))})") 2>$null | Out-String
         try {
@@ -45,10 +54,30 @@ function Assert-NotTestImage($path) {
                        "(appTest=$($j.appTest) libTest=$($j.libTest) testGateway=$($j.testGateway)).")
             }
         } catch [System.Management.Automation.RuntimeException] { throw }
-        catch { }
+        catch { Write-Warning 'verify-packaging fingerprint cross-check unavailable; marker check only.' }
     }
 }
 function Stamp { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+
+# A build id is a label, never a path. Without this, `stage -Id ..\..\..\Users\...\ant174` resolved
+# the custody directory onto the owner's mainline and -Force overwrote the read-only tripwire while the
+# ledger still said 'NOT LIVE'. (Independent review, hole 1.)
+function Assert-SafeId($value) {
+    if ($value -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$') {
+        throw ("REFUSED: build id '{0}' is not a simple label (letters, digits, dot, dash, underscore; no separators or '..')." -f $value)
+    }
+}
+
+# HOLE 2: PowerShell treats a whitespace-only string as truthy, so `-GoLive " "` satisfied the gate and
+# was then recorded verbatim as the owner's authorization.
+function Assert-GoLive($value) {
+    if (-not $value -or -not $value.Trim()) {
+        throw 'REFUSED: -GoLive must contain a non-empty owner phrase, not whitespace.'
+    }
+    if ($value.Trim().Length -lt 4) {
+        throw 'REFUSED: -GoLive phrase too short to be a meaningful authorization.'
+    }
+}
 
 # The launch target is read from the shortcut, so status proves what the owner actually runs.
 function LiveTarget {
@@ -95,6 +124,7 @@ switch ($Verb) {
     'stage' {
         if (-not $From -or -not (Test-Path $From)) { throw 'stage needs -From <exe>' }
         if (-not $Id) { throw 'stage needs -Id <build id>' }
+        Assert-SafeId $Id
         Assert-NotTestImage $From
         $dst = Join-Path $CUSTODY $Id
         New-Item -ItemType Directory -Force -Path $dst | Out-Null
@@ -116,9 +146,9 @@ switch ($Verb) {
 
     'promote' {
         if (-not $Id) { throw 'promote needs -Id <staged build id>' }
-        if (-not $GoLive) {
-            throw 'REFUSED: Z3 mainline requires -GoLive "<owner phrase>". No build reaches the owner without it.'
-        }
+        Assert-SafeId $Id
+        Assert-SafeId $Id
+        Assert-GoLive $GoLive
         $src = Join-Path $CUSTODY "$Id\paige-desktop.exe"
         if (-not (Test-Path $src)) { throw "staged build $Id not found in Z2" }
         # Re-checked at promotion time, because custody content is not trusted to be what staging wrote.
@@ -153,7 +183,8 @@ switch ($Verb) {
 
     'rollback' {
         if (-not $To) { throw 'rollback needs -To <hash16>' }
-        if (-not $GoLive) { throw 'REFUSED: changing mainline requires -GoLive "<owner phrase>".' }
+        if ($To -notmatch '^[0-9A-Fa-f]{16}$') { throw 'REFUSED: -To must be exactly 16 hex characters.' }
+        Assert-GoLive $GoLive
         $img = Join-Path $ROLLBACK "paige-desktop.$To.exe"
         if (-not (Test-Path $img)) {
             # Only hash-named snapshots created by this tool are eligible. A timestamp-named file from
