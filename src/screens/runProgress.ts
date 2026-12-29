@@ -35,8 +35,14 @@ export function runStep(event: ExecutionEvent): RunStep | undefined {
     return { title: "Edit verified", detail: typeof path === "string" ? path : undefined, tone: "success", tab: "Changes" };
   }
   if (event.kind === "tool" && event.tool === "run_command") {
-    const { command, exit_code: code, stdout, timed_out: timedOut, visual_css_verified: visualVerified } = facts(event);
+    const { command, exit_code: code, stdout, timed_out: timedOut, visual_css_verified: visualVerified, cancelled, output_complete: complete } = facts(event);
     const tests = testCommand(command);
+    if (cancelled === true)
+      return { title: "Command stopped", detail: "Check for partial changes before retrying.", tone: "warning", tab: "Terminal" };
+    if (event.outcome === "error" && typeof code !== "number" && !timedOut)
+      return { title: "Command unresolved", detail: event.summary, tone: "error", tab: "Terminal" };
+    if (code === 0 && complete === false && !timedOut && visualVerified !== false && event.outcome !== "error")
+      return { title: tests ? "Test result unconfirmed" : "Command output incomplete", detail: "Exit code 0 · Partial output", tone: "warning", tab: "Terminal" };
     if (typeof code !== "number" || timedOut)
       return { title: timedOut ? "Command timed out" : "Command result recorded", tone: timedOut || event.outcome === "error" ? "error" : "neutral", tab: "Terminal" };
     if (visualVerified === false)

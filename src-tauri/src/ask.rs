@@ -901,7 +901,7 @@ impl EngineeringEvidence {
     fn tested(&mut self,call:&ToolCall,value:&serde_json::Value) {
         let args=serde_json::from_str::<serde_json::Value>(&call.args_json).unwrap_or_default();
         let code=value["exit_code"].as_i64();
-        let passes=if code==Some(0) && value["timed_out"]==false && args["command"]=="cargo" {
+        let passes=if code==Some(0) && value["timed_out"]==false && value["output_complete"]!=false && args["command"]=="cargo" {
             let filter=args["args"].as_array().and_then(|v|v.last()).and_then(|v|v.as_str())
                 .filter(|s| !s.starts_with('-') && !s.ends_with(".toml"));
             value["stdout"].as_str().and_then(|s|observed_cargo_passes(s,filter))
@@ -2496,6 +2496,25 @@ fn capabilities_snapshot(app: &AppHandle, mode: &str, workspace: Option<&str>) -
     })
 }
 
+fn command_receipt(result: terminal::SyncRunResult) -> serde_json::Value {
+    // Preserve the diagnostic tail even if a long compiler log exceeds the Work receipt.
+    let excerpt = |text: &str| {
+        if text.len() <= MAX_MESSAGE_CHARS { return text.to_owned(); }
+        let edge = MAX_MESSAGE_CHARS / 2 - 32;
+        let mut tail = text.len() - edge;
+        while !text.is_char_boundary(tail) { tail += 1; }
+        format!("{}\n[Output shortened]\n{}", truncate(text, edge), &text[tail..])
+    };
+    serde_json::json!({
+        "command": result.command_line, "cwd": result.cwd,
+        "exit_code": (!result.killed).then_some(result.exit_code),
+        "stdout": excerpt(&result.stdout), "stderr": excerpt(&result.stderr),
+        "timed_out": result.timed_out, "cancelled": result.cancelled, "killed": result.killed,
+        "output_complete": result.output_complete && result.stdout.len() <= MAX_MESSAGE_CHARS
+            && result.stderr.len() <= MAX_MESSAGE_CHARS
+    })
+}
+
 fn dispatch_tool(
     app: &AppHandle,
     mode: &str,
@@ -2700,19 +2719,12 @@ fn dispatch_tool(
                         return Err("The reviewed file changed during approval. No test ran.".into());
                     }
                 }
-                terminal::run_confirmed_workflow_test(&command, &cmd_args, std::path::Path::new(directory))?
+                terminal::run_confirmed_workflow_test(&command, &cmd_args, std::path::Path::new(directory), cancel)?
             } else {
                 let term_state = app.state::<Mutex<TerminalState>>();
-                terminal::run_to_completion(term_state.inner(), &command, &cmd_args, cwd.as_deref(), false)?
+                terminal::run_to_completion(term_state.inner(), &command, &cmd_args, cwd.as_deref(), false, cancel)?
             };
-            let mut receipt = serde_json::json!({
-                "command": result.command_line,
-                "cwd": result.cwd,
-                "exit_code": result.exit_code,
-                "stdout": truncate(&result.stdout, MAX_MESSAGE_CHARS),
-                "stderr": truncate(&result.stderr, MAX_MESSAGE_CHARS),
-                "timed_out": result.timed_out,
-            });
+            let mut receipt = command_receipt(result);
             if let Some((flow, scope)) = visual {
                 receipt["visual_css_verified"] = serde_json::json!(visual_checksum(flow, scope).ok() == approved_css);
             }
@@ -8615,6 +8627,11 @@ above are being answered now; re-issue {name} if it is still needed.")));
             let write_outcome = result.as_ref().ok().filter(|_| writes_file || provider.is_some())
                 .and_then(|value| value.get("outcome")).and_then(|outcome| outcome.as_str());
             let summary = match &result {
+                Ok(v) if tc.name=="run_command" && v["cancelled"]==true =>
+                    "Command stopped. Check for partial changes before retrying.".into(),
+                Ok(v) if tc.name=="run_command" && v["timed_out"]==true => "Command timed out and was stopped.".into(),
+                Ok(v) if tc.name=="run_command" && v["output_complete"]==false =>
+                    "Command finished with incomplete output. Check the receipt.".into(),
                 Ok(_) if write_outcome == Some("already_applied") => "Skipped an edit already verified in this task".into(),
                 Ok(_) if write_outcome == Some("committed_unverified") =>
                     "Write committed. Verify the file before retrying.".into(),
@@ -8637,6 +8654,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
             let launch_failed = visual_flow.is_some() && tc.name == "run_command" && result.as_ref()
                 .is_err_and(|error| error.starts_with(terminal::SPAWN_FAILED));
             let uncertain = matches!(write_outcome, Some("committed_unverified" | "unverified"))
+                || (tc.name=="run_command" && result.as_ref().is_err_and(|error|error == terminal::STOP_UNKNOWN))
                 || (result.is_err() && !launch_failed
                     && checkpoint.as_ref().and_then(|c| c.in_flight.as_ref()).is_some_and(|f| f.apply_started));
             if engineering_session {
@@ -8693,7 +8711,9 @@ above are being answered now; re-issue {name} if it is still needed.")));
                     saved.specialist = Some(run.clone());
                 }
             }
-            let status = write_outcome.unwrap_or(if needs_workspace { "blocked" } else if ok { "ok" } else { "error" });
+            let status = write_outcome.unwrap_or(if needs_workspace { "blocked" }
+                else if tc.name=="run_command" && result.as_ref().is_ok_and(|v|v["cancelled"]==true) { "cancelled" }
+                else if ok { "ok" } else { "error" });
             let kind = if planning_tool { "plan" } else { "tool" };
             let wait_for_restart = write_outcome == Some("committed_verified") && restart_edit.is_some();
             if wait_for_restart && let Some(saved) = checkpoint.as_mut() {
@@ -8750,7 +8770,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                         if let Some(branch)=created.as_ref(){branch.verify(app,false,cancel)?;}
                         let intact=approved_hash.as_ref()==Some(&current.sha256);
                         let exited=intact && receipt["exit_code"]==0 && receipt["timed_out"]==false;
-                        let passes=receipt["stdout"].as_str().filter(|_|exited)
+                        let passes=receipt["stdout"].as_str().filter(|_|exited && receipt["output_complete"]!=false)
                             .and_then(|out| observed_cargo_passes(out,job.test.split_ascii_whitespace().skip(3).last()));
                         let (outcome,text)=if !intact {
                             ("test_failed","The file changed during testing. Check the diff and test output.")
@@ -8820,14 +8840,15 @@ fn rounds_for_session(engineering: bool, has_checkpoint: bool, plan_pinned: bool
 fn model_tool_output(tool: &str, output: &str) -> String {
     const OUTPUT_EDGE_BYTES: usize = 2_000;
     if tool == "run_command" && let Ok(mut result) = serde_json::from_str::<serde_json::Value>(output)
-        && result["exit_code"].as_i64() == Some(0) && result["timed_out"] == false {
+        && (output.len() > MAX_MESSAGE_CHARS || (result["exit_code"].as_i64() == Some(0) && result["timed_out"] == false))
+    {
         for key in ["stdout", "stderr"] {
             if let Some(text) = result[key].as_str()
                 && text.len() > OUTPUT_EDGE_BYTES * 2 + 100 {
                 let mut tail = text.len() - OUTPUT_EDGE_BYTES;
                 while !text.is_char_boundary(tail) { tail += 1; }
                 result[key] = serde_json::json!(format!(
-                    "{}\n[Middle omitted from model context. Full recorded output is in the command receipt.]\n{}",
+                    "{}\n[Middle omitted from model context. Check the recorded output and output_complete.]\n{}",
                     truncate(text, OUTPUT_EDGE_BYTES), &text[tail..],
                 ));
             }
@@ -9329,6 +9350,9 @@ mod tests {
         assert_eq!(ev.result().0,"test_unverified");
         ev.tested(&tc,&json!({"exit_code":0,"timed_out":false,"stdout":"running 0 tests\n"}));
         assert_eq!(ev.result().0,"test_unverified");
+        ev.tested(&tc,&json!({"exit_code":0,"timed_out":false,"output_complete":false,
+            "stdout":"running 1 test\ntest boundary ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"}));
+        assert_eq!(ev.result().0,"test_unverified");
         ev.tested(&tc,&json!({"exit_code":0,"timed_out":false,"stdout":"running 1 test\ntest boundary ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"}));
         assert_eq!(ev.result().0,"complete");
         ev.changed("src/other.rs".into(),"third".into());
@@ -9554,6 +9578,25 @@ mod tests {
         assert!(replace_text_blocks("aaa", &[edit("aa", "b")]).is_err());
         assert!(replace_text_blocks("abcd", &[edit("ab", "x"), edit("bc", "y")]).is_err());
         assert!(replace_text_blocks("abc", &[edit("", "new")]).is_err());
+    }
+
+    #[test]
+    fn command_receipt_preserves_diagnostics_and_marks_incomplete_evidence() {
+        let mut run = terminal::SyncRunResult {
+            command_line: "cargo test --offline".into(), cwd: ".".into(),
+            exit_code: 1, stdout: String::new(), stderr: format!("start{}last error", "🔎".repeat(20_000)),
+            timed_out: false, killed: false, cancelled: false, output_complete: true,
+        };
+        let receipt = command_receipt(run.clone());
+        assert_eq!(receipt["output_complete"],false);
+        let context = model_tool_output("run_command",&receipt.to_string());
+        let result: serde_json::Value = serde_json::from_str(&context).unwrap();
+        let err = result["stderr"].as_str().unwrap();
+        assert!(err.starts_with("start") && err.ends_with("last error"));
+        run.cancelled = true;
+        run.killed = true;
+        let interrupted = command_receipt(run);
+        assert!(interrupted["exit_code"].is_null() && interrupted["cancelled"]==true);
     }
 
     #[test]
@@ -10449,7 +10492,7 @@ mod git49 {
         let timeout=record["timed_out"].as_bool()?;
         let out=record["stdout"].as_str()?;
         let err=record["stderr"].as_str()?;
-        let passed=observed_cargo_passes(out,None).filter(|_|exit==0 && !timeout);
+        let passed=observed_cargo_passes(out,None).filter(|_|exit==0 && !timeout && record["output_complete"]!=false);
         let code=err.lines().find_map(|line|line.strip_prefix("error[E")
             .and_then(|rest|rest.split_once("]:")).map(|(code,_)|code)
             .filter(|code|code.len()==4 && code.bytes().all(|b|b.is_ascii_digit())))
