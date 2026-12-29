@@ -641,7 +641,10 @@ fn short_model_id(id: &str) -> String {
 }
 
 fn project_model(model: &ModelCandidate) -> bool {
-    model.gateway == GatewayId::Sovereign.key() && model.id == crate::gateway::SOVEREIGN_CHAT[0]
+    // Roster-driven primary (plan E3): the owner's configured first entry, not a const index.
+    model.gateway == GatewayId::Sovereign.key()
+        && crate::gateway::sovereign_primary(&GatewayConfig::for_decisions())
+            .is_some_and(|primary| primary == model.id)
 }
 
 // Private engineering uses the ordinary Workbench dispatcher. Only the
@@ -791,7 +794,8 @@ fn engineering_tool(name:&str)->bool {
 }
 
 fn engineering_offer(model:&str,tools:&[serde_json::Value], required:Option<&str>) -> bool {
-    model==crate::gateway::SOVEREIGN_CHAT[0] && !tools.is_empty()
+    crate::gateway::sovereign_primary(&GatewayConfig::for_decisions()).is_some_and(|primary| primary == model)
+        && !tools.is_empty()
         && tools.iter().all(|t|t["type"]=="function" &&
             t["function"]["name"].as_str().is_some_and(engineering_tool))
         && required.is_none_or(|name| tools.iter().any(|t|t["function"]["name"]==name))
@@ -2200,6 +2204,11 @@ as they are.\n\nThis changes permissions; it does not run anything."
     if !approved { return Err("Permission was not changed.".into()); }
     let mut cfg = GatewayConfig::load();
     cfg.project_tool_routes = next.clone();
+    // Revocation is authoritative (Owner direction 2026-12-29): switching OFF records an
+    // explicit revocation so a sealed key cannot silently retain work trust; switching ON
+    // clears it. Without this, "Revoke this any time" above was not true (lifecycle §B #7).
+    cfg.route_revocations.retain(|route| route != GatewayId::OpencodeGo.key());
+    if !on { cfg.route_revocations.push(GatewayId::OpencodeGo.key().to_string()); }
     cfg.save()?;
     Ok(next)
 }
@@ -5229,6 +5238,12 @@ or choose another model. Your draft is saved here.";
 /// remains her own intelligence only, and every file change still needs Build mode plus its
 /// own native confirmation and receipt.
 fn route_trusted(cfg: &GatewayConfig, gateway_key: &str) -> bool {
+    // Owner direction 2026-12-29: revocation is AUTHORITATIVE. An explicit revocation beats
+    // both the trusted list and connect-derived trust; a revoked route cannot regain work
+    // trust by re-adding it to project_tool_routes - the revocation entry must be cleared
+    // through its own native confirmation. Verified checkpoints and receipts are preserved;
+    // only FURTHER execution stops. (Plan E4/E5.)
+    if cfg.route_revocations.iter().any(|route| route == gateway_key) { return false; }
     if cfg.project_tool_routes.iter().any(|route| route == gateway_key) { return true; }
     match gateway_key {
         "opencode-go" => cfg.opencode_go_key_protected.as_deref().is_some_and(|k| !k.is_empty()),
@@ -9941,6 +9956,27 @@ mod go48 {
         let mut router = GatewayConfig::default();
         router.openrouter_key_protected = Some("sealed".into());
         assert!(!route_trusted(&router, "openrouter-direct"));
+    }
+
+    #[test]
+    fn revocation_beats_connection_and_the_list_alike() {
+        // Owner direction 2026-12-29: "Make revocation authoritative. Preserve checkpoints
+        // and verified work, but prevent further unauthorized execution."
+        let mut cfg = GatewayConfig::default();
+        cfg.opencode_go_key_protected = Some("sealed-blob".into());   // 12-28: connecting = trusted
+        cfg.project_tool_routes = vec!["opencode-go".into()];         // explicitly listed
+        cfg.route_revocations = vec!["opencode-go".into()];           // ...and then REVOKED
+        assert!(!route_trusted(&cfg, "opencode-go"),
+            "a revoked route stays untrusted no matter what else config says");
+        // Clearing the revocation restores the ordinary rules (revocation is state, not a ban).
+        cfg.route_revocations.clear();
+        assert!(route_trusted(&cfg, "opencode-go"));
+        // Revocation of one route does not bleed into others.
+        cfg.route_revocations = vec!["opencode-go".into()];
+        assert!(!route_trusted(&cfg, "opencode-go"));
+        let mut other = cfg.clone();
+        other.route_revocations = vec!["unrelated".into()];
+        assert!(route_trusted(&other, "opencode-go"));
     }
 
     #[test]

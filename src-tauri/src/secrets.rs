@@ -198,6 +198,16 @@ pub struct SovereignWindow {
     pub end_hour: u8,
 }
 
+/// One exercised tool-call qualification for a served model id (see
+/// GatewayConfig::sovereign_tools_probed). `fixture` names the exact two-step chained
+/// file task that passed, so provenance can be audited to a run, not just a flag.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SovereignProbe {
+    pub id: String,
+    pub at_ms: u64,
+    pub fixture: String,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct GatewayConfig {
 /// Owner-configured sovereign inference endpoint (OpenAI-compatible base
@@ -235,6 +245,18 @@ pub sovereign_key_protected: Option<String>,
 /// artifact, verified by the runs recorded in Evals - it is not inferred from protocol.
 #[serde(default, skip_serializing_if = "Vec::is_empty")]
 pub sovereign_tool_models: Vec<String>,
+/// Models whose tool-calling was ACTUALLY EXERCISED live through the two-step chained
+/// probe fixture at sovereign connect (plan Phase A2). Strongest provenance: gates
+/// BUILD advertisement once present; the owner-declared list alone is weaker (plan A1).
+/// (Owner direction 2026-12-29: one authoritative capability system, never invent provenance.)
+#[serde(default, skip_serializing_if = "Vec::is_empty")]
+pub sovereign_tools_probed: Vec<SovereignProbe>,
+/// Routes the Owner has explicitly revoked work trust from. Revocation outranks
+/// connect-derived trust (Owner directive 2026-12-29: "Make revocation authoritative").
+/// An empty entry for a route keeps the 2026-12-28 rule: connecting a provider IS the
+/// authorization, until the owner revokes it here.
+#[serde(default, skip_serializing_if = "Vec::is_empty")]
+pub route_revocations: Vec<String>,
 /// Provisional third-party intelligence entitlement (combined60). PAIGE Accounts is the
 /// authoritative source; until that reconciliation lands the desktop fails closed on a fresh
 /// install with no owner-connected external provider, so a commercial customer exposes no
@@ -315,6 +337,8 @@ sovereign_key_protected: None,
             project_tool_routes: Vec::new(),
             sovereign_models: default_sovereign_models(),
             sovereign_tool_models: vec![crate::gateway::SOVEREIGN_CHAT[0].to_string()],
+            sovereign_tools_probed: Vec::new(),
+            route_revocations: Vec::new(),
             third_party_intelligence_enabled: false,
 reasoning_level: None,
             provider_write_allowlist: default_provider_write_allowlist(),
@@ -338,6 +362,24 @@ impl GatewayConfig {
         match Self::path() {
             Ok(p) => Self::backup_and_recover(&p),
             Err(_) => GatewayConfig::default(),
+        }
+    }
+
+    /// Config view for capability DECISION functions (parity plan E3). Production always
+    /// reads the stored config. In a test build, only a scoped directory is read; an
+    /// unscoped probe returns the seeded default - the same values the pre-registry consts
+    /// encoded - so registry callers stay usable on pure paths without the SEIR guard ever
+    /// being bypassed and without unit tests touching the owner's live store.
+    pub fn for_decisions() -> GatewayConfig {
+        #[cfg(test)]
+        {
+            let dir = TEST_DIR.with(|slot| slot.borrow().clone());
+            let Some(dir) = dir else { return GatewayConfig::default(); };
+            return Self::backup_and_recover(&dir.join("gateways.json"));
+        }
+        #[cfg(not(test))]
+        {
+            Self::load()
         }
     }
 

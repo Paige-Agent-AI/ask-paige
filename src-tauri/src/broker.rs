@@ -482,13 +482,22 @@ fn status_of(s: &BrokerState) -> BrokerStatus {
     let remembered = project_access::load().unwrap_or_default();
     let grant = s.grant.as_ref().filter(|grant| grant.remembered.as_ref().is_none_or(|identity|
         remembered.get(&display_path(&grant.root)) == Some(identity)));
+    // Plan E4 (Owner direction 2026-12-29: "Make revocation authoritative"): the status
+    // surface must reflect the SAME authority the dispatcher enforces (require_grant ->
+    // scope::effective_access). A revoked, Observe-blocked or identity-drifted root stops
+    // advertising Active the moment scope changes - not only when a call finally fails.
+    let (scope_read, scope_write) = grant
+        .map(|grant| crate::scope::effective_access(&grant.root))
+        .unwrap_or((false, false));
+    let active = grant.is_some() && scope_read;
     BrokerStatus {
-        granted: grant.is_some(),
-        root: grant.map(|grant| display_path(&grant.root)),
-        read: grant.is_some_and(|grant| grant.read),
-        write: grant.is_some_and(|grant| grant.write),
-        terminal_available: grant.is_some_and(|grant| grant.read && crate::scope::workspace_root_supported(&grant.root)),
-        pending_proposals: if grant.is_some() {
+        granted: active,
+        root: active.then(|| grant.map(|grant| display_path(&grant.root))).flatten(),
+        read: active && grant.is_some_and(|grant| grant.read),
+        write: active && scope_write && grant.is_some_and(|grant| grant.write),
+        terminal_available: active && grant.is_some_and(|grant| grant.read
+            && crate::scope::workspace_root_supported(&grant.root)),
+        pending_proposals: if active {
             s.proposals.values().filter(|p| p.status == ProposalStatus::Pending).count()
         } else { 0 },
         session_id: s.session_id.clone(),

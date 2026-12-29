@@ -424,9 +424,59 @@ pub fn qualified_sovereign(id: &str, roster: &[String]) -> bool {
     roster.iter().any(|entry| entry == id)
 }
 
+// ---------------------------------------------------------------------------
+// ONE authoritative eligibility registry for PAIGE's own intelligence
+// (Model Fabric Capability Parity, Owner direction 2026-12-29).
+//
+// Before this, eligibility was re-derived at 13 sites with const and config
+// disagreeing (docs/MODEL-FABRIC-LIFECYCLE.md §B): a model could be on the
+// owner's roster yet const-blocked, silently chat-only. These functions are now
+// the ONLY way any caller asks "is this her model, and with what provenance".
+// The const SOVEREIGN_CHAT remains only as the seed for the config default
+// (secrets::default_sovereign_models); at runtime the stored roster decides.
+// ---------------------------------------------------------------------------
+
+/// Where a capability claim comes from. Advertised strength must never exceed
+/// provenance strength: Declared (owner assertion about a served artifact) may
+/// carry plan-lane reads; BUILD advertisement requires Probed evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolProvenance {
+    /// Owner listed the model as tool-qualified (Models & Connections assertion).
+    Declared,
+    /// The two-step chained tool fixture actually executed against this id.
+    Probed,
+}
+
+/// Chat qualification for PAIGE's own models, straight from the stored roster.
+pub fn sovereign_chat_qualified(id: &str, cfg: &crate::secrets::GatewayConfig) -> bool {
+    qualified_sovereign(id, &cfg.sovereign_roster())
+}
+
+/// Which roster entry is the primary engineering model (was: hardcoded const index 0).
+pub fn sovereign_primary(cfg: &crate::secrets::GatewayConfig) -> Option<String> {
+    cfg.sovereign_roster().first().cloned()
+}
+
+/// Tool provenance for a sovereign id, resolved once, from config. Roster membership is
+/// prerequisite - provenance for a model that is no longer hers is nothing. Roster[0] fallback
+/// semantics are preserved (a blank tool list declares the primary), never invented.
+pub fn sovereign_tool_provenance(id: &str, cfg: &crate::secrets::GatewayConfig) -> Option<ToolProvenance> {
+    if !sovereign_chat_qualified(id, cfg) { return None; }
+    if cfg.sovereign_tools_probed.iter().any(|probe| probe.id == id) {
+        return Some(ToolProvenance::Probed);
+    }
+    cfg.sovereign_tool_models().iter().any(|m| m == id).then_some(ToolProvenance::Declared)
+}
+
+/// True only when the model's tool qualification is Probed - the strength BUILD work
+/// requires. Declared alone stays honest as plan-lane scoped reads until Phase A2 probes run.
+pub fn sovereign_tools_probed(id: &str, cfg: &crate::secrets::GatewayConfig) -> bool {
+    matches!(sovereign_tool_provenance(id, cfg), Some(ToolProvenance::Probed))
+}
+
 
 pub fn is_sovereign_qualified(id: &str) -> bool {
-    SOVEREIGN_CHAT.contains(&id)
+    sovereign_chat_qualified(id, &crate::secrets::GatewayConfig::for_decisions())
 }
 
 fn auto_select(task: &AskTask, catalog: &[ModelCandidate], healthy: &[&GatewayHealth]) -> ModelSelection {
@@ -578,11 +628,45 @@ mod tests {
 
     #[test]
     fn sovereign_roster_requires_the_exact_qualified_artifact() {
-        for id in SOVEREIGN_CHAT { assert!(is_sovereign_qualified(id)); }
+        // Purity through an explicit config (seeded default), never the machine's live store.
+        let cfg = crate::secrets::GatewayConfig::default();
+        for id in SOVEREIGN_CHAT { assert!(qualified_sovereign(id, &cfg.sovereign_roster())); }
         for id in ["/models/qwen3.8-27b-fp8", "Qwen3.5-9B-Instruct",
                    "/models/qwen3.5-4b-extra", "/models/qwen4-27b", "qwen39-120b", ""] {
-            assert!(!is_sovereign_qualified(id));
+            assert!(!qualified_sovereign(id, &cfg.sovereign_roster()));
         }
+    }
+
+    #[test]
+    fn roster_is_the_single_authority_without_rebuild() {
+        // Owner direction 2026-12-29: config roster decides, the const only seeds the default.
+        let mut cfg = crate::secrets::GatewayConfig::default();
+        cfg.sovereign_models = vec!["/models/qwen4-35b-a3b".to_string(),
+            "/models/qwen3.5-4b".to_string()];
+        assert!(sovereign_chat_qualified("/models/qwen4-35b-a3b", &cfg));
+        // A model REMOVED from the roster stops being hers, even though the const still lists it.
+        assert!(!sovereign_chat_qualified(SOVEREIGN_CHAT[0], &cfg));
+        assert_eq!(sovereign_primary(&cfg).as_deref(), Some("/models/qwen4-35b-a3b"));
+    }
+
+    #[test]
+    fn tool_provenance_is_resolved_once_and_never_invented() {
+        use crate::secrets::SovereignProbe;
+        let mut cfg = crate::secrets::GatewayConfig::default();
+        // Blank tool list falls back to roster[0] as DECLARED (owner assertion), not Probed.
+        assert_eq!(sovereign_tool_provenance(SOVEREIGN_CHAT[0], &cfg), Some(ToolProvenance::Declared));
+        assert_eq!(sovereign_tool_provenance("/models/qwen3.5-4b", &cfg), None);
+        assert!(!sovereign_tools_probed(SOVEREIGN_CHAT[0], &cfg));
+        cfg.sovereign_tools_probed = vec![SovereignProbe {
+            id: "/models/qwen3.5-4b".into(), at_ms: 1, fixture: "two-step-chained-file".into() }];
+        // Probed wins over Declared for the same id.
+        assert_eq!(sovereign_tool_provenance("/models/qwen3.5-4b", &cfg), Some(ToolProvenance::Probed));
+        assert!(sovereign_tools_probed("/models/qwen3.5-4b", &cfg));
+        // Provenance for a model NOT on the roster is nothing (roster gates everything).
+        assert_eq!(sovereign_tool_provenance("/models/qwen4-35b-a3b", &cfg), None);
+        assert!(!sovereign_tools_probed("/models/qwen4-35b-a3b", &cfg));
+        cfg.sovereign_models = vec![SOVEREIGN_CHAT[0].into(), "/models/qwen3.5-4b".into()];
+        assert_eq!(sovereign_tool_provenance("/models/qwen3.5-4b", &cfg), Some(ToolProvenance::Probed));
     }
 
     fn health(gateway: &str, reachable: bool, authenticated: bool, rank: usize) -> GatewayHealth {
