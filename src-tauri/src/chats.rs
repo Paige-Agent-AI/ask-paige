@@ -826,7 +826,7 @@ is still here.".into());
                 .filter(|turn| !failed.contains(turn))
                 .collect();
             let local_or_handoff_turns: std::collections::HashSet<_> = chat.execution.iter()
-                .filter(|event| matches!(event.gateway.as_str(), "notion-mcp" | "github-mcp" | "git-sync" | crate::web_search::ROUTE) || event.kind == "team_turn"
+                .filter(|event| matches!(event.gateway.as_str(), "notion-mcp" | "github-mcp" | "git-sync" | crate::web_search::ROUTE | crate::web_search::READ_ROUTE) || event.kind == "team_turn"
                     || (event.kind == "handoff" && event.tool != crate::team::DESKTOP_DELEGATE))
                 .filter_map(|event| event.turn_id.as_deref())
                 .collect();
@@ -1035,11 +1035,19 @@ impl Chat {
 
 fn memory_step(event: &ExecutionEvent) -> Option<String> {
     let label = match (event.kind.as_str(), event.tool.as_str(), event.outcome.as_str()) {
+        ("plan", crate::workbench_plan::RESEARCH, "ok") => {
+            let details = serde_json::from_str(&event.details).ok()?;
+            return crate::workbench_plan::source_memory(&details);
+        }
         ("plan", "submit_workbench_plan", "ok") => "Workbench plan saved",
         ("tool", "write_file", "committed_verified" | "target_verified") => "File change verified by readback",
         ("tool", "run_command", "ok" | "error") => {
             let details: serde_json::Value = serde_json::from_str(&event.details).ok()?;
-            if details["timed_out"] == true { "Command timed out" }
+            if details["cancelled"] == true { "Command stopped before completion" }
+            else if details["timed_out"] == true { "Command timed out" }
+            else if details["output_complete"] == false || details["output_redacted"] == true {
+                "Command output was incomplete. Recheck evidence before relying on it."
+            }
             else if details["exit_code"].as_i64()? == 0 { "Command exited successfully" }
             else { "Command exited with an error" }
         }

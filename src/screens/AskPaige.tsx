@@ -231,6 +231,7 @@ const connectorReceiptLabels: Record<string, string> = {
   "github-mcp": "GitHub MCP receipt",
   "supabase-mcp": "Supabase log receipt",
   "omniroute-web": "Web search receipt",
+  "direct-web-read": "Public page receipt",
   "skills-discovery": "Skill search receipt",
 };
 
@@ -240,14 +241,18 @@ function Receipt({ event }: { event: ExecutionEvent }) {
   let previews: { path: string; content: string }[] = [];
   try {
     const result = JSON.parse(details);
-    if (typeof result?.path === "string" && typeof result?.content === "string") {
+    if (event.tool === "read_public_url" && typeof result?.text === "string" && typeof result.url === "string") {
+      const { text, ...metadata } = result;
+      previews = [{ path: (result.truncated ? "Partial page · " : "Page text · ") + result.url, content: text }];
+      details = JSON.stringify(metadata, null, 2);
+    } else if (typeof result?.path === "string" && typeof result?.content === "string") {
       previews = [{ path: result.path, content: result.content }];
     } else if (Array.isArray(result?.diffs)) {
       previews = (result.diffs as { path: string; patch: string }[])
         .filter((diff) => typeof diff?.path === "string" && typeof diff?.patch === "string")
         .map((diff) => ({ path: diff.path, content: diff.patch }));
     }
-    details = JSON.stringify(result, null, 2);
+    if (event.tool !== "read_public_url" || !previews.length) details = JSON.stringify(result, null, 2);
   } catch {
     // Older receipts can contain plain text or partial JSON. Show it as saved.
   }
@@ -1615,6 +1620,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         || (event.tool === "github_issue_read" && event.gateway === "github-mcp")
         || (event.tool === "supabase_log_count" && event.gateway === "supabase-mcp")
         || (event.tool === "web_search" && event.gateway === "omniroute-web")
+        || (event.tool === "read_public_url" && event.gateway === "direct-web-read")
         || (event.tool === "skills_search" && event.gateway === "skills-discovery"));
     return evidenceOf(message).find(isLookupReceipt) ??
       (runVisible ? ask.liveActivity.find(isLookupReceipt) : undefined);

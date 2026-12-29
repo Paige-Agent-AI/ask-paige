@@ -125,7 +125,8 @@ impl Checkpoint {
     }
 
     pub(crate) fn settle(&mut self, id: &str, output: &str) -> Result<(), String> {
-        if self.pending.first().is_none_or(|next| next != id) {
+        if self.pending.first().is_none_or(|next| next != id)
+            || self.in_flight.as_ref().is_some_and(|current|current.id != id) {
             return Err("The result does not match the saved tool call.".into());
         }
         self.messages.push(tool_result(id, output));
@@ -204,6 +205,87 @@ mod tests {
             id: "fixture".into(), gateway: "test-harness".into(), tools: true, context_bytes: 128_000, coding_tier: 1,
             reasoning_supported: false, reasoning_levels: Vec::new(), vision_supported: false,
         }, Some("C:\\lab".into()), Vec::new())
+    }
+
+    #[test]
+    fn mismatched_result_never_clears_an_unrelated_flight() {
+        let mut task=fixture();
+        task.begin_round(serde_json::json!({"role":"assistant"}), &["read".into()]).unwrap();
+        task.in_flight=Some(InFlight {id:"different".into(),tool:"write_file".into(),
+            relative_path:None,edit:None,approved:true,apply_started:true,effect:None});
+        assert!(task.settle("read","ok").is_err());
+        assert_eq!(task.pending,["read"]);
+        assert!(task.in_flight.is_some());
+    }
+
+    #[test]
+    #[ignore = "explicit public references only, isolated test profile"]
+    fn public_sources_checkpoint_to_reopened_docx() {
+        use crate::{ask::AskReceipt,chats::{ChatsStore,ChatMessage},workbench_plan::{PlanState,RESEARCH}};
+        use serde_json::json;
+        use std::io::Read;
+        let _isolation=crate::secrets::scope_test_config_dir("two_reference_recovery");
+        let mut task=fixture();
+        let root=task.root.clone().unwrap();
+        let chat=ChatsStore::new_build_fixture(&root);
+        ChatsStore::begin_checked_turn(Some(&chat), &task.turn_id, "Compare test runners for our demo.".into(),
+            false,None,Some(&root)).unwrap();
+        let args=json!({"source_id":"rust-tests","compare_with":"node-24-tests"});
+        task.begin_round(json!({"role":"assistant","tool_calls":[{"id":"pair","type":"function",
+            "function":{"name":RESEARCH,"arguments":args.to_string()}}]}),&["pair".into()]).unwrap();
+        let mut plan=PlanState::default();
+        let proof=plan.research(&args).unwrap();
+        assert!(proof["excerpt"].as_str().unwrap().contains("#[test]"));
+        assert!(proof["comparison_source"]["excerpt"].as_str().unwrap().contains("node:test"));
+        println!("Read Rust {} and Node {}. Partial flags {}, {}",proof["excerpt_sha256"],
+            proof["comparison_source"]["excerpt_sha256"],proof["truncated"],proof["comparison_source"]["truncated"]);
+        let mut altered=proof.clone();
+        altered["excerpt"]=json!("Changed text");
+        assert!(crate::workbench_plan::source_memory(&altered).is_none());
+        task.settle("pair",&proof.to_string()).unwrap();
+        task.workbench_plan=Some(plan);
+        let mut event=AskReceipt {timestamp:crate::ask::now_ms(),turn_id:task.turn_id.clone(),
+            kind:"plan".into(),tool:RESEARCH.into(),gateway:"test-harness".into(),model:"fixture".into(),
+            summary:"Official sources read".into(),outcome:"ok".into(),details:proof.to_string(),actor:"agent".into()};
+        ChatsStore::record_with_checkpoint(&chat,&event,None,Some(&task)).unwrap();
+        drop(task);
+        // Discard all in-memory Work. Reopen the real isolated ChatsStore
+        // and complete the remaining operation without a second request.
+        let mut restored=ChatsStore::checkpoint(&chat,true).unwrap().unwrap();
+        assert!(restored.begin_round(json!({}),&["pair".into()]).is_err());
+        let sources=restored.workbench_plan.as_ref().unwrap().sources();
+        assert_eq!(sources.len(),2);
+        let report=crate::word_report::Report::from_markdown(
+            "# Test runners\nRust marks a test with the test attribute [rust-tests].\nNode provides node:test [node-24-tests].",sources).unwrap();
+        let dir=crate::secrets::config_dir().unwrap();
+        let path=dir.join("test-reference-comparison.docx");
+        let bytes=report.to_docx().unwrap();
+        std::fs::write(&path,&bytes).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        let mut zip=zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut links=String::new();
+        zip.by_name("word/_rels/document.xml.rels").unwrap().read_to_string(&mut links).unwrap();
+        for reference in sources.values() {assert!(links.contains(&reference.url));}
+        drop(zip);
+        event.tool="final_answer".into();
+        event.kind="workflow".into();
+        event.outcome="complete".into();
+        event.summary="Fictional report checked".into();
+        event.details="{}".into();
+        let answer=ChatMessage{role:"assistant".into(),turn_id:Some(event.turn_id.clone()),
+            text:"The example report has both references.".into(),model:None,model_label:None,
+            gateway:Some("test-harness".into()),tool_events:vec![]};
+        for _ in 0..2 { ChatsStore::record(&chat,&event,Some(answer.clone())).unwrap(); }
+        assert!(ChatsStore::checkpoint(&chat,true).unwrap().is_none());
+        assert!(ChatsStore::save_checkpoint(&chat,&restored).is_err());
+        let list=crate::chats::chat_list().unwrap();
+        assert_eq!(list.chats.iter().find(|c| c.id==chat).unwrap().messages.len(),2);
+        let next=ChatsStore::new_build_fixture(&root);
+        let memory=json!(ChatsStore::project_memory(&next,&root).unwrap()).to_string();
+        assert!(memory.contains("rust-tests") && memory.contains("node-24-tests"));
+        assert!(!memory.contains("#[test]") && !memory.contains("node:test"));
+        assert!(ChatsStore::project_memory(&next,"other-project").unwrap().is_empty());
+        println!("Reopened {} bytes and two citations. Duplicate completion suppressed. Scoped recall OK.",bytes.len());
     }
 
     #[test]
