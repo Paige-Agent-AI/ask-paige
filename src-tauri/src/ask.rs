@@ -9550,6 +9550,64 @@ pub fn ask_cancel(state: State<'_, Mutex<AskState>>, turn_id: String) -> Result<
     }
 }
 
+/// Test-support: exact function-body slice by a lexer-ish brace-depth walk (skips comments,
+/// strings and char literals), from a header marker to the function's own closing brace.
+/// The naive first-column brace scan died on dispatch_tool's multi-line signature - and a
+/// silently-wrong slice is exactly the round-5 R5-1 failure class this must not repeat.
+#[cfg(test)]
+fn fn_slice(src: &str, head: &str) -> String {
+    let a = src.find(head).unwrap_or_else(|| panic!("function vanished from source: {head}"));
+    let chars: Vec<char> = src[a..].chars().collect();
+    let (mut depth, mut started, mut i) = (0usize, false, 0usize);
+    let n = chars.len();
+    while i < n {
+        let c = chars[i];
+        if c == '/' && i + 1 < n && chars[i + 1] == '/' {
+            while i < n && chars[i] != '\n' { i += 1; }
+            continue;
+        }
+        if c == '/' && i + 1 < n && chars[i + 1] == '*' {
+            let mut nest = 1usize;
+            i += 2;
+            while i < n && nest > 0 {
+                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' { nest += 1; i += 2; }
+                else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' { nest -= 1; i += 2; }
+                else { i += 1; }
+            }
+            continue;
+        }
+        if c == '"' {
+            i += 1;
+            while i < n {
+                if chars[i] == '\\' { i += 2; continue; }
+                if chars[i] == '"' { i += 1; break; }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\'' {
+            i += 1;
+            while i < n {
+                if chars[i] == '\\' { i += 2; continue; }
+                if chars[i] == '\'' { i += 1; break; }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '{' {
+            depth += 1;
+            started = true;
+        } else if c == '}' && started {
+            depth -= 1;
+            if depth == 0 {
+                return chars[..=i].iter().collect();
+            }
+        }
+        i += 1;
+    }
+    src[a..].to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10666,28 +10724,82 @@ mod go48 {
         assert!(project_read_path_allowed("src/price.ts", &named));
         assert!(!project_read_path_allowed("src/other.ts", &named), "named lanes stay bound");
         assert!(project_read_path_allowed("anything.ts", &[]), "no named set = bound-lane freedom (broker enforces root)");
-        // TRIPWIRE v2 (round-4 review HIGH-1): the old version hard-coded three lists from
-        // memory and PROVED NOTHING - the same merge that registered search_files in the
-        // production surface passed it while omitting the name entirely. Now every advertised
-        // name is DERIVED FROM THE PRODUCTION PREDICATES (sovereign_read_surface_allows,
-        // awareness_tool over the real tool_definitions()) and each is proven against the
-        // actual dispatch arms via a source scan of this very file. Reproducing the reviewer's
-        // experiment (deleting a handler arm) now FAILS THE SUITE instead of degrading at runtime.
+        // TRIPWIRE v3 (round-5 R5-1): v2 scanned ALL of ask.rs, and the surface PREDICATE's
+        // own matches! lines ("read_file" | "list_files" | ...) satisfied the arm patterns, so
+        // deleting a real dispatch arm passed silently for 8 of 13 names. The round-4 claim
+        // "proven against the reviewer's repro" was an ATTRIBUTION ERROR - the git-arm rename
+        // failed only via the MEDIUM-3 structural pin below, not via this scan. Owned and
+        // fixed: the handler scan is now scoped STRICTLY to the dispatch_tool body, and the
+        // checked name set is EXTRACTED FROM THE PREDICATE FUNCTIONS themselves, so both
+        // reviewer repros (rename an arm; grow the predicate) must fail the suite.
         const ASK_SOURCE: &str = include_str!("ask.rs");
-        let has_handler = |name: &str| {
-            let a = format!("\"{name}\" =>");
-            let b = format!("\"{name}\" |");
-            let c = format!("| \"{name}\"");
-            ASK_SOURCE.contains(&a) || ASK_SOURCE.contains(&b) || ASK_SOURCE.contains(&c)
+        let tslice = fn_slice;
+        let dispatcher = tslice(ASK_SOURCE, "fn dispatch_tool(");
+        // Implemented set = every quoted lowercase name on a MATCH-ARM line (contains "=>").
+        // Argument-guard matches!() lines carry no => and no longer forgive a deleted arm -
+        // the exact false pass that made the v2 scan weak (round-5 R5-1 re-test).
+        let mut implemented: Vec<String> = Vec::new();
+        for line in dispatcher.lines() {
+            if !line.contains("=>") { continue; }
+            let mut rest = line;
+            while let Some(q) = rest.find('"') {
+                rest = &rest[q + 1..];
+                if let Some(q2) = rest.find('"') {
+                    let tok = &rest[..q2];
+                    if tok.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                        && tok.len() > 3 && !implemented.iter().any(|s| s == tok)
+                    { implemented.push(tok.to_string()); }
+                    rest = &rest[q2 + 1..];
+                } else { break; }
+            }
+        }
+        let has_handler = |name: &str| implemented.iter().any(|n| n == name);
+        // Names straight out of the production predicates' own source text - the single
+        // authority for what CAN be advertised. A name added here without a dispatcher arm
+        // fails below even if no tool definition exists for it yet.
+        let quoted_names = |fn_head: &str| -> Vec<String> {
+            let body = tslice(ASK_SOURCE, fn_head);
+            let mut out: Vec<String> = Vec::new();
+            let mut rest: &str = &body;
+            while let Some(q) = rest.find('\"') {
+                rest = &rest[q + 1..];
+                if let Some(q2) = rest.find('\"') {
+                    let tok = &rest[..q2];
+                    if !tok.is_empty()
+                        && tok.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                        && tok.len() > 3 && !out.iter().any(|s| s == tok)
+                    { out.push(tok.to_string()); }
+                    rest = &rest[q2 + 1..];
+                } else { break; }
+            }
+            out
         };
+        let mut predicate_names = quoted_names("fn sovereign_read_surface_allows(");
+        for n in quoted_names("fn awareness_tool(") {
+            if !predicate_names.iter().any(|p| p == &n) { predicate_names.push(n); }
+        }
+        assert!(predicate_names.len() >= 13,
+            "predicate extraction found only {} names - the scan is blind if the predicates move format", predicate_names.len());
+        let defs: Vec<String> = tool_definitions().iter()
+            .filter_map(|d| d["function"]["name"].as_str().map(str::to_string)).collect();
+        for name in &predicate_names {
+            assert!(has_handler(name),
+                "PRODUCTION GAP: {name} passes a surface predicate but has no dispatch arm in                  dispatch_tool - it would be advertised and silently refused; implement or de-advertise");
+            assert!(defs.contains(name),
+                "PREDICATE-ONLY NAME: {name} qualifies for a lane but has no tool definition,                  so it can never actually be advertised - reconcile predicate and definitions");
+            if name != "read_file" {
+                assert!(!project_call_uses_file_reader(name),
+                    "{name} must route to the general dispatcher, never the file reader");
+            }
+        }
+        // The defs-derived loop stays: anything BOTH defined and predicate-allowed is checked
+        // for reader-vs-dispatcher selection too.
         let mut advertised_count = 0usize;
         for def in tool_definitions() {
             let name = def["function"]["name"].as_str().unwrap_or_default();
             if !(sovereign_read_surface_allows(name, true) || awareness_tool(name)) { continue; }
             advertised_count += 1;
-            assert!(has_handler(name),
-                "PRODUCTION GAP: {name} passes the surface predicates but has no dispatch arm - \
-                 it would be advertised and silently refused; implement it or de-advertise it");
+            assert!(has_handler(name), "advertised {name} has no dispatch arm");
             assert_eq!(project_call_uses_file_reader(name), name == "read_file",
                 "{name} result-selection must be reader-only-for-read_file");
         }
@@ -10719,9 +10831,9 @@ mod go48 {
             "legacy shapes without the flags are treated as complete");
         // MEDIUM-3 structural pin: every content-bearing git-read arm asks the LIVE scope.
         for op in ["git_status", "git_log", "git_diff", "git_branches"] {
-            let at = ASK_SOURCE.find(&format!("\"{op}\" => {{"))
+            let at = dispatcher.find(&format!("\"{op}\" => {{"))
                 .unwrap_or_else(|| panic!("{op} arm vanished from the dispatcher"));
-            let body = &ASK_SOURCE[at..at + 420];
+            let body = &dispatcher[at..at + 420];
             assert!(body.contains("scoped_reads_live"),
                 "{op} can read content while the registry is UNVERIFIABLE - guard it with scoped_reads_live");
         }

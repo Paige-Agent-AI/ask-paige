@@ -231,6 +231,10 @@ impl ProjectState {
 // Git operations (require authorized project root)
 // ---------------------------------------------------------------------------
 
+// DEBT (round-5 MEDIUM-3b, recorded 2026-12-29): run_git/run_workflow_git take no cancel
+// flag; a hung git call waits for the OS-level completion even after the turn is cancelled.
+// Authority handling is closed (ask.rs scoped_reads_live refuses Revoked/Unverifiable), but
+// true cancellation threading into these process spawns is RC17-lineage work.
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     git_output(&mut Command::new("git"), cwd, args)
 }
