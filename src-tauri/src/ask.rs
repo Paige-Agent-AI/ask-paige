@@ -8693,8 +8693,11 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 } else {
                     // Every other read-surface tool (list_files, git reads, awareness tools,
                     // and future registered discovery/search tools) goes to the real dispatcher.
+                    // Merge seam: prepared_write is Result<Option<PreparedWrite>,_> (Codex
+                    // refactor); and_then carries preparation errors through, and Ok(None) is
+                    // the normal no-write case handled inside dispatch_tool - same shape as the
+                    // general path below. An added ok_or_else here mismatches the types.
                     prepared_write.and_then(|write| dispatch_tool(app, &mode, tc, cancel, workspace.as_deref(), write, request.workflow.as_ref(), None, chat_id, record_approval))
-                        .ok_or_else(|| "The project tool call was not prepared for dispatch.".to_string())
                 }
             } else if planning_tool {
                 let plan = checkpoint.as_mut().and_then(|saved| saved.workbench_plan.as_mut())
