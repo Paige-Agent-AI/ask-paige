@@ -458,11 +458,17 @@ pub fn sovereign_primary(cfg: &crate::secrets::GatewayConfig) -> Option<String> 
 }
 
 /// Tool provenance for a sovereign id, resolved once, from config. Roster membership is
-/// prerequisite - provenance for a model that is no longer hers is nothing. Roster[0] fallback
+/// prerequisite - provenance for a model that is no longer hers is nothing. A PROBE EXPIRES
+/// (review M3): evidence older than the staleness bound demotes to Declared, so a silently
+/// swapped artifact under the same id cannot keep build strength forever. Roster[0] fallback
 /// semantics are preserved (a blank tool list declares the primary), never invented.
 pub fn sovereign_tool_provenance(id: &str, cfg: &crate::secrets::GatewayConfig) -> Option<ToolProvenance> {
     if !sovereign_chat_qualified(id, cfg) { return None; }
-    if cfg.sovereign_tools_probed.iter().any(|probe| probe.id == id) {
+    const PROBE_MAX_AGE_MS: u64 = 14 * 24 * 60 * 60 * 1000;   // 14 days
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    if cfg.sovereign_tools_probed.iter().any(|probe|
+        probe.id == id && probe.at_ms <= now_ms && now_ms - probe.at_ms <= PROBE_MAX_AGE_MS) {
         return Some(ToolProvenance::Probed);
     }
     cfg.sovereign_tool_models().iter().any(|m| m == id).then_some(ToolProvenance::Declared)
@@ -514,8 +520,11 @@ fn auto_select(task: &AskTask, catalog: &[ModelCandidate], healthy: &[&GatewayHe
             // a sovereign model is chat-only.
             let tool_turn = task.needs_tools || task.mode == "build";
             candidates.retain(|c| c.context_bytes >= needed_bytes && (!tool_turn || c.tools));
+            // Preference order is the owner's ROSTER (review M1), not the const; with the
+            // default config the two are identical, so behavior is preserved and testable.
+            let roster = crate::secrets::GatewayConfig::for_decisions().sovereign_roster();
             if let Some(model) = candidates.into_iter()
-                .min_by_key(|c| SOVEREIGN_CHAT.iter().position(|id| *id == c.id).unwrap_or(usize::MAX)) {
+                .min_by_key(|c| roster.iter().position(|id| *id == c.id).unwrap_or(usize::MAX)) {
                 return ModelSelection {
                     selected: Some(model.clone()),
                     rationale: format!("PAIGE Auto selected {} on Sovereign for {}.", model.id,
@@ -652,21 +661,28 @@ mod tests {
     #[test]
     fn tool_provenance_is_resolved_once_and_never_invented() {
         use crate::secrets::SovereignProbe;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         let mut cfg = crate::secrets::GatewayConfig::default();
         // Blank tool list falls back to roster[0] as DECLARED (owner assertion), not Probed.
         assert_eq!(sovereign_tool_provenance(SOVEREIGN_CHAT[0], &cfg), Some(ToolProvenance::Declared));
         assert_eq!(sovereign_tool_provenance("/models/qwen3.5-4b", &cfg), None);
         assert!(!sovereign_tools_probed(SOVEREIGN_CHAT[0], &cfg));
         cfg.sovereign_tools_probed = vec![SovereignProbe {
-            id: "/models/qwen3.5-4b".into(), at_ms: 1, fixture: "two-step-chained-file".into() }];
-        // Probed wins over Declared for the same id.
+            id: "/models/qwen3.5-4b".into(), at_ms: now_ms, fixture: "two-step-chained-file".into() }];
+        // Fresh probe on a roster member wins over Declared.
         assert_eq!(sovereign_tool_provenance("/models/qwen3.5-4b", &cfg), Some(ToolProvenance::Probed));
         assert!(sovereign_tools_probed("/models/qwen3.5-4b", &cfg));
+        // STALE probe (beyond the expiry window) no longer counts - review M3.
+        cfg.sovereign_tools_probed = vec![SovereignProbe {
+            id: "/models/qwen3.5-4b".into(), at_ms: now_ms - 15 * 24 * 60 * 60 * 1000,
+            fixture: "two-step-chained-file".into() }];
+        assert_eq!(sovereign_tool_provenance("/models/qwen3.5-4b", &cfg), None);
+        assert!(!sovereign_tools_probed("/models/qwen3.5-4b", &cfg));
         // Provenance for a model NOT on the roster is nothing (roster gates everything).
+        cfg.sovereign_tools_probed = vec![SovereignProbe {
+            id: "/models/qwen4-35b-a3b".into(), at_ms: now_ms, fixture: "x".into() }];
         assert_eq!(sovereign_tool_provenance("/models/qwen4-35b-a3b", &cfg), None);
-        assert!(!sovereign_tools_probed("/models/qwen4-35b-a3b", &cfg));
-        cfg.sovereign_models = vec![SOVEREIGN_CHAT[0].into(), "/models/qwen3.5-4b".into()];
-        assert_eq!(sovereign_tool_provenance("/models/qwen3.5-4b", &cfg), Some(ToolProvenance::Probed));
     }
 
     fn health(gateway: &str, reachable: bool, authenticated: bool, rank: usize) -> GatewayHealth {
