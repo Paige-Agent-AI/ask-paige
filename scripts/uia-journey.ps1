@@ -242,4 +242,6 @@ Write-Host ("UIA journey: {0} passed, {1} failed, {2} skipped (of {3})" -f $pass
 Write-Host "SKIP is a gap, not a pass. Skipped journeys:"
 @($results | Where-Object { $_.result -eq 'SKIP' }) | ForEach-Object { Write-Host ("   {0}: {1}" -f $_.id, $_.detail) }
 $results | ConvertTo-Json -Depth 3 | Set-Content 'C:\Users\tonig\paige\custody\UIA-JOURNEY-LATEST.json' -Encoding UTF8
-if ($fail -gt 0) { exit 1 }
+# A run that proved nothing must not look like a run that passed: exit non-zero on any failure
+# OR when nothing actually passed (all-skipped), so scripted consumers cannot misread it.
+if ($fail -gt 0 -or $pass -eq 0) { exit 1 }

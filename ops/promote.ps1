@@ -45,7 +45,7 @@ function Assert-NotTestImage($path) {
             $dir = $parent
         }
     }
-    if (Test-Path $vp) {
+    if ($vp -and (Test-Path $vp)) {
         $ev = & node -e ("import('" + ($vp -replace '\', '/') + "').then(async m=>{const p=await import('node:path');console.log(JSON.stringify(m.packagingEvidence(p.resolve('" + ($path -replace '\', '/') + "'))))})") 2>$null | Out-String
         try {
             $j = $ev | ConvertFrom-Json
