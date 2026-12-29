@@ -49,6 +49,12 @@ instead, so `capabilities_status` / `discover_projects` / `attach_project` exist
 PAIGE is chat-only and she can say so *with a tool receipt* and offer the real remedy (bind
 project / re-route). *This is the directive's §5 "limitation + remedy" standard, enforced by the
 harness, not by prompt manners.*
+**First-party confirmation (2026-12-29, PAIGE's own words after reading the investigation):**
+*"I did not offer the enabling path: I never once said 'bind this project to this chat in Build
+mode and I can do it' — because I cannot verify this chat's mode or chip state from inside it."*
+The transparency gap is not theoretical; the model reported it as her own behavioral limitation.
+Evidence: `custody\ZONES\RC13\` chat store (three scoped reads 19:52–20:12Z, all disk-verified:
+INSTRUCTIONS.md 1681B, DIRECTIVE 5577B + hash head, INVESTIGATION 8643B + full hash head/tail).
 
 ## Phase C — customer experience (directive §5)
 
