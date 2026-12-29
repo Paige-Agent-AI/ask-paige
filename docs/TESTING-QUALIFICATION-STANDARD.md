@@ -117,8 +117,27 @@ installed. **Second, §4.3 is now verified positively rather than inferred:** th
 debug listener while still being automatable through the OS accessibility tree. The security property is
 about the absent endpoint, not about being untestable.
 
-**Recorded qualification status until the UIA harness lands:** RC11 and RC12 are qualified at L1, L2 and
-L4; L3/L5 remain UNVERIFIED, and that gap is stated on the release record rather than papered over.
+**UIA harness landed (2026-12-29, `npm run test:journey:uia`) — 7/7 on the packaged app:** J1 startup
+chrome, J2 rendered assistant content **plus its model attribution line**, J5 affordance truthfulness
+(reply actions render while no document export control exists), J3a/J3b model surface reachable and active
+route reported, J6 conversation continuity across creating a new chat and reopening the previous one, J7
+turn activity surfaced as an expandable receipt.
+
+**What that evidence does and does not cover, stated precisely:**
+
+- It runs on the **test-feature** build with the local harness gateway: no live provider, no spend, no
+  owner credential touched. It therefore qualifies **UI behaviour**, not provider capability.
+- **Native confirmation is not asserted in this lane** because the feature bypasses it by design; that
+  property remains L4 scope (`test:security`, `test:broker:runtime`, deliberate-bypass assertions).
+- **L5 against the promoted release artifact remains partially open**: a journey on the binary the Owner
+  actually runs needs the real sovereign/provider route and therefore the Owner's own session. The UIA
+  harness is the mechanism; running it against a promoted artifact after go-live is the remaining step,
+  and is reported as pending rather than assumed equivalent.
+
+Two honesty notes kept in the script header: an earlier revision produced a **false PASS** on J2 by
+matching the window title rather than the assistant body, and a later 1/5 run was my own regex error —
+`ControlType.ProgrammaticName` reads `ControlType.Edit`, not `Edit`. The harness was corrected both times;
+the application was not touched to make a test pass.
 
 As of 2026-12-29 the WebView2-hosted CDP channel does not attach on this workstation:
 
