@@ -99,7 +99,9 @@ impl Workbook {
                         }
                         _ => {}
                     }
-                    if parsed != Cell::Text(String::new()) { line.push(parsed); }
+                    // Blank cells occupy a column. Skip only their XML after
+                    // assigning coordinates so later values stay aligned.
+                    line.push(parsed);
                 }
                 wide.push(line);
             }
@@ -168,6 +170,7 @@ impl Workbook {
                 let row_idx = r + 1;
                 xml.push_str(&format!("<row r=\"{row_idx}\">"));
                 for (c, cell) in row.iter().enumerate() {
+                    if matches!(cell, Cell::Text(t) if t.is_empty()) { continue; }
                     let col = column_letter(c);
                     let style = if r == 0 { " s=\"1\"" } else { "" };
                     match cell {
@@ -253,6 +256,36 @@ mod tests {
                 "rows": [["growth", 0.03]]
             }]
         })
+    }
+
+    #[test]
+    fn catering_quote_preserves_columns_after_blanks() {
+        let request=serde_json::json!({
+            "title":"Saturday catering",
+            "sheets":[{"name":"Quote","rows":[
+                ["Service","Estimate","Actual","Paid","Notes"],
+                ["Meals","",1250.75,false,""],
+                ["","",0,true,"=literal"],
+                ["","","","",""],
+                ["Delivery",50,"",false,"Local"]
+            ]}]
+        });
+        let (book, summaries)=Workbook::from_request(request).unwrap();
+        assert_eq!((summaries[0].rows, summaries[0].columns),(5,5));
+        let bytes=book.to_xlsx().unwrap();
+        let mut archive=zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut xml=String::new();
+        archive.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert!(xml.contains(r#"<c r="C2"><v>1250.75</v></c>"#), "Actual moved out of C2");
+        assert!(xml.contains(r#"<c r="C3"><v>0</v></c>"#));
+        assert!(xml.contains(r#"<c r="D2" t="b"><v>0</v></c>"#));
+        assert!(xml.contains(r#"<c r="D3" t="b"><v>1</v></c>"#));
+        assert!(xml.contains(r#"<c r="E3" t="inlineStr""#) && xml.contains("=literal"));
+        assert!(xml.contains(r#"<row r="4"></row>"#));
+        assert!(xml.contains(r#"<c r="E5" t="inlineStr""#));
+        for blank in ["B2","E2","A3","B3","C5"] {
+            assert!(!xml.contains(&format!(r#"<c r="{blank}""#)));
+        }
     }
 
     #[test]
