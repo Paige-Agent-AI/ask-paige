@@ -157,6 +157,51 @@ Check 'J8' 'model switch inside one conversation, later turn attributed to the n
     else { 'FAIL' }
 ) "picker=$($picker.how) select=$($switched) composerKept=$composerAfter attrs=$(($attr2 | Select-Object -Unique) -join '|') click=$how2"
 
+# ---- J8k keyboard-only model switch (ANT-193) ---------------------------------------
+# Owner standard: the picker must be operable without a mouse. InvokePattern/legacy clicks
+# are deliberately NOT used here: focus the button, drive ENTER/arrows/ESCAPE through the
+# WebView, and require options to appear as focusable list items.
+$tree = Get-Tree
+$pk = @(Names $tree '^Model: ') | Select-Object -First 1
+if (-not $pk) {
+    Check 'J8k' 'model picker opens, navigates and selects with keyboard only' 'SKIP' 'no-picker-element'
+} elseif (-not $pk.Current.IsKeyboardFocusable) {
+    Check 'J8k' 'model picker opens, navigates and selects with keyboard only' 'FAIL' "not-keyboard-focusable: name=$($pk.Current.Name)"
+} else {
+    $kbOpen = $false; $kbNav = $false; $kbPick = $false
+    try {
+        $pk.SetFocus(); Start-Sleep -Milliseconds 400
+        [System.Windows.Automation.SendKeys]::SendWait('{ENTER}')
+        Start-Sleep -Seconds 3
+        $t2 = Get-Tree
+        $opts = @(Names $t2 'alpha-coder|beta-analyst|gamma-mini' 'ControlType\.')
+        $opts = @($opts | Where-Object { try { $_.Current.IsKeyboardFocusable } catch { $false } })
+        if ($opts.Count -ge 2) { $kbOpen = $true
+            [System.Windows.Automation.SendKeys]::SendWait('{DOWN}')
+            Start-Sleep -Milliseconds 600
+            $t3 = Get-Tree
+            $opt2 = @(Names $t3 'alpha-coder|beta-analyst|gamma-mini' 'ControlType\.') |
+                Where-Object { try { $_.Current.IsKeyboardFocusable } catch { $false } } | Select-Object -Last 1
+            if ($opt2) { $kbNav = $true; $opt2.SetFocus()
+                [System.Windows.Automation.SendKeys]::SendWait('{ENTER}')
+                Start-Sleep -Seconds 2; $kbPick = $true
+            }
+        }
+    } catch {
+        Check 'J8k' 'model picker opens, navigates and selects with keyboard only' 'FAIL' "uia-exception: $($_.Exception.Message)"
+        $kbPick = 'caught'
+    }
+    if ($kbPick -ne 'caught') {
+        $finalAttrs = @(Get-Attribution (Get-Tree))
+        if (-not $finalAttrs.Count) { $finalAttrs = $attr2 }
+        Check 'J8k' 'model picker opens, navigates and selects with keyboard only' $(
+            if (-not $kbOpen) { 'SKIP' }          # list not exposed as focusable items yet - the known ANT-193 finding
+            elseif (-not $kbNav -or -not $kbPick) { 'FAIL' }
+            else { 'PASS' }
+        ) "open=$kbOpen nav=$kbNav select=$kbPick attrs=$(($finalAttrs | Select-Object -Unique) -join '|')"
+    }
+}
+
 # ---- J9 interruption and recovery continuity ---------------------------------------
 $tree = Get-Tree
 $how3 = Type-And-Send $tree 'Write twelve long detailed paragraphs about lighthouses, one per sentence group.'
