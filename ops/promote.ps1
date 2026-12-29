@@ -21,13 +21,31 @@ function Get-H16($p) { if (Test-Path $p) { (Get-FileHash $p).Hash.Substring(0,16
 # owner-confirmation dialog and trusts a self-signed MCP certificate, so promoting such an image would
 # silently delete the safeguards the product is built on. Those strings are compiled in only when the
 # feature is enabled, which makes them a reliable marker on the artifact itself.
+# Discriminators must be things only a test build can contain.
+# 'broker_test_force_readback_failure' was removed from this list: the name also appears in generated
+# build metadata, so it flagged a legitimate release build (RC13) while verify-packaging proved
+# appTest/libTest/testGateway all false. The remaining markers exist solely inside an
+# insecure-test-bypass compilation.
 function Assert-NotTestImage($path) {
     $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path))
-    $markers = @('TEST-ONLY local harness gateway', 'broker_test_force_readback_failure')
+    $markers = @('TEST-ONLY local harness gateway', 'PAIGE_TEST_GATEWAY')
     $hit = @($markers | Where-Object { $text.Contains($_) })
     if ($hit.Count -gt 0) {
         throw ('REFUSED: this executable carries test-build markers ({0}). ' +
                'insecure-test-bypass skips native owner confirmation - it must never be promoted.') -f ($hit -join ', ')
+    }
+    # Authoritative cross-check when the cargo build lane is present beside the executable.
+    $vp = Join-Path (Split-Path (Split-Path $path -Parent) -Parent) 'scripts/verify-packaging.mjs'
+    if (Test-Path $vp) {
+        $ev = & node -e ("import('" + ($vp -replace '\', '/') + "').then(async m=>{const p=await import('node:path');console.log(JSON.stringify(m.packagingEvidence(p.resolve('" + ($path -replace '\', '/') + "'))))})") 2>$null | Out-String
+        try {
+            $j = $ev | ConvertFrom-Json
+            if ($j.appTest -or $j.libTest -or $j.testGateway) {
+                throw ('REFUSED: build-lane fingerprints show the test feature compiled in ' +
+                       "(appTest=$($j.appTest) libTest=$($j.libTest) testGateway=$($j.testGateway)).")
+            }
+        } catch [System.Management.Automation.RuntimeException] { throw }
+        catch { }
     }
 }
 function Stamp { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
