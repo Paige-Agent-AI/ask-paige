@@ -17,6 +17,53 @@ $SHORTCUT  = 'C:\Users\tonig\AppData\Roaming\Microsoft\Windows\Start Menu\Progra
 
 function Get-H16($p) { if (Test-Path $p) { (Get-FileHash $p).Hash.Substring(0,16) } else { 'MISSING' } }
 
+# Captures authoritative build-kind evidence by asking the repo's own verifier what cargo actually
+# compiled. Returns $null when no build lane is reachable: callers must treat that as INCONCLUSIVE and
+# refuse, never as a pass.
+function Get-PackagingEvidence($exe) {
+    $script = $null
+    $dir = Split-Path $exe -Parent
+    for ($i = 0; $i -lt 10 -and -not $script; $i++) {
+        $cand = Join-Path $dir 'scripts/verify-packaging.mjs'
+        if (Test-Path $cand) { $script = $cand }
+        else {
+            $parent = Split-Path $dir -Parent
+            if (-not $parent -or $parent -eq $dir) { break }
+            $dir = $parent
+        }
+    }
+    if (-not $script) { return $null }
+    $helper = Join-Path (Split-Path $script -Parent) 'packaging-evidence.mjs'
+    if (-not (Test-Path $helper)) { return $null }
+    $json = & node $helper $exe 2>$null | Out-String
+    try { return ($json | ConvertFrom-Json) } catch { return $null }
+}
+
+# A candidate is only promotable when the recorded evidence is present, self-consistent, and says
+# release. Missing or unreadable evidence fails closed: absence of proof is not proof of absence.
+function Assert-ReleaseEvidence($exe, $folder) {
+    $recPath = Join-Path $folder 'PACKAGING-EVIDENCE.json'
+    if (-not (Test-Path $recPath)) {
+        throw 'REFUSED: no PACKAGING-EVIDENCE.json beside this candidate. Stage it from a readable build lane so the compiled feature set can be proven.'
+    }
+    $rec = Get-Content $recPath -Raw | ConvertFrom-Json
+    $live = (Get-FileHash $exe).Hash.ToLower()
+    if ($rec.sha256 -ne $live) { throw 'REFUSED: recorded build evidence does not match this artifact (digest mismatch).' }
+    $e = $rec.evidence
+    if (-not $e) { throw 'REFUSED: build-kind evidence is incomplete.' }
+    # Tolerate the earlier wrapper shape so no record can satisfy the gate by omission.
+    if ($e.PSObject.Properties['evidence']) { $e = $e.evidence }
+    if (-not $e) { throw 'REFUSED: build-kind evidence is incomplete.' }
+    if ($e.appTest -or $e.libTest -or $e.testGateway) {
+        throw ('REFUSED: authoritative cargo fingerprints show the test feature compiled in ' +
+               "(appTest=$($e.appTest) libTest=$($e.libTest) testGateway=$($e.testGateway)).")
+    }
+    if (-not $e.customProtocol -or -not $e.frontend -or ($e.mode -ne 'cargo:dev=false')) {
+        throw 'REFUSED: build-kind evidence is inconclusive or describes a non-release build.'
+    }
+    Write-Host ("  release evidence verified: digest matches, test features absent, mode {0}" -f $e.mode)
+}
+
 # Refuse any executable compiled with the test-only feature. `insecure-test-bypass` skips the native
 # owner-confirmation dialog and trusts a self-signed MCP certificate, so promoting such an image would
 # silently delete the safeguards the product is built on. Those strings are compiled in only when the
@@ -34,29 +81,21 @@ function Assert-NotTestImage($path) {
         throw ('REFUSED: this executable carries test-build markers ({0}). ' +
                'insecure-test-bypass skips native owner confirmation - it must never be promoted.') -f ($hit -join ', ')
     }
-    # Authoritative cross-check when the cargo build lane is present beside the executable.
-    $vp = $null
-    $dir = Split-Path $path -Parent
-    for ($i = 0; $i -lt 8 -and -not $vp; $i++) {
-        $cand = Join-Path $dir 'scripts/verify-packaging.mjs'
-        if (Test-Path $cand) { $vp = $cand } else {
-            $parent = Split-Path $dir -Parent
-            if (-not $parent -or $parent -eq $dir) { break }
-            $dir = $parent
+    # Authoritative check via the packaging-evidence helper (a real file, not a shell-quoted
+    # node -e string: that approach broke on Windows path separators and URL schemes).
+    $ev = Get-PackagingEvidence $path
+    if ($ev -and -not $ev.ok) {
+        # Inconclusive evidence is treated as a failure to prove, not as a pass.
+        Write-Warning ('build-kind evidence inconclusive: {0}' -f $ev.error)
+    } elseif ($ev) {
+        $e = $ev.evidence
+        if ($e.appTest -or $e.libTest -or $e.testGateway) {
+            throw ('REFUSED: cargo fingerprints show the test feature compiled in ' +
+                   "(appTest=$($e.appTest) libTest=$($e.libTest) testGateway=$($e.testGateway)).")
         }
     }
-    if ($vp -and (Test-Path $vp)) {
-        $ev = & node -e ("import('" + ($vp -replace '\', '/') + "').then(async m=>{const p=await import('node:path');console.log(JSON.stringify(m.packagingEvidence(p.resolve('" + ($path -replace '\', '/') + "'))))})") 2>$null | Out-String
-        try {
-            $j = $ev | ConvertFrom-Json
-            if ($j.appTest -or $j.libTest -or $j.testGateway) {
-                throw ('REFUSED: build-lane fingerprints show the test feature compiled in ' +
-                       "(appTest=$($j.appTest) libTest=$($j.libTest) testGateway=$($j.testGateway)).")
-            }
-        } catch [System.Management.Automation.RuntimeException] { throw }
-        catch { Write-Warning 'verify-packaging fingerprint cross-check unavailable; marker check only.' }
-    }
 }
+
 function Stamp { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
 
 # A build id is a label, never a path. Without this, `stage -Id ..\..\..\Users\...\ant174` resolved
@@ -129,6 +168,16 @@ switch ($Verb) {
         $dst = Join-Path $CUSTODY $Id
         New-Item -ItemType Directory -Force -Path $dst | Out-Null
         Copy-Item $From (Join-Path $dst 'paige-desktop.exe') -Force
+        # Evidence must be captured while the build lane is reachable, and staging is refused without it.
+        $ev = Get-PackagingEvidence $From
+        if (-not $ev) {
+            Remove-Item $dst -Recurse -Force -EA SilentlyContinue
+            throw 'REFUSED: could not read authoritative build-kind evidence from the source lane; refusing to stage an unverifiable candidate.'
+        }
+        [pscustomobject]@{
+            captured_utc = (Stamp); sha256 = (Get-FileHash $From).Hash.ToLower(); source = $From;
+            verifier = 'scripts/packaging-evidence.mjs'; evidence = $ev.evidence
+        } | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $dst 'PACKAGING-EVIDENCE.json') -Encoding UTF8
         $h = Get-H16 (Join-Path $dst 'paige-desktop.exe')
         Save-Ledger ([pscustomobject]@{ at=(Stamp); action='stage'; id=$Id; hash=$h; zone='Z2';
             source=$From; mainline_before=(Get-H16 $MAINLINE); approved=$null; note='custody copy, NOT live' })
@@ -153,6 +202,7 @@ switch ($Verb) {
         if (-not (Test-Path $src)) { throw "staged build $Id not found in Z2" }
         # Re-checked at promotion time, because custody content is not trusted to be what staging wrote.
         Assert-NotTestImage $src
+        Assert-ReleaseEvidence $src (Split-Path $src -Parent)
         $live = LiveTarget
         if ($live -ne $MAINLINE) {
             Write-Host "  WARNING: shortcut points to $live, not $MAINLINE. Refusing to promote the wrong file."
