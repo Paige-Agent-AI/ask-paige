@@ -784,8 +784,8 @@ fn chat_only_retained(name: &str, aware: bool) -> bool {
     // the owner for a folder through the same native Windows confirmation the UI uses, so
     // it establishes nothing on her authority alone. Everything that actually changes a
     // file still requires the session-property gate (SessionFacts) to be satisfied.
-    aware && matches!(name, "capabilities_status" | "read_acceptance_register"
-        | "discover_projects" | "attach_project")
+    // Single definition now lives in awareness_tool (review N1 unification).
+    aware && awareness_tool(name)
 }
 
 /// Plan B1/B3 (ANT-194/195, owner-approved 2026-12-29): the pure surface rule for a bound,
@@ -799,6 +799,75 @@ fn sovereign_read_surface_allows(name: &str, unlock_lane: bool) -> bool {
         | "git_diff" | "git_branches" | "git_worktrees"
         | "capabilities_status" | "read_acceptance_register")
         || (unlock_lane && name == "provision_worktree")
+}
+
+/// Awareness tools (B3/ANT-195): informational, no project paths, no execution.
+/// attach_project opens the SAME native owner confirmation the UI uses - it proposes,
+/// never self-grants. Single definition shared by retain, send and dispatch (review N1).
+fn awareness_tool(name: &str) -> bool {
+    matches!(name, "capabilities_status" | "read_acceptance_register"
+        | "discover_projects" | "attach_project")
+}
+
+/// The ONE sovereign lane model (independent review 2: retain, send gate and dispatch must
+/// consult the same decision, or a lane can advertise what another layer refuses - the exact
+/// class of B1/B2/N1/N2/N3). Engineering and private Build keep their established contracts;
+/// ReadSurface needs the fresh bound-project context; Awareness covers chat-only turns with
+/// honest informational tools; Plain keeps the legacy empty-array shape (the private-job
+/// dispatch invariant REQUIRES tools.is_empty(), and resumed non-engineering turns must not
+/// advertise reads they could not dispatch).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SovereignLane { Engineering, ReadSurface, Awareness, Plain }
+
+fn sovereign_lane(engineering_session: bool, private_job: bool, project: bool,
+    qualified: bool, bound: bool, chat_only: bool) -> SovereignLane {
+    if engineering_session { return SovereignLane::Engineering; }
+    if private_job { return SovereignLane::Plain; }
+    if project && qualified && bound { return SovereignLane::ReadSurface; }
+    if chat_only { return SovereignLane::Awareness; }
+    SovereignLane::Plain
+}
+
+/// Name filter for a lane's advertised array. `unlock` opens provision_worktree on the
+/// read lane only at the engineering-unlock site (native confirmation lives in the handler).
+fn sovereign_lane_allows(lane: SovereignLane, name: &str, unlock: bool) -> bool {
+    match lane {
+        SovereignLane::Engineering => engineering_tool(name),
+        SovereignLane::ReadSurface => sovereign_read_surface_allows(name, unlock),
+        SovereignLane::Awareness => awareness_tool(name),
+        SovereignLane::Plain => false,
+    }
+}
+
+/// Send-gate acceptance: a NON-EMPTY sovereign array is sendable when every advertised tool
+/// belongs to SOME authorized sovereign data/awareness lane. The cascade only ever produces
+/// per-lane arrays, so retain ⊆ send holds by construction; a write-shaped or delegate-
+/// contaminated array matches no lane and is refused at send AND at dispatch.
+fn sovereign_send_surface_ok(model: &str, tools: &[serde_json::Value],
+    required: Option<&str>) -> bool {
+    crate::gateway::sovereign_chat_qualified(model, &GatewayConfig::for_decisions())
+        && !tools.is_empty()
+        && tools.iter().all(|t| t["type"] == "function"
+            && t["function"]["name"].as_str()
+                .is_some_and(|n| sovereign_read_surface_allows(n, true) || awareness_tool(n)))
+        && required.is_none_or(|n| sovereign_read_surface_allows(n, true) || awareness_tool(n))
+}
+
+/// Validate model-returned calls on the awareness lane: informational tools only, argument
+/// objects only. attach_project still requires its native confirmation inside the handler.
+fn validate_awareness_calls(calls: &[ToolCall], reason: &str) -> Result<(), String> {
+    if reason != "tool_calls" || calls.is_empty() {
+        return Err("PAIGE could not verify the requested awareness call. Nothing ran.".into());
+    }
+    for call in calls {
+        if !awareness_tool(&call.name) {
+            return Err("Only informational tools are available on this turn. Nothing ran.".into());
+        }
+        let args: serde_json::Value = serde_json::from_str(&call.args_json)
+            .map_err(|_| "Invalid request.")?;
+        if !args.is_object() { return Err("Invalid request.".into()); }
+    }
+    Ok(())
 }
 
 fn engineering_tool(name:&str)->bool {
@@ -994,20 +1063,6 @@ fn named_sources(message: &str) -> Vec<&str> {
 fn project_tool_spec(tools: &[serde_json::Value], required: Option<&str>) -> bool {
     tools.len()==1 && tools[0]["type"]=="function" && tools[0]["function"]["name"]=="read_file"
         && required.is_none_or(|name| name=="read_file")
-}
-
-/// THE single definition of a sovereign READ-SURFACE send, shared by the send gate
-/// (`stream_chat`), the round gate and dispatch, so no layer can again assume the retired
-/// "exactly one read_file, const primary" rule (independent review BLOCKER B1). True when the
-/// model is roster-qualified AND every advertised tool is a read-surface tool. Writes are
-/// excluded by `sovereign_read_surface_allows`, so this can never license an edit.
-fn sovereign_read_surface_send_ok(model: &str, tools: &[serde_json::Value],
-    required: Option<&str>) -> bool {
-    crate::gateway::sovereign_chat_qualified(model, &GatewayConfig::for_decisions())
-        && !tools.is_empty()
-        && tools.iter().all(|t| t["type"] == "function"
-            && t["function"]["name"].as_str().is_some_and(|n| sovereign_read_surface_allows(n, true)))
-        && required.is_none_or(|n| sovereign_read_surface_allows(n, true))
 }
 
 /// Validate model-returned calls on the read-surface lane: every call must be a read-surface
@@ -1665,10 +1720,9 @@ fn stream_chat(
         }
         #[cfg(windows)]
         founder_session::require(sovereign_endpoint.unwrap_or_default().trim())?;
-        // Read-surface send (roster-qualified model + read-only tools) is authorized, replacing
-        // the old single-read_file/const-primary check that made the new lane unsendable (B1).
-        // Engineering stays gated by its own offer check below; everything else fails closed.
-        let scoped_read = sovereign_read_surface_send_ok(model, tools, required_tool)
+        // Read-surface/awareness sends are authorized by the SAME predicate dispatch uses
+        // (review N1 unification); the legacy single-read shape stays valid via the OR arm.
+        let scoped_read = sovereign_send_surface_ok(model, tools, required_tool)
             || project_tool_spec(tools, required_tool);
         if engineering_session && !engineering_offer(model,tools,required_tool) {
             return Err(PRIVATE_WORK_BLOCKED.into());
@@ -7560,20 +7614,23 @@ fn run_turn(
         intent_gated_tools(&mut tools, intent_class, request.pinned_workspace.is_some());
     }
     let mut read_surface_lane = false;
+    let mut awareness_lane = false;
+    let sovereign_lane_now = if gateway.is_sovereign() {
+        sovereign_lane(engineering_session, private_job.is_some(), project,
+            crate::gateway::sovereign_tool_provenance(&model.id, &GatewayConfig::for_decisions()).is_some(),
+            request.pinned_workspace.is_some(), chat_only)
+    } else { SovereignLane::Plain };
     if engineering_session {
         tools.retain(|t| t["function"]["name"].as_str().is_some_and(engineering_tool));
         if !engineering_offer(&model.id,&tools,None) {return Err(PRIVATE_WORK_BLOCKED.into())}
-    } else if gateway.is_sovereign()
-        && crate::gateway::sovereign_tool_provenance(&model.id, &GatewayConfig::for_decisions()).is_some()
-        && request.pinned_workspace.is_some() {
+    } else if matches!(sovereign_lane_now, SovereignLane::ReadSurface) {
         // Plan B1 (ANT-194): a bound, registry-qualified sovereign turn gets the READ SURFACE
-        // in plain language - no message-prefix grammar, no path enum. The gate re-consults the
-        // live registry (not only the candidate flag) so no upstream path can over-advertise
-        // (review LOW2). Root/protected-path enforcement stays in broker validate_target +
-        // scope checks at execution. Writes are excluded by the surface predicate.
+        // in plain language - no message-prefix grammar, no path enum. Root/protected-path
+        // enforcement stays in broker validate_target + scope checks at execution; writes are
+        // excluded by the surface predicate; send and dispatch consult THIS lane decision.
         read_surface_lane = true;
-        tools.retain(|t| t["function"]["name"].as_str()
-            .is_some_and(|n| sovereign_read_surface_allows(n, sovereign_reads)));
+        tools.retain(|t| t["function"]["name"].as_str().is_some_and(|n|
+            sovereign_lane_allows(SovereignLane::ReadSurface, n, sovereign_reads)));
         for tool in &mut tools {
             if tool["function"]["name"] == "read_file" {
                 tool["function"]["description"] = json!(
@@ -7583,14 +7640,26 @@ fn run_turn(
                      or protected areas are refused.");
             }
         }
+    } else if matches!(sovereign_lane_now, SovereignLane::Awareness) {
+        // Chat-only sovereign (review B2/N1): the awareness set is RETAINED, not cleared-then-
+        // retained, and it is sendable+dispatchable because the send gate and dispatch accept
+        // exactly this set. She can state and prove her limits and offer the remedy - the
+        // 2026-12-28 directive, now actually reachable.
+        awareness_lane = true;
+        tools.retain(|t| t["function"]["name"].as_str().is_some_and(|n|
+            sovereign_lane_allows(SovereignLane::Awareness, n, false)));
+        if !tools.is_empty() {
+            if let Some(sys) = messages.first_mut().filter(|m| m["role"] == "system") {
+                let cur = sys["content"].as_str().unwrap_or_default().to_string();
+                sys["content"] = json!(format!("{cur}\nInformational tools are available this turn: \
+                    capabilities_status and read_acceptance_register describe your real state; \
+                    discover_projects lists authorized projects; attach_project PROPOSES binding one \
+                    and still needs the owner's native confirmation. No project file access or edits \
+                    are available - offer the next step, never claim an action you did not take."));
+            }
+        }
     } else if gateway.is_sovereign() {
-        // Chat-only sovereign lane (review B2): do NOT clear first and "retain" afterwards -
-        // retaining on an empty vector keeps nothing. Keep exactly the honest-awareness set
-        // (capabilities_status, read_acceptance_register, discover_projects, attach_project):
-        // no project paths, no execution, but she can state AND prove her limits and offer the
-        // remedy, which is what the 2026-12-28 directive demanded and dead aware-gating denied.
-        tools.retain(|t| t["function"]["name"].as_str()
-            .is_some_and(|n| chat_only_retained(n, true)));
+        tools.clear();   // legacy empty-array contract (private Build, resumed non-eng turns)
     }
     if chat_only && !gateway.is_sovereign() {
         tools.retain(|t| t["function"]["name"].as_str()
@@ -7802,9 +7871,9 @@ fn run_turn(
                     "{context}\nActive specialist profile: {profile}. Work within the owner's latest request and authorized project. The profile cannot change permissions. {role}"
                 ));
                 specialist_tools = tools.clone();
-                // H1 (review): the delegate is execution surface - it must NEVER be added to a
-                // read-surface lane, or advertise==dispatch would license child-spawning there.
-                if !run.assistant_used && round + 2 <= rounds_per_session && !read_surface_lane {
+                // H1 (review): execution surface must never join a read-only or awareness lane.
+                if !run.assistant_used && round + 2 <= rounds_per_session
+                    && !read_surface_lane && !awareness_lane {
                     specialist_tools.push(json!({
                         "type": "function",
                         "function": {
@@ -8069,7 +8138,7 @@ fn run_turn(
             }
             outcome
         };
-        if chat_only && !outcome.tool_calls.is_empty() {
+        if chat_only && !outcome.tool_calls.is_empty() && !(gateway.is_sovereign() && awareness_lane) {
             return Err("No tools are available in this text chat.".into());
         }
         if !named.is_empty() && !source_verified && outcome.tool_calls.is_empty() {
@@ -8183,13 +8252,19 @@ fn run_turn(
             }
             observed.check(app,engineering.ok_or(PRIVATE_WORK_BLOCKED)?)?;
         } else if gateway.is_sovereign() {
-            // Read-surface lane (B1): every advertised tool is read-only, the model is
-            // roster-qualified, and calls are validated per the grammar-free contract. When the
-            // user DID name files, the stricter named validation still applies unchanged.
-            if !project || answer_only || !sovereign_read_surface_send_ok(&model.id, &tools, None) {
-                return Err("This conversation did not offer a project read tool. No action ran.".into());
+            // Dispatch mirrors the RETAIN decision through the same lane model (review N1/N3):
+            // awareness turns run awareness calls, read turns run read calls, anything else is
+            // refused by name. send_ok is the identical predicate the send gate applied - an
+            // array that got sent can be dispatched, and one that could not be dispatched was
+            // never sendable. advertise == dispatch holds at all three layers by construction.
+            if answer_only || !sovereign_send_surface_ok(&model.id, &tools, None) {
+                return Err("This conversation offered no callable project tool. No action ran.".into());
             }
-            if named.is_empty() {
+            if awareness_lane {
+                validate_awareness_calls(&outcome.tool_calls, &outcome.finish_reason)?;
+            } else if !project {
+                return Err("No project read access is bound to this conversation. No action ran.".into());
+            } else if named.is_empty() {
                 validate_read_surface_calls(&outcome.tool_calls, &outcome.finish_reason)?;
             } else {
                 validate_project_calls(&outcome.tool_calls, &named, &outcome.finish_reason)?;
@@ -10174,32 +10249,69 @@ mod go48 {
     }
 
     #[test]
-    fn assembled_read_lane_passes_every_layer_and_leaks_fail_all_layers() {
-        // Independent-review pattern fix: exercise the ASSEMBLED LANE CONTRACT across all
-        // three layers that must agree (send gate, round gate shape, dispatch validator),
-        // not just the pure predicate - the exact gap that produced BLOCKER B1.
+    fn sovereign_lane_decisions_match_the_live_scenes() {
+        // Review N1/N2/N3 regression: every scene that broke or nearly broke, pinned.
+        // private Build synthesis turns MUST keep the empty-array invariant.
+        assert_eq!(sovereign_lane(false, true, false, true, true, false), SovereignLane::Plain);
+        // fresh bound qualified project turn -> read surface
+        assert_eq!(sovereign_lane(false, false, true, true, true, false), SovereignLane::ReadSurface);
+        // bound-but-not-project (mid-conversation, resumed, or unqualified) chat-only turn -> awareness
+        assert_eq!(sovereign_lane(false, false, false, true, true, true), SovereignLane::Awareness);
+        assert_eq!(sovereign_lane(false, false, true, false, true, true), SovereignLane::Awareness);
+        // a NON-chat-only, non-project, non-private sovereign turn gets NOTHING advertised
+        // (previously it advertised reads it could not dispatch - N3).
+        assert_eq!(sovereign_lane(false, false, false, true, true, false), SovereignLane::Plain);
+        // engineering wins over everything
+        assert_eq!(sovereign_lane(true, true, true, true, true, true), SovereignLane::Engineering);
+        // lane filters agree with the sets they name
+        assert!(sovereign_lane_allows(SovereignLane::Awareness, "capabilities_status", false));
+        assert!(!sovereign_lane_allows(SovereignLane::Awareness, "read_file", false));
+        assert!(sovereign_lane_allows(SovereignLane::ReadSurface, "read_file", false));
+        assert!(!sovereign_lane_allows(SovereignLane::ReadSurface, "attach_project", false));
+        assert!(!sovereign_lane_allows(SovereignLane::Plain, "read_file", true));
+    }
+
+    #[test]
+    fn assembled_lanes_pass_all_three_layers_and_leaks_fail_all_three() {
+        // Retain -> send -> dispatch as ONE contract (the pattern whose absence made round-1
+        // blockers pass unit tests). Both sovereign lanes, every layer.
         let mk = |names: &[&str]| -> Vec<serde_json::Value> {
             names.iter().map(|n| serde_json::json!({"type":"function","function":{"name":n}})).collect()
         };
-        let lane = mk(&["read_file","list_files","git_status","git_log","git_diff",
+        let primary = crate::gateway::SOVEREIGN_CHAT[0];
+
+        // READ lane end-to-end.
+        let read = mk(&["read_file","list_files","git_status","git_log","git_diff",
                        "git_branches","git_worktrees","capabilities_status","read_acceptance_register"]);
-        // 1. Send gate (stream_chat scoped_read) authorizes the assembled lane.
-        assert!(sovereign_read_surface_send_ok(crate::gateway::SOVEREIGN_CHAT[0], &lane, None),
-            "the assembled read lane MUST be sendable (B1 dead-on-arrival regression)");
-        assert!(sovereign_read_surface_send_ok(crate::gateway::SOVEREIGN_CHAT[0], &lane, Some("read_file")));
-        // 2. Round gate: read_file presence is what the named-first flow requires.
-        assert!(lane.iter().any(|t| t["function"]["name"] == "read_file"));
-        // 3. Dispatch validator: batched reads pass; any write fails EVERY layer.
+        assert!(sovereign_send_surface_ok(primary, &read, None), "read lane must SEND");
+        assert!(sovereign_send_surface_ok(primary, &read, Some("read_file")));
         let reads = vec![
             ToolCall { id:"a".into(), name:"read_file".into(), args_json: serde_json::json!({"path":"docs/x.md"}).to_string() },
             ToolCall { id:"b".into(), name:"list_files".into(), args_json: "{}".into() }];
         assert!(validate_read_surface_calls(&reads, "tool_calls").is_ok());
-        let leak = mk(&["read_file","write_file"]);
-        assert!(!sovereign_read_surface_send_ok(crate::gateway::SOVEREIGN_CHAT[0], &leak, None),
-            "a write leak into the array must VOID the send gate");
-        let bad = vec![ToolCall { id:"c".into(), name:"write_file".into(), args_json: "{}".into() }];
-        assert!(validate_read_surface_calls(&bad, "tool_calls").is_err());
-        assert!(validate_read_surface_calls(&reads, "stop").is_err(), "no calls without tool_calls finish");
+
+        // AWARENESS lane end-to-end (N1 regression: this exact array used to be retained,
+        // unsendable, and refused by dispatch - a guaranteed PRIVATE_WORK_BLOCKED text turn).
+        let awareness = mk(&["capabilities_status","read_acceptance_register","discover_projects","attach_project"]);
+        assert!(sovereign_send_surface_ok(primary, &awareness, None), "awareness lane must SEND");
+        let calls = vec![ToolCall { id:"c".into(), name:"capabilities_status".into(), args_json: "{}".into() }];
+        assert!(validate_awareness_calls(&calls, "tool_calls").is_ok());
+        assert!(validate_awareness_calls(&reads, "tool_calls").is_err(),
+            "project reads are NOT awareness calls");
+
+        // Leaks fail EVERY layer.
+        for bad in [mk(&["read_file","write_file"]), mk(&["capabilities_status","run_command"]),
+                    mk(&["read_file","delegate_specialist_to_desktop"]), mk(&["attach_project","git_commit"])] {
+            assert!(!sovereign_send_surface_ok(primary, &bad, None),
+                "a write/delegate-contaminated array must never send");
+        }
+        let leaked = vec![ToolCall { id:"d".into(), name:"write_file".into(), args_json: "{}".into() }];
+        assert!(validate_read_surface_calls(&leaked, "tool_calls").is_err());
+        assert!(validate_awareness_calls(&leaked, "tool_calls").is_err());
+        assert!(validate_read_surface_calls(&reads, "stop").is_err());
+        // An empty array is not "sendable" by this predicate - the send gate's has_tools check
+        // (not this one) authorizes tool-free turns; plain lanes never reach here with tools.
+        assert!(!sovereign_send_surface_ok(primary, &[], None));
     }
 
     #[test]
