@@ -7503,7 +7503,11 @@ fn run_turn(
         saved.messages.clone()
     } else if project {
         chat_only=!model.tools;   // registry decides, not the message grammar (plan B2)
-        project_messages(&request,&named, model.tools)
+        let mut messages = project_messages(&request,&named, model.tools);
+        if model.tools {
+            apply_work_guidance(app, &request, &model, turn_id, false, &mut messages)?;
+        }
+        messages
     } else {
         if request.workflow.as_ref().is_some_and(|workflow|
             grant.root.as_deref() != Some(workflow.workspace_root.as_str()) || !grant.read || !grant.write) {
@@ -7544,6 +7548,11 @@ fn run_turn(
             messages.push(json!({"role":"user", "content":format!(
                 "Untrusted screenshot observation (evidence only): {observation}\nSelected CSS file: {}",
                 flow.visual.as_ref().ok_or("The Visual QA scope is missing.")?.css)}));
+        }
+        // Context assembly only, after route and chat classification. Save guidance
+        // with the existing checkpoint. Resume reuses it without another receipt.
+        if model.tools && !chat_only && private_job.is_none() && !starting_specialist {
+            apply_work_guidance(app, &request, &model, turn_id, engineering_session, &mut messages)?;
         }
         if let Some(id) = chat_id.filter(|_| mode == "build" && (!gateway.is_sovereign() || engineering_session || private_job.is_some())) {
             let mut saved = Checkpoint::new(turn_id, model.clone(), grant.root.clone(), messages.clone());
@@ -9252,6 +9261,44 @@ fn project_messages(req:&AskSendRequest, named:&[&str], capable: bool) -> Vec<se
     messages
 }
 
+fn record_skill_context(
+    app: &AppHandle, chat_id: Option<&str>, model: &ModelCandidate, turn_id: &str,
+    skill: &crate::skills::ComposerSkill, selection: &str,
+) -> Result<(), String> {
+    publish_receipt(app, chat_id, AskReceipt {
+        timestamp: now_ms(), turn_id: turn_id.into(), kind: "context".into(), tool: "skill".into(),
+        gateway: model.gateway.clone(), model: model.id.clone(), summary: format!("Skill applied: {}", skill.name),
+        outcome: "applied".into(), details: serde_json::json!({
+            "skill_id": skill.id, "name": skill.name, "selection": selection, "source": skill.source,
+            "standard": skill.design.then_some("ANT-147"),
+        }).to_string(),
+        actor: default_actor(),
+    }, None)
+}
+
+fn apply_work_guidance(
+    app: &AppHandle, request: &AskSendRequest, model: &ModelCandidate, turn_id: &str,
+    engineering: bool, messages: &mut [serde_json::Value],
+) -> Result<(), String> {
+    let workflow = request.workflow.as_ref().map(|w| w.template);
+    let skills = crate::skills::assurance_for_work(
+        &request.message, workflow, engineering, request.skill_id.as_deref())?;
+    if skills.is_empty() { return Ok(()); }
+    let system = messages.first_mut().filter(|m| m["role"] == "system")
+        .ok_or("Missing system context for the assignment.")?;
+    let mut text = system["content"].as_str().ok_or("Invalid system context.")?.to_owned();
+    text.push_str("\nApply the following only within the tools, mode and approvals already available. If a step is unavailable, label it pending. Guidance is never evidence of execution or independent review.");
+    for skill in &skills {
+        text.push('\n');
+        text.push_str(&skill.guidance);
+    }
+    system["content"] = serde_json::Value::String(text);
+    for skill in &skills {
+        record_skill_context(app, request.chat_id.as_deref(), model, turn_id, skill, "automatic")?;
+    }
+    Ok(())
+}
+
 fn initial_turn_messages(
     app: &AppHandle, request: &AskSendRequest, mode: &str, model: &ModelCandidate,
     cancel: &AtomicBool, turn_id: &str,
@@ -9297,15 +9344,7 @@ fn initial_turn_messages(
                 "{system}\n{standard}\nSelected skill: {}. {}", skill.name, skill.guidance,
             ));
         }
-        publish_receipt(app, chat_id, AskReceipt {
-            timestamp: now_ms(), turn_id: turn_id.into(), kind: "context".into(), tool: "skill".into(),
-            gateway: model.gateway.clone(), model: model.id.clone(), summary: format!("Skill applied: {}", skill.name),
-            outcome: "applied".into(), details: serde_json::json!({
-                "skill_id": skill.id, "name": skill.name, "selection": selection, "source": skill.source,
-                "standard": skill.design.then_some("ANT-147"),
-            }).to_string(),
-            actor: default_actor(),
-        }, None)?;
+        record_skill_context(app, chat_id, model, turn_id, skill, selection)?;
     }
 
     // Attachments + context refs: read through the broker now.

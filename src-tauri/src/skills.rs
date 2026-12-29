@@ -40,6 +40,30 @@ pub(crate) fn skills_for_turn(
     Ok(skills)
 }
 
+// Post-routing guidance only. Never used for eligibility, mode, tool selection
+// or approval. Reuse the shipped catalog, never a similarly named remote skill.
+pub(crate) fn assurance_for_work(
+    message: &str, workflow: Option<crate::workflows::WorkflowTemplate>,
+    engineering: bool, selected: Option<&str>,
+) -> Result<Vec<ComposerSkill>, String> {
+    use crate::workflows::WorkflowTemplate::*;
+    if message.trim_start().starts_with('/') { return Ok(Vec::new()); }
+    let words = message.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|part| !part.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
+    let text = format!(" {} ", words.join(" "));
+    let has = |phrases: &[&str]| phrases.iter().any(|p| text.contains(&format!(" {p} ")));
+    let change = engineering || matches!(workflow,Some(EngineeringV1 | VisualQaV1))
+        || has(&["debug", "reproduce", "regression", "fails", "crash", "fix", "refactor",
+            "implement", "run tests", "test failure", "broken", "build a website"]);
+    let review = change || has(&["code review", "review the diff", "review this patch",
+        "audit", "security", "permissions", "independent review", "access control", "privacy"]);
+    let research = workflow == Some(ResearchV1) || has(&["research", "benchmark",
+        "cite", "verify sources", "primary sources", "compare", "fact check", "verify the source"]);
+    [(change, "regression-testing"), (review, "code-review"), (research, "source-verification")]
+        .into_iter().filter(|(apply,id)| *apply && selected != Some(*id))
+        .map(|(_,id)| composer_skill(id)).collect()
+}
+
 fn design_skill_for_request(message: &str, visual_qa: bool) -> Option<&'static str> {
     if message.trim_start().starts_with('/') { return visual_qa.then_some("game-ui-ux"); }
     let words = message.split(|ch: char| !ch.is_alphanumeric())
@@ -78,6 +102,25 @@ fn design_skill_for_request(message: &str, visual_qa: bool) -> Option<&'static s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_assurance_composes_existing_skills_without_altering_chat_classification() {
+        use crate::workflows::WorkflowTemplate::*;
+        let ids = |msg: &str, flow, engineering, selected: Option<&str>| {
+            assurance_for_work(msg,flow,engineering,selected).unwrap().into_iter()
+                .map(|s|s.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids("The checkout fails on mobile",None,false,None),["regression-testing","code-review"]);
+        assert_eq!(ids("Update this",None,true,None),["regression-testing","code-review"]);
+        assert_eq!(ids("Check the permissions",None,false,None),["code-review"]);
+        assert_eq!(ids("Prepare a supplier brief",Some(ResearchV1),false,None),["source-verification"]);
+        assert_eq!(ids("Fix it and cite sources",Some(VisualQaV1),false,Some("code-review")),
+            ["regression-testing","source-verification"]);
+        for message in ["Hello", "Find the Saturday catering batch", "List the prefixes", "/linear audit"] {
+            assert!(ids(message,None,false,None).is_empty());
+        }
+        assert!(skills_for_turn(None,"Fix a test failure",false).unwrap().is_empty());
+    }
 
     #[test]
     fn everyday_design_requests_apply_one_relevant_skill() {
