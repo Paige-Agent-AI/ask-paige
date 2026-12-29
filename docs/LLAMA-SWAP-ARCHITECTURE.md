@@ -67,6 +67,45 @@ staging:  shadow listener :8010 ──> llama-swap ──> llama-server per mode
 
 ---
 
+## 3b. GPU resource isolation — the correction that matters more than the port
+
+**Owner clarification 2026-12-29: port isolation is not GPU resource isolation.** Binding the swap listener
+to `:8010` isolates *network* endpoints only. Production 27B and every candidate model are served by
+processes competing for the **same 48 GiB L40S**. Two separate listeners can therefore still collide, and
+an OOM caused by staging would take down the working intelligence the staging was meant to protect.
+
+Consequences written as hard preconditions:
+
+1. **Measure before loading.** Before any candidate load, read actual device state
+   (`nvidia-smi --query-gpu=index,memory.total,memory.used,memory.free --format=csv,noheader,nounits`)
+   and compute the load against **free** memory plus explicit KV headroom for the configured context.
+   If it does not fit, **refuse the load** — do not attempt it and observe.
+2. **`cmdStop` success is not release.** A stopped process, a container exit, or a 200 from a stop hook
+   proves nothing about the device. After every unload, poll until used VRAM returns to the expected
+   baseline within a bounded window; if it does not, treat the swap as **failed and leaked**, keep the
+   previous model resident, and stop the qualification run rather than stacking another load on top.
+   v286's #1543 removes one race; it does not make release verification unnecessary.
+3. **One GPU writer at a time.** While a candidate loads, no other process may claim the device —
+   including the production 27B if the working set requires it. This is why staging cannot be assumed
+   safe merely because it uses another port.
+4. **Coordinate with PAIGE's active workload.** Before any step that could evict or starve the 27B, the
+   infrastructure owner confirms a **safe checkpoint** with PAIGE's lane: her in-flight Work is
+   checkpointed, no turn is executing, and restoration is verified before she resumes. An unplanned
+   interruption of her assignment is a worse outcome than a slower roster qualification.
+5. **Preferred order, to avoid touching production at all:**
+   - qualify models whose weights fit in memory free **while the 27B stays resident** (the 4B and 9B are
+     the expected first candidates, ~8 GiB combined);
+   - treat the 35B-A3B (~31 GiB) as requiring a **coordinated window** — it cannot be measured alongside
+     the resident 27B at any useful context size;
+   - use the unattended part of the authorized schedule for those windows where possible, so no human
+     work is interrupted.
+6. **Restore and re-verify.** Any window that releases the 27B ends with the 27B re-qualified (content,
+   tools, reasoning, vision) before PAIGE resumes, with evidence recorded. Never hand back an assumed-
+   healthy production service.
+7. **Failure isolation is a device property, not a network property.** A candidate that fails must leave
+   the previously qualified service resident and serving; the swap process must not be the only thing
+   that rolls back.
+
 ## 4. Qualification gate — per model, measured not assumed (owner requirements 3, 4)
 
 For each of `Qwen3.5-4B`, `Qwen3.5-9B`, `Qwen3.8-27B`, `Qwen4-35B-A3B`:

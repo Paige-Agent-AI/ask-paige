@@ -76,7 +76,49 @@ loopback fixture, and a documented command that reproduces the run from a clean 
 
 ---
 
-## 5. Known current limitation (recorded, not hidden)
+## 5. Resolved: CDP is unavailable, UI Automation is the supported route (2026-12-29)
+
+**Ruled out by measurement, not assumption.** Three independent injection paths each placed
+`--remote-debugging-port` and `--remote-debugging-address` into the **primary browser process** command
+line of the test-feature build:
+
+1. `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` (twice — with and without the `tauri/devtools` feature),
+2. Tauri config-level `app.windows[0].additionalBrowserArgs` (`tauri.windows-test.conf.json`, test lane
+   only; verified the field name is `additionalBrowserArgs`, not `…Arguments`).
+
+In every case the flags arrived and **nothing bound**: no `DevToolsActivePort` file at either documented
+location, no listener. Stock **Edge 159.0.4402.78 — the same version** — writes the port file and answers
+`/json/version` HTTP 200 within seconds on this machine, and no Edge/WebView2 policy exists in HKCU, HKLM
+or WOW6432Node. The conclusion is a WebView2-runtime-level behaviour on this host, not an application or
+configuration defect, and not a security block we installed. **Per the owner's instruction, further
+rebuilds around that hypothesis stopped here.**
+
+**Verified alternative, already proven on the release artifact.** Windows UI Automation (OS built-in, no
+dependency, no debug endpoint, no test feature) enumerated the production binary's real rendered tree:
+
+```
+window: 'Ask PAIGE'
+  Pane   :: New conversation — Ask PAIGE
+  Document :: New conversation — Ask PAIGE
+  Hyperlink :: Skip to workspace
+  Group  :: Projects and conversations / Conversation / Conversation messages
+  Edit   :: Message Ask PAIGE
+  Button :: Model: PAIGE Auto · Send message · Add specialists · More message options
+  Group  :: Conversation mode
+  RadioButton :: Plan
+  Text   :: "Ask questions or inspect a named file in an authorized project. No edits."
+named elements: 28
+listeners on 9223: 0
+```
+
+Two things follow. **First**, L3/L5 become achievable against the artifact the owner actually runs, by
+driving `ValuePattern`/`InvokePattern` on real controls — the Microsoft-documented fallback, with nothing
+installed. **Second, §4.3 is now verified positively rather than inferred:** the release build exposes **no**
+debug listener while still being automatable through the OS accessibility tree. The security property is
+about the absent endpoint, not about being untestable.
+
+**Recorded qualification status until the UIA harness lands:** RC11 and RC12 are qualified at L1, L2 and
+L4; L3/L5 remain UNVERIFIED, and that gap is stated on the release record rather than papered over.
 
 As of 2026-12-29 the WebView2-hosted CDP channel does not attach on this workstation:
 
