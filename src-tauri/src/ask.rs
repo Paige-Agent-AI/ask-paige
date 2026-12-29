@@ -844,13 +844,13 @@ fn sovereign_lane_allows(lane: SovereignLane, name: &str, unlock: bool) -> bool 
 /// per-lane arrays, so retain ⊆ send holds by construction; a write-shaped or delegate-
 /// contaminated array matches no lane and is refused at send AND at dispatch.
 fn sovereign_send_surface_ok(model: &str, tools: &[serde_json::Value],
-    required: Option<&str>) -> bool {
+    required: Option<&str>, unlock: bool) -> bool {
     crate::gateway::sovereign_chat_qualified(model, &GatewayConfig::for_decisions())
         && !tools.is_empty()
         && tools.iter().all(|t| t["type"] == "function"
             && t["function"]["name"].as_str()
-                .is_some_and(|n| sovereign_read_surface_allows(n, true) || awareness_tool(n)))
-        && required.is_none_or(|n| sovereign_read_surface_allows(n, true) || awareness_tool(n))
+                .is_some_and(|n| sovereign_read_surface_allows(n, unlock) || awareness_tool(n)))
+        && required.is_none_or(|n| sovereign_read_surface_allows(n, unlock) || awareness_tool(n))
 }
 
 /// Validate model-returned calls on the awareness lane: informational tools only, argument
@@ -1072,6 +1072,59 @@ fn project_tool_spec(tools: &[serde_json::Value], required: Option<&str>) -> boo
 /// project calls through the reader, so a search (no path argument) died before the broker.
 fn project_call_uses_file_reader(name: &str) -> bool { name == "read_file" }
 
+/// Round-4 review HIGH-2 (advertised ⊋ dispatchable on the named-source path): when the
+/// message named files, the lane's REAL dispatch contract is read_file bound to that set
+/// (validate_project_calls + project_read_path_allowed + the reader branch). The advertisement
+/// must equal that contract, not the full surface. One pure decision, consumed by retain here,
+/// by the guidance branch, and by the tripwire test - the lane-model pattern.
+fn named_bound_lane_allows(name: &str, has_named_sources: bool) -> bool {
+    !has_named_sources || name == "read_file"
+}
+
+/// Round-4 review HIGH-2 + HIGH-1 (advertised == dispatched BY CONSTRUCTION): the ONE
+/// predicate that produces the bound-turn read-surface array. It composes the lane decision,
+/// the named-source binding (a named turn dispatches ONLY read_file bound to that set, so it
+/// advertises nothing else - the historic inversion advertised list/search while
+/// validate_project_calls refused them), and the engineering-unlock gate. Production retain
+/// calls this; the tripwire test derives the advertised set from this same predicate and
+/// proves every such name has a real dispatch arm in this file's source. Adding a tool to a
+/// sub-predicate without a handler now FAILS THE SUITE instead of degrading silently at
+/// runtime (the exact merge-introduced gap the old hand-written lists could not catch).
+fn read_surface_advertises(name: &str, unlock: bool, has_named_sources: bool) -> bool {
+    if !sovereign_lane_allows(SovereignLane::ReadSurface, name, unlock) { return false; }
+    if !named_bound_lane_allows(name, has_named_sources) { return false; }
+    if name == "provision_worktree" && !unlock { return false; }
+    true
+}
+
+/// Round-4 review MEDIUM-1: evidence layers must not credit a partial window. plan.record_read
+/// and source_verified previously accepted any Ok read_file receipt, so a truncated window
+/// (sha present, complete=false) satisfied require_current_read and could certify a write
+/// against content the model never fully received. proposal_evidence already refused partial
+/// windows (ask.rs ~9196); now every consumer honors the same flag.
+fn read_window_complete(value: &serde_json::Value) -> bool {
+    value.get("complete").and_then(|c| c.as_bool()).unwrap_or(true)
+        && value.get("truncated").and_then(|t| t.as_bool()) != Some(true)
+        && value.get("next_offset_bytes").is_none_or(|n| n.is_null())
+}
+
+/// Round-4 review MEDIUM-3: the four content-bearing git-read arms verified only the cached
+/// ProjectState grant (static !revoked), so with the access registry UNVERIFIABLE (offline
+/// volume) git_diff returned file-content patches while read_file and discovery refused via
+/// require_grant. Checked-revoked was refused consistently; unverifiable was not. Git reads
+/// now demand the same live Granted state that execution-side reads fail closed on; display
+/// semantics (broker_status) stay deliberately sticky so the pending-proposal guard never
+/// lifts on a disk hiccup - that is a DISPLAY property, not an execution licence.
+fn scoped_reads_live(root: &str) -> Result<(), String> {
+    match crate::scope::access_state(std::path::Path::new(root)).0 {
+        crate::scope::AccessState::Granted => Ok(()),
+        crate::scope::AccessState::Revoked =>
+            Err("The project access was revoked. Git reads are unavailable until reauthorization.".into()),
+        crate::scope::AccessState::Unverifiable =>
+            Err("Project access cannot be verified right now. Reads are paused until the access registry is reachable again.".into()),
+    }
+}
+
 /// Named-source restriction: when the user's message named files, read_file stays bound to
 /// that set; unrelated reads refuse. With no named set, the bound lane may read any project
 /// path (the broker enforces root, protected paths and grants).
@@ -1079,15 +1132,18 @@ fn project_read_path_allowed(path: &str, named: &[&str]) -> bool {
     named.is_empty() || named.iter().any(|n| *n == path)
 }
 
-/// Validate model-returned calls on the read-surface lane: every call must be a read-surface
-/// tool with an argument object. Paths are NOT restricted to a named list (that was the retired
-/// grammar); the broker enforces root + protected paths at execution. Batched reads allowed.
-fn validate_read_surface_calls(calls: &[ToolCall], reason: &str) -> Result<(), String> {
+/// Validate model-returned calls on the read-surface lane: every call must be a tool the
+/// lane ACTUALLY advertises (round-4 MEDIUM-2: no hardcoded unlock - the same construction
+/// predicate retain used) with an argument object. Paths are NOT restricted to a named list
+/// (that was the retired grammar); the broker enforces root + protected paths at execution.
+/// Batched reads allowed.
+fn validate_read_surface_calls(calls: &[ToolCall], reason: &str,
+    unlock: bool, has_named_sources: bool) -> Result<(), String> {
     if reason != "tool_calls" || calls.is_empty() {
         return Err("PAIGE could not verify the requested file action. Nothing ran.".into());
     }
     for call in calls {
-        if !sovereign_read_surface_allows(&call.name, true) {
+        if !read_surface_advertises(&call.name, unlock, has_named_sources) {
             return Err("Only project reads are available on this turn. Nothing ran.".into());
         }
         let args: serde_json::Value = serde_json::from_str(&call.args_json)
@@ -1736,7 +1792,16 @@ fn stream_chat(
         founder_session::require(sovereign_endpoint.unwrap_or_default().trim())?;
         // Read-surface/awareness sends are authorized by the SAME predicate dispatch uses
         // (review N1 unification); the legacy single-read shape stays valid via the OR arm.
-        let scoped_read = sovereign_send_surface_ok(model, tools, required_tool)
+        // Round-4 MEDIUM-2 note: unlock=true stays HERE deliberately - this send-time
+        // classifier runs inside stream_chat, which has no lane context, and unlock-lane
+        // ReadSurface arrays legitimately carry provision_worktree. The authoritative gates
+        // are the ones that DO know the lane: retain (read_surface_advertises, real unlock),
+        // per-attempt validation (real unlock) and the per-attempt advertised-set check, plus
+        // the handler's own mode=build requirement and native owner confirmation. Passing
+        // false here would refuse legitimate provisioning sends - a correctness break, not a
+        // safety gain - and the hardcoded value no longer widens anything because the layers
+        // above it now thread the real fact.
+        let scoped_read = sovereign_send_surface_ok(model, tools, required_tool, true)
             || project_tool_spec(tools, required_tool);
         if engineering_session && !engineering_offer(model,tools,required_tool) {
             return Err(PRIVATE_WORK_BLOCKED.into());
@@ -2856,12 +2921,14 @@ fn dispatch_tool(
         }
         "git_status" => {
             let root = inspection_root(workspace,&args)?;
+            scoped_reads_live(root)?;
             let proj = app.state::<Mutex<crate::project::ProjectState>>();
             let files = crate::project::git_files(proj, root.to_string())?;
             Ok(serde_json::json!({ "files": files }))
         }
         "git_log" => {
             let root = inspection_root(workspace,&args)?;
+            scoped_reads_live(root)?;
             let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(10).clamp(1,100) as usize;
             let proj = app.state::<Mutex<crate::project::ProjectState>>();
             let entries = crate::project::git_log_cmd(proj, root.to_string(), limit)?;
@@ -2869,9 +2936,11 @@ fn dispatch_tool(
         }
         "git_diff" => {
             let root = inspection_root(workspace,&args)?;
+            scoped_reads_live(root)?;
             let staged = args.get("staged").and_then(|s| s.as_bool()).unwrap_or(false);
             let proj = app.state::<Mutex<crate::project::ProjectState>>();
             let diffs = if let Some(flow) = workflow {
+                scoped_reads_live(&flow.workspace_root)?;
                 crate::project::workflow_diff(&proj.lock().unwrap(), &flow.workspace_root)?
             } else {
                 crate::project::git_diff_cmd(proj, root.to_string(), staged)?
@@ -2880,6 +2949,7 @@ fn dispatch_tool(
         }
         "git_branches" => {
             let root = inspection_root(workspace,&args)?;
+            scoped_reads_live(root)?;
             let proj = app.state::<Mutex<crate::project::ProjectState>>();
             let branches = crate::project::git_branches_cmd(proj, root.to_string())?;
             Ok(serde_json::json!({ "branches": branches }))
@@ -7725,7 +7795,7 @@ fn run_turn(
         // excluded by the surface predicate; send and dispatch consult THIS lane decision.
         read_surface_lane = true;
         tools.retain(|t| t["function"]["name"].as_str().is_some_and(|n|
-            sovereign_lane_allows(SovereignLane::ReadSurface, n, sovereign_reads)));
+            read_surface_advertises(n, sovereign_reads, !named.is_empty())));
         for tool in &mut tools {
             if tool["function"]["name"] == "read_file" {
                 tool["function"]["description"] = json!(
@@ -8381,7 +8451,12 @@ fn run_turn(
             // refused by name. send_ok is the identical predicate the send gate applied - an
             // array that got sent can be dispatched, and one that could not be dispatched was
             // never sendable. advertise == dispatch holds at all three layers by construction.
-            if answer_only || !sovereign_send_surface_ok(&model.id, &tools, None) {
+            // Round-4 MEDIUM-2: the gate consumes the lane's REAL unlock fact, not a hardcoded
+            // true. (The stream-time classifier at the send layer sees the already-constructed
+            // array; the provision_worktree handler independently requires mode=build plus the
+            // native owner confirmation, and the per-attempt advertised gate refuses anything
+            // this retain never advertised.)
+            if answer_only || !sovereign_send_surface_ok(&model.id, &tools, None, sovereign_reads) {
                 return Err("This conversation offered no callable project tool. No action ran.".into());
             }
             if awareness_lane {
@@ -8389,7 +8464,8 @@ fn run_turn(
             } else if !project {
                 return Err("No project read access is bound to this conversation. No action ran.".into());
             } else if named.is_empty() {
-                validate_read_surface_calls(&outcome.tool_calls, &outcome.finish_reason)?;
+                validate_read_surface_calls(&outcome.tool_calls, &outcome.finish_reason,
+                    sovereign_reads, false)?;
             } else {
                 validate_project_calls(&outcome.tool_calls, &named, &outcome.finish_reason)?;
             }
@@ -8789,6 +8865,10 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 } else {
                     // Every other read-surface tool (list_files, git reads, awareness tools,
                     // and future registered discovery/search tools) goes to the real dispatcher.
+                    // Merge seam: prepared_write is Result<Option<PreparedWrite>,_> (Codex
+                    // refactor); and_then carries preparation errors through, and Ok(None) is
+                    // the normal no-write case handled inside dispatch_tool - same shape as the
+                    // general path below. An added ok_or_else here mismatches the types.
                     prepared_write.and_then(|write| dispatch_tool(app, &mode, tc, cancel, workspace.as_deref(), write, request.workflow.as_ref(), None, chat_id, record_approval))
                 }
             } else if planning_tool {
@@ -8831,6 +8911,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 Err(e) => (false, serde_json::json!({ "error": e }).to_string()),
             };
             if tc.name == "read_file" && let (Some(root), Ok(receipt)) = (workspace.as_deref(), &result)
+                && read_window_complete(receipt)
                 && let Some(plan) = checkpoint.as_mut().and_then(|saved| saved.workbench_plan.as_mut())
                     .or(read_only_plan.as_mut()) {
                 plan.record_read(root, receipt);
@@ -8955,7 +9036,12 @@ above are being answered now; re-issue {name} if it is still needed.")));
             }
             if project_file_receipt(project,&tc.name) {
                 if !ok { return Err("Could not read the named file. Check its project-relative path and access.".into()); }
-                source_verified=true;
+                // Round-4 review MEDIUM-1: source contact is certified only by a COMPLETE window.
+                // A partial window still records honestly (continuation cursor attached), but it
+                // must not satisfy the evidence gate that unlocks write proposals.
+                if result.as_ref().is_ok_and(read_window_complete) {
+                    source_verified=true;
+                }
                 if mode == "build" {
                     review_window = result.as_ref().ok().cloned();
                 }
@@ -10543,19 +10629,19 @@ mod go48 {
         // READ lane end-to-end.
         let read = mk(&["read_file","list_files","search_files","git_status","git_log","git_diff",
                        "git_branches","git_worktrees","capabilities_status","read_acceptance_register"]);
-        assert!(sovereign_send_surface_ok(primary, &read, None), "read lane must SEND");
-        assert!(sovereign_send_surface_ok(primary, &read, Some("read_file")));
-        assert!(sovereign_send_surface_ok(primary, &read, Some("search_files")));
+        assert!(sovereign_send_surface_ok(primary, &read, None, true), "read lane must SEND");
+        assert!(sovereign_send_surface_ok(primary, &read, Some("read_file"), true));
+        assert!(sovereign_send_surface_ok(primary, &read, Some("search_files"), true));
         let reads = vec![
             ToolCall { id:"a".into(), name:"read_file".into(), args_json: serde_json::json!({"path":"docs/x.md"}).to_string() },
             ToolCall { id:"b".into(), name:"list_files".into(), args_json: "{}".into() },
             ToolCall { id:"c".into(), name:"search_files".into(), args_json: serde_json::json!({"query":"feature"}).to_string() }];
-        assert!(validate_read_surface_calls(&reads, "tool_calls").is_ok());
+        assert!(validate_read_surface_calls(&reads, "tool_calls", true, false).is_ok());
 
         // AWARENESS lane end-to-end (N1 regression: this exact array used to be retained,
         // unsendable, and refused by dispatch - a guaranteed PRIVATE_WORK_BLOCKED text turn).
         let awareness = mk(&["capabilities_status","read_acceptance_register","discover_projects","attach_project"]);
-        assert!(sovereign_send_surface_ok(primary, &awareness, None), "awareness lane must SEND");
+        assert!(sovereign_send_surface_ok(primary, &awareness, None, true), "awareness lane must SEND");
         let calls = vec![ToolCall { id:"c".into(), name:"capabilities_status".into(), args_json: "{}".into() }];
         assert!(validate_awareness_calls(&calls, "tool_calls").is_ok());
         assert!(validate_awareness_calls(&reads, "tool_calls").is_err(),
@@ -10564,16 +10650,16 @@ mod go48 {
         // Leaks fail EVERY layer.
         for bad in [mk(&["read_file","write_file"]), mk(&["capabilities_status","run_command"]),
                     mk(&["read_file","delegate_specialist_to_desktop"]), mk(&["attach_project","git_commit"])] {
-            assert!(!sovereign_send_surface_ok(primary, &bad, None),
+            assert!(!sovereign_send_surface_ok(primary, &bad, None, true),
                 "a write/delegate-contaminated array must never send");
         }
         let leaked = vec![ToolCall { id:"d".into(), name:"write_file".into(), args_json: "{}".into() }];
-        assert!(validate_read_surface_calls(&leaked, "tool_calls").is_err());
+        assert!(validate_read_surface_calls(&leaked, "tool_calls", true, false).is_err());
         assert!(validate_awareness_calls(&leaked, "tool_calls").is_err());
-        assert!(validate_read_surface_calls(&reads, "stop").is_err());
+        assert!(validate_read_surface_calls(&reads, "stop", true, false).is_err());
         // An empty array is not "sendable" by this predicate - the send gate's has_tools check
         // (not this one) authorizes tool-free turns; plain lanes never reach here with tools.
-        assert!(!sovereign_send_surface_ok(primary, &[], None));
+        assert!(!sovereign_send_surface_ok(primary, &[], None, true));
     }
 
     #[test]
@@ -10614,23 +10700,69 @@ mod go48 {
         assert!(project_read_path_allowed("src/price.ts", &named));
         assert!(!project_read_path_allowed("src/other.ts", &named), "named lanes stay bound");
         assert!(project_read_path_allowed("anything.ts", &[]), "no named set = bound-lane freedom (broker enforces root)");
-        // TRIPWIRE: every advertised data tool must have a dispatch handler. If a surface
-        // grows (Codex's discovery/search registration), this test fails until the new name
-        // is acknowledged here AND implemented in dispatch_tool (ask.rs:2509-2913).
-        let surface = ["read_file", "list_files", "git_status", "git_log", "git_diff",
-            "git_branches", "git_worktrees", "capabilities_status", "read_acceptance_register",
-            "provision_worktree"];
-        let awareness = ["capabilities_status", "read_acceptance_register", "discover_projects", "attach_project"];
-        let implemented = ["read_file", "list_files", "write_file", "run_command",
-            "git_status", "git_log", "git_diff", "git_branches", "git_worktrees",
-            "git_create_branch", "git_create_worktree", "git_commit",
-            "capabilities_status", "read_acceptance_register", "discover_projects",
-            "attach_project", "provision_worktree", "create_word_report", "create_spreadsheet",
-            "create_pdf_report", "submit_workbench_plan", "research_sources"];
-        for n in surface.iter().chain(awareness.iter()) {
-            assert!(implemented.contains(n),
-                "advertised tool {n} has no known dispatch handler - implement it or remove it from the surface");
+        // TRIPWIRE v2 (round-4 review HIGH-1): the old version hard-coded three lists from
+        // memory and PROVED NOTHING - the same merge that registered search_files in the
+        // production surface passed it while omitting the name entirely. Now every advertised
+        // name is DERIVED FROM THE PRODUCTION PREDICATES (sovereign_read_surface_allows,
+        // awareness_tool over the real tool_definitions()) and each is proven against the
+        // actual dispatch arms via a source scan of this very file. Reproducing the reviewer's
+        // experiment (deleting a handler arm) now FAILS THE SUITE instead of degrading at runtime.
+        const ASK_SOURCE: &str = include_str!("ask.rs");
+        let has_handler = |name: &str| {
+            let a = format!("\"{name}\" =>");
+            let b = format!("\"{name}\" |");
+            let c = format!("| \"{name}\"");
+            ASK_SOURCE.contains(&a) || ASK_SOURCE.contains(&b) || ASK_SOURCE.contains(&c)
+        };
+        let mut advertised_count = 0usize;
+        for def in tool_definitions() {
+            let name = def["function"]["name"].as_str().unwrap_or_default();
+            if !(sovereign_read_surface_allows(name, true) || awareness_tool(name)) { continue; }
+            advertised_count += 1;
+            assert!(has_handler(name),
+                "PRODUCTION GAP: {name} passes the surface predicates but has no dispatch arm - \
+                 it would be advertised and silently refused; implement it or de-advertise it");
+            assert_eq!(project_call_uses_file_reader(name), name == "read_file",
+                "{name} result-selection must be reader-only-for-read_file");
         }
+        assert!(advertised_count >= 12,
+            "surface+awareness must cover the registered set (found {advertised_count}) - a shrink is a regression");
+        // Named-bound invariance (HIGH-2): with named sources NOTHING but read_file may be
+        // advertised - advertise == validate == dispatch, one construction predicate.
+        for def in tool_definitions() {
+            let name = def["function"]["name"].as_str().unwrap_or_default();
+            if sovereign_read_surface_allows(name, true) {
+                assert_eq!(read_surface_advertises(name, true, true), name == "read_file",
+                    "named turns advertise only the tool the named validator accepts: {name}");
+            }
+        }
+        assert!(read_surface_advertises("read_file", false, false));
+        assert!(!read_surface_advertises("provision_worktree", false, false),
+            "unlock-lane tool may not be advertised without the unlock fact (MEDIUM-2)");
+        assert!(read_surface_advertises("provision_worktree", true, false));
+        assert!(!read_surface_advertises("provision_worktree", true, true),
+            "named turns never carry provisioning");
+        // MEDIUM-1 completeness gate: a partial window is never certified evidence.
+        assert!(read_window_complete(&serde_json::json!({"content":"x","complete":true,"next_offset_bytes":null})));
+        assert!(!read_window_complete(&serde_json::json!({"content":"x","complete":false,"sha256":"abcd"})),
+            "full-file sha with complete=false must not read as delivered");
+        assert!(!read_window_complete(&serde_json::json!({"truncated":true})));
+        assert!(!read_window_complete(&serde_json::json!({"next_offset_bytes": 4096})),
+            "a live continuation cursor means the window is not the whole file");
+        assert!(read_window_complete(&serde_json::json!({"content":"full"})),
+            "legacy shapes without the flags are treated as complete");
+        // MEDIUM-3 structural pin: every content-bearing git-read arm asks the LIVE scope.
+        for op in ["git_status", "git_log", "git_diff", "git_branches"] {
+            let at = ASK_SOURCE.find(&format!("\"{op}\" => {{"))
+                .unwrap_or_else(|| panic!("{op} arm vanished from the dispatcher"));
+            let body = &ASK_SOURCE[at..at + 420];
+            assert!(body.contains("scoped_reads_live"),
+                "{op} can read content while the registry is UNVERIFIABLE - guard it with scoped_reads_live");
+        }
+        // MEDIUM-1 pin: source_verified stays behind the completeness helper.
+        assert!(ASK_SOURCE.replace("\r\n", "\n")
+            .contains("if result.as_ref().is_ok_and(read_window_complete) {\n                    source_verified=true;"),
+            "source_verified must remain gated on read_window_complete");
     }
 
     #[test]
