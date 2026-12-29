@@ -2564,7 +2564,11 @@ fn capabilities_snapshot(app: &AppHandle, mode: &str, workspace: Option<&str>) -
     })
 }
 
-fn command_receipt(result: terminal::SyncRunResult) -> serde_json::Value {
+pub(crate) fn command_receipt(result: terminal::SyncRunResult) -> serde_json::Value {
+    let (stdout, out_filtered) = terminal::diagnostic_text(&result.stdout);
+    let (stderr, err_filtered) = terminal::diagnostic_text(&result.stderr);
+    let (command, cmd_filtered) = terminal::diagnostic_text(&result.command_line);
+    let filtered = out_filtered || err_filtered || cmd_filtered;
     // Preserve the diagnostic tail even if a long compiler log exceeds the Work receipt.
     let excerpt = |text: &str| {
         if text.len() <= MAX_MESSAGE_CHARS { return text.to_owned(); }
@@ -2574,11 +2578,12 @@ fn command_receipt(result: terminal::SyncRunResult) -> serde_json::Value {
         format!("{}\n[Output shortened]\n{}", truncate(text, edge), &text[tail..])
     };
     serde_json::json!({
-        "command": result.command_line, "cwd": result.cwd,
+        "command": command, "cwd": result.cwd,
         "exit_code": (!result.killed).then_some(result.exit_code),
-        "stdout": excerpt(&result.stdout), "stderr": excerpt(&result.stderr),
+        "stdout": excerpt(&stdout), "stderr": excerpt(&stderr),
+        "output_redacted": filtered,
         "timed_out": result.timed_out, "cancelled": result.cancelled, "killed": result.killed,
-        "output_complete": result.output_complete && result.stdout.len() <= MAX_MESSAGE_CHARS
+        "output_complete": !filtered && result.output_complete && result.stdout.len() <= MAX_MESSAGE_CHARS
             && result.stderr.len() <= MAX_MESSAGE_CHARS
     })
 }
@@ -8802,6 +8807,8 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 Ok(v) if tc.name=="run_command" && v["cancelled"]==true =>
                     "Command stopped. Check for partial changes before retrying.".into(),
                 Ok(v) if tc.name=="run_command" && v["timed_out"]==true => "Command timed out and was stopped.".into(),
+                Ok(v) if tc.name=="run_command" && v["output_redacted"]==true =>
+                    "Sensitive command details withheld. Check the remaining diagnostics before relying on the result.".into(),
                 Ok(v) if tc.name=="run_command" && v["output_complete"]==false =>
                     "Command finished with incomplete output. Check the receipt.".into(),
                 Ok(_) if write_outcome == Some("already_applied") => "Skipped an edit already verified in this task".into(),
@@ -9798,6 +9805,26 @@ mod tests {
         assert!(replace_text_blocks("aaa", &[edit("aa", "b")]).is_err());
         assert!(replace_text_blocks("abcd", &[edit("ab", "x"), edit("bc", "y")]).is_err());
         assert!(replace_text_blocks("abc", &[edit("", "new")]).is_err());
+    }
+
+    #[test]
+    fn diagnostic_filter_preserves_safe_lines_and_never_certifies_filtered_output() {
+        let safe = "test login::password_reset ... ok\nsrc/main.rs:17: error E0425\n";
+        assert_eq!(terminal::diagnostic_text(safe), (safe.to_string(),false));
+        for leak in ["\"access_token\": \"example_value\"", "Password:\r\nexample_value",
+            "remote https://name:example_value@invalid.test/path", "X-Api-Key: example_value",
+            "Set-Cookie: example_value", "[Output shortened]\nexample_value",
+            "aWs_SeCrEt_AcCeSs_KeY=example_value", "command --token example_value"] {
+            let receipt = command_receipt(terminal::SyncRunResult {
+                command_line:"cargo test".into(),cwd:".".into(),exit_code:0,
+                stdout:format!("{leak}\n{safe}"),stderr:String::new(),
+                timed_out:false,killed:false,cancelled:false,output_complete:true,
+            });
+            assert_eq!(receipt["output_complete"],false);
+            assert_eq!(receipt["output_redacted"],true);
+            let context=model_tool_output("run_command",&receipt.to_string());
+            assert!(!context.contains("example_value") && context.contains("E0425"));
+        }
     }
 
     #[test]
