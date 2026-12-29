@@ -8,6 +8,7 @@ import { downloadBlob } from "../browserDownload";
 import Markdown from "react-markdown";
 import { AnswerParagraph } from "../ask/AnswerParagraph";
 import { DocumentCopy } from "../ask/DocumentCopy";
+import { showsDocumentCopy } from "../ask/documentAffordance";
 import { Composer } from "../ask/Composer";
 import { clearComposerDraft, composerDraftKey, readComposerDraft, readTemporaryDraft, temporaryDraftKey, writeComposerDraft, writeTemporaryDraft } from "../ask/composerDraft";
 import { AttachmentTray, useAttachments } from "../ask/Attachments";
@@ -2880,7 +2881,11 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   <span>Review <bdi>{savedReport.path.split(/[\\/]/).pop()}</bdi></span>
                   <ChevronRightIcon width={14} height={14} aria-hidden />
                 </button>}
-                {activeChat && m.role === "assistant" && m.turn_id && savedReplies.has(m.turn_id) && (hasReport || !!savedReport) &&
+                {activeChat && m.turn_id && showsDocumentCopy({
+                    isAssistant: m.role === "assistant", turnId: m.turn_id,
+                    replySaved: savedReplies.has(m.turn_id),
+                    hasCommittedDocument: hasReport, savedReport: savedReport || null,
+                }) &&
                   // An export affordance under every reply implies a document under every reply.
                   // It now appears only when the turn produced or committed one, or when a real saved
                   // artifact exists - the same authority the "Review <file>" link already uses
