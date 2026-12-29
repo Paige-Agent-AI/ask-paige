@@ -89,8 +89,13 @@ pub(crate) fn relative_key(path: &str) -> Result<String, String> {
 
 impl PlanState {
     pub(crate) fn record_read(&mut self, root: &str, receipt: &Value) {
-        let Some(path) = receipt["path"].as_str()
-            .and_then(|path| Path::new(path).strip_prefix(root).ok()).and_then(Path::to_str) else { return };
+        // The bound broker returns a project-relative name. Workflow reads
+        // can still return an absolute path, which must belong to this root.
+        let Some(raw) = receipt["path"].as_str() else { return };
+        let path = Path::new(raw);
+        let Some(path) = (if path.is_absolute() || path.has_root() {
+            path.strip_prefix(root).ok().and_then(Path::to_str)
+        } else { Some(raw) }) else { return };
         if let (Ok(key), Some(hash)) = (relative_key(path), receipt["sha256"].as_str()) {
             self.inspected.retain(|(path, _)| path != &key);
             if self.inspected.len() == 32 {
@@ -216,6 +221,19 @@ mod tests {
         assert!(saved.require_current_read("/repo", "/repo/src/title.rs", "read").is_ok());
         assert!(saved.require_current_read("/repo", "/repo/src/Title.rs", "read").is_err());
         assert!(saved.require_current_read("/repo", "/repo/src/title.rs", "changed").is_err());
+    }
+
+    #[test]
+    fn bound_read_can_support_a_plan_without_exposing_an_absolute_path() {
+        let mut plan = PlanState::default();
+        for bad in ["/other/src/title.rs", "../src/title.rs", "C:/other/src/title.rs", "src/../src/title.rs"] {
+            plan.record_read("/repo", &json!({"path":bad,"sha256":"other"}));
+        }
+        assert!(plan.inspected.is_empty());
+        plan.record_read("/repo", &json!({"path":"src/title.rs","sha256":"known"}));
+        assert!(plan.submit(proposal(false), "/repo").is_ok());
+        assert!(plan.require_current_read("/repo", "/repo/src/title.rs", "known").is_ok());
+        assert!(plan.require_current_read("/repo", "/repo/src/title.rs", "changed").is_err());
     }
 
     #[test]

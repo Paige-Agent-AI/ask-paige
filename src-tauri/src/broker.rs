@@ -912,9 +912,23 @@ pub(crate) fn lock_workflow_root(
     workflow_root(&state.lock().unwrap(), root, write).map(|(_, handle)| handle)
 }
 
+pub(crate) fn read_bound_source(
+    state: &Mutex<BrokerState>, expected: &str, path: &str,
+) -> Result<FileReadResult,String> {
+    let locked = state.lock().unwrap();
+    let (root, _handle) = workflow_root(&locked, expected, false)?;
+    let canon = validate_path(&root,path)?;
+    let (checked,file,_parents)=open_attachment(&display_path(&canon),Some(expected))?;
+    if checked!=canon { return Err("The selected source changed.".into()); }
+    let result = decode_text_file(read_sized_bytes(file,MAX_PROJECT_TEXT_BYTES)?,&canon)?;
+    crate::scope::verify_attachment_scope(&canon,Some(expected))?;
+    Ok(result)
+}
+
 pub(crate) fn read_workflow_file(
     state: tauri::State<Mutex<BrokerState>>, root: &str, path: &str, write: bool,
 ) -> Result<FileReadResult, String> {
+    if !write { return read_bound_source(state.inner(),root,path); }
     let locked = state.lock().unwrap();
     let (root, _handle) = workflow_root(&locked, root, write)?;
     let canon = validate_path(&root, path)?;

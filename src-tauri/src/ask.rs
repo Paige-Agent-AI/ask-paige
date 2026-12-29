@@ -2569,6 +2569,44 @@ fn command_receipt(result: terminal::SyncRunResult) -> serde_json::Value {
     })
 }
 
+// Called only after the existing turn gates. Keep the result type tied to the
+// actual operation: neither discovery nor a Git result is file-read evidence.
+fn project_file_receipt(project: bool, name: &str) -> bool {
+    project && name == "read_file"
+}
+
+pub(crate) fn source_lookup(
+    broker: &Mutex<BrokerState>, root: &str, name: &str, args: &serde_json::Value,
+    workflow: Option<&WorkflowRequest>, cancel: &AtomicBool,
+) -> Result<serde_json::Value,String> {
+    if workflow.is_some_and(|w| w.workspace_root != root || w.file_scope.is_some() || w.visual.is_some()) {
+        return Err("Discovery is outside the selected workflow scope.".into());
+    }
+    match name {
+        "list_files" | "search_files" => crate::broker::discovery::discover(
+            broker, root, workflow.is_some(), args, name=="search_files", cancel),
+        "read_file" if workflow.is_none() => {
+            if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
+            let path=args["path"].as_str().ok_or("Name the source file to inspect.")?;
+            let mut read=crate::broker::read_bound_source(broker,root,path)
+                .map_err(|_|"Could not read that file in the connected project. Check its relative path and access.")?;
+            if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
+            read.path=path.to_owned();
+            file_read_window(read,args)
+        }
+        _ => Err("Expected a source inspection request.".into()),
+    }
+}
+
+fn inspection_root<'a>(workspace: Option<&'a str>, args: &serde_json::Value) -> Result<&'a str,String> {
+    let root=workspace.ok_or("Choose the Git project in this chat.")?;
+    let fields=args.as_object().ok_or("Expected Git arguments.")?;
+    if fields.get("root").is_some_and(|value| !matches!(value.as_str(),Some(""|"."|"./")) && value.as_str()!=Some(root)) {
+        return Err("Run Git tools in the project pinned to this chat.".into());
+    }
+    Ok(root)
+}
+
 fn dispatch_tool(
     app: &AppHandle,
     mode: &str,
@@ -2581,8 +2619,12 @@ fn dispatch_tool(
     chat_id: Option<&str>,
     mut record_approval: impl FnMut(&str, &str, &str, &str) -> Result<(), String>,
 ) -> Result<serde_json::Value, String> {
-    let args: serde_json::Value =
-        serde_json::from_str(&call.args_json).unwrap_or(serde_json::json!({}));
+    let args: serde_json::Value = match serde_json::from_str(&call.args_json) {
+        Ok(value) => value,
+        Err(_) if call.name.starts_with("git_") || call.name == "provision_worktree" =>
+            return Err("Expected valid Git arguments.".into()),
+        Err(_) => serde_json::json!({}),
+    };
 
     match call.name.as_str() {
         crate::web_search::READ_TOOL => {
@@ -2590,6 +2632,11 @@ fn dispatch_tool(
             crate::web_search::model_tool_payload(url)
         }
         "read_file" => {
+            if workflow.is_none() {
+                return source_lookup(&app.state::<Mutex<BrokerState>>(),
+                    workspace.ok_or("Choose a project to inspect a source file.")?,
+                    &call.name,&args,None,cancel);
+            }
             let path = args
                 .get("path")
                 .and_then(|p| p.as_str())
@@ -2600,12 +2647,8 @@ fn dispatch_tool(
         }
         "list_files" | "search_files" => {
             let root = workspace.ok_or("Select a project for source discovery.")?;
-            if workflow.is_some_and(|w| w.workspace_root != root || w.file_scope.is_some() || w.visual.is_some()) {
-                return Err("Discovery is outside the selected workflow scope.".into());
-            }
             let request = serde_json::from_str(&call.args_json).map_err(|_| "Invalid discovery request.")?;
-            crate::broker::discovery::discover(&app.state::<Mutex<BrokerState>>(), root,
-                workflow.is_some(), &request, call.name == "search_files", cancel)
+            source_lookup(&app.state::<Mutex<BrokerState>>(),root,&call.name,&request,workflow,cancel)
         }
         "write_file" | CREATE_WORD | CREATE_XLSX | CREATE_PDF => {
             if workflow.and_then(|flow| flow.visual.as_ref()).is_some_and(|scope| scope.proposal_only) {
@@ -2785,20 +2828,20 @@ fn dispatch_tool(
             Ok(receipt)
         }
         "git_status" => {
-            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
+            let root = inspection_root(workspace,&args)?;
             let proj = app.state::<Mutex<crate::project::ProjectState>>();
             let files = crate::project::git_files(proj, root.to_string())?;
             Ok(serde_json::json!({ "files": files }))
         }
         "git_log" => {
-            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
-            let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(10) as usize;
+            let root = inspection_root(workspace,&args)?;
+            let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(10).clamp(1,100) as usize;
             let proj = app.state::<Mutex<crate::project::ProjectState>>();
             let entries = crate::project::git_log_cmd(proj, root.to_string(), limit)?;
             Ok(serde_json::json!({ "commits": entries }))
         }
         "git_diff" => {
-            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
+            let root = inspection_root(workspace,&args)?;
             let staged = args.get("staged").and_then(|s| s.as_bool()).unwrap_or(false);
             let proj = app.state::<Mutex<crate::project::ProjectState>>();
             let diffs = if let Some(flow) = workflow {
@@ -2809,10 +2852,17 @@ fn dispatch_tool(
             Ok(serde_json::json!({ "diffs": diffs }))
         }
         "git_branches" => {
-            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
+            let root = inspection_root(workspace,&args)?;
             let proj = app.state::<Mutex<crate::project::ProjectState>>();
             let branches = crate::project::git_branches_cmd(proj, root.to_string())?;
             Ok(serde_json::json!({ "branches": branches }))
+        }
+        "git_worktrees" => {
+            let root = inspection_root(workspace,&args)?;
+            let state = app.state::<Mutex<crate::project::ProjectState>>();
+            let rows = crate::project::scoped_worktrees(&state.lock().unwrap(),root,cancel)?;
+            require_active_chat_project(app,Some(root))?;
+            Ok(serde_json::json!({"worktrees":rows,"scope":"pinned project only"}))
         }
         "git_create_branch" => {
             if mode != "build" {
@@ -2870,14 +2920,13 @@ fn dispatch_tool(
             if mode != "build" {
                 return Err("PLAN mode does not provision worktrees".to_string());
             }
-            let root = args.get("root").and_then(|r| r.as_str()).or(workspace)
-                .ok_or("missing root")?.to_string();
+            let root = inspection_root(workspace, &args)?;
             let branch = args.get("branch").and_then(|b| b.as_str()).ok_or("missing branch")?
                 .to_string();
             let window = app.get_webview_window("main")
                 .ok_or("No application window for the owner confirmation.")?;
             let owner = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
-            let created = crate::project::provision_worktree_sync(app, owner, &root, &branch)?;
+            let created = crate::project::provision_worktree_sync(app, owner, root, &branch)?;
             Ok(serde_json::json!({ "path": created, "note": "Worktree created after the owner's native confirmation. Ask the owner to pin this chat to it, then continue Engineering there." }))
         }
         other => Err(format!("unknown tool: {other}")),
@@ -5762,7 +5811,7 @@ pub fn ask_set_reasoning_level(level: String) -> Result<serde_json::Value, Strin
 // the runtime returns a tool name that was never offered.
 fn native_tool_allowed(name: &str) -> bool {
     matches!(name, "read_file" | "list_files" | "search_files" | "write_file" | "run_command"
-        | "git_status" | "git_log" | "git_diff" | "git_branches" | "git_create_branch"
+        | "git_status" | "git_log" | "git_diff" | "git_branches" | "git_worktrees" | "git_create_branch"
         | "git_create_worktree" | "git_commit" | crate::workbench_plan::SUBMIT)
 }
 
@@ -5917,6 +5966,16 @@ fn tool_definitions() -> Vec<serde_json::Value> {
                     },
                     "required": ["root"]
                 }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "git_worktrees",
+                "description": "Inspect Git worktrees within the authorized project. Paths are relative. Other projects are omitted. No folders are opened or authorized.",
+                "parameters": {"type":"object","additionalProperties":false,"properties":{
+                    "root":{"type":"string","description":"Use . for the project pinned to this chat."}
+                }}
             }
         }),
         serde_json::json!({
@@ -7512,7 +7571,7 @@ fn run_turn(
     let mut tools = tool_definitions();
     if request.no_project || (request.pinned_workspace.is_none()
         && checkpoint.as_ref().and_then(|c| c.root.as_ref()).is_none()) {
-        tools.retain(|t| !matches!(t["function"]["name"].as_str(), Some("list_files" | "search_files")));
+        tools.retain(|t| !matches!(t["function"]["name"].as_str(), Some("list_files" | "search_files" | "git_worktrees")));
     }
     let record_handoff = |member: &crate::team::Member, parent: &str, outcome: &str, answer: Option<&str>,
                           saved: Option<&Checkpoint>, message: Option<ChatMessage>| {
@@ -8355,7 +8414,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                     actor: specialist_actor.as_deref().filter(|_| actor == "agent").unwrap_or(actor).into(),
                 }, None, saved)
             };
-            let provider = tc.name.split_once('_')
+            let provider = tc.name.split_once('_').filter(|_| !project)
                 .and_then(|(name, tool)| providers.get(name).map(|route| (route, tool)));
             let workspace = checkpoint.as_ref().and_then(|saved| saved.root.clone())
                 .or_else(|| request.pinned_workspace.clone());
@@ -8649,15 +8708,6 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 Ok(serde_json::json!({ "path": edit.path, "after_sha256": edit.sha256, "readback_verified": true, "outcome": "already_applied" }))
             } else if duplicate_provider_edit {
                 Ok(serde_json::json!({ "outcome": "already_applied", "detail": "This request already succeeded in this task. Read the provider's current state if needed." }))
-            } else if project {
-                (|| -> Result<serde_json::Value,String> {
-                    let root=request.pinned_workspace.as_deref().ok_or("Project is unavailable.")?;
-                    let path=args["path"].as_str().ok_or("Name the source file to inspect.")?;
-                    let mut read=crate::broker::read_workflow_file(app.state::<Mutex<BrokerState>>(),root,path,false)
-                        .map_err(|_|"Could not read that file in the connected project. Check its relative path and access.")?;
-                    read.path=path.to_owned();
-                    file_read_window(read,&args)
-                })()
             } else if planning_tool {
                 let plan = checkpoint.as_mut().and_then(|saved| saved.workbench_plan.as_mut())
                     .or(read_only_plan.as_mut());
@@ -8818,7 +8868,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 let root = workspace.as_deref().unwrap_or_default();
                 return Err(format!("I tried to run a command outside the folder I can access. I’m authorized in {root}. If you want me to use a different folder, end this task and choose that folder for this chat."));
             }
-            if project {
+            if project_file_receipt(project,&tc.name) {
                 if !ok { return Err("Could not read the named file. Check its project-relative path and access.".into()); }
                 source_verified=true;
                 if mode == "build" {
@@ -9336,6 +9386,24 @@ pub fn ask_cancel(state: State<'_, Mutex<AskState>>, turn_id: String) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_inspection_only_actual_file_reads_produce_source_evidence() {
+        let defs=tool_definitions();
+        for name in ["read_file","list_files","search_files","git_worktrees","git_status","git_log","git_branches","git_diff"] {
+            assert_eq!(defs.iter().filter(|d| d["function"]["name"]==name).count(),1,"{name}");
+            assert!(native_tool_allowed(name) && sovereign_read_surface_allows(name,false));
+            assert_eq!(project_file_receipt(true,name),name=="read_file");
+            assert!(!project_file_receipt(false,name));
+        }
+        for args in [serde_json::json!({}),serde_json::json!({"root":"."}),serde_json::json!({"root":"./"}),serde_json::json!({"root":"here"})] {
+            assert_eq!(inspection_root(Some("here"),&args).unwrap(),"here");
+            assert!(inspection_root(None,&args).is_err());
+        }
+        for bad in [serde_json::json!({"root":22}),serde_json::json!({"root":"other"}),serde_json::json!([])] {
+            assert!(inspection_root(Some("here"),&bad).is_err());
+        }
+    }
+
     #[test]
     fn discovery_surface_and_checkpoint_keep_evidence_without_granting_edits() {
         use serde_json::json;

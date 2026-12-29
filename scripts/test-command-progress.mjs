@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { runStep } from "../src/screens/runProgress.ts";
+import { liveRunLabel, runStep } from "../src/screens/runProgress.ts";
+
+test("source inspection shows the actual active operation", () => {
+  assert.equal(liveRunLabel(undefined,"search_files",false),"Searching project files");
+  assert.equal(liveRunLabel(undefined,"git_worktrees",false),"Checking the project’s worktrees");
+  assert.notEqual(liveRunLabel(undefined,"search_files",false), liveRunLabel(undefined,"read_file",false));
+});
 
 function step(extra, outcome = "ok") {
   return runStep({
