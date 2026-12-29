@@ -98,8 +98,8 @@ impl WorkflowTemplate {
 
     pub fn local_tool(self, name: &str) -> bool {
         match self {
-            Self::EngineeringV1 => matches!(name, "read_file" | "list_files" | "write_file" | "run_command" | "git_diff"),
-            Self::ResearchV1 => matches!(name, "read_file" | "list_files" | "write_file"),
+            Self::EngineeringV1 => matches!(name, "read_file" | "list_files" | "search_files" | "write_file" | "run_command" | "git_diff"),
+            Self::ResearchV1 => matches!(name, "read_file" | "list_files" | "search_files" | "write_file"),
             Self::VisualQaV1 => matches!(name, "read_file" | "write_file" | "run_command"),
         }
     }

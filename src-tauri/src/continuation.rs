@@ -191,7 +191,7 @@ pub(crate) fn tool_result(id: &str, output: &str) -> Value {
 }
 
 pub(crate) fn safe_to_interrupt(tool: &str) -> bool {
-    matches!(tool, "read_file" | "list_files" | "git_status" | "git_log" | "git_diff" |
+    matches!(tool, "read_file" | "list_files" | "search_files" | "git_status" | "git_log" | "git_diff" |
         "git_branches" | "git_worktrees" | "linear_get_issue" | crate::workbench_plan::RESEARCH)
 }
 

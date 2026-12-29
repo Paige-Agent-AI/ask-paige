@@ -1527,8 +1527,24 @@ pub(crate) mod git_sync {
         cmd
     }
 
+    // Local path discovery only. No model-supplied flags, pathspec magic or shell.
+    pub(crate) fn source_paths(root: &Path, prefix: &str, cancel: &AtomicBool) -> Result<String,String> {
+        let top = git(root, &["rev-parse", "--show-toplevel"], cancel)?;
+        if std::fs::canonicalize(top).ok().as_deref() != Some(root) {
+            return Err("Select the repository root for source discovery.".into());
+        }
+        let mut args = vec!["--literal-pathspecs","ls-files","-z","--cached","--others","--exclude-standard","--"];
+        if !prefix.is_empty() { args.push(prefix); }
+        git_bounded(root, &args, cancel, 2 * 1024 * 1024)
+            .map_err(|_| "Source enumeration did not complete. Try a narrower folder.".into())
+    }
+
     const STOP: &str = "Git did not finish. Check local and remote refs before retrying.";
     fn git(root: &Path, args: &[&str], cancel: &AtomicBool) -> Result<String, String> {
+        git_bounded(root, args, cancel, 65536)
+    }
+
+    fn git_bounded(root: &Path, args: &[&str], cancel: &AtomicBool, limit: usize) -> Result<String, String> {
         if cancel.load(Ordering::Acquire) {
             return Err(STOP.into());
         }
@@ -1541,7 +1557,7 @@ pub(crate) mod git_sync {
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let mut bytes = Vec::new();
-            if stream.by_ref().take(65537).read_to_end(&mut bytes).is_ok() && bytes.len() <= 65536 {
+            if stream.by_ref().take(limit as u64 + 1).read_to_end(&mut bytes).is_ok() && bytes.len() <= limit {
                 let _ = tx.send(bytes);
             }
         });

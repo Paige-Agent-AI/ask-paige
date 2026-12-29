@@ -9,6 +9,7 @@
 // explicit owner approval for every write. No terminal, no git, no inference.
 
 use crate::project_access::{self, FolderIdentity};
+pub(crate) mod discovery;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -836,6 +837,10 @@ fn read_project_manifest(root: &Path) -> Result<FileReadResult, String> {
     // The root is held by inspect_project_root. Open the direct child without
     // following a reparse point and then verify and read the same handle.
     let path = root.join("package.json");
+    read_open_text_file(open_unredirected(&path)?, &path)
+}
+
+fn open_unredirected(path: &Path) -> Result<fs::File, String> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -850,10 +855,10 @@ fn read_project_manifest(root: &Path) -> Result<FileReadResult, String> {
         use std::os::windows::fs::MetadataExt;
         const REPARSE_POINT: u32 = 0x400;
         if file.metadata().map_err(|error| error.to_string())?.file_attributes() & REPARSE_POINT != 0 {
-            return Err("Project manifest is redirected.".into());
+            return Err("Project file is redirected.".into());
         }
     }
-    read_open_text_file(file, &path)
+    Ok(file)
 }
 
 fn list_files_at(root: &Path) -> Vec<FileEntry> {
@@ -893,12 +898,6 @@ pub(crate) fn lock_workflow_root(
     state: tauri::State<Mutex<BrokerState>>, root: &str, write: bool,
 ) -> Result<fs::File, String> {
     workflow_root(&state.lock().unwrap(), root, write).map(|(_, handle)| handle)
-}
-
-pub(crate) fn list_workflow_files(state: tauri::State<Mutex<BrokerState>>, root: &str) -> Result<Vec<FileEntry>, String> {
-    let locked = state.lock().unwrap();
-    let (root, _handle) = workflow_root(&locked, root, true)?;
-    Ok(list_files_at(&root))
 }
 
 pub(crate) fn read_workflow_file(
