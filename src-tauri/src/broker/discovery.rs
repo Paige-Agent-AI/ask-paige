@@ -590,6 +590,21 @@ mod tests {
         assert_eq!(run(&root, false).unwrap()["files"][0]["lines"], json!([1]));
         assert!(run("another project", false).is_err());
         assert!(run(&root, true).is_err());
+        let child = p.0.join("client");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("private.rs"), "target").unwrap();
+        let other_handle = hold_project_directory(&child).unwrap();
+        let mut other = grant.clone();
+        other["id"] = json!("another");
+        other["entity_id"] = json!("other_company");
+        other["root"] = json!(display_path(&child));
+        other["identity"] = json!(FolderIdentity::read(&other_handle).unwrap());
+        set(json!([grant, other]));
+        assert!(
+            run(&root, false)
+                .unwrap_err()
+                .contains("another project or company")
+        );
         set(json!([]));
         assert!(run(&root, false).is_err());
     }

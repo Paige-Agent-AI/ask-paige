@@ -7444,7 +7444,8 @@ fn run_turn(
         ));
     }
     let mut tools = tool_definitions();
-    if request.no_project || request.pinned_workspace.is_none() && checkpoint.as_ref().and_then(|c|c.root.as_ref()).is_none() {
+    if request.no_project || (request.pinned_workspace.is_none()
+        && checkpoint.as_ref().and_then(|c| c.root.as_ref()).is_none()) {
         tools.retain(|t| !matches!(t["function"]["name"].as_str(), Some("list_files" | "search_files")));
     }
     let record_handoff = |member: &crate::team::Member, parent: &str, outcome: &str, answer: Option<&str>,
@@ -10191,18 +10192,20 @@ mod go48 {
         let mk = |names: &[&str]| -> Vec<serde_json::Value> {
             names.iter().map(|n| serde_json::json!({"type":"function","function":{"name":n}})).collect()
         };
-        let lane = mk(&["read_file","list_files","git_status","git_log","git_diff",
+        let lane = mk(&["read_file","list_files","search_files","git_status","git_log","git_diff",
                        "git_branches","git_worktrees","capabilities_status","read_acceptance_register"]);
         // 1. Send gate (stream_chat scoped_read) authorizes the assembled lane.
         assert!(sovereign_read_surface_send_ok(crate::gateway::SOVEREIGN_CHAT[0], &lane, None),
             "the assembled read lane MUST be sendable (B1 dead-on-arrival regression)");
         assert!(sovereign_read_surface_send_ok(crate::gateway::SOVEREIGN_CHAT[0], &lane, Some("read_file")));
+        assert!(sovereign_read_surface_send_ok(crate::gateway::SOVEREIGN_CHAT[0], &lane, Some("search_files")));
         // 2. Round gate: read_file presence is what the named-first flow requires.
         assert!(lane.iter().any(|t| t["function"]["name"] == "read_file"));
         // 3. Dispatch validator: batched reads pass; any write fails EVERY layer.
         let reads = vec![
             ToolCall { id:"a".into(), name:"read_file".into(), args_json: serde_json::json!({"path":"docs/x.md"}).to_string() },
-            ToolCall { id:"b".into(), name:"list_files".into(), args_json: "{}".into() }];
+            ToolCall { id:"b".into(), name:"list_files".into(), args_json: "{}".into() },
+            ToolCall { id:"c".into(), name:"search_files".into(), args_json: serde_json::json!({"query":"feature"}).to_string() }];
         assert!(validate_read_surface_calls(&reads, "tool_calls").is_ok());
         let leak = mk(&["read_file","write_file"]);
         assert!(!sovereign_read_surface_send_ok(crate::gateway::SOVEREIGN_CHAT[0], &leak, None),
