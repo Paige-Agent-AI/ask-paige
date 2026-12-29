@@ -478,6 +478,21 @@ pub fn effective_access(root: &Path) -> (bool, bool) {
     )
 }
 
+/// Distinguishes a live authorization decision from a transient inability to check the
+/// filesystem (independent review H3): a network/OneDrive/removable root that cannot be
+/// canonicalized right now is UNVERIFIABLE, not REVOKED, so the status surface must not flip
+/// a valid grant to "revoked" or silently lift the pending-proposal guard on a disk hiccup.
+/// Execution still fails closed independently (broker require_grant).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AccessState { Granted, Revoked, Unverifiable }
+
+pub fn access_state(root: &Path) -> (AccessState, bool, bool) {
+    let Ok(canon) = std::fs::canonicalize(root) else { return (AccessState::Unverifiable, false, false) };
+    let read = is_authorized_canonical(&canon, false);
+    let write = is_authorized_canonical(&canon, true);
+    (if read { AccessState::Granted } else { AccessState::Revoked }, read, write)
+}
+
 /// Terminal execution requires a write-capable root outside Observe mode.
 pub fn workspace_root_supported(root: &Path) -> bool {
     if read_scope(|state| state.mode == ScopeMode::Observe) {

@@ -87,6 +87,12 @@ pub struct BrokerStatus {
     pub allowed_roots: Vec<String>,
     pub remembered_roots: Vec<String>,
     pub terminal_available: bool,
+    /// Review H3: the root's scope could not be CHECKED right now (volume offline, OneDrive
+    /// hydration, AV lock). The cached grant is displayed honestly rather than flipped to
+    /// "revoked", and pending proposals stay visible so the change guard never lifts on a
+    /// transient fault; execution still fails closed independently. Additive for the UI.
+    #[serde(default)]
+    pub scope_unverifiable: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -482,24 +488,30 @@ fn status_of(s: &BrokerState) -> BrokerStatus {
     let remembered = project_access::load().unwrap_or_default();
     let grant = s.grant.as_ref().filter(|grant| grant.remembered.as_ref().is_none_or(|identity|
         remembered.get(&display_path(&grant.root)) == Some(identity)));
-    // Plan E4 (Owner direction 2026-12-29: "Make revocation authoritative"): the status
-    // surface must reflect the SAME authority the dispatcher enforces (require_grant ->
-    // scope::effective_access). A revoked, Observe-blocked or identity-drifted root stops
-    // advertising Active the moment scope changes - not only when a call finally fails.
-    let (scope_read, scope_write) = grant
-        .map(|grant| crate::scope::effective_access(&grant.root))
-        .unwrap_or((false, false));
-    let active = grant.is_some() && scope_read;
+    // Plan E4 (Owner direction 2026-12-29: "Make revocation authoritative"): status reflects the
+    // SAME authority the dispatcher enforces (require_grant -> scope checks). Review H3 refined
+    // it: a transient inability to check (volume offline, OneDrive hydration, AV lock) is
+    // UNVERIFIABLE - the display keeps the cached grant honestly and pending proposals stay
+    // visible so the change guard never lifts on a disk hiccup; only a CHECKED revocation flips
+    // the surface. Execution fails closed independently either way.
+    let state = grant.map(|grant| crate::scope::access_state(&grant.root));
+    let (checked_revoked, unverifiable, scope_read, scope_write) = match state {
+        None => (false, false, false, false),
+        Some((crate::scope::AccessState::Granted, read, write)) => (false, false, read, write),
+        Some((crate::scope::AccessState::Revoked, ..)) => (true, false, false, false),
+        Some((crate::scope::AccessState::Unverifiable, ..)) => (false, true, false, false),
+    };
+    let display_active = grant.is_some() && !checked_revoked && (scope_read || unverifiable);
     BrokerStatus {
-        granted: active,
-        root: active.then(|| grant.map(|grant| display_path(&grant.root))).flatten(),
-        read: active && grant.is_some_and(|grant| grant.read),
-        write: active && scope_write && grant.is_some_and(|grant| grant.write),
-        terminal_available: active && grant.is_some_and(|grant| grant.read
-            && crate::scope::workspace_root_supported(&grant.root)),
-        pending_proposals: if active {
-            s.proposals.values().filter(|p| p.status == ProposalStatus::Pending).count()
-        } else { 0 },
+        granted: display_active,
+        root: display_active.then(|| grant.map(|grant| display_path(&grant.root))).flatten(),
+        read: display_active && (if unverifiable { grant.is_some_and(|g| g.read) } else { scope_read }),
+        write: display_active && (if unverifiable { grant.is_some_and(|g| g.write) } else { scope_write && grant.is_some_and(|g| g.write) }),
+        terminal_available: display_active && !unverifiable && scope_read
+            && grant.is_some_and(|grant| grant.read && crate::scope::workspace_root_supported(&grant.root)),
+        pending_proposals: s.proposals.values()
+            .filter(|p| p.status == ProposalStatus::Pending).count(),
+        scope_unverifiable: unverifiable,
         session_id: s.session_id.clone(),
         allowed_roots: crate::scope::display_roots(),
         remembered_roots: remembered.into_keys().filter(|root| !s.suppressed_projects.contains(root)).collect(),

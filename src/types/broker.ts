@@ -8,6 +8,9 @@ export type BrokerStatus = {
   allowed_roots: string[];
   remembered_roots: string[];
   terminal_available: boolean;
+  /** Review H3: scope could not be checked right now (transient IO); the cached grant is
+   *  displayed honestly instead of flipped to revoked, and pending proposals stay visible. */
+  scope_unverifiable?: boolean;
 };
 
 export type FileEntry = {

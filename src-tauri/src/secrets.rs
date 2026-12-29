@@ -397,13 +397,17 @@ impl GatewayConfig {
         };
         // A deliberate return to Auto or last disconnect can be keyless.
         // Never resurrect a prior pin or credential over that explicit choice.
+        // Review M4: a recorded REVOCATION is itself meaningful state - without it here, a
+        // config whose only durable content is revocations would be judged "defaulted" and
+        // silently restored from an older backup, resurrecting revoked trust.
         let meaningful = cfg.saved_explicitly || cfg.sovereign_base_url.is_some()
             || cfg.openrouter_key_protected.is_some()
             || cfg.omniroute_key_protected.is_some()
             || cfg.opencode_go_key_protected.is_some()
             || cfg.opencode_go_in_auto
             || cfg.magnitude_key_protected.is_some()
-            || cfg.manual_pin.is_some();
+            || cfg.manual_pin.is_some()
+            || !cfg.route_revocations.is_empty();
         let bak = format!("{}.bak", p.display());
         if meaningful {
             let stale = std::fs::metadata(&bak)
@@ -424,8 +428,19 @@ impl GatewayConfig {
                     || from_bak.opencode_go_key_protected.is_some()
                     || from_bak.opencode_go_in_auto
                     || from_bak.magnitude_key_protected.is_some()
-                    || from_bak.manual_pin.is_some();
-                if bak_meaningful { return from_bak; }
+                    || from_bak.manual_pin.is_some()
+                    || !from_bak.route_revocations.is_empty();
+                if bak_meaningful {
+                    // Revocations are STICKY: union any seen in the primary text back in, so
+                    // recovery can never resurrect work trust the owner withdrew. Clearing a
+                    // revocation stays an explicit, natively-confirmed action.
+                    let mut restored = from_bak;
+                    for route in cfg.route_revocations.iter()
+                        .chain(restored.route_revocations.iter()).cloned().collect::<std::collections::HashSet<_>>() {
+                        if !restored.route_revocations.contains(&route) { restored.route_revocations.push(route); }
+                    }
+                    return restored;
+                }
             }
         }
         cfg
