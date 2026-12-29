@@ -138,11 +138,17 @@ switch ($Verb) {
         if (-not $GoLive) { throw 'REFUSED: changing mainline requires -GoLive "<owner phrase>".' }
         $img = Join-Path $ROLLBACK "paige-desktop.$To.exe"
         if (-not (Test-Path $img)) {
-            $img = Get-ChildItem $ROLLBACK -Filter *.exe | Where-Object { (Get-H16 $_.FullName) -eq $To } | Select-Object -First 1
-            if (-not $img) { throw "no verified rollback image with hash $To" }
+            # Only hash-named snapshots created by this tool are eligible. A timestamp-named file from
+            # an earlier manual swap is not an authorised restore source, and accepting any *.exe in the
+            # directory let an arbitrary binary reach mainline with nothing but an owner phrase.
+            $img = Get-ChildItem $ROLLBACK -Filter "paige-desktop.*.exe" -EA SilentlyContinue |
+                Where-Object { $_.Name -eq "paige-desktop.$To.exe" } | Select-Object -First 1
+            if (-not $img) { throw "no verified rollback image named paige-desktop.$To.exe in the rollback store" }
             $img = $img.FullName
-        } else { $img = $img }
+        }
         if ((Get-H16 $img) -ne $To) { throw 'hash mismatch on rollback image' }
+        # Both mainline-writing verbs must clear the same bar; this was enforced only on promote before.
+        Assert-NotTestImage $img
         if (@(Get-Process paige-desktop -EA SilentlyContinue).Count -gt 0) {
             throw 'REFUSED: owner app is running.'
         }
