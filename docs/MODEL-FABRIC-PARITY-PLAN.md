@@ -120,6 +120,31 @@ panels; disable Build affordance for routes that can't serve it; filter slash-co
 cards by runtime-gate equivalence (trace §C 1-7). Each is display-only, derived from
 enforcement data — never a second authority.
 
+## Source-boundary contract with the Codex capabilities assignment (Owner adoption 2026-12-29)
+
+Codex develops PAIGE's operational capabilities/tools (engineering tools, terminal/process,
+git/worktrees, research, debugging, security, QA/visual/browser, knowledge/memory/skills,
+specialists, persistent Work). Division as observed and agreed in ANT-194:
+
+| Surface | Owner | Notes |
+|---|---|---|
+| Model Fabric eligibility registry, retain cascade, send/round/dispatch gates, read-completeness receipts, promotion tooling | **OpenCode** (this branch) | Codex: "leave those changes with OpenCode" - confirmed |
+| `list_files` pagination, literal content search, discovery correctness | **Codex** | Their fix MUST register its read-only tools via rule 1 |
+| Live app, model services, deployment controls | untouched by both | Owner-authorized promotion unchanged |
+
+Integration rules (both sides):
+1. **New read-only tools are added to `sovereign_read_surface_allows` (ask.rs) in the SAME
+   change that introduces them** - otherwise the bound-lane retain silently strips them and the
+   advertise==dispatch layer refuses their own calls. Single registration point; no second
+   capability list.
+2. New write-shaped tools belong ONLY to the engineering-session lane (`engineering_tool`);
+   every execution keeps the native per-edit confirmation + receipt invariant.
+3. Merges into `opencode/combined60-rc3` land in dependency order, full suite green; any edit
+   to the eligibility/cascade layers must update the parity truth-table tests in the same commit.
+4. No simultaneous writes to the same surfaces: ask.rs cascade regions (:7490-7600, :1600-1660),
+   gateway.rs registry, broker.rs grant/status are OpenCode-owned until explicit handback;
+   Codex tool implementations live in their modules plus tool-schema additions.
+
 ## Deliberately NOT proposed (conflicts with fixed constraints)
 
 - Silent fallback chains across providers (only opt-in, receipted, announced).
