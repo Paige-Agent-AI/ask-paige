@@ -16,13 +16,22 @@ export function observedRoute(events, gateway, requested) {
     && r.returned_tool_calls>=0);
   const calls=counts ? rounds.reduce((sum,r)=>sum+r.returned_tool_calls,0) : null;
   let pending = 0;
+  let active = null;
+  const ids = new Set();
   let answered = false;
   const ordered = events.every(event => {
     if (event.kind === "tool_start") {
-      if (answered || pending <= 0) return false;
+      const id = details(event).call_id;
+      if (answered || pending <= 0 || active !== null || event.outcome !== "started"
+          || !event.tool || typeof id !== "string" || !id.trim() || ids.has(id)) return false;
+      ids.add(id);
+      active = event.tool;
       pending--;
+    } else if (event.kind === "tool" || event.kind === "plan") {
+      if (active === null || event.tool !== active) return false;
+      active = null;
     } else if (event.kind === "model_turn" && event.tool === "model_round") {
-      if (pending !== 0 || answered) return false;
+      if (pending !== 0 || active !== null || answered) return false;
       const round = details(event);
       pending = round.returned_tool_calls;
       if (event.outcome === "tools_returned") return pending > 0 && round.finish_reason === "tool_calls";
@@ -32,6 +41,6 @@ export function observedRoute(events, gateway, requested) {
     return true;
   });
   const complete=identity==="exact" && providers.length===1 && (!needsProvider || !!provider)
-    && ordered && answered && counts && pending===0;
+    && ordered && answered && counts && pending===0 && active===null;
   return {identity,reported_models:models,reported_provider:provider,reported_calls:calls,complete};
 }

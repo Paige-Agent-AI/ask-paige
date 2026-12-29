@@ -117,6 +117,17 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   assert.equal(assess([paired]),true);
   const fresh = {...paired,messages:paired.messages.slice(2),execution:paired.execution.slice(execution.length)};
   assert.equal(assess([fresh]),true);
+  const overlap=structuredClone(fresh);
+  for (const turn of ["p","b"]) {
+    const log=overlap.execution;
+    const read=log.findIndex(e=>e.turn_id===turn && e.tool==="read_file" && e.kind==="tool_start");
+    const another=structuredClone(log[read]);
+    another.details=JSON.stringify({call_id:"late"});
+    log.splice(read+1,0,structuredClone(log[read-1]));
+    log.splice(read+3,0,another,structuredClone(log[read+2]));
+    log.forEach((e,i)=>e.timestamp=i+1);
+  }
+  assert.equal(assess([overlap]),false);
   assert.throws(()=>assess([{...fresh,project_roots:[dir.path]}]),/project mismatch/);
   assert.equal(assess([{...fresh,execution:fresh.execution.filter(e=>e.turn_id==="p")}]),false);
   assert.equal(assess([paired],"b","p"),false);
