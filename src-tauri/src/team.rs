@@ -119,18 +119,27 @@ pub(crate) struct DesktopHandoff {
     #[serde(default)]
     pub(crate) supporting_read_path: Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
-    supporting_progress: Option<(String,String,u64,u64)>,
+    supporting_progress: Option<crate::broker::discovery::ReadProgress>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    lead_progress: Option<crate::broker::discovery::ReadProgress>,
+    // Previous checkpoints could set Verified on the last page alone.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    coverage_version: Option<u8>,
 }
 
 impl DesktopHandoff {
     pub(crate) fn new(lead: Member, handoff_requested: bool) -> Self {
         Self { lead, assistant: None, assistant_used: false, handoff_retry_sent: false,
-            handoff_requested, supporting_read: None, supporting_read_path: None, supporting_progress: None }
+            handoff_requested, supporting_read: None, supporting_read_path: None, supporting_progress: None,
+            coverage_version: None, lead_progress: None }
     }
 
     pub(crate) fn requires_supporting_read(&self) -> bool {
-        self.assistant.is_some() && matches!(self.supporting_read,
-            Some(SupportingRead::Required | SupportingRead::RetrySent))
+        self.assistant.is_some() && self.supporting_read.is_some() && !self.read_verified()
+    }
+
+    pub(crate) fn read_verified(&self) -> bool {
+        self.supporting_read == Some(SupportingRead::Verified) && self.coverage_version == Some(1)
     }
 
     pub(crate) fn matches_supporting_read_path(&self, workspace: Option<&str>, actual: &str) -> bool {
@@ -144,27 +153,16 @@ impl DesktopHandoff {
             .to_string_lossy().replace('\\', "/") == actual
     }
 
-    pub(crate) fn observe_read(&mut self, workspace: Option<&str>, value:&Value) -> bool {
-        if !self.requires_supporting_read() || workspace.is_none() { return false; }
-        let (Some(path),Some(sha),Some(start),Some(bytes),Some(total),Some(text)) = (
-            value["path"].as_str(),value["sha256"].as_str(),value["offset_bytes"].as_u64(),
-            value["delivered_bytes"].as_u64(),value["total_bytes"].as_u64(),value["content"].as_str()
-        ) else { return false; };
-        if path.is_empty() || !self.matches_supporting_read_path(workspace,path)
-            || sha.len()!=64 || !sha.bytes().all(|b|b.is_ascii_hexdigit())
-            || bytes!=text.len() as u64 || (bytes==0 && total!=0) || value["truncated"]==true
-            || value["size"].as_u64()!=Some(total) { return false; }
-        let Some(end)=start.checked_add(bytes).filter(|n|*n<=total) else {return false};
-        if start!=0 && !self.supporting_progress.as_ref().is_some_and(|(p,h,n,t)|
-            p==path && h==sha && *n==start && *t==total) { return false; }
-        if end<total && value["complete"]==false && value["next_offset_bytes"]==end {
-            self.supporting_progress=Some((path.to_owned(),sha.to_owned(),end,total));
-            return false;
-        }
-        if end!=total || value["complete"]!=true || !value["next_offset_bytes"].is_null() {return false;}
-        self.supporting_progress=None;
+    pub(crate) fn record_coverage(&mut self, root: &str, value: &mut Value) -> bool {
+        let cursor = if self.assistant.is_some() { &mut self.supporting_progress } else { &mut self.lead_progress };
+        crate::broker::discovery::record_coverage(cursor,root,value);
+        self.requires_supporting_read() && value["complete"] == true
+            && value["path"].as_str().is_some_and(|p| self.matches_supporting_read_path(Some(root),p))
+    }
+
+    pub(crate) fn confirm_supporting_read(&mut self) {
         self.supporting_read=Some(SupportingRead::Verified);
-        true
+        self.coverage_version=Some(1);
     }
 
     pub(crate) fn finish_support(&mut self, answer: &str) -> Result<Option<Member>, String> {
@@ -748,13 +746,22 @@ mod tests {
         let page=|start:u64,hash:&str|json!({"path":"src/checkout.rs","sha256":hash.repeat(64),
             "content":"test","offset_bytes":start,"size":8,"total_bytes":8,"delivered_bytes":4,
             "next_offset_bytes":if start==0{Some(4)}else{None},"complete":start==4});
-        let root=Some(r"C:\work");
-        assert!(!saved.observe_read(root,&page(4,"a")));
-        assert!(!saved.observe_read(root,&page(0,"a")));
+        let root=r"C:\work";
+        assert!(!saved.record_coverage(root,&mut page(4,"a")));
+        assert!(!saved.record_coverage(root,&mut page(0,"a")));
         assert!(saved.finish_support("I read one page").is_err());
         let mut saved:DesktopHandoff=serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
-        assert!(!saved.observe_read(root,&page(4,"b")));
-        assert!(saved.observe_read(root,&page(4,"a")));
+        assert!(!saved.record_coverage(root,&mut page(4,"b")));
+        assert!(saved.record_coverage(root,&mut page(4,"a")));
+        saved.confirm_supporting_read();
+        let mut legacy=serde_json::to_value(&saved).unwrap();
+        legacy.as_object_mut().unwrap().remove("coverage_version");
+        let mut previous:DesktopHandoff=serde_json::from_value(legacy).unwrap();
+        assert!(previous.requires_supporting_read());
+        assert!(!previous.read_verified());
+        assert!(previous.finish_support("Old claim").is_err());
+        let mut saved:DesktopHandoff=serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert!(saved.read_verified());
         assert!(saved.finish_support(" ").is_err());
         assert_eq!(saved.finish_support("Read the file").unwrap().unwrap().slug,"verifier");
         assert!(saved.finish_support("Second result").unwrap().is_none());

@@ -34,22 +34,8 @@ function details(event) {
 
 // The selected catalog label is not evidence of who served a request. A
 // qualified alias map belongs to Model Fabric. Don't guess mappings here.
-export function observedRoute(events, gateway, requested) {
-  const rounds=events.filter(e=>e.kind==="model_turn" && e.tool==="model_round").map(details);
-  const label=s=>typeof s==="string" && /^[a-zA-Z0-9 ._:/-]{1,128}$/.test(s) && s.trim() ? s : null;
-  const models=[...new Set(rounds.map(r=>label(r.reported_model)))];
-  const providers=[...new Set(rounds.map(r=>label(r.provider)))];
-  const identity=!rounds.length || models.includes(null) ? "unknown" :
-    models.length===1 && models[0]===requested ? "exact" : "unreconciled";
-  const provider=providers.length===1 ? providers[0] : null;
-  const needsProvider=["omniroute","openrouter-direct","opencode-go"].includes(gateway);
-  const counts=rounds.length>0 && rounds.every(r=>Number.isSafeInteger(r.returned_tool_calls)
-    && r.returned_tool_calls>=0);
-  const calls=counts ? rounds.reduce((sum,r)=>sum+r.returned_tool_calls,0) : null;
-  const complete=identity==="exact" && providers.length===1 && (!needsProvider || !!provider)
-    && calls===events.filter(e=>e.kind==="tool_start").length;
-  return {identity,reported_models:models,reported_provider:provider,reported_calls:calls,complete};
-}
+import {observedRoute} from "./observed-route.mjs";
+export {observedRoute};
 
 function summary(recordFile, turn, expectedModel) {
   const document = JSON.parse(fs.readFileSync(recordFile, "utf8").replace(/^\uFEFF/, ""));
@@ -299,13 +285,7 @@ if (action === "prepare-engineering" && args.length === 1) {
 } else if (action === "check-engineering" && args.length === 5) {
   const [key,file,...expected]=args;
   const json=name=>JSON.parse(fs.readFileSync(name,"utf8").replace(/^\uFEFF/,""));
-  const document=json(file);
-  const result=assessEngineering(json(key),document,...expected);
-  const [turn,gateway,model]=expected;
-  const events=document.chats.find(c=>c.messages.some(m=>m.turn_id===turn))
-    .execution.filter(e=>e.turn_id===turn);
-  result.observed=observedRoute(events,gateway,model);
-  result.matched=result.matched && result.observed.complete;
+  const result=assessEngineering(json(key),json(file),...expected);
   console.log(JSON.stringify(result,null,2));
   if (!result.matched) process.exitCode=1;
 } else if (action === "check-matched-discovery" && args.length === 6) {

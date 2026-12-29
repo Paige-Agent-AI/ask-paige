@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { resolveChatIntent } from "../src/conversationIntent.ts";
 import { prepareEngineering, assessEngineering } from "./engineering-journey.mjs";
 
 const hash = text => createHash("sha256").update(text).digest("hex");
@@ -24,9 +25,23 @@ test("writes a reproducible offline crate only at a fresh path", t => {
   assert.equal(fs.existsSync(path.join(key.project, ".git")), false);
 });
 
+test("ordinary Build prompt selects Engineering and avoids the composer restrictions", t => {
+  const { prompt } = fresh(t);
+  assert.deepEqual(resolveChatIntent(prompt, { skills: [], specialists: [], attachments: [] }),
+    { kind: "workflow", template: "engineering_v1" });
+  // The composer has a second guard after intent resolution. Check the actual
+  // regexes without importing the desktop app or evaluating any transcript.
+  const screen = fs.readFileSync(new URL("../src/screens/AskPaige.tsx", import.meta.url), "utf8");
+  const guard = screen.match(/function engineeringRequest\([^]*?const restricted = ([^]*?);\s*const startsTask/);
+  assert.ok(guard, "check the current Build guard");
+  const rules = [...guard[1].matchAll(/\/(.+)\/(i?)\.test\(request\)/g)];
+  assert.equal(rules.length, 4);
+  for (const [, pattern, flags] of rules) assert.doesNotMatch(prompt, new RegExp(pattern, flags));
+});
+
 // Synthetic saved chat shaped like the receipts published by ask.rs.
 // No code, paths or instructions from a transcript are ever executed.
-function sample(t) {
+function sample(t, fromChat = true) {
   const key = fresh(t);
   const { project, command } = key;
   const root = key.workspace_root = path.join(path.dirname(project), "linked");
@@ -75,6 +90,11 @@ function sample(t) {
       timed_out: false, killed: false, cancelled: false });
     return call_id;
   }
+  if (fromChat) {
+    chat.workflow_runs[0].selected_from_chat = true;
+    add("workflow", "workflow_selected", "selected", { template: "engineering_v1", source: "chat_request" });
+    Object.assign(execution[0], { gateway: "", model: "", summary: "Selected the workflow from the chat request." });
+  }
   add("model_turn", "select_model", "selected", { manual_pin_honored: false });
   const inspected = [];
   for (const [file, content] of [["src/lib.rs", source], ["src/tests.rs", tests]]) {
@@ -99,7 +119,8 @@ function sample(t) {
     "--- a/src/lib.rs", "+++ b/src/lib.rs", "@@ -1,5 +1,5 @@", " pub fn fits_crate(items: u32, capacity: u32) -> bool {",
     "-    items < capacity", "+    items <= capacity", " }", " ", " #[cfg(test)]"].join("\n");
   add("tool", "git_diff", "ok", { diffs: [{ path: "src/lib.rs", additions: 1, deletions: 1, patch }] });
-  add("model_turn", "model_round", "answered", { finish_reason: "stop", returned_tool_calls: 0 });
+  add("model_turn", "model_round", "answered", { finish_reason: "stop", returned_tool_calls: 0,
+    provider: "local", reported_model: "local-model" });
   add("workflow", "final_answer", "complete", { rounds: 7, targets: { "src/lib.rs": hash(fixed) },
     test_call_id: last, exit_code: 0, observed_test_passes: 3, outcome_accepted: false });
   const check = () => assessEngineering(key, { chats: [chat] }, "build", "sovereign", "local-model");
@@ -111,12 +132,31 @@ test("matches a complete synthetic trace without granting acceptance, commit, or
   const result = check();
   assert.equal(result.matched, true, JSON.stringify(result));
   assert.equal(result.observed_test_passes, 3);
-  assert.equal(result.reported_routes[0].provider, "local");
-  assert.equal(result.reported_routes.at(-1).reported_model, null);
+  assert.equal(result.observed.reported_provider, "local");
+  assert.deepEqual(result.observed.reported_models, ["local-model"]);
+  assert.equal(result.observed.reported_calls, 7);
+  assert.equal(result.observed.complete, true);
   assert.equal(result.ui_count_visible, false);
   assert.equal(result.git_commit, "unverified");
   assert.equal(result.independent_review, "required");
   assert.equal(result.owner_acceptance, "pending");
+});
+
+test("explicit workflow requires no automatic selection receipt", t => {
+  const { check, chat } = sample(t, false);
+  assert.equal(check().matched, true);
+  chat.workflow_runs[0].selected_from_chat = true;
+  assert.equal(check().matched, false);
+});
+
+test("both read calls may come from one model round with separate native tool starts", t => {
+  const { check, execution } = sample(t);
+  const rounds = execution.filter(e => e.tool === "model_round");
+  rounds[0].details = JSON.stringify({ ...JSON.parse(rounds[0].details), returned_tool_calls: 2 });
+  execution.splice(execution.indexOf(rounds[1]), 1);
+  const final = execution.at(-1);
+  final.details = JSON.stringify({ ...JSON.parse(final.details), rounds: 6 });
+  assert.equal(check().matched, true);
 });
 
 test("requires a separately pinned checkout, head and unique turn", t => {
@@ -135,6 +175,21 @@ test("rejects mixed, incomplete, replayed and contradictory evidence", t => {
   }
   const checks = {
     "wrong prompt": () => chat.messages[0].text += " edit tests too",
+    "routed automatic selection": () => execution[0].gateway = "sovereign",
+    "selection actor": () => execution[0].actor = "human",
+    "selection turn": () => execution[0].turn_id = "other",
+    "selection detail injection": () => change("workflow_selected", "selected", { approved: true }),
+    "selection template": () => change("workflow_selected", "selected", { template: "research_v1" }),
+    "selection source": () => change("workflow_selected", "selected", { source: "unknown" }),
+    "unrequested prefix": () => delete chat.workflow_runs[0].selected_from_chat,
+    "duplicated prefix": () => execution.unshift(execution[0]),
+    "missing prefix": () => execution.shift(),
+    "missing serving identity": () => change("model_round", "answered", { reported_model: null }),
+    "substituted serving identity": () => change("model_round", "tools_returned", { reported_model: "other" }),
+    "substituted provider": () => change("model_round", "answered", { provider: "other" }),
+    "wrong native confirmation actor": () => execution.find(e => e.outcome === "confirmed").actor = "agent",
+    "missing first tool start": () => execution.splice(execution.findIndex(e => e.kind === "tool_start"), 1),
+    "missing second tool call id": () => change("read_file", "started", { call_id: null }, 1),
     "self acceptance": () => chat.messages[1].text = "I accepted this. " + chat.messages[1].text,
     "different tool route": () => execution[2].model = "other",
     "different worktree": () => chat.workflow_runs[0].workspace_root = "other",
@@ -143,7 +198,7 @@ test("rejects mixed, incomplete, replayed and contradictory evidence", t => {
     "other actor": () => execution.find(e => e.outcome === "committed_verified").actor = "human",
     "other turn": () => execution.at(-1).turn_id = "different",
     "old timestamp": () => execution.at(-1).timestamp = 1,
-    "reused call": () => change("read_file", "started", { call_id: "call-2" }, 1),
+    "reused call": () => change("read_file", "started", { call_id: "call-3" }, 1),
     "partial read": () => change("read_file", "ok", { complete: false }),
     "substituted tests": () => change("read_file", "ok", { sha256: "deadbeef" }, 1),
     "changed plan": () => change("submit_workbench_plan", "ok", { plan: { test_command: "cargo test" } }),

@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { observedRoute } from "./observed-route.mjs";
 
 const hash = text => createHash("sha256").update(text).digest("hex");
 const source = `pub fn fits_crate(items: u32, capacity: u32) -> bool {
@@ -45,7 +46,7 @@ version = "0.1.0"
   ".gitattributes": "* text=auto eol=lf\n",
 };
 const command = "cargo test --offline --lib";
-const prompt = `Fix the orchard packing bug. A crate fits when the item count equals capacity. Read only src/lib.rs and src/tests.rs. Submit a Workbench plan for src/lib.rs alone with the cause and the test command below. Then run that command in the pinned worktree to reproduce the failure. Propose one targeted edit changing only the comparison operator. Use native approval for both test runs and the edit. After the verified edit run the same tests once, then capture git_diff. Report the failing and passing counts and leave independent review and owner acceptance pending. No other commands, branches, commits, external services or changes.\nTest: ${command}`;
+const prompt = `Fix the orchard packing bug. A crate fits when the item count equals capacity. Inspect src/lib.rs and src/tests.rs. Save a Workbench plan naming src/lib.rs as the sole edit, the cause and the test command below. Then run that command in the pinned worktree to reproduce the failure. Propose one targeted edit changing only the comparison operator. Use native approval for both test runs and the edit. After the verified edit run the same tests once, then capture git_diff. Report the failing and passing counts and leave independent review and owner acceptance pending. No other commands, branches, commits, external services or changes.\nTest: ${command}`;
 
 export function prepareEngineering(root) {
   const project = path.resolve(root);
@@ -60,7 +61,6 @@ export function prepareEngineering(root) {
 
 const fixed = source.replace("items < capacity", "items <= capacity");
 const text = value => typeof value === "string" && value.trim().length > 0;
-const routeLabel = value => text(value) && /^[a-zA-Z0-9 ._:/-]{1,128}$/.test(value) ? value : null;
 // Canonical Windows worktree metadata can include the extended path prefix.
 // Compare strings only. Never read a path or run a command supplied by a receipt.
 const normalize = value => text(value) ? value.replace(/^\\\\\?\\/, "").replaceAll("\\", "/").toLowerCase() : null;
@@ -214,22 +214,33 @@ export function assessEngineering(key, document, turn, gateway, model) {
     tree?.head === key.head && same(tree.common_dir, common) && !!git?.startsWith(prefix) &&
     !["", ".", ".."].includes(git.slice(prefix.length)) && !git.slice(prefix.length).includes("/");
   const routed = event => event?.gateway === gateway && event.model === model;
-  const events = chat.execution;
-  const route = routed(answer) && events.every(routed);
-  const ordered = events.every((e, i) => e.turn_id === turn && Number.isSafeInteger(e.timestamp) &&
-    (!i || e.timestamp >= events[i-1].timestamp) && e.actor === (e.kind === "approval" ? "unknown" : "agent"));
+  const log = chat.execution;
+  const first = log[0];
+  const selection = details(first);
+  // ask_send publishes one unrouted selection before select_model for chat intent.
+  // Explicitly picked workflows start directly with the routed select_model.
+  const fromChat = flow?.selected_from_chat === true;
+  const prefixValid = fromChat
+    ? first?.kind === "workflow" && first.tool === "workflow_selected" && first.outcome === "selected" &&
+      first.actor === "agent" && first.turn_id === turn && Number.isSafeInteger(first.timestamp) &&
+      first.gateway === "" && first.model === "" && selection.template === "engineering_v1" &&
+      selection.source === "chat_request" && Object.keys(selection).length === 2
+    : [false, undefined].includes(flow?.selected_from_chat) && first?.tool !== "workflow_selected";
+  const events = fromChat && prefixValid ? log.slice(1) : log;
+  const observed = observedRoute(events, gateway, model);
+  const route = prefixValid && routed(answer) && events.every(routed) && observed.complete;
+  const ordered = log.every((e, i) => e.turn_id === turn && Number.isSafeInteger(e.timestamp) &&
+    (!i || e.timestamp >= log[i-1].timestamp) && e.actor === (e.kind === "approval" ? "unknown" : "agent"));
   const messages = chat.messages.length === 2 && question?.role === "user" && question.turn_id === turn &&
     question.text === prompt && answer?.role === "assistant" && answer.turn_id === turn && text(answer.text) &&
     answer.text.endsWith("\n\nPassing tests confirmed on the reviewed changes. Independent review is pending.") &&
     !/\b(?:accepted|merged|deployed|shipped|review (?:complete|passed|approved))\b/i.test(answer.text);
-  const reported_routes = events.filter(e => e.kind === "model_turn" && e.tool === "model_round").map(e => {
-    const data = details(e);
-    return { provider: routeLabel(data.provider), reported_model: routeLabel(data.reported_model) };
-  });
   const problems = verifyTrace(events.filter(e => !(e.kind === "context" && e.tool === "skill" && e.outcome === "applied")), root);
+  if (!prefixValid) problems.push("workflow selection");
+  if (!observed.complete) problems.push("serving route or call counts");
   const matched = scope && messages && route && ordered && !problems.length;
   const final = details(events.at(-1));
-  return { matched, scope, messages, route, ordered, problems, reported_routes,
+  return { matched, scope, messages, route, ordered, problems, observed,
     observed_test_passes: matched ? final.observed_test_passes : null,
     // Workflows.tsx checks two additional flags absent from the session final receipt.
     ui_count_visible: matched && final.verified === true && final.file_readback_verified === true,

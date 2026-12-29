@@ -997,12 +997,16 @@ impl Chat {
     }
 
     fn latest_project_memory(&self, root: &str) -> Option<ProjectMemoryEntry> {
+        let from_research = |e: &ExecutionEvent| matches!(e.tool.as_str(),
+            crate::workbench_plan::RESEARCH | crate::web_search::READ_TOOL | "web_search");
+        // A title may have been generated from the first prompt even when a
+        // later, unrelated command is the most recent verified step.
+        let hide_title = self.execution.iter().any(from_research);
         let mut entries = self.messages.iter().skip(self.project_bound_from.unwrap_or(0))
             .rev().filter(|message| message.role == "user").filter_map(|user| {
             let turn = user.turn_id.as_deref()?;
             let events = self.execution.iter().filter(|event| event.turn_id.as_deref() == Some(turn));
-            let research = events.clone().any(|e|matches!(e.tool.as_str(),
-                crate::workbench_plan::RESEARCH | crate::web_search::READ_TOOL | "web_search"));
+            let research = events.clone().any(from_research);
             // Neither pasted source quotes nor generated excerpts should
             // reappear as implicit instructions in another conversation.
             let request = if research { "Review saved research sources".to_owned() }
@@ -1031,7 +1035,7 @@ impl Chat {
                 None
             };
             Some(ProjectMemoryEntry {
-                chat_id: self.id.clone(), title: if research { "Project research".into() }
+                chat_id: self.id.clone(), title: if hide_title { "Project research".into() }
                     else { bounded_text(&self.title, 72) }, turn_id: turn.to_owned(),
                 request, reported_result, verified_steps,
             })
@@ -1536,6 +1540,15 @@ mod tests {
         assert_eq!(memory[0].request, "Keep the preview limit at 2,000 characters.");
         assert_eq!(memory[0].verified_steps, ["Command exited successfully"]);
         assert!(!serde_json::to_string(&memory).unwrap().contains("unshared command output"));
+        let mut mixed = reopened.find(&source.id).unwrap().clone();
+        mixed.title="PRIVATE_TITLE_FROM_FIRST_SOURCE".into();
+        let mut previous = mixed.execution[0].clone();
+        previous.turn_id=Some("earlier".into());
+        previous.tool=crate::web_search::READ_TOOL.into();
+        mixed.execution.insert(0,previous);
+        let later=mixed.latest_project_memory(root).unwrap();
+        assert_eq!(later.verified_steps,["Command exited successfully"]);
+        assert!(!serde_json::to_string(&later).unwrap().contains("PRIVATE_TITLE"));
         assert!(reopened.recent_project_memory(&destination.id, r"C:\Desktop-other").is_empty());
         // A legacy chat can provide exact worktree evidence from a native
         // command receipt, but a legacy prose-only turn cannot prove scope.

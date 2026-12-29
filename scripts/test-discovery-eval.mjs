@@ -10,7 +10,8 @@ import {prepareDiscovery,assessDiscovery,comparisonPrompt,assessComparison,
 test("comparison grader needs round-trip evidence on one route, not a plausible reply",()=>{
   const meta={turn_id:"one",gateway:"test-harness",model:"fixture"};
   const event=(kind,tool,outcome,timestamp,data={})=>({...meta,actor:"agent",kind,tool,outcome,timestamp,details:JSON.stringify(
-    tool==="model_round"?{reported_model:"fixture",returned_tool_calls:outcome==="answered"?0:1}:data)});
+    tool==="model_round"?{reported_model:"fixture",returned_tool_calls:outcome==="answered"?0:1,
+      finish_reason:outcome==="answered"?"stop":"tool_calls"}:data)});
   const page=(source_id,url,retrieval_url,excerpt)=>({source_id,source:{url},retrieval_url,
     excerpt,excerpt_sha256:createHash("sha256").update(excerpt).digest("hex"),
     untrusted_data:true,truncated:true,retrieved_at_ms:4});
@@ -29,6 +30,9 @@ test("comparison grader needs round-trip evidence on one route, not a plausible 
   const check = c=>assessComparison({chats:[c]},"one",meta.gateway,meta.model);
   assert.equal(check(chat).matched,true);
   assert.equal(check(chat).independent_review,"required");
+  const swapped=structuredClone(chat);
+  [swapped.execution[1].details,swapped.execution[4].details]=[chat.execution[4].details,chat.execution[1].details];
+  assert.equal(check(swapped).matched,false);
   for (const change of [c=>c.execution.splice(1,1), c=>c.execution[2].model="other",
       c=>c.execution[3].turn_id="elsewhere", c=>c.execution[4].gateway="other",
       c=>c.execution[1].details="{}", c=>c.execution[1].details=JSON.stringify({reported_model:"other",returned_tool_calls:1}),
@@ -56,7 +60,8 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   const meta={gateway:"test-harness",model:"fixture",turn_id:"turn"};
   const event=(tool,outcome,data={},kind="model_turn")=>({
     ...meta,tool,outcome,kind,actor:"agent",details:JSON.stringify(
-      tool==="model_round"?{reported_model:"fixture",returned_tool_calls:outcome==="answered"?0:1}:data)
+      tool==="model_round"?{reported_model:"fixture",returned_tool_calls:outcome==="answered"?0:1,
+        finish_reason:outcome==="answered"?"stop":"tool_calls"}:data)
   });
   const execution = [
     event("select_model","selected"),event("model_round","tools_returned"),

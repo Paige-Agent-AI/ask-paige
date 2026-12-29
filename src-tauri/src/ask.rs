@@ -3551,8 +3551,7 @@ fn scoped_history(chat: &crate::chats::Chat, model: &ModelCandidate, root: Optio
             matches!(g, "file-broker" | git49::ROUTE | LINEAR_LOOKUP_ROUTE | GITHUB_LOOKUP_ROUTE | NOTION_LOOKUP_ROUTE | crate::supabase_logs::ROUTE))
             && events.iter().all(|e| e.model.is_empty() && Some(e.gateway.as_str()) == reply.gateway.as_deref())
             && events.iter().any(|e| e.tool=="final_answer" && e.outcome=="complete") { continue; }
-        if (!discovery && !events.iter().all(|e| (e.kind == "model_turn" ||
-            project && e.tool=="read_file" && matches!(e.kind.as_str(),"tool_start"|"tool"))
+        if (!discovery && !events.iter().all(|e| e.kind == "model_turn" && e.actor == "agent"
             && e.gateway == model.gateway && e.model == model.id))
             || !events.iter().any(|e| e.tool == "model_round" && e.outcome == "answered")
             || (!named_reply && !events.iter().any(|e| e.tool == "final_answer" && e.outcome == "complete"))
@@ -7043,6 +7042,17 @@ mod route12_tests {
             assert!(checked(&bad).is_none(),"{index} {field}");
         }
         let mut named = input.clone();
+        let mut single = input.clone();
+        single["execution"].as_array_mut().unwrap().drain(3..5);
+        single["execution"][2]["details"]=json!(r#"{"returned_tool_calls":1}"#);
+        assert_eq!(checked(&single).unwrap(),expected);
+        for (index, field, value) in [(3,"actor","@other"),(4,"model","other")] {
+            let mut bad=single.clone();
+            bad["execution"][index][field]=json!(value);
+            assert!(checked(&bad).is_none());
+        }
+        single["execution"].as_array_mut().unwrap().remove(3);
+        assert!(checked(&single).is_none());
         named["specialists"]=json!([{"name":"Analyst","slug":"analyst"}]);
         let details=json!({"name":"Analyst","slug":"analyst","parent":"PAIGE","workspace":"work",
             "assignment":"private instructions","model_route":{"gateway":"sovereign","model":id}});
@@ -7232,10 +7242,10 @@ mod route12_tests {
         event.kind="tool".into();event.tool="read_file".into();event.outcome="ok".into();
         event.details="DO_NOT_SEND_RAW_TOOL_RESULT".into();
         project.execution.insert(1,event);
-        let visible=scoped_history(&project,&model,Some("work")).unwrap();
-        assert_eq!(visible.len(),2);
-        assert!(!serde_json::json!(visible).to_string().contains("DO_NOT_SEND_RAW_TOOL_RESULT"));
-        let mut cancelled=project.clone();
+        // Orphan tool results cannot enter the text-only fallback.
+        assert!(scoped_history(&project,&model,Some("work")).is_none());
+        let visible=scoped_history(&chat,&model,Some("work")).unwrap();
+        let mut cancelled=chat.clone();
         let mut cancelled_user=cancelled.messages[0].clone();
         cancelled_user.turn_id=Some("stop".into());
         cancelled_user.text="discard this".into();
@@ -7930,6 +7940,9 @@ fn run_turn(
         && specialist.is_none() && checkpoint.is_none() && request.workflow.is_none()
         && (project || private_text_turn(&request, &mode, grant.root.is_some(), false));
     let mut source_verified=false;
+    // Scoped to this execution. After interruption a fresh read is required
+    // unless the supporting specialist has its own persisted read cursor.
+    let mut read_progress = None;
     let mut review_window = None;
     let mut executed_calls = std::collections::HashSet::new();
     let engineering = request.workflow.as_ref().filter(|flow| flow.template == crate::workflows::WorkflowTemplate::EngineeringV1);
@@ -8449,7 +8462,7 @@ fn run_turn(
             if let Some(run) = specialist.as_mut() && let Some(child) = run.finish_support(&outcome.text)? {
                 let handoff = json!({
                     "supporting_specialist": child.slug,
-                    "required_read_verified": run.supporting_read == Some(SupportingRead::Verified),
+                    "required_read_verified": run.read_verified(),
                     "independent_review": false,
                     "result": truncate(&outcome.text, 4000),
                 });
@@ -8914,7 +8927,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 }).to_string(), "unknown", checkpoint.as_ref())
             };
             let workflow_call_started = workflow_scope.is_ok();
-            let result = if let Err(error) = workflow_scope {
+            let mut result = if let Err(error) = workflow_scope {
                 Err(error)
             } else if needs_workspace {
                 Err(WORKSPACE_QUESTION.into())
@@ -8977,6 +8990,15 @@ above are being answered now; re-issue {name} if it is still needed.")));
             };
             if result.as_ref().is_err_and(|error| error == crate::chats::REVIEW_CHANGED) {
                 return Err(crate::chats::REVIEW_CHANGED.into());
+            }
+            let mut supporting_complete = false;
+            if tc.name == "read_file" && provider.is_none()
+                && let (Some(root), Ok(value)) = (workspace.as_deref(), result.as_mut()) {
+                if let Some(run) = specialist.as_mut() {
+                    supporting_complete = run.record_coverage(root,value);
+                } else {
+                    crate::broker::discovery::record_coverage(&mut read_progress,root,value);
+                }
             }
             let outside_workspace = tc.name == "run_command" && checkpoint.as_ref().is_some_and(|saved| saved.root.is_some())
                 && result.as_ref().is_err_and(|error| error == "The command must run inside the authorized workspace.");
@@ -9074,10 +9096,8 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 }
             }
             if ok && !uncertain && tc.name == "read_file"
-                && let Some(run) = specialist.as_mut()
-                && run.requires_supporting_read()
-                && let Ok(value) = result.as_ref() {
-                run.observe_read(workspace.as_deref(),value);
+                && let Some(run) = specialist.as_mut() {
+                if supporting_complete {run.confirm_supporting_read();}
                 if let Some(saved) = checkpoint.as_mut() {
                     saved.specialist = Some(run.clone());
                 }
