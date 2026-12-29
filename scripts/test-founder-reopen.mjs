@@ -113,7 +113,7 @@ async function nativeCheck(profile, phase) {
   const exited=new Promise(resolve=>app.once("exit",()=>resolve(true)));
   try {
     await new Promise((resolve,reject)=>{app.once("spawn",resolve);app.once("error",reject);});
-    const check=spawnSync("pwsh.exe",["-NoProfile","-NonInteractive","-File",path.join(source,"scripts/founder-window.ps1"),String(app.pid),phase],{env:{...process.env,PAIGE_EXE:exe},windowsHide:true,timeout:47000,encoding:"utf8"});
+    const check=spawnSync("pwsh.exe",["-NoProfile","-NonInteractive","-File",path.join(source,"scripts/founder-window.ps1"),String(app.pid),phase,String(total)],{env:{...process.env,PAIGE_EXE:exe},windowsHide:true,timeout:47000,encoding:"utf8"});
     console.log(phase,check.status,check.stdout?.trim().slice(0,400),check.stderr?.slice(0,750));
     assert.equal(check.status,0);
     const facts=JSON.parse(check.stdout);
