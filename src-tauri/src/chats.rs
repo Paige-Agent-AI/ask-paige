@@ -780,7 +780,9 @@ impl ChatsStore {
                 let id = id.ok_or("Reopen the project conversation before sending.")?;
                 let chat = store.output_chat(id)?;
                 if root.is_empty() || chat.no_project || !matches!(chat.project_roots.as_slice(), [p] if p == root)
-                    || chat.team.is_some() || !chat.specialists.is_empty() || store.checkpoints.contains_key(id)
+                    // A saved local role has no execution authority. A connected team
+                    // and an unfinished checkpoint still require their own route.
+                    || chat.team.is_some() || store.checkpoints.contains_key(id)
                     || workflow.as_ref().is_some_and(|flow| {
                         flow.template != crate::workflows::WorkflowTemplate::EngineeringV1
                             || flow.workspace_root!=root || flow.worktree.is_none()
@@ -826,7 +828,7 @@ is still here.".into());
                 .filter(|turn| !failed.contains(turn))
                 .collect();
             let local_or_handoff_turns: std::collections::HashSet<_> = chat.execution.iter()
-                .filter(|event| matches!(event.gateway.as_str(), "notion-mcp" | "github-mcp" | "git-sync" | crate::web_search::ROUTE) || event.kind == "team_turn"
+                .filter(|event| matches!(event.gateway.as_str(), "notion-mcp" | "github-mcp" | "git-sync" | crate::web_search::ROUTE | crate::web_search::READ_ROUTE) || event.kind == "team_turn"
                     || (event.kind == "handoff" && event.tool != crate::team::DESKTOP_DELEGATE))
                 .filter_map(|event| event.turn_id.as_deref())
                 .collect();
@@ -949,6 +951,10 @@ fn initial_title(message: &str) -> Option<String> {
 }
 
 impl Chat {
+    pub(crate) fn bound_at(&self, index: usize) -> bool {
+        self.project_bound_from.is_some_and(|first| first<=index) && !self.no_project
+            && self.project_roots.len()==1
+    }
     fn bind_project(&mut self, root: String) -> Result<(), String> {
         if let Some(saved) = self.project_roots.first() {
             if saved != &root { return Err("This chat is already pinned to a project.".into()); }
@@ -991,11 +997,20 @@ impl Chat {
     }
 
     fn latest_project_memory(&self, root: &str) -> Option<ProjectMemoryEntry> {
+        let from_research = |e: &ExecutionEvent| matches!(e.tool.as_str(),
+            crate::workbench_plan::RESEARCH | crate::web_search::READ_TOOL | "web_search");
+        // A title may have been generated from the first prompt even when a
+        // later, unrelated command is the most recent verified step.
+        let hide_title = self.execution.iter().any(from_research);
         let mut entries = self.messages.iter().skip(self.project_bound_from.unwrap_or(0))
             .rev().filter(|message| message.role == "user").filter_map(|user| {
             let turn = user.turn_id.as_deref()?;
-            let request = memory_excerpt(&user.text, 420)?;
             let events = self.execution.iter().filter(|event| event.turn_id.as_deref() == Some(turn));
+            let research = events.clone().any(from_research);
+            // Neither pasted source quotes nor generated excerpts should
+            // reappear as implicit instructions in another conversation.
+            let request = if research { "Review saved research sources".to_owned() }
+                else { memory_excerpt(&user.text, 420)? };
             // Old saved conversations do not say which messages preceded the
             // pin. Include only turns with durable evidence of this project.
             if self.project_bound_from.is_none()
@@ -1012,7 +1027,7 @@ impl Chat {
                 return None;
             }
             verified_steps.reverse();
-            let reported_result = if completed {
+            let reported_result = if completed && !research {
                 self.messages.iter().rev().find(|message|
                     message.role == "assistant" && message.turn_id.as_deref() == Some(turn)
                 ).and_then(|message| memory_excerpt(&message.text, 620))
@@ -1020,7 +1035,8 @@ impl Chat {
                 None
             };
             Some(ProjectMemoryEntry {
-                chat_id: self.id.clone(), title: bounded_text(&self.title, 72), turn_id: turn.to_owned(),
+                chat_id: self.id.clone(), title: if hide_title { "Project research".into() }
+                    else { bounded_text(&self.title, 72) }, turn_id: turn.to_owned(),
                 request, reported_result, verified_steps,
             })
         });
@@ -1035,11 +1051,19 @@ impl Chat {
 
 fn memory_step(event: &ExecutionEvent) -> Option<String> {
     let label = match (event.kind.as_str(), event.tool.as_str(), event.outcome.as_str()) {
+        ("plan", crate::workbench_plan::RESEARCH, "ok") => {
+            let details = serde_json::from_str(&event.details).ok()?;
+            return crate::workbench_plan::source_memory(&details);
+        }
         ("plan", "submit_workbench_plan", "ok") => "Workbench plan saved",
         ("tool", "write_file", "committed_verified" | "target_verified") => "File change verified by readback",
         ("tool", "run_command", "ok" | "error") => {
             let details: serde_json::Value = serde_json::from_str(&event.details).ok()?;
-            if details["timed_out"] == true { "Command timed out" }
+            if details["cancelled"] == true { "Command stopped before completion" }
+            else if details["timed_out"] == true { "Command timed out" }
+            else if details["output_complete"] == false || details["output_redacted"] == true {
+                "Command output was incomplete. Recheck evidence before relying on it."
+            }
             else if details["exit_code"].as_i64()? == 0 { "Command exited successfully" }
             else { "Command exited with an error" }
         }
@@ -1321,6 +1345,10 @@ mod tests {
             assert!(s.chats.iter().all(|chat| chat.messages.is_empty()));
             Ok(())
         }).unwrap();
+        super::ChatsStore::add_specialist(&second, crate::team::Member {
+            name:"Analyst".into(),slug:"analyst".into(),description:None
+        }).unwrap();
+        assert!(send(&second, "wrong").is_err());
         assert_eq!(send(&second, "work").unwrap().0, second);
     }
 
@@ -1512,6 +1540,15 @@ mod tests {
         assert_eq!(memory[0].request, "Keep the preview limit at 2,000 characters.");
         assert_eq!(memory[0].verified_steps, ["Command exited successfully"]);
         assert!(!serde_json::to_string(&memory).unwrap().contains("unshared command output"));
+        let mut mixed = reopened.find(&source.id).unwrap().clone();
+        mixed.title="PRIVATE_TITLE_FROM_FIRST_SOURCE".into();
+        let mut previous = mixed.execution[0].clone();
+        previous.turn_id=Some("earlier".into());
+        previous.tool=crate::web_search::READ_TOOL.into();
+        mixed.execution.insert(0,previous);
+        let later=mixed.latest_project_memory(root).unwrap();
+        assert_eq!(later.verified_steps,["Command exited successfully"]);
+        assert!(!serde_json::to_string(&later).unwrap().contains("PRIVATE_TITLE"));
         assert!(reopened.recent_project_memory(&destination.id, r"C:\Desktop-other").is_empty());
         // A legacy chat can provide exact worktree evidence from a native
         // command receipt, but a legacy prose-only turn cannot prove scope.

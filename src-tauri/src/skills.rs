@@ -56,7 +56,8 @@ pub(crate) fn assurance_for_work(
         || has(&["debug", "reproduce", "regression", "fails", "crash", "fix", "refactor",
             "implement", "run tests", "test failure", "broken", "build a website"]);
     let review = change || has(&["code review", "review the diff", "review this patch",
-        "audit", "security", "permissions", "independent review", "access control", "privacy"]);
+        "audit", "security", "permissions", "independent review", "access control", "privacy",
+        "dependency review", "check dependencies", "inspect dependencies", "package lock json"]);
     let research = workflow == Some(ResearchV1) || has(&["research", "benchmark",
         "cite", "verify sources", "primary sources", "compare", "fact check", "verify the source"]);
     [(change, "regression-testing"), (review, "code-review"), (research, "source-verification")]

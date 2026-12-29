@@ -9,6 +9,119 @@ const MAX_PAGE: usize = 100;
 const MAX_PAGE_BYTES: usize = 20_000;
 const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Contiguous coverage for one actor and one bound task. Retain only the
+/// cursor across checkpoints. EOF on a suffix alone proves nothing about
+/// earlier bytes. Call only after a successful broker read.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ReadProgress {
+    root: String,
+    path: String,
+    hash: String,
+    next: u64,
+    total: u64,
+}
+
+pub(crate) fn observe_window(
+    progress: &mut Option<ReadProgress>,
+    root: &str,
+    value: &Value,
+) -> bool {
+    let (Some(path), Some(hash), Some(start), Some(n), Some(total), Some(text)) = (
+        value["path"].as_str(), value["sha256"].as_str(), value["offset_bytes"].as_u64(),
+        value["delivered_bytes"].as_u64(), value["total_bytes"].as_u64(), value["content"].as_str()
+    ) else { return false };
+    if root.is_empty() || path.is_empty() || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || n != text.len() as u64 || (n == 0 && total != 0)
+        || value.get("truncated").is_some_and(|t| t != false) || value["size"].as_u64() != Some(total) {
+        return false;
+    }
+    let Some(end) = start.checked_add(n).filter(|n| *n <= total) else { return false };
+    if start != 0 && !progress.as_ref().is_some_and(|p| p.root == root && p.path == path
+        && p.hash == hash && p.next == start && p.total == total) {
+        return false;
+    }
+    if end < total && value["complete"] == false && value["next_offset_bytes"] == end {
+        *progress = Some(ReadProgress {
+            root: root.into(), path: path.into(), hash: hash.into(), next: end, total,
+        });
+        return false;
+    }
+    if end != total || value["complete"] != true || value.get("next_offset_bytes") != Some(&Value::Null) {
+        return false;
+    }
+    *progress = None;
+    true
+}
+
+/// Convert a last-page signal into an honest whole-read signal before
+/// downstream consumers see a window. Only native broker results enter here.
+pub(crate) fn record_coverage(progress: &mut Option<ReadProgress>, root: &str, value: &mut Value) {
+    if !observe_window(progress, root, value) && value["complete"] == true {
+        value["complete"] = json!(false);
+        value["next_offset_bytes"] = json!(0);
+        value["notice"] = json!("This is only a suffix or the earlier pages could not be confirmed. Read from byte zero and follow each next offset with the same file hash.");
+    }
+}
+
+// Local evidence only. Never run package scripts, consult a registry, or include
+// dependency URLs, tokens or package names in this aggregate. The enclosing
+// read receipt binds it to the exact file and retains its own paging contract.
+pub(crate) fn dependency_review(path: &str, content: &str) -> Option<Value> {
+    if path.rsplit(['/', '\\']).next()? != "package-lock.json" { return None; }
+    let unavailable = || json!({"status":"unassessed","reason":"Expected an npm v2/v3 packages map",
+        "advisory_lookup":false});
+    let Ok(lock) = serde_json::from_str::<Value>(content.trim_start_matches('\u{feff}')) else {
+        return Some(unavailable());
+    };
+    let Some(packages) = lock["packages"].as_object().filter(|_|matches!(lock["lockfileVersion"].as_u64(), Some(2|3))) else {
+        return Some(unavailable());
+    };
+    let (mut links, mut scripts, mut missing, mut http, mut git, mut unknown) = (0,0,0,0,0,0);
+    let mut entries = 0;
+    for (name, item) in packages {
+        if name.is_empty() { continue; }
+        if !item.is_object() { return Some(unavailable()); }
+        entries += 1;
+        if item["link"] == true { links += 1; continue; }
+        if item["hasInstallScript"] == true { scripts += 1; }
+        let resolved = item["resolved"].as_str().unwrap_or_default();
+        let scheme = resolved.split_once(':').map(|p|p.0.to_ascii_lowercase()).unwrap_or_default();
+        match scheme.as_str() {
+            "http" | "https" => {
+                if scheme == "http" { http += 1; }
+                if item["integrity"].as_str().is_none_or(|s|s.trim().is_empty()) { missing += 1; }
+            }
+            "git" | "github" | "git+https" | "git+ssh" | "git+http" => git += 1,
+            _ => unknown += 1,
+        }
+    }
+    Some(json!({"status":"inventory_only","scope":"whole npm lockfile, excluding root",
+        "entries":entries,"links":links,"has_install_script":scripts,"http_sources":http,
+        "web_sources_missing_integrity":missing,"git_sources":git,"other_or_unspecified":unknown,
+        "advisory_lookup":false,"artifact_integrity_verified":false}))
+}
+
+#[test]
+fn dependency_review_is_aggregate_only_and_not_an_advisory_scan() {
+    let input = json!({"lockfileVersion":3,"packages":{"":{},"local":{"link":true},
+        "dep":{"resolved":"http://example.invalid/private?token=fictional","hasInstallScript":true},
+        "private":{"resolved":"git+ssh://example.invalid/private"},
+        "normal":{"resolved":"https://example.invalid","integrity":"unchecked"}}});
+    let summary = dependency_review("app/package-lock.json",&input.to_string()).unwrap();
+    assert_eq!(summary["entries"],4);
+    for key in ["links","http_sources","web_sources_missing_integrity","has_install_script","git_sources"] {
+        assert_eq!(summary[key],1);
+    }
+    assert!(!summary.to_string().contains("private"));
+    assert!(!summary.to_string().contains("fictional"));
+    assert_eq!(summary["artifact_integrity_verified"],false);
+    assert_eq!(summary["advisory_lookup"],false);
+    for invalid in ["{", "{}", r#"{"lockfileVersion":1,"packages":{}}"#] {
+        assert_eq!(dependency_review("package-lock.json",invalid).unwrap()["status"],"unassessed");
+    }
+    assert!(dependency_review("other-package-lock.json",&input.to_string()).is_none());
+}
+
 pub(crate) fn parameters(search: bool) -> Value {
     let mut schema = json!({"type":"object","additionalProperties":false,"properties":{
         "prefix":{"type":"string","description":"Optional relative folder or file."},
@@ -599,6 +712,14 @@ mod tests {
         let read=inspect("read_file",json!({"path":file["rel_path"],"expected_sha256":file["sha256"]})).unwrap();
         assert_eq!(read["content"],"fn target() {}\n");
         assert_eq!(read["complete"],true);
+        fs::write(p.0.join("package-lock.json"),include_bytes!("../../../package-lock.json")).unwrap();
+        let inventory=inspect("read_file",json!({"path":"package-lock.json"})).unwrap();
+        assert_eq!(inventory["complete"],false);
+        let evidence = &inventory["dependency_review"];
+        assert!(evidence["entries"].as_u64().unwrap() > 0);
+        assert_eq!(evidence["advisory_lookup"],false);
+        println!("Project lock {} {}", inventory["sha256"], evidence);
+        assert!(inspect("read_file",json!({"path":"package-lock.json","expected_sha256":"stale"})).is_err());
         assert!(inspect("write_file",json!({"path":"changed.rs"})).is_err());
         fs::write(p.0.join("changed.rs"),"fn updated() {}\n").unwrap();
         assert!(inspect("read_file",json!({"path":"changed.rs","expected_sha256":file["sha256"]})).is_err());
@@ -609,6 +730,31 @@ mod tests {
         let resumed=inspect("read_file",json!({"path":"long.rs","offset_bytes":window["next_offset_bytes"],
             "expected_sha256":window["sha256"]})).unwrap();
         assert_eq!(resumed["offset_bytes"],window["delivered_bytes"]);
+        let mut cursor = None;
+        assert!(observe_window(&mut cursor,&root,&read));
+        assert!(!observe_window(&mut cursor,&root,&window));
+        let mut page = resumed;
+        for _ in 0..100 {
+            let mut restored = serde_json::from_value(serde_json::to_value(&cursor).unwrap()).unwrap();
+            assert!(!observe_window(&mut restored,"other project",&page));
+            if page["complete"] == true {
+                assert!(!observe_window(&mut None,&root,&page));
+                let mut suffix=page.clone();
+                record_coverage(&mut None,&root,&mut suffix);
+                assert_eq!(suffix["complete"],false);
+                assert_eq!(suffix["next_offset_bytes"],0);
+                record_coverage(&mut restored,&root,&mut page);
+                assert_eq!(page["complete"],true);
+                assert!(!observe_window(&mut restored,&root,&page));
+                cursor = restored;
+                break;
+            }
+            assert!(!observe_window(&mut restored,&root,&page));
+            cursor = restored;
+            page=inspect("read_file",json!({"path":"long.rs","offset_bytes":page["next_offset_bytes"],
+                "expected_sha256":window["sha256"]})).unwrap();
+        }
+        assert!(cursor.is_none());
         fs::hard_link(p.0.join("long.rs"),p.0.join("alias.rs")).unwrap();
         assert!(inspect("read_file",json!({"path":"alias.rs"})).is_err());
         fs::remove_file(p.0.join("alias.rs")).unwrap();

@@ -234,6 +234,42 @@ pub(crate) fn render_revision_context(report: &serde_json::Value) -> String {
     )
 }
 
+// A final window proves only that the reader reached EOF. Reconstruct the
+// latest uninterrupted read of this version before offering it for review.
+fn complete_preview(readbacks: &[serde_json::Value], path: &str, sha: &str) -> Option<()> {
+    use sha2::{Digest, Sha256};
+    let mut end = None;
+    let mut total = None;
+    let mut parts = Vec::new();
+    for page in readbacks.iter().filter(|p|p["path"].as_str()==Some(path)) {
+        if page["sha256"].as_str()!=Some(sha) { return None; }
+        let content=page["content"].as_str()?;
+        let len=content.len() as u64;
+        let legacy=["complete","offset_bytes","total_bytes","delivered_bytes","next_offset_bytes"]
+            .iter().all(|k|page.get(*k).is_none());
+        if legacy {
+            if end.is_some() || page.get("size").is_some_and(|s|s.as_u64()!=Some(len)) {return None;}
+            parts.push(content);
+            end=Some(0);
+            break;
+        }
+        let offset=page["offset_bytes"].as_u64()?;
+        let size=page["total_bytes"].as_u64()?;
+        if size!=*total.get_or_insert(size) || page["delivered_bytes"].as_u64()!=Some(len)
+            || offset.checked_add(len)?!=end.unwrap_or(size) || (len==0 && size>0)
+            || page["complete"].as_bool()!=Some(end.is_none())
+            || (end.is_some() && page["next_offset_bytes"].as_u64()!=end)
+            || (end.is_none() && !page["next_offset_bytes"].is_null()) { return None; }
+        parts.push(content);
+        end=Some(offset);
+        if offset==0 { break; }
+    }
+    if end!=Some(0) {return None;}
+    let mut digest=Sha256::new();
+    for part in parts.into_iter().rev() { digest.update(part.as_bytes()); }
+    (hex::encode(digest.finalize())==sha).then_some(())
+}
+
 pub(crate) fn research_artifact(chat: &Chat, turn_id: &str) -> Option<ResearchArtifact> {
     let events = || chat.execution.iter().filter(|event| event.turn_id.as_deref() == Some(turn_id));
     if chat.workflow_runs.iter().any(|run| run.turn_id == turn_id && run.request.word_report()) {
@@ -270,11 +306,8 @@ pub(crate) fn research_artifact(chat: &Chat, turn_id: &str) -> Option<ResearchAr
     };
     let path = write["path"].as_str()?;
     let sha256 = write["after_sha256"].as_str()?;
-    let last_read = readbacks.iter().find(|read| read["path"].as_str() == Some(path))?;
-    if write["readback_verified"] != true || last_read["sha256"].as_str() != Some(sha256)
-        || !last_read["content"].is_string() {
-        return None;
-    }
+    if write["readback_verified"] != true { return None; }
+    complete_preview(&readbacks,path,sha256)?;
     Some(ResearchArtifact { path: path.into(), sha256: sha256.into() })
 }
 
@@ -545,7 +578,29 @@ mod tests {
     }
 
     #[test]
+    fn preview_reassembles_one_revision_and_rejects_partial_recovery() {
+        use sha2::{Digest, Sha256};
+        let sha=hex::encode(Sha256::digest("αbeta".as_bytes()));
+        let first=json!({"path":"p","sha256":sha,"offset_bytes":0,"total_bytes":6,"delivered_bytes":2,
+            "complete":false,"next_offset_bytes":2,"content":"α"});
+        let last=json!({"path":"p","sha256":sha,"offset_bytes":2,"total_bytes":6,"delivered_bytes":4,
+            "complete":true,"next_offset_bytes":null,"content":"beta"});
+        assert!(complete_preview(&[last.clone(),first.clone()],"p",&sha).is_some());
+        for partial in [vec![last.clone()],vec![first.clone()],vec![first.clone(),last.clone()]] {
+            assert!(complete_preview(&partial,"p",&sha).is_none());
+        }
+        for (key,value) in [("sha256",json!("old")),("content",json!("β")),
+            ("next_offset_bytes",json!(4)),("total_bytes",json!(5)),("path",json!("other"))] {
+            let mut wrong=first.clone();
+            wrong[key]=value;
+            assert!(complete_preview(&[last.clone(),wrong],"p",&sha).is_none());
+        }
+    }
+
+    #[test]
     fn preview_requires_a_verified_write_and_current_readback_in_the_same_turn() {
+        use sha2::{Digest, Sha256};
+        let hash=hex::encode(Sha256::digest(b"Cited report"));
         let path = r"C:\worktree\report.md";
         let read = |turn: &str, sha: &str| event(turn, "read_file", "ok", json!({
             "path": path, "sha256": sha, "content": "Cited report"
@@ -554,14 +609,14 @@ mod tests {
             "id": "chat-1", "title": "Research", "created_at": 0, "updated_at": 0, "archived": false
         })).unwrap();
         assert!(chat.workflow_runs.is_empty());
-        chat.execution.push(read("turn-1", "sha"));
+        chat.execution.push(read("turn-1", &hash));
         chat.execution.push(event("turn-1", "write_file", "committed_verified", json!({
-            "path": path, "after_sha256": "sha", "readback_verified": true
+            "path": path, "after_sha256": hash, "readback_verified": true
         })));
-        chat.execution.push(read("turn-2", "sha"));
+        chat.execution.push(read("turn-2", &hash));
         assert_eq!(research_artifact(&chat, "turn-1"), None);
-        chat.execution.push(read("turn-1", "sha"));
-        assert_eq!(research_artifact(&chat, "turn-1"), Some(ResearchArtifact { path: path.into(), sha256: "sha".into() }));
+        chat.execution.push(read("turn-1", &hash));
+        assert_eq!(research_artifact(&chat, "turn-1"), Some(ResearchArtifact { path: path.into(), sha256: hash }));
         chat.execution.push(read("turn-1", "changed"));
         assert_eq!(research_artifact(&chat, "turn-1"), None);
     }

@@ -28,6 +28,12 @@ pub enum Cell {
     Bool(bool),
 }
 
+impl Cell {
+    fn blank(&self) -> bool {
+        matches!(self, Cell::Text(t) if t.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Sheet {
     pub name: String,
@@ -99,11 +105,13 @@ impl Workbook {
                         }
                         _ => {}
                     }
-                    if parsed != Cell::Text(String::new()) { line.push(parsed); }
+                    // Blank cells occupy a column. Skip only their XML after
+                    // assigning coordinates so later values stay aligned.
+                    line.push(parsed);
                 }
                 wide.push(line);
             }
-            total_cells += wide.iter().map(|r| r.len()).sum::<usize>();
+            total_cells += wide.iter().flatten().filter(|cell| !cell.blank()).count();
             if total_cells > 60_000 { return Err("The workbook exceeds the total cell budget.".into()); }
             summaries.push(SheetSummary { name: name.to_string(), rows: wide.len(), columns: cols });
             book.sheets.push(Sheet { name: name.to_string(), rows: wide });
@@ -161,6 +169,7 @@ impl Workbook {
 <borders count=\"1\"><border/></borders>\
 <cellStyleXfs count=\"1\"><xf/></cellStyleXfs>\
 <cellXfs count=\"2\"><xf xfId=\"0\"/><xf fontId=\"1\" applyFont=\"1\" xfId=\"0\"/></cellXfs>\
+<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>\
 </styleSheet>")?;
         for (i, sheet) in self.sheets.iter().enumerate() {
             let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\u{a}<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>");
@@ -168,6 +177,7 @@ impl Workbook {
                 let row_idx = r + 1;
                 xml.push_str(&format!("<row r=\"{row_idx}\">"));
                 for (c, cell) in row.iter().enumerate() {
+                    if cell.blank() { continue; }
                     let col = column_letter(c);
                     let style = if r == 0 { " s=\"1\"" } else { "" };
                     match cell {
@@ -253,6 +263,53 @@ mod tests {
                 "rows": [["growth", 0.03]]
             }]
         })
+    }
+
+    #[test]
+    fn catering_quote_preserves_columns_after_blanks() {
+        let request=serde_json::json!({
+            "title":"Saturday catering",
+            "sheets":[{"name":"Quote","rows":[
+                ["Service","Estimate","Actual","Paid","Notes"],
+                ["Meals","",1250.75,false,""],
+                ["","",0,true,"=literal"],
+                ["","","","",""],
+                ["Delivery",50,"",false,"Local"]
+            ]}]
+        });
+        let (book, summaries)=Workbook::from_request(request).unwrap();
+        assert_eq!((summaries[0].rows, summaries[0].columns),(5,5));
+        let bytes=book.to_xlsx().unwrap();
+        let mut archive=zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut xml=String::new();
+        archive.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert!(xml.contains(r#"<c r="C2"><v>1250.75</v></c>"#), "Actual moved out of C2");
+        assert!(xml.contains(r#"<c r="C3"><v>0</v></c>"#));
+        assert!(xml.contains(r#"<c r="D2" t="b"><v>0</v></c>"#));
+        assert!(xml.contains(r#"<c r="D3" t="b"><v>1</v></c>"#));
+        assert!(xml.contains(r#"<c r="E3" t="inlineStr""#) && xml.contains("=literal"));
+        assert!(xml.contains(r#"<row r="4"></row>"#));
+        assert!(xml.contains(r#"<c r="E5" t="inlineStr""#));
+        for blank in ["B2","E2","A3","B3","C5"] {
+            assert!(!xml.contains(&format!(r#"<c r="{blank}""#)));
+        }
+        let mut styles=String::new();
+        archive.by_name("xl/styles.xml").unwrap().read_to_string(&mut styles).unwrap();
+        assert!(styles.contains(r#"<cellStyle name="Normal" xfId="0" builtinId="0"/>"#));
+    }
+
+    #[test]
+    fn sparse_rows_preserve_the_existing_populated_cell_budget() {
+        let make = |v: &str| {
+            let mut row=vec![v;26];
+            row[25]="last";
+            let sheets:Vec<_>=(1..=5).map(|i|serde_json::json!({
+                "name":format!("Sheet{i}"),"rows":vec![&row;500]
+            })).collect();
+            Workbook::from_request(serde_json::json!({"title":"Capacity","sheets":sheets}))
+        };
+        assert!(make("").is_ok());
+        assert!(matches!(make("x"),Err(msg) if msg.contains("cell budget")));
     }
 
     #[test]

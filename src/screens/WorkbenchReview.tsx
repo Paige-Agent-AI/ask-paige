@@ -34,9 +34,11 @@ export function ModelRoundFacts({ event }: { event: Pick<ExecutionEvent, "detail
 }
 
 export function SearchResults({ event }: { event: ExecutionEvent }) {
-  const { results } = readReceipt(event);
+  const receipt = readReceipt(event);
+  const catalog = event.outcome === "error" && Array.isArray(receipt.catalog_suggestions);
+  const results = catalog ? receipt.catalog_suggestions : receipt.results;
   if (!Array.isArray(results) || !results.length) return null;
-  return <ol className="ask-search-results" aria-label="Web search results">
+  return <ol className="ask-search-results" aria-label={catalog ? "Official catalog suggestions" : "Web search results"}>
     {results.filter((item) => typeof item?.title === "string" && typeof item?.url === "string")
       .map(({ title, url, snippet }) => <li key={url}>
         <strong>{title}</strong>

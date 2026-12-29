@@ -118,29 +118,58 @@ pub(crate) struct DesktopHandoff {
     pub(crate) supporting_read: Option<SupportingRead>,
     #[serde(default)]
     pub(crate) supporting_read_path: Option<String>,
+    #[serde(default,rename="supporting_windows_v1",skip_serializing_if="Option::is_none")]
+    supporting_progress: Option<crate::broker::discovery::ReadProgress>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    lead_progress: Option<crate::broker::discovery::ReadProgress>,
+    // Previous checkpoints could set Verified on the last page alone.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    coverage_version: Option<u8>,
 }
 
 impl DesktopHandoff {
     pub(crate) fn new(lead: Member, handoff_requested: bool) -> Self {
         Self { lead, assistant: None, assistant_used: false, handoff_retry_sent: false,
-            handoff_requested, supporting_read: None, supporting_read_path: None }
+            handoff_requested, supporting_read: None, supporting_read_path: None, supporting_progress: None,
+            coverage_version: None, lead_progress: None }
     }
 
     pub(crate) fn requires_supporting_read(&self) -> bool {
-        self.assistant.is_some() && matches!(self.supporting_read,
-            Some(SupportingRead::Required | SupportingRead::RetrySent))
+        self.assistant.is_some() && self.supporting_read.is_some() && !self.read_verified()
+    }
+
+    pub(crate) fn read_verified(&self) -> bool {
+        self.supporting_read == Some(SupportingRead::Verified) && self.coverage_version == Some(1)
     }
 
     pub(crate) fn matches_supporting_read_path(&self, workspace: Option<&str>, actual: &str) -> bool {
         let Some(path) = &self.supporting_read_path else { return true; };
-        let relative = std::path::Path::new(path);
-        let Some(root) = workspace else { return false; };
-        if relative.as_os_str().is_empty() || relative.components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_))) {
-            return false;
+        let Some(root) = workspace.filter(|s| std::path::Path::new(s).is_absolute()) else { return false; };
+        let Ok(relative) = crate::workbench_plan::relative_key(path) else { return false; };
+        // Called only for a successful broker read against the turn's bound root.
+        // Plain project reads return a relative path, older workflows an absolute one.
+        let actual = actual.replace('\\', "/");
+        actual == relative || std::path::Path::new(root).join(relative)
+            .to_string_lossy().replace('\\', "/") == actual
+    }
+
+    pub(crate) fn record_coverage(&mut self, root: &str, value: &mut Value) -> bool {
+        let cursor = if self.assistant.is_some() { &mut self.supporting_progress } else { &mut self.lead_progress };
+        crate::broker::discovery::record_coverage(cursor,root,value);
+        self.requires_supporting_read() && value["complete"] == true
+            && value["path"].as_str().is_some_and(|p| self.matches_supporting_read_path(Some(root),p))
+    }
+
+    pub(crate) fn confirm_supporting_read(&mut self) {
+        self.supporting_read=Some(SupportingRead::Verified);
+        self.coverage_version=Some(1);
+    }
+
+    pub(crate) fn finish_support(&mut self, answer: &str) -> Result<Option<Member>, String> {
+        if self.assistant.is_some() && (self.requires_supporting_read() || answer.trim().is_empty()) {
+            return Err("The supporting specialist has not returned the required evidence.".into());
         }
-        let expected = std::path::Path::new(root).join(relative);
-        expected.to_string_lossy().replace('/', "\\") == actual.replace('/', "\\")
+        Ok(self.assistant.take())
     }
 
     pub(crate) fn active(&self) -> &Member {
@@ -181,6 +210,48 @@ fn named_member(name: &str, description: &str) -> Result<Member, String> {
         return Err("Choose a name with Latin letters or numbers that is different from PAIGE.".into());
     }
     Ok(Member { slug, name: name.into(), description: Some(description.into()) })
+}
+
+// Select a chat-local lead for a direct request for team help. A saved role
+// describes expertise, never an authorization or an independent reviewer.
+pub(crate) fn team_task(message: &str) -> Option<String> {
+    if Team::is_addressed(message) { return None; }
+    let lower = message.trim().to_lowercase().replace('’', "'");
+    let instruction = lower.strip_prefix("please ").unwrap_or(&lower);
+    ["have the team ", "ask the team to ", "have my team ",
+        "ask my team to ", "get the team to "].iter().find_map(|p|instruction.strip_prefix(p))
+        .map(str::to_owned)
+}
+
+pub(crate) fn outcome_lead(members: &[Member], message: &str) -> Result<Option<Member>, String> {
+    let Some(task) = team_task(message) else { return Ok(None); };
+    if members.is_empty() { return Ok(None); }
+    let words = |s: &str| format!(" {} ",s.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "));
+    let task = words(&task);
+    let has = |s: &str, terms: &[&str]| terms.iter().any(|t| s.contains(&format!(" {t} ")));
+    if has(&task,&["not","never","don t","without","no","avoid","instead","independent","approve"]) {
+        return Ok(None);
+    }
+    let disciplines: &[(&[&str], &[&str])] = &[
+        (&["crashes","crash","broken","fails","why it failed","debug","error"], &["debug","debugging","diagnostics","troubleshooting"]),
+        (&["compare sources","compare the sources","verify sources","fact check","research","find evidence"], &["research","researcher","source verification","fact checking"]),
+        (&["mobile","keyboard","screen reader","accessibility","clipped","layout"], &["accessibility","visual qa","ux","wcag"]),
+        (&["dependencies","permissions","security","privacy","exposed"], &["security","privacy","dependency review"]),
+        (&["review the diff","review this patch","review the code"], &["code review","code reviewer"]),
+    ];
+    let mut matches = disciplines.iter().filter(|(terms,_)|has(&task, terms));
+    let Some((_, roles)) = matches.next() else { return Ok(None); };
+    let ambiguous = "More than one specialty fits. Choose a lead with @ in this chat.";
+    if matches.next().is_some() { return Err(ambiguous.into()); }
+    let mut candidates = members.iter().filter(|m| {
+        let profile = format!("{} {}", m.name, m.description.as_deref().unwrap_or_default()).to_lowercase();
+        let words = words(&profile);
+        !has(&words,&["no","not","never","unqualified","without","avoid"]) && has(&words,roles)
+    });
+    let lead = candidates.next();
+    if candidates.next().is_some() { return Err(ambiguous.into()); }
+    Ok(lead.cloned())
 }
 
 pub(crate) fn desktop_target(members: &[Member], message: &str) -> Result<Option<Member>, String> {
@@ -632,6 +703,9 @@ mod tests {
         assert_eq!(read.path.as_deref(), Some(".gitignore"));
         run.supporting_read_path = read.path;
         assert!(run.matches_supporting_read_path(Some(r"C:\work"), r"C:\work\.gitignore"));
+        assert!(run.matches_supporting_read_path(Some(r"C:\work"), ".gitignore"));
+        assert!(!run.matches_supporting_read_path(None, ".gitignore"));
+        assert!(!run.matches_supporting_read_path(Some(r"C:\work"), "../.gitignore"));
         assert!(!run.matches_supporting_read_path(Some(r"C:\work"), r"C:\work\README.md"));
         assert!(!run.matches_supporting_read_path(Some(r"C:\work"), r"C:\else\.gitignore"));
         assert!(!run.matches_supporting_read_path(Some(r"C:\work"), r"C:\work\.GITIGNORE"));
@@ -644,6 +718,55 @@ mod tests {
         assert!(!announces_delegate("I delegated the file check and got the result."));
         assert!(!announces_delegate("I’ll explain how to delegate the file check."));
         assert!(!announces_delegate("I’ll bring in the latest test results."));
+    }
+
+    #[test]
+    fn natural_team_request_uses_one_saved_role_and_keeps_the_proof_obligation() {
+        let mut roster = vec![named_member("Sam", "Debugging and diagnostics").unwrap(),
+            named_member("June", "Research").unwrap(), named_member("Kai", "Visual QA").unwrap()];
+        let pick = |s| outcome_lead(&roster,s).unwrap().map(|m|m.slug);
+        assert_eq!(pick("Please have the team find out why checkout crashes.").as_deref(), Some("sam"));
+        assert_eq!(pick("Ask my team to compare the sources.").as_deref(), Some("june"));
+        assert_eq!(pick("Have the team check this on mobile.").as_deref(), Some("kai"));
+        for text in ["Why does it crash?", "Ask the team to not debug it", "Ask my team to approve the layout",
+            "@Sam have the team debug", "/web ask the team to debug", "Have the team check permissions"] {
+            assert!(pick(text).is_none());
+        }
+        assert!(outcome_lead(&roster,"Have the team debug the mobile crash").is_err());
+        let lead = outcome_lead(&roster,"Have the team debug checkout").unwrap().unwrap();
+        roster.push(named_member("Pat","Troubleshooting").unwrap());
+        assert!(outcome_lead(&roster,"Have the team debug checkout").is_err());
+        let mut run = DesktopHandoff::new(lead,true);
+        run.assign(json!({"name":"Verifier","assignment":"Inspect src/checkout.rs"})).unwrap();
+        run.supporting_read = Some(SupportingRead::Required);
+        run.supporting_read_path = Some("src/checkout.rs".into());
+        let mut saved: DesktopHandoff = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+        assert!(saved.finish_support("I checked").is_err());
+        assert!(saved.matches_supporting_read_path(Some(r"C:\work"),r"src\checkout.rs"));
+        let page=|start:u64,hash:&str|json!({"path":"src/checkout.rs","sha256":hash.repeat(64),
+            "content":"test","offset_bytes":start,"size":8,"total_bytes":8,"delivered_bytes":4,
+            "next_offset_bytes":if start==0{Some(4)}else{None},"complete":start==4});
+        let root=r"C:\work";
+        assert!(!saved.record_coverage(root,&mut page(4,"a")));
+        assert!(!saved.record_coverage(root,&mut page(0,"a")));
+        assert!(saved.finish_support("I read one page").is_err());
+        let mut saved:DesktopHandoff=serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert!(!saved.record_coverage(root,&mut page(4,"b")));
+        assert!(saved.record_coverage(root,&mut page(4,"a")));
+        saved.confirm_supporting_read();
+        let mut legacy=serde_json::to_value(&saved).unwrap();
+        legacy.as_object_mut().unwrap().remove("coverage_version");
+        legacy["supporting_progress"]=json!(["src/checkout.rs","old-hash",4,8]);
+        let mut previous:DesktopHandoff=serde_json::from_value(legacy).unwrap();
+        assert!(previous.requires_supporting_read());
+        assert!(!previous.read_verified());
+        assert!(previous.finish_support("Old claim").is_err());
+        let mut saved:DesktopHandoff=serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert!(saved.read_verified());
+        assert!(saved.finish_support(" ").is_err());
+        assert_eq!(saved.finish_support("Read the file").unwrap().unwrap().slug,"verifier");
+        assert!(saved.finish_support("Second result").unwrap().is_none());
+        assert_eq!(saved.active().slug,"sam");
     }
 
     #[test]
