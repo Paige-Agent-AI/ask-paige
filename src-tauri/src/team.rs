@@ -118,7 +118,7 @@ pub(crate) struct DesktopHandoff {
     pub(crate) supporting_read: Option<SupportingRead>,
     #[serde(default)]
     pub(crate) supporting_read_path: Option<String>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default,rename="supporting_windows_v1",skip_serializing_if="Option::is_none")]
     supporting_progress: Option<crate::broker::discovery::ReadProgress>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     lead_progress: Option<crate::broker::discovery::ReadProgress>,
@@ -756,6 +756,7 @@ mod tests {
         saved.confirm_supporting_read();
         let mut legacy=serde_json::to_value(&saved).unwrap();
         legacy.as_object_mut().unwrap().remove("coverage_version");
+        legacy["supporting_progress"]=json!(["src/checkout.rs","old-hash",4,8]);
         let mut previous:DesktopHandoff=serde_json::from_value(legacy).unwrap();
         assert!(previous.requires_supporting_read());
         assert!(!previous.read_verified());

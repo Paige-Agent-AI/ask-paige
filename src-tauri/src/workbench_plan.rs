@@ -93,6 +93,11 @@ struct Proposal {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct PlanState {
+    // Earlier versions recorded hashes for EOF-only reads. Keep those
+    // records intact for audit/rollback without trusting them for edits.
+    #[serde(default, rename = "inspected")]
+    previous_inspections: Vec<(String, String)>,
+    #[serde(default, rename = "whole_inspections_v1")]
     inspected: Vec<(String, String)>,
     sources: BTreeMap<String, Source>,
     research_attempted: bool,
@@ -306,6 +311,15 @@ mod tests {
         assert!(saved.require_edit("src/another.rs").is_err());
         assert!(saved.require_edit("src/Title.rs").is_err());
         assert!(saved.require_current_read("/repo", "/repo/src/title.rs", "read").is_ok());
+        let mut old = serde_json::to_value(&saved).unwrap();
+        old["inspected"] = old.as_object_mut().unwrap().remove("whole_inspections_v1").unwrap();
+        let mut resumed: PlanState = serde_json::from_value(old).unwrap();
+        assert!(resumed.require_edit("src/title.rs").is_ok());
+        assert!(!resumed.has_inspection());
+        assert!(resumed.require_current_read("/repo", "/repo/src/title.rs", "read").is_err());
+        resumed.record_read("/repo", &json!({"path":"src/title.rs","sha256":"read"}));
+        assert!(resumed.require_current_read("/repo", "/repo/src/title.rs", "read").is_ok());
+        assert_eq!(resumed.previous_inspections,saved.inspected);
         assert!(saved.require_current_read("/repo", "/repo/src/Title.rs", "read").is_err());
         assert!(saved.require_current_read("/repo", "/repo/src/title.rs", "changed").is_err());
     }
