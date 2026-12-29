@@ -9,6 +9,65 @@ const MAX_PAGE: usize = 100;
 const MAX_PAGE_BYTES: usize = 20_000;
 const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 
+// Local evidence only. Never run package scripts, consult a registry, or include
+// dependency URLs, tokens or package names in this aggregate. The enclosing
+// read receipt binds it to the exact file and retains its own paging contract.
+pub(crate) fn dependency_review(path: &str, content: &str) -> Option<Value> {
+    if path.rsplit(['/', '\\']).next()? != "package-lock.json" { return None; }
+    let unavailable = || json!({"status":"unassessed","reason":"Expected an npm v2/v3 packages map",
+        "advisory_lookup":false});
+    let Ok(lock) = serde_json::from_str::<Value>(content.trim_start_matches('\u{feff}')) else {
+        return Some(unavailable());
+    };
+    let Some(packages) = lock["packages"].as_object().filter(|_|matches!(lock["lockfileVersion"].as_u64(), Some(2|3))) else {
+        return Some(unavailable());
+    };
+    let (mut links, mut scripts, mut missing, mut http, mut git, mut unknown) = (0,0,0,0,0,0);
+    let mut entries = 0;
+    for (name, item) in packages {
+        if name.is_empty() { continue; }
+        if !item.is_object() { return Some(unavailable()); }
+        entries += 1;
+        if item["link"] == true { links += 1; continue; }
+        if item["hasInstallScript"] == true { scripts += 1; }
+        let resolved = item["resolved"].as_str().unwrap_or_default();
+        let scheme = resolved.split_once(':').map(|p|p.0.to_ascii_lowercase()).unwrap_or_default();
+        match scheme.as_str() {
+            "http" | "https" => {
+                if scheme == "http" { http += 1; }
+                if item["integrity"].as_str().is_none_or(|s|s.trim().is_empty()) { missing += 1; }
+            }
+            "git" | "github" | "git+https" | "git+ssh" | "git+http" => git += 1,
+            _ => unknown += 1,
+        }
+    }
+    Some(json!({"status":"inventory_only","scope":"whole npm lockfile, excluding root",
+        "entries":entries,"links":links,"has_install_script":scripts,"http_sources":http,
+        "web_sources_missing_integrity":missing,"git_sources":git,"other_or_unspecified":unknown,
+        "advisory_lookup":false,"artifact_integrity_verified":false}))
+}
+
+#[test]
+fn dependency_review_is_aggregate_only_and_not_an_advisory_scan() {
+    let input = json!({"lockfileVersion":3,"packages":{"":{},"local":{"link":true},
+        "dep":{"resolved":"http://example.invalid/private?token=fictional","hasInstallScript":true},
+        "private":{"resolved":"git+ssh://example.invalid/private"},
+        "normal":{"resolved":"https://example.invalid","integrity":"unchecked"}}});
+    let summary = dependency_review("app/package-lock.json",&input.to_string()).unwrap();
+    assert_eq!(summary["entries"],4);
+    for key in ["links","http_sources","web_sources_missing_integrity","has_install_script","git_sources"] {
+        assert_eq!(summary[key],1);
+    }
+    assert!(!summary.to_string().contains("private"));
+    assert!(!summary.to_string().contains("fictional"));
+    assert_eq!(summary["artifact_integrity_verified"],false);
+    assert_eq!(summary["advisory_lookup"],false);
+    for invalid in ["{", "{}", r#"{"lockfileVersion":1,"packages":{}}"#] {
+        assert_eq!(dependency_review("package-lock.json",invalid).unwrap()["status"],"unassessed");
+    }
+    assert!(dependency_review("other-package-lock.json",&input.to_string()).is_none());
+}
+
 pub(crate) fn parameters(search: bool) -> Value {
     let mut schema = json!({"type":"object","additionalProperties":false,"properties":{
         "prefix":{"type":"string","description":"Optional relative folder or file."},
@@ -599,6 +658,14 @@ mod tests {
         let read=inspect("read_file",json!({"path":file["rel_path"],"expected_sha256":file["sha256"]})).unwrap();
         assert_eq!(read["content"],"fn target() {}\n");
         assert_eq!(read["complete"],true);
+        fs::write(p.0.join("package-lock.json"),include_bytes!("../../../package-lock.json")).unwrap();
+        let inventory=inspect("read_file",json!({"path":"package-lock.json"})).unwrap();
+        assert_eq!(inventory["complete"],false);
+        let evidence = &inventory["dependency_review"];
+        assert!(evidence["entries"].as_u64().unwrap() > 0);
+        assert_eq!(evidence["advisory_lookup"],false);
+        println!("Project lock {} {}", inventory["sha256"], evidence);
+        assert!(inspect("read_file",json!({"path":"package-lock.json","expected_sha256":"stale"})).is_err());
         assert!(inspect("write_file",json!({"path":"changed.rs"})).is_err());
         fs::write(p.0.join("changed.rs"),"fn updated() {}\n").unwrap();
         assert!(inspect("read_file",json!({"path":"changed.rs","expected_sha256":file["sha256"]})).is_err());

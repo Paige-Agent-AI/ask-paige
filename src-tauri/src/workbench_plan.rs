@@ -23,14 +23,36 @@ const SOURCES: &[(&str, &str, &str, &str)] = &[
 
 pub(crate) const GUIDANCE: &str = "For project edits, first inspect the relevant files with native read_file. If the approach depends on an unfamiliar external API or version, use read_official_source before planning and explain what the source established. Use project evidence alone when it is sufficient. Call submit_workbench_plan alone in its round with the exact file paths, approach, and verification command and expected result. The plan appears in Workbench before you can propose an edit. A successful plan is not owner approval. For simple read-only requests, answer directly.";
 
+// Search only the same fixed official catalog that the native reader is
+// authorized to use. The topic is never forwarded to the public server.
+pub(crate) fn official_matches(topic: &str) -> Vec<(&'static str,&'static str,&'static str)> {
+    let terms: std::collections::BTreeSet<_> = topic.split(|c:char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len()>1).map(str::to_ascii_lowercase).collect();
+    let mut ranked = Vec::new();
+    for &(id,title,url,_) in SOURCES {
+        let terms_for = |words: &[&str]| words.iter().any(|w| terms.contains(*w));
+        let score = match id {
+            "rust-tests" => u8::from(terms_for(&["rust","cargo","rustlang"]))*4 + u8::from(terms_for(&["test","tests","testing"])),
+            "node-24-tests" => u8::from(terms_for(&["node","nodejs"]))*4 + u8::from(terms_for(&["test","tests","testing"])),
+            "react-state" => u8::from(terms_for(&["react","reactjs","usestate"]))*4 + u8::from(terms.contains("state")),
+            "tauri-v2-commands" => u8::from(terms.contains("tauri"))*4 + u8::from(terms_for(&["ipc","invoke"])),
+            _ => 0,
+        };
+        if score>=4 {ranked.push((score,(id,title,url)));}
+    }
+    ranked.sort_by_key(|r|std::cmp::Reverse(r.0));
+    ranked.into_iter().map(|(_,entry)|entry).collect()
+}
+
 pub(crate) fn tools() -> [Value; 2] {
     let ids: Vec<_> = SOURCES.iter().map(|entry| entry.0).collect();
     [
         json!({"type":"function", "function":{
             "name": RESEARCH,
-            "description": "Read an official reference. Compare two by supplying a distinct compare_with ID. Choose Rust unit testing, Tauri 2 commands, React state, or Node 24 testing. Cite both IDs for a comparison. The source receives no user text.",
+            "description": "Choose an official source by ID or use source_id=by-topic with a short topic to discover the matching Rust unit test, Node 24 test, React state or Tauri 2 command reference. A two-technology topic reads both. For explicit IDs specify compare_with for a second source. Cite only the IDs actually returned. No topic text leaves PAIGE.",
             "parameters": {"type":"object", "additionalProperties":false, "required":["source_id"],
-                "properties":{"source_id":{"type":"string","enum":ids},"compare_with":{"type":"string","enum":ids}}}
+                "properties":{"source_id":{"type":"string","enum":ids.iter().copied().chain(["by-topic"]).collect::<Vec<_>>()},
+                    "topic":{"type":"string","maxLength":200},"compare_with":{"type":"string","enum":ids}}}
         }}),
         json!({"type":"function", "function":{
             "name": SUBMIT,
@@ -138,6 +160,19 @@ impl PlanState {
     }
 
     fn research_with(&mut self, args: &Value, mut fetch: impl FnMut(&str) -> Result<Vec<u8>,String>) -> Result<Value,String> {
+        let resolved;
+        let args = if args["source_id"] == "by-topic" {
+            let topic = args["topic"].as_str().filter(|s| s.chars().count()<=200 && !s.chars().any(char::is_control))
+                .ok_or("Provide one short reference topic.")?;
+            if args.get("compare_with").is_some() {return Err("Use a topic or explicit source IDs.".into());}
+            resolved = match official_matches(topic).as_slice() {
+                [(id,_,_)] => json!({"source_id":id}),
+                [(a,_,_),(b,_,_)] => json!({"source_id":a,"compare_with":b}),
+                [] => return Err("No matching official reference. No web search was run.".into()),
+                _ => return Err("More than two references match. Choose the exact sources to compare.".into()),
+            };
+            &resolved
+        } else {args};
         let catalog_entry = |value: &Value| SOURCES.iter().find(|s| Some(s.0)==value.as_str())
             .ok_or("That source is outside the official reference catalog.");
         let first = catalog_entry(&args["source_id"])?;
@@ -286,6 +321,20 @@ mod tests {
         assert!(plan.submit(proposal(false), "/repo").is_ok());
         assert!(plan.require_current_read("/repo", "/repo/src/title.rs", "known").is_ok());
         assert!(plan.require_current_read("/repo", "/repo/src/title.rs", "changed").is_err());
+    }
+
+    #[test]
+    fn local_discovery_only_fetches_catalog_items_and_does_not_export_the_topic() {
+        let mut plan=PlanState::default();
+        for topic in ["", "account history", "Rust React Tauri", "test", "React\nsecret"] {
+            assert!(plan.research_with(&json!({"source_id":"by-topic","topic":topic}), |_| panic!("unexpected read")).is_err());
+        }
+        let result=plan.research_with(&json!({"source_id":"by-topic","topic":"Compare Cargo and Node tests for fictional-client"}), |url|{
+            assert!(SOURCES.iter().any(|s| s.3==url) && !url.contains("fictional-client"));
+            Ok(b"Demo reference".to_vec())
+        }).unwrap();
+        assert_eq!(result["source_id"],"rust-tests");
+        assert_eq!(result["comparison_source"]["source_id"],"node-24-tests");
     }
 
     #[test]

@@ -2611,7 +2611,15 @@ pub(crate) fn source_lookup(
                 .map_err(|_|"Could not read that file in the connected project. Check its relative path and access.")?;
             if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
             read.path=path.to_owned();
-            file_read_window(read,args)
+            let review=crate::broker::discovery::dependency_review(path,&read.content);
+            let mut receipt=file_read_window(read,args)?;
+            if let Some(review)=review && receipt["offset_bytes"]==0 {
+                receipt["dependency_review"]=review;
+                if receipt.to_string().len()>MAX_MESSAGE_CHARS {
+                    receipt.as_object_mut().unwrap().remove("dependency_review");
+                }
+            }
+            Ok(receipt)
         }
         _ => Err("Expected a source inspection request.".into()),
     }
@@ -7752,6 +7760,24 @@ fn run_turn(
         tools.retain(|t| t["function"]["name"].as_str()
             .is_some_and(|n| chat_only_retained(n, false)));   // other lanes: fully text-only
     }
+    // Select only a local role from the current saved chat, after the model
+    // and its exact tool surface have been decided. No hosted team request,
+    // extra tool, fallback, or second delegation follows from this selection.
+    let mut selected_lead = false;
+    if mode == "plan" && !chat_only && model.tools && !gateway.is_local_only()
+        && !awareness_lane && !tools.is_empty() && checkpoint.is_none() && specialist.is_none()
+        && request.workflow.is_none() && request.skill_id.is_none() && request.specialist_handle.is_none()
+        && request.attachments.is_empty() && request.context_refs.is_empty() && !request.no_project
+        && grant.read && grant.root.is_some() && request.pinned_workspace == grant.root
+        && crate::team::team_task(&request.message).is_some()
+        && let Some(id) = chat_id
+        && ChatsStore::team(id)?.is_none()
+        && let Some(lead) = crate::team::outcome_lead(&ChatsStore::specialists(id)?, &request.message)?
+    {
+        record_handoff(&lead, "PAIGE", "assigned", None, None, None)?;
+        specialist = Some(crate::team::DesktopHandoff::new(lead, false));
+        selected_lead = true;
+    }
     let can_window = history_checked && gateway.is_sovereign() && chat_only && !model.tools
         && specialist.is_none() && checkpoint.is_none() && request.workflow.is_none()
         && (project || private_text_turn(&request, &mode, grant.root.is_some(), false));
@@ -7809,7 +7835,7 @@ fn run_turn(
 
     // Plan can close with a tool-free reply after the last tool round. If the
     // supporting specialist uses that reply, leave one closing pass for the lead.
-    let lead_closing_pass = usize::from(specialist.is_some() && checkpoint.is_none());
+    let lead_closing_pass = usize::from(!selected_lead && specialist.is_some() && checkpoint.is_none());
     for round in 0..=rounds_per_session + lead_closing_pass {
         if round>0 && matches!(gateway,GatewayId::OpencodeGo) {return Err(GO_INCOMPLETE.into());}
         if let Some(flow) = engineering
@@ -7941,6 +7967,8 @@ fn run_turn(
                     "Call native read_file yourself for the file requested by the owner. Earlier chat text is not a file receipt. Then return a concise result based on your tool."
                 } else if run.assistant.is_some() {
                     "Do only your assigned part. Return a concise result with verified evidence to the lead specialist."
+                } else if selected_lead {
+                    "You are the selected chat specialist. Use only the tools already available in this turn. Report the evidence and remaining gaps to PAIGE. Do not delegate or certify your own work."
                 } else if run.assistant_used {
                     "A supporting specialist has returned. Use their result and verified tool receipts. Attribute each tool action to the actor that actually ran it."
                 } else if run.handoff_requested {
@@ -7950,7 +7978,11 @@ fn run_turn(
                 };
                 specialist_messages = messages.clone();
                 let context = messages[0]["content"].as_str().unwrap_or_default();
-                let mut profile = json!({"name": active.name, "handle": active.slug, "assignment": active.description});
+                let mut profile = if selected_lead {
+                    json!({"name":active.name,"handle":active.slug,"assignment":request.message})
+                } else {
+                    json!({"name": active.name, "handle": active.slug, "assignment": active.description})
+                };
                 if run.requires_supporting_read() && let Some(path) = &run.supporting_read_path {
                     profile["required_read_path"] = json!(path);
                 }
@@ -7959,7 +7991,7 @@ fn run_turn(
                 ));
                 specialist_tools = tools.clone();
                 // H1 (review): execution surface must never join a read-only or awareness lane.
-                if !run.assistant_used && round + 2 <= rounds_per_session
+                if !selected_lead && !run.assistant_used && round + 2 <= rounds_per_session
                     && !read_surface_lane && !awareness_lane {
                     specialist_tools.push(json!({
                         "type": "function",
@@ -8266,9 +8298,11 @@ fn run_turn(
             if outcome.text.trim().is_empty() {
                 return Err("I couldn’t finish a reply. Your conversation is saved.".into());
             }
-            if let Some(run) = specialist.as_mut() && let Some(child) = run.assistant.take() {
+            if let Some(run) = specialist.as_mut() && let Some(child) = run.finish_support(&outcome.text)? {
                 let handoff = json!({
                     "supporting_specialist": child.slug,
+                    "required_read_verified": run.supporting_read == Some(SupportingRead::Verified),
+                    "independent_review": false,
                     "result": truncate(&outcome.text, 4000),
                 });
                 let context = json!({ "role": "assistant", "content": handoff.to_string() });
@@ -8323,7 +8357,7 @@ fn run_turn(
 
         let mut deferred: Vec<(String, String)> = Vec::new();
         if outcome.tool_calls.iter().any(|call| call.name == DESKTOP_DELEGATE)
-            && (specialist.is_none() || outcome.tool_calls.len() != 1) {
+            && (selected_lead || specialist.is_none() || outcome.tool_calls.len() != 1) {
             return Err("The gateway requested a specialist outside a valid handoff round.".into());
         }
         if private_job.is_some() {

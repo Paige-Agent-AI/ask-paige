@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "../adapter/core";
-import { outputReview } from "../ask/outputReview";
+import { outputReview, researchText } from "../ask/outputReview";
 import { Button } from "../components/Button";
 import type { Chat, ExecutionEvent, WorkflowRun, WorkflowTemplate } from "../types/chats";
 
@@ -124,12 +124,13 @@ function researchPreview(events: ExecutionEvent[]) {
     && ["committed_verified", "target_verified"].includes(event.outcome));
   if (writeIndex === -1) return null;
   const write = receiptDetails(latestFirst[writeIndex]);
-  const read = latestFirst.slice(0, writeIndex)
-    .filter((event) => event.kind === "tool" && event.tool === "read_file" && event.outcome === "ok")
-    .map(receiptDetails).find((result) => result.path === write.path);
-  if (write.readback_verified !== true || typeof write.path !== "string" || typeof write.after_sha256 !== "string"
-    || read?.sha256 !== write.after_sha256 || typeof read.content !== "string") return null;
-  return { path: write.path, sha: write.after_sha256, content: read.content };
+  const reads = latestFirst.slice(0, writeIndex)
+    .filter((event) => event.turn_id === latestFirst[writeIndex].turn_id &&
+      event.kind === "tool" && event.tool === "read_file" && event.outcome === "ok")
+    .map(receiptDetails).filter((result) => result.path === write.path);
+  if (write.readback_verified !== true || typeof write.path !== "string" || typeof write.after_sha256 !== "string") return null;
+  const content = researchText(reads, write.after_sha256);
+  return content === null ? null : { path: write.path, sha: write.after_sha256, content };
 }
 
 function artifactReview(run: WorkflowRun, events: ExecutionEvent[]) {

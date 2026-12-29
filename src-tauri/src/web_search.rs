@@ -97,7 +97,17 @@ pub(crate) fn run(
             };
             (text, json!({"provider":FREE_PROVIDER,"elapsed_ms":elapsed_ms,"results":results}), "ok")
         }
-        Err(error) => (error.clone(), json!({"requested_provider":FREE_PROVIDER,"elapsed_ms":elapsed_ms,"error":error}), "error"),
+        Err(error) => {
+            let suggestions = crate::workbench_plan::official_matches(query).into_iter()
+                .map(|(id,title,url)| json!({"source_id":id,"title":title,"url":url,
+                    "snippet":"Official catalog suggestion. This page has not been read."}))
+                .collect::<Vec<_>>();
+            let text = if suggestions.is_empty() {error.clone()} else {
+                format!("{error} I found related references in the built-in catalog. These are suggestions, not live search results.")
+            };
+            (text,json!({"requested_provider":FREE_PROVIDER,"elapsed_ms":elapsed_ms,"error":error,
+                "catalog_suggestions":suggestions}),"error")
+        }
     };
     publish_receipt(app, chat_id, AskReceipt {
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "tool".into(), tool: "web_search".into(),

@@ -221,16 +221,34 @@ mod tests {
     #[test]
     #[ignore = "explicit public references only, isolated test profile"]
     fn public_sources_checkpoint_to_reopened_docx() {
-        use crate::{ask::AskReceipt,chats::{ChatsStore,ChatMessage},workbench_plan::{PlanState,RESEARCH}};
+        use crate::{ask::AskReceipt,chats::ChatsStore,workbench_plan::{PlanState,RESEARCH}};
         use serde_json::json;
         use std::io::Read;
         let _isolation=crate::secrets::scope_test_config_dir("two_reference_recovery");
         let mut task=fixture();
         let root=task.root.clone().unwrap();
+        if std::env::var_os("PAIGE_UNIT_RESUME_REFERENCE_FIXTURE").is_some() {
+            // The child inherits a read-only handle to just the fictional
+            // chat store. Restore a byte copy into its own fresh SEIR grant.
+            let mut data=Vec::new();
+            std::io::stdin().take(1_000_001).read_to_end(&mut data).unwrap();
+            assert!(data.len()<=1_000_000);
+            let dir=crate::secrets::config_dir().unwrap();
+            std::fs::write(dir.join("chats.json"),&data).unwrap();
+            let chats=crate::chats::chat_list().unwrap().chats;
+            assert_eq!(chats.len(),1);
+            let chat=chats[0].id.clone();
+            let restored=ChatsStore::checkpoint(&chat,true).unwrap().unwrap();
+            assert_eq!(restored.turn_id,task.turn_id);
+            assert_eq!(restored.root,task.root);
+            assert_eq!(restored.model.gateway,"test-harness");
+            finish_reference_report(&chat,&root,restored);
+            return;
+        }
         let chat=ChatsStore::new_build_fixture(&root);
         ChatsStore::begin_checked_turn(Some(&chat), &task.turn_id, "Compare test runners for our demo.".into(),
             false,None,Some(&root)).unwrap();
-        let args=json!({"source_id":"rust-tests","compare_with":"node-24-tests"});
+        let args=json!({"source_id":"by-topic","topic":"Compare Rust and Node test runners"});
         task.begin_round(json!({"role":"assistant","tool_calls":[{"id":"pair","type":"function",
             "function":{"name":RESEARCH,"arguments":args.to_string()}}]}),&["pair".into()]).unwrap();
         let mut plan=PlanState::default();
@@ -244,15 +262,37 @@ mod tests {
         assert!(crate::workbench_plan::source_memory(&altered).is_none());
         task.settle("pair",&proof.to_string()).unwrap();
         task.workbench_plan=Some(plan);
-        let mut event=AskReceipt {timestamp:crate::ask::now_ms(),turn_id:task.turn_id.clone(),
+        let event=AskReceipt {timestamp:crate::ask::now_ms(),turn_id:task.turn_id.clone(),
             kind:"plan".into(),tool:RESEARCH.into(),gateway:"test-harness".into(),model:"fixture".into(),
             summary:"Official sources read".into(),outcome:"ok".into(),details:proof.to_string(),actor:"agent".into()};
         ChatsStore::record_with_checkpoint(&chat,&event,None,Some(&task)).unwrap();
         drop(task);
-        // Discard all in-memory Work. Reopen the real isolated ChatsStore
-        // and complete the remaining operation without a second request.
-        let mut restored=ChatsStore::checkpoint(&chat,true).unwrap().unwrap();
+        let store=crate::secrets::config_dir().unwrap().join("chats.json");
+        let child=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored","--exact","continuation::tests::public_sources_checkpoint_to_reopened_docx","--nocapture"])
+            .env("PAIGE_UNIT_RESUME_REFERENCE_FIXTURE","1")
+            .stdin(std::fs::File::open(store).unwrap())
+            .output().unwrap();
+        assert!(child.status.success(),"{}",String::from_utf8_lossy(&child.stderr));
+        let output=String::from_utf8(child.stdout).unwrap();
+        let line=output.lines().find(|l|l.contains("Scoped recall OK.")).expect("child did not finish");
+        println!("Recovery process completed: {line}");
+    }
+
+    fn finish_reference_report(chat:&str,root:&str,mut restored:Checkpoint) {
+        use crate::{ask::AskReceipt,chats::{ChatsStore,ChatMessage}};
+        use serde_json::json;
+        use std::io::Read;
+        let event=AskReceipt {timestamp:crate::ask::now_ms(),turn_id:restored.turn_id.clone(),
+            kind:"workflow".into(),tool:"final_answer".into(),gateway:"test-harness".into(),model:"fixture".into(),
+            summary:"Fictional report checked".into(),outcome:"complete".into(),details:"{}".into(),actor:"agent".into()};
         assert!(restored.begin_round(json!({}),&["pair".into()]).is_err());
+        let msg=restored.messages.last().unwrap();
+        assert_eq!(msg["tool_call_id"],"pair");
+        let evidence:Value=serde_json::from_str(msg["content"].as_str().unwrap()).unwrap();
+        assert!(crate::workbench_plan::source_memory(&evidence).is_some());
+        assert!(evidence["excerpt"].as_str().unwrap().contains("#[test]"));
+        assert!(evidence["comparison_source"]["excerpt"].as_str().unwrap().contains("node:test"));
         let sources=restored.workbench_plan.as_ref().unwrap().sources();
         assert_eq!(sources.len(),2);
         let report=crate::word_report::Report::from_markdown(
@@ -267,11 +307,6 @@ mod tests {
         zip.by_name("word/_rels/document.xml.rels").unwrap().read_to_string(&mut links).unwrap();
         for reference in sources.values() {assert!(links.contains(&reference.url));}
         drop(zip);
-        event.tool="final_answer".into();
-        event.kind="workflow".into();
-        event.outcome="complete".into();
-        event.summary="Fictional report checked".into();
-        event.details="{}".into();
         let answer=ChatMessage{role:"assistant".into(),turn_id:Some(event.turn_id.clone()),
             text:"The example report has both references.".into(),model:None,model_label:None,
             gateway:Some("test-harness".into()),tool_events:vec![]};
