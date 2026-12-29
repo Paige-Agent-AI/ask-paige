@@ -8057,6 +8057,9 @@ fn run_turn(
                         let context = retry[0]["content"].as_str().unwrap_or_default();
                         retry[0]["content"] = match engineering_action {
                             Some(tool) => json!(format!("{context}\nThe previous response was unusable and no actions from it ran. Continue from verified results. Respond with exactly one native {tool} call using structured arguments.")),
+                            None if chat_only && awareness_lane => json!(format!("{context}\nNo action ran. \
+                                Only the informational tools named in your context may be called, natively; \
+                                otherwise answer in short text without printing tool calls.")),
                             None if chat_only => json!(format!("{context}\nGive a short text reply. No action ran. Do not request tools.")),
                             None => json!(format!("{context}\n{CUTOFF_RETRY_GUIDANCE}")),
                         };
