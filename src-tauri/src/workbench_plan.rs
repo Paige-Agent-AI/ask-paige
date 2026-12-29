@@ -49,7 +49,7 @@ pub(crate) fn tools() -> [Value; 2] {
     [
         json!({"type":"function", "function":{
             "name": RESEARCH,
-            "description": "Choose an official source by ID or use source_id=by-topic with a short topic to discover the matching Rust unit test, Node 24 test, React state or Tauri 2 command reference. A two-technology topic reads both. For explicit IDs specify compare_with for a second source. Cite only the IDs actually returned. No topic text leaves PAIGE.",
+            "description": "Choose an official source by ID or use source_id=by-topic with a short topic to discover the matching Rust unit test, Node 24 test, React state or Tauri 2 command reference. A two-technology topic reads both. For explicit IDs specify compare_with for a second source. Cite only the IDs actually returned. The catalog sends fixed URLs to the reference server. The selected model sees the request and retrieved excerpts.",
             "parameters": {"type":"object", "additionalProperties":false, "required":["source_id"],
                 "properties":{"source_id":{"type":"string","enum":ids.iter().copied().chain(["by-topic"]).collect::<Vec<_>>()},
                     "topic":{"type":"string","maxLength":200},"compare_with":{"type":"string","enum":ids}}}

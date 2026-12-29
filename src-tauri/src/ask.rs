@@ -3393,7 +3393,7 @@ fn scoped_history(chat: &crate::chats::Chat, model: &ModelCandidate, root: Optio
         _ => true,
     } { return None; }
     if chat.archived || chat.resume.is_some()
-        || chat.team.is_some() || !chat.specialists.is_empty() { return None; }
+        || chat.team.is_some() || (!project && !chat.specialists.is_empty()) { return None; }
     let mut by_turn = std::collections::HashMap::<&str, Vec<_>>::new();
     for event in &chat.execution {
         by_turn.entry(event.turn_id.as_deref()?).or_default().push(event);
@@ -3537,17 +3537,25 @@ fn scoped_history(chat: &crate::chats::Chat, model: &ModelCandidate, root: Optio
             continue;
         }
         if local_greeting_pair(user, reply, &events) { continue; }
+        if reply.model.is_none() && reply.gateway.as_deref()
+            .is_some_and(|route| crate::continuation::web_exchange(&events,route)) {continue;}
+        let bound_turn = project && chat.bound_at(chat.messages.len()-remaining.len()-2)
+            && !chat.workflow_runs.iter().any(|run|run.turn_id==id)
+            && chat.recorded_turn_ids.iter().filter(|t|t.as_str()==id).count()==1;
+        let discovery = bound_turn && !continuing
+            && crate::continuation::read_exchange(&events,model,&chat.specialists,root?);
+        let named_reply = discovery && events.last()?.kind == "handoff";
         // Local lookups stay visible but their arguments, results and receipts
         // never become implicit model input. No bridging other model lanes.
         if reply.model.is_none() && reply.gateway.as_deref().is_some_and(|g|
             matches!(g, "file-broker" | git49::ROUTE | LINEAR_LOOKUP_ROUTE | GITHUB_LOOKUP_ROUTE | NOTION_LOOKUP_ROUTE | crate::supabase_logs::ROUTE))
             && events.iter().all(|e| e.model.is_empty() && Some(e.gateway.as_str()) == reply.gateway.as_deref())
             && events.iter().any(|e| e.tool=="final_answer" && e.outcome=="complete") { continue; }
-        if !events.iter().all(|e| (e.kind == "model_turn" ||
+        if (!discovery && !events.iter().all(|e| (e.kind == "model_turn" ||
             project && e.tool=="read_file" && matches!(e.kind.as_str(),"tool_start"|"tool"))
-            && e.gateway == model.gateway && e.model == model.id)
+            && e.gateway == model.gateway && e.model == model.id))
             || !events.iter().any(|e| e.tool == "model_round" && e.outcome == "answered")
-            || !events.iter().any(|e| e.tool == "final_answer" && e.outcome == "complete")
+            || (!named_reply && !events.iter().any(|e| e.tool == "final_answer" && e.outcome == "complete"))
             || user.model.is_some() || user.gateway.is_some() || user.model_label.is_some()
             || reply.gateway.as_deref() != Some(model.gateway.as_str())
             || reply.model.as_deref() != Some(model.id.as_str()) { return None; }
@@ -6994,6 +7002,60 @@ mod route12_tests {
     }
 
     #[test]
+    fn project_inspection_carries_only_visible_text_across_modes() {
+        use serde_json::json;
+        let id = SOVEREIGN_CHAT[0];
+        let model = roster("sovereign",&[id],true).1.remove(0);
+        let event = |kind:&str,tool:&str,outcome:&str,data:serde_json::Value| json!({
+            "timestamp":1,"kind":kind,"tool":tool,"outcome":outcome,"details":data.to_string(),
+            "actor":"agent","model":id,"gateway":"sovereign","turn_id":"t","summary":"private summary"
+        });
+        let input = json!({
+            "id":"test","title":"Test","created_at":1,"updated_at":1,"archived":false,
+            "project_roots":["work"],"project_bound_from":0,"recorded_turn_ids":["t"],
+            "messages":[{"role":"user","text":"Inspect this project","turn_id":"t"},
+                {"role":"assistant","text":"A correction is needed","turn_id":"t","model":id,"gateway":"sovereign"}],
+            "execution":[event("model_turn","select_model","selected",json!({})),
+                event("context","skill","applied",json!({"selection":"automatic","skill_id":"code-review"})),
+                event("model_turn","model_round","tools_returned",json!({"returned_tool_calls":2})),
+                event("tool_start","search_files","started",json!({"call_id":"a"})),
+                event("tool","search_files","ok",json!({"path":"private file"})),
+                event("tool_start","read_file","started",json!({"call_id":"b"})),
+                event("tool","read_file","ok",json!({"content":"private file contents"})),
+                event("model_turn","model_round","answered",json!({"returned_tool_calls":0})),
+                event("model_turn","final_answer","complete",json!({}))]
+        });
+        let checked = |v:&serde_json::Value| scoped_history(&serde_json::from_value(v.clone()).unwrap(),&model,Some("work"));
+        let expected = checked(&input).unwrap();
+        assert_eq!(expected.len(),2);
+        assert_eq!(expected[1]["content"],"A correction is needed");
+        assert!(!json!(&expected).to_string().contains("private"));
+        for (field,value) in [("project_bound_from",json!(2)),("project_roots",json!(["other"])),
+                              ("recorded_turn_ids",json!(["t","t"])),("archived",json!(true))] {
+            let mut bad = input.clone();
+            bad[field]=value;
+            assert!(checked(&bad).is_none(),"{field}");
+        }
+        for (index,field,value) in [(4,"model","wrong"),(3,"tool","write_file"),(4,"actor","@other"),
+            (2,"details",r#"{"returned_tool_calls":1}"#),(5,"details",r#"{"call_id":"a"}"#)] {
+            let mut bad=input.clone();
+            bad["execution"][index][field]=json!(value);
+            assert!(checked(&bad).is_none(),"{index} {field}");
+        }
+        let mut named = input.clone();
+        named["specialists"]=json!([{"name":"Analyst","slug":"analyst"}]);
+        let details=json!({"name":"Analyst","slug":"analyst","parent":"PAIGE","workspace":"work",
+            "assignment":"private instructions","model_route":{"gateway":"sovereign","model":id}});
+        let log=named["execution"].as_array_mut().unwrap();
+        log[8]=event("handoff","delegate_specialist","replied",details.clone());
+        log.insert(2,event("handoff","delegate_specialist","assigned",details));
+        for e in &mut log[2..] { e["actor"]=json!("@analyst"); }
+        assert_eq!(checked(&named).unwrap(),expected);
+        named["specialists"]=json!([]);
+        assert!(checked(&named).is_none());
+    }
+
+    #[test]
     fn scoped_lookup_history_is_not_exported() {
         use serde_json::json;
         let id=SOVEREIGN_CHAT[0];
@@ -7013,6 +7075,22 @@ mod route12_tests {
             e.kind="model_turn".into();e.tool="turn_ended".into();e.outcome="failed".into();
             assert!(scoped_history(&chat,&model,Some("work")).unwrap().is_empty());
             chat.execution[0].gateway="unknown".into();
+            assert!(scoped_history(&chat,&model,Some("work")).is_none());
+        }
+        for (route,tool) in [(crate::web_search::READ_ROUTE,crate::web_search::READ_TOOL),
+                             (crate::web_search::ROUTE,"web_search")] {
+            let mut chat:crate::chats::Chat=serde_json::from_value(json!({
+                "id":"test","title":"Test","created_at":1,"updated_at":1,"archived":false,
+                "project_roots":["work"],"recorded_turn_ids":["t"],
+                "messages":[{"role":"user","text":"private request","turn_id":"t"},
+                    {"role":"assistant","text":"private excerpt","turn_id":"t","gateway":route}],
+                "execution":[{"kind":"tool","timestamp":1,"tool":tool,"outcome":"ok",
+                    "turn_id":"t","gateway":route,"model":"","summary":"","details":"private","actor":"agent"},
+                    {"kind":"connector_turn","timestamp":2,"tool":"final_answer","outcome":"complete",
+                    "turn_id":"t","gateway":route,"model":"","summary":"","details":"private","actor":"agent"}]
+            })).unwrap();
+            assert!(scoped_history(&chat,&model,Some("work")).unwrap().is_empty());
+            chat.execution.remove(0);
             assert!(scoped_history(&chat,&model,Some("work")).is_none());
         }
     }
@@ -8998,9 +9076,8 @@ above are being answered now; re-issue {name} if it is still needed.")));
             if ok && !uncertain && tc.name == "read_file"
                 && let Some(run) = specialist.as_mut()
                 && run.requires_supporting_read()
-                && result.as_ref().ok().and_then(|value| value["path"].as_str())
-                    .is_some_and(|path| run.matches_supporting_read_path(workspace.as_deref(), path)) {
-                run.supporting_read = Some(SupportingRead::Verified);
+                && let Ok(value) = result.as_ref() {
+                run.observe_read(workspace.as_deref(),value);
                 if let Some(saved) = checkpoint.as_mut() {
                     saved.specialist = Some(run.clone());
                 }

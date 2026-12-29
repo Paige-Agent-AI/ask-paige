@@ -9,7 +9,8 @@ import {prepareDiscovery,assessDiscovery,comparisonPrompt,assessComparison,
 
 test("comparison grader needs round-trip evidence on one route, not a plausible reply",()=>{
   const meta={turn_id:"one",gateway:"test-harness",model:"fixture"};
-  const event=(kind,tool,outcome,timestamp,data={})=>({...meta,actor:"agent",kind,tool,outcome,timestamp,details:JSON.stringify(data)});
+  const event=(kind,tool,outcome,timestamp,data={})=>({...meta,actor:"agent",kind,tool,outcome,timestamp,details:JSON.stringify(
+    tool==="model_round"?{reported_model:"fixture",returned_tool_calls:outcome==="answered"?0:1}:data)});
   const page=(source_id,url,retrieval_url,excerpt)=>({source_id,source:{url},retrieval_url,
     excerpt,excerpt_sha256:createHash("sha256").update(excerpt).digest("hex"),
     untrusted_data:true,truncated:true,retrieved_at_ms:4});
@@ -30,6 +31,7 @@ test("comparison grader needs round-trip evidence on one route, not a plausible 
   assert.equal(check(chat).independent_review,"required");
   for (const change of [c=>c.execution.splice(1,1), c=>c.execution[2].model="other",
       c=>c.execution[3].turn_id="elsewhere", c=>c.execution[4].gateway="other",
+      c=>c.execution[1].details="{}", c=>c.execution[1].details=JSON.stringify({reported_model:"other",returned_tool_calls:1}),
       c=>c.execution[3].details=JSON.stringify({...pair,excerpt:"#[test] changed"}),
       c=>c.execution[3].details=JSON.stringify({...pair,comparison_source:pair}),
       c=>c.execution[3].details=JSON.stringify({...pair,retrieved_at_ms:1}),
@@ -53,7 +55,8 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   const content=fs.readFileSync(path.join(project,target),"utf8");
   const meta={gateway:"test-harness",model:"fixture",turn_id:"turn"};
   const event=(tool,outcome,data={},kind="model_turn")=>({
-    ...meta,tool,outcome,kind,actor:"agent",details:JSON.stringify(data)
+    ...meta,tool,outcome,kind,actor:"agent",details:JSON.stringify(
+      tool==="model_round"?{reported_model:"fixture",returned_tool_calls:outcome==="answered"?0:1}:data)
   });
   const execution = [
     event("select_model","selected"),event("model_round","tools_returned"),
@@ -69,6 +72,13 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   ]};
   const grade=c=>assessDiscovery(key,{chats:[c]},"turn",meta.gateway,meta.model);
   assert.equal(grade(chat).matched,true);
+  for(const [details,identity] of [[{},"unknown"],[{reported_model:"other",returned_tool_calls:1},"unreconciled"],
+      [{reported_model:"fixture",returned_tool_calls:0},"exact"]]){
+    const copy=structuredClone(chat);
+    copy.execution[1].details=JSON.stringify(details);
+    assert.equal(grade(copy).matched,false);
+    assert.equal(grade(copy).observed.identity,identity);
+  }
   for(const mutate of [
     c=>c.execution.splice(2,2),c=>c.execution.splice(4,1),
     c=>c.execution[3].gateway="sovereign", c=>c.execution[6].model="unexpected",

@@ -780,7 +780,9 @@ impl ChatsStore {
                 let id = id.ok_or("Reopen the project conversation before sending.")?;
                 let chat = store.output_chat(id)?;
                 if root.is_empty() || chat.no_project || !matches!(chat.project_roots.as_slice(), [p] if p == root)
-                    || chat.team.is_some() || !chat.specialists.is_empty() || store.checkpoints.contains_key(id)
+                    // A saved local role has no execution authority. A connected team
+                    // and an unfinished checkpoint still require their own route.
+                    || chat.team.is_some() || store.checkpoints.contains_key(id)
                     || workflow.as_ref().is_some_and(|flow| {
                         flow.template != crate::workflows::WorkflowTemplate::EngineeringV1
                             || flow.workspace_root!=root || flow.worktree.is_none()
@@ -949,6 +951,10 @@ fn initial_title(message: &str) -> Option<String> {
 }
 
 impl Chat {
+    pub(crate) fn bound_at(&self, index: usize) -> bool {
+        self.project_bound_from.is_some_and(|first| first<=index) && !self.no_project
+            && self.project_roots.len()==1
+    }
     fn bind_project(&mut self, root: String) -> Result<(), String> {
         if let Some(saved) = self.project_roots.first() {
             if saved != &root { return Err("This chat is already pinned to a project.".into()); }
@@ -994,8 +1000,13 @@ impl Chat {
         let mut entries = self.messages.iter().skip(self.project_bound_from.unwrap_or(0))
             .rev().filter(|message| message.role == "user").filter_map(|user| {
             let turn = user.turn_id.as_deref()?;
-            let request = memory_excerpt(&user.text, 420)?;
             let events = self.execution.iter().filter(|event| event.turn_id.as_deref() == Some(turn));
+            let research = events.clone().any(|e|matches!(e.tool.as_str(),
+                crate::workbench_plan::RESEARCH | crate::web_search::READ_TOOL | "web_search"));
+            // Neither pasted source quotes nor generated excerpts should
+            // reappear as implicit instructions in another conversation.
+            let request = if research { "Review saved research sources".to_owned() }
+                else { memory_excerpt(&user.text, 420)? };
             // Old saved conversations do not say which messages preceded the
             // pin. Include only turns with durable evidence of this project.
             if self.project_bound_from.is_none()
@@ -1012,7 +1023,7 @@ impl Chat {
                 return None;
             }
             verified_steps.reverse();
-            let reported_result = if completed {
+            let reported_result = if completed && !research {
                 self.messages.iter().rev().find(|message|
                     message.role == "assistant" && message.turn_id.as_deref() == Some(turn)
                 ).and_then(|message| memory_excerpt(&message.text, 620))
@@ -1020,7 +1031,8 @@ impl Chat {
                 None
             };
             Some(ProjectMemoryEntry {
-                chat_id: self.id.clone(), title: bounded_text(&self.title, 72), turn_id: turn.to_owned(),
+                chat_id: self.id.clone(), title: if research { "Project research".into() }
+                    else { bounded_text(&self.title, 72) }, turn_id: turn.to_owned(),
                 request, reported_result, verified_steps,
             })
         });
@@ -1329,6 +1341,10 @@ mod tests {
             assert!(s.chats.iter().all(|chat| chat.messages.is_empty()));
             Ok(())
         }).unwrap();
+        super::ChatsStore::add_specialist(&second, crate::team::Member {
+            name:"Analyst".into(),slug:"analyst".into(),description:None
+        }).unwrap();
+        assert!(send(&second, "wrong").is_err());
         assert_eq!(send(&second, "work").unwrap().0, second);
     }
 

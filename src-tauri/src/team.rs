@@ -118,12 +118,14 @@ pub(crate) struct DesktopHandoff {
     pub(crate) supporting_read: Option<SupportingRead>,
     #[serde(default)]
     pub(crate) supporting_read_path: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    supporting_progress: Option<(String,String,u64,u64)>,
 }
 
 impl DesktopHandoff {
     pub(crate) fn new(lead: Member, handoff_requested: bool) -> Self {
         Self { lead, assistant: None, assistant_used: false, handoff_retry_sent: false,
-            handoff_requested, supporting_read: None, supporting_read_path: None }
+            handoff_requested, supporting_read: None, supporting_read_path: None, supporting_progress: None }
     }
 
     pub(crate) fn requires_supporting_read(&self) -> bool {
@@ -140,6 +142,29 @@ impl DesktopHandoff {
         let actual = actual.replace('\\', "/");
         actual == relative || std::path::Path::new(root).join(relative)
             .to_string_lossy().replace('\\', "/") == actual
+    }
+
+    pub(crate) fn observe_read(&mut self, workspace: Option<&str>, value:&Value) -> bool {
+        if !self.requires_supporting_read() || workspace.is_none() { return false; }
+        let (Some(path),Some(sha),Some(start),Some(bytes),Some(total),Some(text)) = (
+            value["path"].as_str(),value["sha256"].as_str(),value["offset_bytes"].as_u64(),
+            value["delivered_bytes"].as_u64(),value["total_bytes"].as_u64(),value["content"].as_str()
+        ) else { return false; };
+        if path.is_empty() || !self.matches_supporting_read_path(workspace,path)
+            || sha.len()!=64 || !sha.bytes().all(|b|b.is_ascii_hexdigit())
+            || bytes!=text.len() as u64 || (bytes==0 && total!=0) || value["truncated"]==true
+            || value["size"].as_u64()!=Some(total) { return false; }
+        let Some(end)=start.checked_add(bytes).filter(|n|*n<=total) else {return false};
+        if start!=0 && !self.supporting_progress.as_ref().is_some_and(|(p,h,n,t)|
+            p==path && h==sha && *n==start && *t==total) { return false; }
+        if end<total && value["complete"]==false && value["next_offset_bytes"]==end {
+            self.supporting_progress=Some((path.to_owned(),sha.to_owned(),end,total));
+            return false;
+        }
+        if end!=total || value["complete"]!=true || !value["next_offset_bytes"].is_null() {return false;}
+        self.supporting_progress=None;
+        self.supporting_read=Some(SupportingRead::Verified);
+        true
     }
 
     pub(crate) fn finish_support(&mut self, answer: &str) -> Result<Option<Member>, String> {
@@ -720,7 +745,16 @@ mod tests {
         let mut saved: DesktopHandoff = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
         assert!(saved.finish_support("I checked").is_err());
         assert!(saved.matches_supporting_read_path(Some(r"C:\work"),r"src\checkout.rs"));
-        saved.supporting_read = Some(SupportingRead::Verified);
+        let page=|start:u64,hash:&str|json!({"path":"src/checkout.rs","sha256":hash.repeat(64),
+            "content":"test","offset_bytes":start,"size":8,"total_bytes":8,"delivered_bytes":4,
+            "next_offset_bytes":if start==0{Some(4)}else{None},"complete":start==4});
+        let root=Some(r"C:\work");
+        assert!(!saved.observe_read(root,&page(4,"a")));
+        assert!(!saved.observe_read(root,&page(0,"a")));
+        assert!(saved.finish_support("I read one page").is_err());
+        let mut saved:DesktopHandoff=serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert!(!saved.observe_read(root,&page(4,"b")));
+        assert!(saved.observe_read(root,&page(4,"a")));
         assert!(saved.finish_support(" ").is_err());
         assert_eq!(saved.finish_support("Read the file").unwrap().unwrap().slug,"verifier");
         assert!(saved.finish_support("Second result").unwrap().is_none());

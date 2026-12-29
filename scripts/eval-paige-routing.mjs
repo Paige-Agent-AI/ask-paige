@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
+import {prepareEngineering, assessEngineering} from "./engineering-journey.mjs";
 
 const source = "export function sum(values) {\n  return values.reduce((total, value) => total + value);\n}\n";
 const baselineHash = createHash("sha256").update(source).digest("hex");
@@ -29,6 +30,25 @@ function prepare(root) {
 
 function details(event) {
   try { return JSON.parse(event?.details ?? "{}") ?? {}; } catch { return {}; }
+}
+
+// The selected catalog label is not evidence of who served a request. A
+// qualified alias map belongs to Model Fabric. Don't guess mappings here.
+export function observedRoute(events, gateway, requested) {
+  const rounds=events.filter(e=>e.kind==="model_turn" && e.tool==="model_round").map(details);
+  const label=s=>typeof s==="string" && /^[a-zA-Z0-9 ._:/-]{1,128}$/.test(s) && s.trim() ? s : null;
+  const models=[...new Set(rounds.map(r=>label(r.reported_model)))];
+  const providers=[...new Set(rounds.map(r=>label(r.provider)))];
+  const identity=!rounds.length || models.includes(null) ? "unknown" :
+    models.length===1 && models[0]===requested ? "exact" : "unreconciled";
+  const provider=providers.length===1 ? providers[0] : null;
+  const needsProvider=["omniroute","openrouter-direct","opencode-go"].includes(gateway);
+  const counts=rounds.length>0 && rounds.every(r=>Number.isSafeInteger(r.returned_tool_calls)
+    && r.returned_tool_calls>=0);
+  const calls=counts ? rounds.reduce((sum,r)=>sum+r.returned_tool_calls,0) : null;
+  const complete=identity==="exact" && providers.length===1 && (!needsProvider || !!provider)
+    && calls===events.filter(e=>e.kind==="tool_start").length;
+  return {identity,reported_models:models,reported_provider:provider,reported_calls:calls,complete};
 }
 
 function summary(recordFile, turn, expectedModel) {
@@ -188,10 +208,11 @@ function discoveryTrace(key, document, turn, gateway, model, pairedModes) {
   const listFirst = listed>=0 && listed<found && requestedBetween(0,listed) && requestedBetween(listed+1,found)
     && events.findIndex(e=>e.kind==="tool_start" && e.tool==="search_files")>listed
     && events.findIndex(e=>e.kind==="tool_start" && e.tool==="read_file")>found;
-  const matched = route && scoped && paired && modelRequested && found>=0 && opened>found && verified && answered &&
+  const observed=observedRoute(events,gateway,model);
+  const matched = route && observed.complete && scoped && paired && modelRequested && found>=0 && opened>found && verified && answered &&
     (!pairedModes || (listFirst && events.every((e,i)=>e.actor==="agent" && Number.isSafeInteger(e.timestamp)
       && (i===0 || events[i-1].timestamp<=e.timestamp))));
-  return {matched, gateway, model, route, scoped, listed_before_search:listFirst, search_hit:found>=0, verified_read:verified,
+  return {matched, gateway, model, route, observed, scoped, listed_before_search:listFirst, search_hit:found>=0, verified_read:verified,
     answered, paired, model_requested:modelRequested, rounds:rounds.length, tool_results:tools.length,
     elapsed_ms:last && last.timestamp>=events[0].timestamp ? last.timestamp-events[0].timestamp : null,
     independent_review:"required"};
@@ -209,7 +230,8 @@ export function assessMatchedDiscovery(key, document, planTurn, buildTurn, gatew
   const end = chat.execution.filter(e=>e.turn_id===planTurn).at(-1);
   const start = chat.execution.find(e=>e.turn_id===buildTurn);
   const sameChatInOrder = lastPlan>=0 && firstBuild>lastPlan && start?.timestamp>=end?.timestamp;
-  return {read_trace_match:plan.matched && build.matched && sameChatInOrder, sameChatInOrder, plan, build,
+  const sameProvider = plan.observed.reported_provider===build.observed.reported_provider;
+  return {read_trace_match:plan.matched && build.matched && sameChatInOrder && sameProvider, sameChatInOrder, sameProvider, plan, build,
     mode_source:"operator supplied, verify against UI and dispatch evidence",
     still_required:["exact image","mode and current grant","proposal quality","source unchanged",
       "denials","approved build effects and recovery","independent review"]};
@@ -265,13 +287,28 @@ export function assessComparison(document, turn, gateway, model) {
     answer?.role === "assistant" && typeof text === "string" && text.includes("[rust-tests]") &&
     text.includes("[node-24-tests]") && text.includes("node:test") && text.includes("#[test]") &&
     (!pages.some(p=>p?.truncated) || /\b(partial|truncated|excerpts?)\b/i.test(text));
-  return { matched: route && sequence && sources && citations, route, sequence, sources, citations,
+  const observed=observedRoute(events,gateway,model);
+  return { matched: route && observed.complete && sequence && sources && citations, route, observed, sequence, sources, citations,
     independent_review:"required", semantic_comparison:"requires human assessment" };
 }
 
 if (import.meta.main) {
 const [action, ...args] = process.argv.slice(2);
-if (action === "check-matched-discovery" && args.length === 6) {
+if (action === "prepare-engineering" && args.length === 1) {
+  console.log(JSON.stringify(prepareEngineering(args[0]),null,2));
+} else if (action === "check-engineering" && args.length === 5) {
+  const [key,file,...expected]=args;
+  const json=name=>JSON.parse(fs.readFileSync(name,"utf8").replace(/^\uFEFF/,""));
+  const document=json(file);
+  const result=assessEngineering(json(key),document,...expected);
+  const [turn,gateway,model]=expected;
+  const events=document.chats.find(c=>c.messages.some(m=>m.turn_id===turn))
+    .execution.filter(e=>e.turn_id===turn);
+  result.observed=observedRoute(events,gateway,model);
+  result.matched=result.matched && result.observed.complete;
+  console.log(JSON.stringify(result,null,2));
+  if (!result.matched) process.exitCode=1;
+} else if (action === "check-matched-discovery" && args.length === 6) {
   const [key,file,...expected] = args;
   const json = name=>JSON.parse(fs.readFileSync(name,"utf8").replace(/^\uFEFF/, ""));
   const result=assessMatchedDiscovery(json(key),json(file),...expected);
@@ -300,6 +337,6 @@ if (action === "check-matched-discovery" && args.length === 6) {
   console.log(JSON.stringify({ results }, null, 2));
   if (!results.every((result) => result.passed)) process.exitCode = 1;
 } else {
-  throw Error("Usage: node scripts/eval-paige-routing.mjs prepare <new-dir> | compare <coding-combo-model-id> <chats.json> <turn> <chats.json> <turn> | prepare-discovery <new-dir> | check-discovery <key.json> <chats.json> <turn> <gateway> <model> | check-comparison <chats.json> <turn> <gateway> <model> | check-matched-discovery <key.json> <chats.json> <plan-turn> <build-turn> <gateway> <model>");
+  throw Error("Usage: node scripts/eval-paige-routing.mjs prepare-engineering <new-dir> | check-engineering <key.json> <chats.json> <turn> <gateway> <model> | prepare <new-dir> | compare <coding-combo-model-id> <chats.json> <turn> <chats.json> <turn> | prepare-discovery <new-dir> | check-discovery <key.json> <chats.json> <turn> <gateway> <model> | check-comparison <chats.json> <turn> <gateway> <model> | check-matched-discovery <key.json> <chats.json> <plan-turn> <build-turn> <gateway> <model>");
 }
 }

@@ -5,6 +5,100 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+// These receipts may accompany the user's and assistant's own words. They
+// never become model messages, grant access, or prove a full source read.
+pub(crate) fn read_exchange(
+    events: &[&crate::chats::ExecutionEvent],
+    model: &ModelCandidate,
+    roster: &[crate::team::Member],
+    root: &str,
+) -> bool {
+    let [first, middle @ .., last] = events else { return false };
+    if first.kind != "model_turn" || first.tool != "select_model" || first.outcome != "selected"
+        || first.actor != "agent" || events.iter().any(|e| e.gateway != model.gateway || e.model != model.id) {
+        return false;
+    }
+
+    // A named analyst is local to this project and this chat. Only their
+    // visible answer can carry over. Never add their assignment to history.
+    let analyst = last.kind == "handoff";
+    let actor = last.actor.as_str();
+    let handoff = |e: &crate::chats::ExecutionEvent, outcome: &str| {
+        let Ok(d) = serde_json::from_str::<Value>(&e.details) else { return false };
+        e.kind == "handoff" && e.tool == crate::team::DESKTOP_DELEGATE
+            && e.outcome == outcome && e.actor == actor && d["workspace"] == root
+            && d["parent"] == "PAIGE" && d["model_route"]["gateway"] == model.gateway
+            && d["model_route"]["model"] == model.id && roster.iter().any(|m|
+                actor.strip_prefix('@') == Some(m.slug.as_str())
+                    && d["slug"] == m.slug && d["name"] == m.name)
+    };
+    if analyst {
+        if !handoff(last, "replied") { return false; }
+    } else if actor != "agent" || last.kind != "model_turn" || last.tool != "final_answer"
+        || last.outcome != "complete" { return false; }
+
+    let mut ids = HashSet::new();
+    let mut pending = None;
+    let mut assigned = !analyst;
+    let mut outstanding = 0;
+    let mut answered = false;
+    let mut rounds = 0;
+    for e in middle {
+        if answered { return false; }
+        if e.kind == "context" && e.tool == "skill" && e.outcome == "applied"
+            && e.actor == "agent" && rounds == 0 {
+            let Ok(d) = serde_json::from_str::<Value>(&e.details) else { return false };
+            if d["selection"] != "automatic" || !matches!(d["skill_id"].as_str(),
+                Some("regression-testing" | "code-review" | "source-verification")) { return false; }
+            continue;
+        }
+        if !assigned && handoff(e, "assigned") {
+            assigned = true;
+            continue;
+        }
+        if !assigned || e.actor != actor { return false; }
+        match (e.kind.as_str(), e.tool.as_str(), e.outcome.as_str()) {
+            ("model_turn", "model_round", outcome) if pending.is_none() && outstanding == 0 => {
+                let Ok(d) = serde_json::from_str::<Value>(&e.details) else { return false };
+                let Some(count) = d["returned_tool_calls"].as_u64() else { return false };
+                rounds += 1;
+                match (outcome, count) {
+                    ("answered", 0) => answered = true,
+                    ("tools_returned", 1..) => outstanding = count,
+                    _ => return false,
+                }
+            }
+            ("tool_start", name, "started") if outstanding > 0 && pending.is_none() && matches!(name,
+                "list_files" | "search_files" | "read_file" | "git_status" | "git_log" | "git_diff" |
+                "git_branches" | "git_worktrees" | "capabilities_status" | "read_acceptance_register") => {
+                let Ok(d) = serde_json::from_str::<Value>(&e.details) else { return false };
+                let Some(id) = d["call_id"].as_str().filter(|s| !s.trim().is_empty()) else { return false; };
+                if !ids.insert(id.to_owned()) { return false; }
+                pending = Some(name);
+            }
+            ("tool", name, "ok" | "error") if pending == Some(name) => {
+                pending = None;
+                outstanding -= 1;
+            }
+            _ => return false,
+        }
+    }
+    answered
+}
+
+// Local connector results and specialist assignments must stay in their own
+// transcript. Check the terminal record before omitting an entire pair.
+pub(crate) fn web_exchange(events: &[&crate::chats::ExecutionEvent], route: &str) -> bool {
+    let tool=match route {
+        crate::web_search::READ_ROUTE=>crate::web_search::READ_TOOL,
+        crate::web_search::ROUTE=>"web_search",
+        _=>return false,
+    };
+    matches!(events,[read,end] if read.kind=="tool" && read.tool==tool && matches!(read.outcome.as_str(),"ok"|"error")
+        && end.kind=="connector_turn" && end.tool=="final_answer" && end.outcome=="complete")
+        && events.iter().all(|e|e.model.is_empty() && e.gateway==route && e.actor=="agent")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub(crate) struct FileEdit {
     pub(crate) path: String,
@@ -246,7 +340,7 @@ mod tests {
             return;
         }
         let chat=ChatsStore::new_build_fixture(&root);
-        ChatsStore::begin_checked_turn(Some(&chat), &task.turn_id, "Compare test runners for our demo.".into(),
+        ChatsStore::begin_checked_turn(Some(&chat), &task.turn_id, "Compare test runners for our demo. PRIVATE_REQUEST_QUOTE".into(),
             false,None,Some(&root)).unwrap();
         let args=json!({"source_id":"by-topic","topic":"Compare Rust and Node test runners"});
         task.begin_round(json!({"role":"assistant","tool_calls":[{"id":"pair","type":"function",
@@ -308,7 +402,7 @@ mod tests {
         for reference in sources.values() {assert!(links.contains(&reference.url));}
         drop(zip);
         let answer=ChatMessage{role:"assistant".into(),turn_id:Some(event.turn_id.clone()),
-            text:"The example report has both references.".into(),model:None,model_label:None,
+            text:"The example report has both references. PRIVATE_ANSWER_QUOTE #[test] node:test".into(),model:None,model_label:None,
             gateway:Some("test-harness".into()),tool_events:vec![]};
         for _ in 0..2 { ChatsStore::record(&chat,&event,Some(answer.clone())).unwrap(); }
         assert!(ChatsStore::checkpoint(&chat,true).unwrap().is_none());
@@ -319,6 +413,7 @@ mod tests {
         let memory=json!(ChatsStore::project_memory(&next,&root).unwrap()).to_string();
         assert!(memory.contains("rust-tests") && memory.contains("node-24-tests"));
         assert!(!memory.contains("#[test]") && !memory.contains("node:test"));
+        assert!(!memory.contains("PRIVATE_REQUEST") && !memory.contains("PRIVATE_ANSWER"));
         assert!(ChatsStore::project_memory(&next,"other-project").unwrap().is_empty());
         println!("Reopened {} bytes and two citations. Duplicate completion suppressed. Scoped recall OK.",bytes.len());
     }
