@@ -16,6 +16,20 @@ $LEDGER    = 'C:\Users\tonig\paige\ops\zone-ledger.jsonl'
 $SHORTCUT  = 'C:\Users\tonig\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Ask PAIGE.lnk'
 
 function Get-H16($p) { if (Test-Path $p) { (Get-FileHash $p).Hash.Substring(0,16) } else { 'MISSING' } }
+
+# Refuse any executable compiled with the test-only feature. `insecure-test-bypass` skips the native
+# owner-confirmation dialog and trusts a self-signed MCP certificate, so promoting such an image would
+# silently delete the safeguards the product is built on. Those strings are compiled in only when the
+# feature is enabled, which makes them a reliable marker on the artifact itself.
+function Assert-NotTestImage($path) {
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path))
+    $markers = @('TEST-ONLY local harness gateway', 'broker_test_force_readback_failure')
+    $hit = @($markers | Where-Object { $text.Contains($_) })
+    if ($hit.Count -gt 0) {
+        throw ('REFUSED: this executable carries test-build markers ({0}). ' +
+               'insecure-test-bypass skips native owner confirmation - it must never be promoted.') -f ($hit -join ', ')
+    }
+}
 function Stamp { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
 
 # The launch target is read from the shortcut, so status proves what the owner actually runs.
@@ -63,6 +77,7 @@ switch ($Verb) {
     'stage' {
         if (-not $From -or -not (Test-Path $From)) { throw 'stage needs -From <exe>' }
         if (-not $Id) { throw 'stage needs -Id <build id>' }
+        Assert-NotTestImage $From
         $dst = Join-Path $CUSTODY $Id
         New-Item -ItemType Directory -Force -Path $dst | Out-Null
         Copy-Item $From (Join-Path $dst 'paige-desktop.exe') -Force
@@ -88,6 +103,8 @@ switch ($Verb) {
         }
         $src = Join-Path $CUSTODY "$Id\paige-desktop.exe"
         if (-not (Test-Path $src)) { throw "staged build $Id not found in Z2" }
+        # Re-checked at promotion time, because custody content is not trusted to be what staging wrote.
+        Assert-NotTestImage $src
         $live = LiveTarget
         if ($live -ne $MAINLINE) {
             Write-Host "  WARNING: shortcut points to $live, not $MAINLINE. Refusing to promote the wrong file."
