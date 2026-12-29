@@ -77,6 +77,43 @@ already routes `identity_foundational()` on every path, extend, don't rebuild).
   packaged app, receipts as evidence, non-author review per standard. Wire into existing
   `test:journey:uia` + live scripts — no new test technology.
 
+## Phase E — identity & authority parity (from the §3 lifecycle trace, `MODEL-FABRIC-LIFECYCLE.md`)
+
+**E1. Route-invariant identity.** Three work lanes bypass the canonical
+`identity_foundational()` seam: sovereign ENGINEERING uses an ad-hoc string (ask.rs:735),
+private-Build round-1 sends **no identity** (:7604-7606), untrusted Go chat gets two sentences
+(:5360-5368). One PAIGE across routes (§2) requires every turn — any route, any lane — to carry
+the canonical persona block; native-only `persona_full` stays (privacy-consistent).
+
+**E2. External payload locality.** `identity_extended()` embeds local absolute paths
+(e.g. the custody register, identity.rs:240) and reaches **trusted Go work lanes** via the
+:8918 fall-through. External routes must receive the condensed, path-free identity; add a
+per-route payload budget/provenance test (the current `<4608` test covers only the condensed
+block). Owner decision embedded here: is any local path acceptable in third-party payloads at
+all? Proposed: none.
+
+**E3. One eligibility authority.** 13 sites compute qualified/trusted/allowed (trace §B);
+config roster (#2/#3/#4) claims runtime authority while four const-based gates (#1/#5/#8/#9)
+actually decide — producing today's exact divergence (roster-qualified, const-blocked → silent
+chat-only). Converge on one registry read by every gate; consts become seed defaults only.
+
+**E4. Revocation must show.** `broker_status` caches grant read/write without rechecking
+`scope::effective_access` (broker.rs:481-498 vs :356-375) — a revoked root keeps advertising
+**Active** in the UI until a dispatch fails. Derive status from the same authority the
+dispatcher enforces.
+
+**E5. Go "Project work" revocability conflict — needs owner decision.** `route_trusted`
+returns true from sealed-key presence alone (ask.rs:5234) even when the config list is cleared,
+contradicting the native confirm's "Revoke this any time" promise (:2192) and visibly
+disagreeing across two panels (§B#7/#13). Options: (a) config list authoritative (revoke
+truly revokes) — recommended; (b) keep key-presence trust and correct the copy. Either is a
+semantic change to Go work authorization; not unilateral.
+
+**E6. UI honesty pass.** Gate Resume on live hours/link state; one trust source for both
+panels; disable Build affordance for routes that can't serve it; filter slash-commands/workflow
+cards by runtime-gate equivalence (trace §C 1-7). Each is display-only, derived from
+enforcement data — never a second authority.
+
 ## Deliberately NOT proposed (conflicts with fixed constraints)
 
 - Silent fallback chains across providers (only opt-in, receipted, announced).
