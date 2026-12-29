@@ -3,7 +3,43 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {prepareDiscovery,assessDiscovery} from "./eval-paige-routing.mjs";
+import {createHash} from "node:crypto";
+import {prepareDiscovery,assessDiscovery,comparisonPrompt,assessComparison} from "./eval-paige-routing.mjs";
+
+test("comparison grader needs round-trip evidence on one route, not a plausible reply",()=>{
+  const meta={turn_id:"one",gateway:"test-harness",model:"fixture"};
+  const event=(kind,tool,outcome,timestamp,data={})=>({...meta,actor:"agent",kind,tool,outcome,timestamp,details:JSON.stringify(data)});
+  const page=(source_id,url,retrieval_url,excerpt)=>({source_id,source:{url},retrieval_url,
+    excerpt,excerpt_sha256:createHash("sha256").update(excerpt).digest("hex"),
+    untrusted_data:true,truncated:true,retrieved_at_ms:4});
+  const pair={...page("rust-tests","https://doc.rust-lang.org/book/ch11-01-writing-tests.html",
+    "https://raw.githubusercontent.com/rust-lang/book/main/src/ch11-01-writing-tests.md","#[test]"),
+    comparison_source:page("node-24-tests","https://nodejs.org/docs/latest-v24.x/api/test.html",
+      "https://raw.githubusercontent.com/nodejs/node/v24.x/doc/api/test.md","node:test")};
+  const chat={messages:[{role:"user",text:comparisonPrompt,turn_id:"one"},
+    {...meta,role:"assistant",text:"Partial. #[test] [rust-tests] vs node:test [node-24-tests]"}],
+    execution:[event("model_turn","select_model","selected",1),
+      event("model_turn","model_round","tools_returned",2),
+      event("tool_start","read_official_source","started",3,{call_id:"one"}),
+      event("plan","read_official_source","ok",5,pair),
+      event("model_turn","model_round","answered",6),
+      event("model_turn","final_answer","complete",7)]};
+  const check = c=>assessComparison({chats:[c]},"one",meta.gateway,meta.model);
+  assert.equal(check(chat).matched,true);
+  assert.equal(check(chat).independent_review,"required");
+  for (const change of [c=>c.execution.splice(1,1), c=>c.execution[2].model="other",
+      c=>c.execution[3].turn_id="elsewhere", c=>c.execution[4].gateway="other",
+      c=>c.execution[3].details=JSON.stringify({...pair,excerpt:"#[test] changed"}),
+      c=>c.execution[3].details=JSON.stringify({...pair,comparison_source:pair}),
+      c=>c.execution[3].details=JSON.stringify({...pair,retrieved_at_ms:1}),
+      c=>c.execution[3].details=JSON.stringify({...pair,retrieval_url:"https://example.invalid"}),
+      c=>c.messages[1].text=c.messages[1].text.replace("Partial","Full"),
+      c=>c.execution[5].outcome="error"]) {
+    const copy=structuredClone(chat);
+    change(copy);
+    assert.equal(check(copy).matched,false);
+  }
+});
 
 test("discovery grader rejects missing, unrelated and incomplete evidence (synthetic receipts)", t=>{
   const dir = fs.mkdtempDisposableSync(path.join(os.tmpdir(),"paige-discovery-eval-"));

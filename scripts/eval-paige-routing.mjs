@@ -174,9 +174,68 @@ export function assessDiscovery(key, document, turn, gateway, model) {
     independent_review:"required"};
 }
 
+// Same offline grader, different journey. No account, network or chat write.
+// Evidence of a model-requested comparison is distinct from report acceptance.
+export const comparisonPrompt = "Compare the Rust and Node 24 test runners using both official references in one lookup. Cite [rust-tests] and [node-24-tests], explain one difference and say which sources were partial. No changes.";
+const references = {
+  "rust-tests": ["https://doc.rust-lang.org/book/ch11-01-writing-tests.html",
+    "https://raw.githubusercontent.com/rust-lang/book/main/src/ch11-01-writing-tests.md", "#[test]"],
+  "node-24-tests": ["https://nodejs.org/docs/latest-v24.x/api/test.html",
+    "https://raw.githubusercontent.com/nodejs/node/v24.x/doc/api/test.md", "node:test"]
+};
+
+export function assessComparison(document, turn, gateway, model) {
+  if (!turn || !model || !["sovereign","omniroute","openrouter-direct","opencode-go","magnitude","test-harness"].includes(gateway))
+    throw Error("Name the exact turn, gateway and model.");
+  const chats = document.chats.filter(c => c.messages.some(m => m.turn_id === turn));
+  if (chats.length !== 1) throw Error("A unique saved turn is required.");
+  const messages = chats[0].messages.filter(m => m.turn_id === turn);
+  const events = chats[0].execution.filter(e => e.turn_id === turn);
+  const [question, answer] = messages;
+  const routed = e => e?.gateway === gateway && e?.model === model;
+  const route = routed(answer) && events.every(routed);
+  const trace = events.filter(e => !(e.kind === "context" && e.tool === "skill" && e.outcome === "applied"));
+  const expected = [
+    ["model_turn","select_model","selected"],
+    ["model_turn","model_round","tools_returned"],
+    ["tool_start","read_official_source","started"],
+    ["plan","read_official_source","ok"],
+    ["model_turn","model_round","answered"],
+    ["model_turn","final_answer","complete"],
+  ];
+  const id = details(trace[2]).call_id;
+  const sequence = trace.length === expected.length && typeof id === "string" && !!id.trim()
+    && trace.every((e,i) => e.kind === expected[i][0] && e.tool === expected[i][1]
+      && e.outcome === expected[i][2] && e.actor === "agent" && Number.isSafeInteger(e.timestamp)
+      && (i === 0 || trace[i-1].timestamp <= e.timestamp));
+  const receipt = details(trace[3]);
+  const pages = [receipt, receipt.comparison_source];
+  const sources = new Set(pages.map(p=>p?.source_id)).size === 2 && pages.every(p => {
+    if (!p || !Object.hasOwn(references,p.source_id)) return false;
+    const [url, origin, anchor] = references[p.source_id];
+    return p.source?.url === url && p.retrieval_url === origin &&
+      p.untrusted_data === true && Number.isSafeInteger(p.retrieved_at_ms) &&
+      p.retrieved_at_ms >= trace[2]?.timestamp && p.retrieved_at_ms <= trace[3]?.timestamp &&
+      typeof p.truncated === "boolean" && typeof p.excerpt === "string" &&
+      p.excerpt.includes(anchor) && digest(p.excerpt) === p.excerpt_sha256;
+  });
+  const text = answer?.text;
+  const citations = messages.length === 2 && question?.role === "user" && question.text === comparisonPrompt &&
+    answer?.role === "assistant" && typeof text === "string" && text.includes("[rust-tests]") &&
+    text.includes("[node-24-tests]") && text.includes("node:test") && text.includes("#[test]") &&
+    (!pages.some(p=>p?.truncated) || /\b(partial|truncated|excerpts?)\b/i.test(text));
+  return { matched: route && sequence && sources && citations, route, sequence, sources, citations,
+    independent_review:"required", semantic_comparison:"requires human assessment" };
+}
+
 if (import.meta.main) {
 const [action, ...args] = process.argv.slice(2);
-if (action === "prepare-discovery" && args.length===1) {
+if (action === "check-comparison" && args.length === 4) {
+  const [file, ...expected] = args;
+  const result = assessComparison(JSON.parse(fs.readFileSync(file,"utf8").replace(/^\uFEFF/, "")), ...expected);
+  console.log(JSON.stringify(result,null,2));
+  if (!result.matched) process.exitCode=1;
+} else if (action === "prepare-discovery" && args.length===1) {
   console.log(JSON.stringify(prepareDiscovery(args[0]), null, 2));
 } else if (action === "check-discovery" && args.length===5) {
   const [key,record,...expected] = args;
@@ -194,6 +253,6 @@ if (action === "prepare-discovery" && args.length===1) {
   console.log(JSON.stringify({ results }, null, 2));
   if (!results.every((result) => result.passed)) process.exitCode = 1;
 } else {
-  throw Error("Usage: node scripts/eval-paige-routing.mjs prepare <new-dir> | compare <coding-combo-model-id> <chats.json> <turn> <chats.json> <turn> | prepare-discovery <new-dir> | check-discovery <key.json> <chats.json> <turn> <gateway> <model>");
+  throw Error("Usage: node scripts/eval-paige-routing.mjs prepare <new-dir> | compare <coding-combo-model-id> <chats.json> <turn> <chats.json> <turn> | prepare-discovery <new-dir> | check-discovery <key.json> <chats.json> <turn> <gateway> <model> | check-comparison <chats.json> <turn> <gateway> <model>");
 }
 }
