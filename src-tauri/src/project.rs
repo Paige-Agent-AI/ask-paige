@@ -299,7 +299,7 @@ fn validate_git_read_root(state: &ProjectState, root: &str) -> Result<PathBuf, S
 
 pub(crate) fn verify_pinned_git_root(root: &str) -> Result<(), String> {
     let expected = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
-    let top = run_git(&expected, &["rev-parse", "--show-toplevel"])?;
+    let top = run_workflow_git(&expected, &["rev-parse", "--show-toplevel"])?;
     let actual = std::fs::canonicalize(top.trim()).map_err(|error| error.to_string())?;
     if actual != expected {
         return Err("Pin the Git worktree itself before running Git tools in this chat.".into());
@@ -309,7 +309,7 @@ pub(crate) fn verify_pinned_git_root(root: &str) -> Result<(), String> {
 
 pub fn git_status(state: &ProjectState, root: &str) -> Result<Vec<GitFileStatus>, String> {
     let cwd = validate_git_read_root(state, root)?;
-    let out = run_git(&cwd, &["status", "--porcelain"])?;
+    let out = run_workflow_git(&cwd, &["status", "--porcelain"])?;
     let mut files = Vec::new();
     for line in out.lines() {
         if line.len() < 4 {
@@ -348,7 +348,7 @@ pub fn git_branch_info(state: &ProjectState, root: &str) -> Result<(String, Stri
 pub fn git_log(state: &ProjectState, root: &str, limit: usize) -> Result<Vec<GitLogEntry>, String> {
     let cwd = validate_git_read_root(state, root)?;
     let format = "%H|%an|%ai|%s";
-    let out = run_git(&cwd, &["log", &format!("--pretty=format:{format}"), &format!("-{limit}")])?;
+    let out = run_workflow_git(&cwd, &["log", &format!("--pretty=format:{format}"), &format!("-{limit}")])?;
     let mut entries = Vec::new();
     for line in out.lines() {
         let parts: Vec<&str> = line.splitn(4, '|').collect();
@@ -374,14 +374,11 @@ pub(crate) fn workflow_diff(state: &ProjectState, root: &str) -> Result<Vec<GitD
 
 fn git_diff_with_policy(state: &ProjectState, root: &str, staged: bool, workflow: bool) -> Result<Vec<GitDiff>, String> {
     let cwd = if workflow { validate_workflow_git_root(state, root)? } else { validate_git_read_root(state, root)? };
-    let mut args = vec!["diff"];
-    if workflow {
-        args.extend(["--no-ext-diff", "--no-textconv"]);
-    }
+    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
     if staged {
         args.push("--cached");
     }
-    let out = if workflow { run_workflow_git(&cwd, &args)? } else { run_git(&cwd, &args)? };
+    let out = run_workflow_git(&cwd, &args)?;
     let mut diffs = Vec::new();
     let mut current_path = String::new();
     let mut current_patch = String::new();
@@ -428,7 +425,7 @@ fn git_diff_with_policy(state: &ProjectState, root: &str, staged: bool, workflow
 
 pub fn git_branches(state: &ProjectState, root: &str) -> Result<Vec<String>, String> {
     let cwd = validate_git_read_root(state, root)?;
-    let out = run_git(&cwd, &["branch", "--list"])?;
+    let out = run_workflow_git(&cwd, &["branch", "--list"])?;
     Ok(out
         .lines()
         .map(|l| l.trim_start_matches('*').trim().to_string())
@@ -575,19 +572,23 @@ pub(crate) fn provision_worktree_sync(app: &AppHandle, owner: usize, root: &str,
 pub fn git_worktree_list(state: &ProjectState, root: &str) -> Result<Vec<GitWorktreeInfo>, String> {
     let cwd = validate_git_read_root(state, root)?;
     let out = run_git(&cwd, &["worktree", "list", "--porcelain"])?;
+    Ok(parse_worktrees(out.lines(),&cwd))
+}
+
+fn parse_worktrees<'a>(lines: impl Iterator<Item=&'a str>, cwd: &Path) -> Vec<GitWorktreeInfo> {
     let mut worktrees = Vec::new();
     let mut current_path = String::new();
     let mut current_branch = String::new();
     let mut current_head = String::new();
 
-    for line in out.lines() {
+    for line in lines {
         if let Some(rest) = line.strip_prefix("worktree ") {
             if !current_path.is_empty() {
                 worktrees.push(GitWorktreeInfo {
                     path: current_path.clone(),
                     branch: current_branch.clone(),
                     head: current_head.clone(),
-                    is_current: current_path == display_path(&cwd),
+                    is_current: Path::new(&current_path) == Path::new(&display_path(cwd)),
                 });
             }
             current_path = rest.to_string();
@@ -604,10 +605,39 @@ pub fn git_worktree_list(state: &ProjectState, root: &str) -> Result<Vec<GitWork
             path: current_path.clone(),
             branch: current_branch.clone(),
             head: current_head.clone(),
-            is_current: current_path == display_path(&cwd),
+            is_current: Path::new(&current_path) == Path::new(&display_path(cwd)),
         });
     }
-    Ok(worktrees)
+    worktrees
+}
+
+/// Git reports all linked folders, including other clients. Project only the
+/// entries inside this grant. Do not resolve or report unrelated sibling paths.
+pub(crate) fn scoped_worktrees(
+    state: &ProjectState, root: &str, cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<GitWorktreeInfo>,String> {
+    use std::sync::atomic::Ordering;
+    let cwd = validate_git_read_root(state,root)?;
+    let _hold = crate::broker::hold_project_directory(&cwd)?;
+    crate::scope::verify_attachment_scope(&cwd,Some(root))?;
+    let raw = git_sync::worktree_records(&cwd,cancel)?;
+    let display = display_path(&cwd);
+    let mut rows = Vec::new();
+    for mut row in parse_worktrees(raw.split('\0'),&cwd) {
+        if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
+        let Ok(relative) = Path::new(&row.path).strip_prefix(&display) else {continue};
+        if !relative.components().all(|c| matches!(c,std::path::Component::Normal(_))) { continue; }
+        let path = cwd.join(relative);
+        if !row.is_current && (!state.is_authorized(&path)
+            || crate::scope::verify_attachment_scope(&path,Some(root)).is_err()
+            || std::fs::canonicalize(&path).ok().as_ref()!=Some(&path)) { continue; }
+        row.path=if row.is_current {".".into()} else {relative.to_string_lossy().replace('\\',"/")};
+        rows.push(row);
+    }
+    if !rows.iter().any(|row|row.is_current) { return Err("Cannot confirm the selected worktree.".into()); }
+    if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
+    crate::scope::verify_attachment_scope(&cwd,Some(root))?;
+    Ok(rows)
 }
 
 pub fn git_create_worktree(
@@ -745,6 +775,13 @@ pub fn project_grant(
     };
     saved?;
     Ok(grant)
+}
+
+#[cfg(test)]
+pub(crate) fn inspection_fixture(root: &str) -> ProjectState {
+    let mut state=ProjectState {grants:HashMap::new(),next_id:1,store_unsupported:false};
+    register_project(&mut state,"source fixture".into(),root.to_owned(),false);
+    state
 }
 
 fn register_project(state: &mut ProjectState, name: String, root: String, workflow_only: bool) -> ProjectGrant {
@@ -1525,6 +1562,10 @@ pub(crate) mod git_sync {
             "http.sslBackend=schannel",
         ]);
         cmd
+    }
+
+    pub(super) fn worktree_records(root: &Path, cancel: &AtomicBool) -> Result<String,String> {
+        git(root, &["worktree","list","--porcelain","-z"], cancel)
     }
 
     // Local path discovery only. No model-supplied flags, pathspec magic or shell.

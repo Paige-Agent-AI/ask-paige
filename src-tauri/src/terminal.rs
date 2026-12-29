@@ -686,6 +686,42 @@ fn kill_process_tree(pid: u32) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 const SYNC_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Filter the in-memory capture before it becomes a tool receipt, checkpoint,
+/// UI event or model input. A best-effort guard, not a secret-store boundary.
+pub(crate) fn diagnostic_text(input: &str) -> (String, bool) {
+    let mut output = String::with_capacity(input.len());
+    let mut filtered = false;
+    let mut private_block = false;
+    let mut continuation = false;
+    for line in input.split_inclusive('\n') {
+        let lower = line.to_ascii_lowercase();
+        let compact: String = lower.chars().filter(|c| !matches!(c, ' ' | '\t' | '"' | '\'' | '_' | '-' | '\r' | '\0')).collect();
+        let key_start = lower.contains("-----begin ") && lower.contains("private key-----");
+        let key_end = lower.contains("-----end ") && lower.contains("private key-----");
+        let assignment = ["authorization", "apikey", "accesskey", "token", "secret", "password",
+            "passwd", "connectionstring", "cookie", "signature", "credential", "privatekey"]
+            .iter().any(|key| compact.match_indices(key).any(|(at, word)| {
+                compact[at+word.len()..].starts_with([':', '='])
+            }));
+        let url_auth = lower.split("://").skip(1).any(|s| s.split(['/', '?', '#', ' ', '\t']).next().is_some_and(|host| host.contains('@')));
+        let sensitive = private_block || key_start || key_end || continuation || assignment || url_auth
+            || ["bearer ", "--password ", "--token ", "--api-key ", "github_pat_", "ghp_", "sk-proj-", "sk-ant-", "x-api-key ", "x-amz-security-token "]
+                .iter().any(|s| lower.contains(s));
+        private_block = (private_block || key_start) && !key_end;
+        continuation = (assignment && compact.trim_end().ends_with([':', '=']))
+            || (sensitive && line.trim_end().ends_with('\\'))
+            || line.trim_end()=="[Output shortened]";
+        if sensitive {
+            filtered = true;
+            output.push_str("[Sensitive diagnostic withheld]");
+            if line.ends_with('\n') { output.push('\n'); }
+        } else {
+            output.push_str(line);
+        }
+    }
+    (output, filtered)
+}
 const SYNC_TIMEOUT_SECS: u64 = 180;
 
 #[derive(Clone, Serialize)]
@@ -1057,10 +1093,34 @@ mod tests {
 
     #[test]
     fn command_lifetime_fixture() {
+        if std::env::var("PAIGE_CHILD_FIXTURE").as_deref() == Ok("sensitive-lines") {
+            println!("compiling demo\nAuthorization: Bearer fictional-auth\nerror E0123: type mismatch");
+            eprintln!("API_KEY=fictional-key\n-----BEGIN PRIVATE KEY-----\nfictional-body\n-----END PRIVATE KEY-----\nsee src/lib.rs:71");
+            return;
+        }
         if std::env::var("PAIGE_CHILD_FIXTURE").as_deref() != Ok("terminal-sleep") { return; }
         eprintln!("fixture started");
         thread::sleep(Duration::from_secs(12));
         eprintln!("fixture finished");
+    }
+
+    #[test]
+    fn command_receipt_protects_both_streams_and_preserves_failure_context() {
+        let _scope = crate::secrets::scope_test_config_dir("diagnostic_fixture");
+        let temp = std::env::temp_dir();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "terminal::tests::command_lifetime_fixture", "--nocapture"])
+            .env("PAIGE_CHILD_FIXTURE", "sensitive-lines")
+            .current_dir(&temp).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let run = supervise(&mut cmd, "fixture".into(), &temp, &AtomicBool::new(false), Duration::from_secs(15)).unwrap();
+        assert!(run.stdout.contains("fictional-auth") && run.stderr.contains("fictional-body"));
+        let receipt = crate::ask::command_receipt(run);
+        let text = receipt.to_string();
+        assert!(!text.contains("fictional-"));
+        assert!(text.contains("error E0123") && text.contains("src/lib.rs:71"));
+        assert_eq!(receipt["exit_code"], 0);
+        assert_eq!(receipt["output_redacted"], true);
+        assert_eq!(receipt["output_complete"], false);
     }
 
     #[test]

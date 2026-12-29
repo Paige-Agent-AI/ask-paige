@@ -1,4 +1,4 @@
-param([int]$ProcessNumber,[string]$Phase)
+param([int]$ProcessNumber,[string]$Phase,[int]$ExpectedRows=77)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $p=Get-Process -Id $ProcessNumber
@@ -12,11 +12,18 @@ $any=[Windows.Automation.Condition]::TrueCondition
 function Find-FixtureId([string]$key) {
  $e.FindFirst($tree,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$key))
 }
+# Capture names, types and geometry in the same UIA query. Hundreds of
+# individual Current calls can straddle a WebView accessibility tree refresh.
+$snapshot = [Windows.Automation.CacheRequest]::new()
+foreach ($property in @('AutomationIdProperty','NameProperty','ControlTypeProperty','BoundingRectangleProperty')) {
+ $snapshot.Add([Windows.Automation.AutomationElement]::$property)
+}
 function Read-Fixture {
  $rows=0;$paused=$false;$active=$false;$focus=$false;$bench=$false;$first=-1;$offset=0;$scroll=$null;$height=0;$welcome=$false
- $items=$e.FindAll($tree,$any)
+ $scope=$snapshot.Activate()
+ try { $items=$e.FindAll($tree,$any) } finally { $scope.Dispose() }
  foreach($n in $items) {
-   $c=$n.Current
+   $c=$n.Cached
    if($c.Name -eq 'Winter survey' -or $c.Name -like 'Winter survey*') {$active=$true}
    if($c.Name -like '*Offline fixture paused for manual review*') {$paused=$true}
    if($c.AutomationId -eq 'ask-focus-toggle') {$focus=$true}
@@ -28,6 +35,7 @@ function Read-Fixture {
    }
    if($c.Name -match '^Reading marker (\d+)\.' -and $c.ControlType.ProgrammaticName -eq 'ControlType.Text'){
     $rows++
+    if ([int]$Matches[1] -ne $rows-1) { throw "Incomplete or reordered transcript at row $rows, got marker $($Matches[1])" }
     if ($height -gt 0 -and $first -lt 0 -and $c.BoundingRectangle.Bottom -gt $top+1 -and $c.BoundingRectangle.Top -lt $top+$height) {
       $first=[int]$Matches[1];$offset=$c.BoundingRectangle.Top-$top
     }
@@ -38,8 +46,9 @@ function Read-Fixture {
 for($j=0;$j -lt 45;$j++) {
  Start-Sleep -Milliseconds 100
  $facts=Read-Fixture
- if($facts.view -gt 0 -and ($facts.rows -gt 0 -or $Phase -eq 'fresh')) {break}
+ if($facts.view -gt 0 -and ($facts.rows -eq $ExpectedRows -or $Phase -eq 'fresh')) {break}
 }
+if($Phase -ne 'fresh' -and $facts.rows -ne $ExpectedRows) {throw "Incomplete initial transcript ($($facts.rows)/$ExpectedRows)"}
 if ($Phase -eq 'before' -and $facts.rows -gt 0) {
  $view=Find-FixtureId 'ask-transcript'
  if ($null -ne $facts.scroll) {
@@ -68,6 +77,9 @@ if($Phase -eq 'after') {
  for($n=0;$n -lt 6;$n++){
   Start-Sleep -Milliseconds 90
   $facts=Read-Fixture
+  if ($facts.rows -ne $ExpectedRows -or !$facts.active -or !$facts.paused -or $facts.first -lt 0) {
+   throw "Incomplete restored view at observation $($n+2), rows $($facts.rows), active=$($facts.active), paused=$($facts.paused)"
+  }
   $maxShift=[Math]::Max([double]$maxShift,[double][Math]::Abs($initial.offset-$facts.offset))
   if ($facts.first -ne $initial.first) {throw "Moved $($initial.first) to $($facts.first), rows $($facts.rows), height $($facts.view), closed=$($p.HasExited)"}
  }

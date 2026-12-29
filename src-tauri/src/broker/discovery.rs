@@ -370,10 +370,12 @@ mod tests {
     struct Fixture(std::path::PathBuf);
     impl Fixture {
         fn new() -> Self {
+            static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
-                "paige-discovery-{}-{:?}",
+                "paige-discovery-{}-{:?}-{}",
                 std::process::id(),
-                std::thread::current().id()
+                std::thread::current().id(),
+                SEQUENCE.fetch_add(1,Ordering::Relaxed)
             ));
             fs::create_dir(&dir).unwrap();
             Self(dir.canonicalize().unwrap())
@@ -588,8 +590,55 @@ mod tests {
             )
         };
         assert_eq!(run(&root, false).unwrap()["files"][0]["lines"], json!([1]));
+        let inspect = |name:&str,args:Value| crate::ask::source_lookup(
+            &lock,&root,name,&args,None,&AtomicBool::new(false));
+        let list=inspect("list_files",json!({})).unwrap();
+        assert_eq!(list["files"][0]["rel_path"],"changed.rs");
+        let hit=inspect("search_files",json!({"query":"target"})).unwrap();
+        let file=&hit["files"][0];
+        let read=inspect("read_file",json!({"path":file["rel_path"],"expected_sha256":file["sha256"]})).unwrap();
+        assert_eq!(read["content"],"fn target() {}\n");
+        assert_eq!(read["complete"],true);
+        assert!(inspect("write_file",json!({"path":"changed.rs"})).is_err());
+        fs::write(p.0.join("changed.rs"),"fn updated() {}\n").unwrap();
+        assert!(inspect("read_file",json!({"path":"changed.rs","expected_sha256":file["sha256"]})).is_err());
+        fs::write(p.0.join("long.rs"),"a".repeat(70_000)).unwrap();
+        let window=inspect("read_file",json!({"path":"long.rs"})).unwrap();
+        assert_eq!(window["complete"],false);
+        assert_eq!(window["total_bytes"],70_000);
+        let resumed=inspect("read_file",json!({"path":"long.rs","offset_bytes":window["next_offset_bytes"],
+            "expected_sha256":window["sha256"]})).unwrap();
+        assert_eq!(resumed["offset_bytes"],window["delivered_bytes"]);
+        fs::hard_link(p.0.join("long.rs"),p.0.join("alias.rs")).unwrap();
+        assert!(inspect("read_file",json!({"path":"alias.rs"})).is_err());
+        fs::remove_file(p.0.join("alias.rs")).unwrap();
         assert!(run("another project", false).is_err());
         assert!(run(&root, true).is_err());
+        let other_project=Fixture::new();
+        let git=|args:&[&str]| {
+            let output=std::process::Command::new("git").current_dir(&root)
+                .args(["-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
+                    "-c","commit.gpgSign=false","-c","core.hooksPath=NUL"])
+                .args(args).output().unwrap();
+            assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["init","-q","-b","fixture"]);
+        git(&["add","changed.rs"]);
+        git(&["commit","-q","-m","local fixture"]);
+        git(&["worktree","add","-q","-b","other-client",&display_path(&other_project.0)]);
+        let state=crate::project::inspection_fixture(&root);
+        let worktrees=|stop| crate::project::scoped_worktrees(&state,&root,&AtomicBool::new(stop));
+        let rows=worktrees(false).unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!((&rows[0].path[..],&rows[0].branch[..],rows[0].is_current),(".","fixture",true));
+        assert_eq!(rows[0].head.len(),40);
+        assert!(worktrees(true).is_err());
+        let old=rows[0].head.clone();
+        fs::write(p.0.join("changed.rs"),"fn target2() {}\n").unwrap();
+        assert_eq!(crate::project::git_status(&state,&root).unwrap().iter().filter(|v|v.path=="changed.rs").count(),1);
+        let delta=crate::project::git_diff(&state,&root,false).unwrap();
+        assert!(delta.iter().any(|d|d.patch.contains("+fn target2")));
+        assert_eq!(crate::project::git_log(&state,&root,1).unwrap()[0].hash,old);
         let child = p.0.join("client");
         fs::create_dir(&child).unwrap();
         fs::write(child.join("private.rs"), "target").unwrap();
@@ -600,12 +649,15 @@ mod tests {
         other["root"] = json!(display_path(&child));
         other["identity"] = json!(FolderIdentity::read(&other_handle).unwrap());
         set(json!([grant, other]));
+        assert!(inspect("read_file",json!({"path":"client/private.rs"})).is_err());
         assert!(
             run(&root, false)
                 .unwrap_err()
                 .contains("another project or company")
         );
         set(json!([]));
+        assert!(worktrees(false).is_err());
+        assert!(inspect("read_file",json!({"path":"changed.rs"})).is_err());
         assert!(run(&root, false).is_err());
     }
 

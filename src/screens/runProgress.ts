@@ -83,6 +83,8 @@ export function liveRunLabel(event: ExecutionEvent | undefined, tool: string | u
   if (event?.tool === "model_recovery" && event.outcome === "retrying") return "Retrying the model from saved results";
   if (tool === "run_command") return "Running the command in your project";
   if (tool === "list_files") return "Checking the project structure";
+  if (tool === "search_files") return "Searching project files";
+  if (tool === "git_worktrees") return "Checking the project’s worktrees";
   if (tool === "read_file") return "Inspecting the project files";
   if (tool === "git_diff" || tool === "git_log" || tool === "git_status") return "Reviewing the repository";
   if (tool === "write_file") return "Applying the approved edit";

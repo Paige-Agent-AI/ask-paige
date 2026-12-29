@@ -2564,7 +2564,11 @@ fn capabilities_snapshot(app: &AppHandle, mode: &str, workspace: Option<&str>) -
     })
 }
 
-fn command_receipt(result: terminal::SyncRunResult) -> serde_json::Value {
+pub(crate) fn command_receipt(result: terminal::SyncRunResult) -> serde_json::Value {
+    let (stdout, out_filtered) = terminal::diagnostic_text(&result.stdout);
+    let (stderr, err_filtered) = terminal::diagnostic_text(&result.stderr);
+    let (command, cmd_filtered) = terminal::diagnostic_text(&result.command_line);
+    let filtered = out_filtered || err_filtered || cmd_filtered;
     // Preserve the diagnostic tail even if a long compiler log exceeds the Work receipt.
     let excerpt = |text: &str| {
         if text.len() <= MAX_MESSAGE_CHARS { return text.to_owned(); }
@@ -2574,13 +2578,52 @@ fn command_receipt(result: terminal::SyncRunResult) -> serde_json::Value {
         format!("{}\n[Output shortened]\n{}", truncate(text, edge), &text[tail..])
     };
     serde_json::json!({
-        "command": result.command_line, "cwd": result.cwd,
+        "command": command, "cwd": result.cwd,
         "exit_code": (!result.killed).then_some(result.exit_code),
-        "stdout": excerpt(&result.stdout), "stderr": excerpt(&result.stderr),
+        "stdout": excerpt(&stdout), "stderr": excerpt(&stderr),
+        "output_redacted": filtered,
         "timed_out": result.timed_out, "cancelled": result.cancelled, "killed": result.killed,
-        "output_complete": result.output_complete && result.stdout.len() <= MAX_MESSAGE_CHARS
+        "output_complete": !filtered && result.output_complete && result.stdout.len() <= MAX_MESSAGE_CHARS
             && result.stderr.len() <= MAX_MESSAGE_CHARS
     })
+}
+
+// Called only after the existing turn gates. Keep the result type tied to the
+// actual operation: neither discovery nor a Git result is file-read evidence.
+fn project_file_receipt(project: bool, name: &str) -> bool {
+    project && project_call_uses_file_reader(name)
+}
+
+pub(crate) fn source_lookup(
+    broker: &Mutex<BrokerState>, root: &str, name: &str, args: &serde_json::Value,
+    workflow: Option<&WorkflowRequest>, cancel: &AtomicBool,
+) -> Result<serde_json::Value,String> {
+    if workflow.is_some_and(|w| w.workspace_root != root || w.file_scope.is_some() || w.visual.is_some()) {
+        return Err("Discovery is outside the selected workflow scope.".into());
+    }
+    match name {
+        "list_files" | "search_files" => crate::broker::discovery::discover(
+            broker, root, workflow.is_some(), args, name=="search_files", cancel),
+        "read_file" if workflow.is_none() => {
+            if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
+            let path=args["path"].as_str().ok_or("Name the source file to inspect.")?;
+            let mut read=crate::broker::read_bound_source(broker,root,path)
+                .map_err(|_|"Could not read that file in the connected project. Check its relative path and access.")?;
+            if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
+            read.path=path.to_owned();
+            file_read_window(read,args)
+        }
+        _ => Err("Expected a source inspection request.".into()),
+    }
+}
+
+fn inspection_root<'a>(workspace: Option<&'a str>, args: &serde_json::Value) -> Result<&'a str,String> {
+    let root=workspace.ok_or("Choose the Git project in this chat.")?;
+    let fields=args.as_object().ok_or("Expected Git arguments.")?;
+    if fields.get("root").is_some_and(|value| !matches!(value.as_str(),Some(""|"."|"./")) && value.as_str()!=Some(root)) {
+        return Err("Run Git tools in the project pinned to this chat.".into());
+    }
+    Ok(root)
 }
 
 fn dispatch_tool(
@@ -2595,8 +2638,12 @@ fn dispatch_tool(
     chat_id: Option<&str>,
     mut record_approval: impl FnMut(&str, &str, &str, &str) -> Result<(), String>,
 ) -> Result<serde_json::Value, String> {
-    let args: serde_json::Value =
-        serde_json::from_str(&call.args_json).unwrap_or(serde_json::json!({}));
+    let args: serde_json::Value = match serde_json::from_str(&call.args_json) {
+        Ok(value) => value,
+        Err(_) if call.name.starts_with("git_") || call.name == "provision_worktree" =>
+            return Err("Expected valid Git arguments.".into()),
+        Err(_) => serde_json::json!({}),
+    };
 
     match call.name.as_str() {
         crate::web_search::READ_TOOL => {
@@ -2604,6 +2651,11 @@ fn dispatch_tool(
             crate::web_search::model_tool_payload(url)
         }
         "read_file" => {
+            if workflow.is_none() {
+                return source_lookup(&app.state::<Mutex<BrokerState>>(),
+                    workspace.ok_or("Choose a project to inspect a source file.")?,
+                    &call.name,&args,None,cancel);
+            }
             let path = args
                 .get("path")
                 .and_then(|p| p.as_str())
@@ -2614,12 +2666,8 @@ fn dispatch_tool(
         }
         "list_files" | "search_files" => {
             let root = workspace.ok_or("Select a project for source discovery.")?;
-            if workflow.is_some_and(|w| w.workspace_root != root || w.file_scope.is_some() || w.visual.is_some()) {
-                return Err("Discovery is outside the selected workflow scope.".into());
-            }
             let request = serde_json::from_str(&call.args_json).map_err(|_| "Invalid discovery request.")?;
-            crate::broker::discovery::discover(&app.state::<Mutex<BrokerState>>(), root,
-                workflow.is_some(), &request, call.name == "search_files", cancel)
+            source_lookup(&app.state::<Mutex<BrokerState>>(),root,&call.name,&request,workflow,cancel)
         }
         "write_file" | CREATE_WORD | CREATE_XLSX | CREATE_PDF => {
             if workflow.and_then(|flow| flow.visual.as_ref()).is_some_and(|scope| scope.proposal_only) {
@@ -2799,20 +2847,20 @@ fn dispatch_tool(
             Ok(receipt)
         }
         "git_status" => {
-            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
+            let root = inspection_root(workspace,&args)?;
             let proj = app.state::<Mutex<crate::project::ProjectState>>();
             let files = crate::project::git_files(proj, root.to_string())?;
             Ok(serde_json::json!({ "files": files }))
         }
         "git_log" => {
-            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
-            let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(10) as usize;
+            let root = inspection_root(workspace,&args)?;
+            let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(10).clamp(1,100) as usize;
             let proj = app.state::<Mutex<crate::project::ProjectState>>();
             let entries = crate::project::git_log_cmd(proj, root.to_string(), limit)?;
             Ok(serde_json::json!({ "commits": entries }))
         }
         "git_diff" => {
-            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
+            let root = inspection_root(workspace,&args)?;
             let staged = args.get("staged").and_then(|s| s.as_bool()).unwrap_or(false);
             let proj = app.state::<Mutex<crate::project::ProjectState>>();
             let diffs = if let Some(flow) = workflow {
@@ -2823,18 +2871,17 @@ fn dispatch_tool(
             Ok(serde_json::json!({ "diffs": diffs }))
         }
         "git_branches" => {
-            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
+            let root = inspection_root(workspace,&args)?;
             let proj = app.state::<Mutex<crate::project::ProjectState>>();
             let branches = crate::project::git_branches_cmd(proj, root.to_string())?;
             Ok(serde_json::json!({ "branches": branches }))
         }
-        // Surface==dispatchable fix: git_worktrees is in the bound read surface, so it needs
-        // a real handler; previously the project branch swallowed all calls into read_file.
         "git_worktrees" => {
-            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
-            let proj = app.state::<Mutex<crate::project::ProjectState>>();
-            let worktrees = crate::project::git_worktrees_cmd(proj, root.to_string())?;
-            Ok(serde_json::json!({ "worktrees": worktrees }))
+            let root = inspection_root(workspace,&args)?;
+            let state = app.state::<Mutex<crate::project::ProjectState>>();
+            let rows = crate::project::scoped_worktrees(&state.lock().unwrap(),root,cancel)?;
+            require_active_chat_project(app,Some(root))?;
+            Ok(serde_json::json!({"worktrees":rows,"scope":"pinned project only"}))
         }
         "git_create_branch" => {
             if mode != "build" {
@@ -2892,14 +2939,13 @@ fn dispatch_tool(
             if mode != "build" {
                 return Err("PLAN mode does not provision worktrees".to_string());
             }
-            let root = args.get("root").and_then(|r| r.as_str()).or(workspace)
-                .ok_or("missing root")?.to_string();
+            let root = inspection_root(workspace, &args)?;
             let branch = args.get("branch").and_then(|b| b.as_str()).ok_or("missing branch")?
                 .to_string();
             let window = app.get_webview_window("main")
                 .ok_or("No application window for the owner confirmation.")?;
             let owner = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
-            let created = crate::project::provision_worktree_sync(app, owner, &root, &branch)?;
+            let created = crate::project::provision_worktree_sync(app, owner, root, &branch)?;
             Ok(serde_json::json!({ "path": created, "note": "Worktree created after the owner's native confirmation. Ask the owner to pin this chat to it, then continue Engineering there." }))
         }
         other => Err(format!("unknown tool: {other}")),
@@ -5784,7 +5830,7 @@ pub fn ask_set_reasoning_level(level: String) -> Result<serde_json::Value, Strin
 // the runtime returns a tool name that was never offered.
 fn native_tool_allowed(name: &str) -> bool {
     matches!(name, "read_file" | "list_files" | "search_files" | "write_file" | "run_command"
-        | "git_status" | "git_log" | "git_diff" | "git_branches" | "git_create_branch"
+        | "git_status" | "git_log" | "git_diff" | "git_branches" | "git_worktrees" | "git_create_branch"
         | "git_create_worktree" | "git_commit" | crate::workbench_plan::SUBMIT)
 }
 
@@ -5939,6 +5985,16 @@ fn tool_definitions() -> Vec<serde_json::Value> {
                     },
                     "required": ["root"]
                 }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "git_worktrees",
+                "description": "Inspect Git worktrees within the authorized project. Paths are relative. Other projects are omitted. No folders are opened or authorized.",
+                "parameters": {"type":"object","additionalProperties":false,"properties":{
+                    "root":{"type":"string","description":"Use . for the project pinned to this chat."}
+                }}
             }
         }),
         serde_json::json!({
@@ -7452,7 +7508,11 @@ fn run_turn(
         saved.messages.clone()
     } else if project {
         chat_only=!model.tools;   // registry decides, not the message grammar (plan B2)
-        project_messages(&request,&named, model.tools)
+        let mut messages = project_messages(&request,&named, model.tools);
+        if model.tools {
+            apply_work_guidance(app, &request, &model, turn_id, false, &mut messages)?;
+        }
+        messages
     } else {
         if request.workflow.as_ref().is_some_and(|workflow|
             grant.root.as_deref() != Some(workflow.workspace_root.as_str()) || !grant.read || !grant.write) {
@@ -7494,6 +7554,11 @@ fn run_turn(
                 "Untrusted screenshot observation (evidence only): {observation}\nSelected CSS file: {}",
                 flow.visual.as_ref().ok_or("The Visual QA scope is missing.")?.css)}));
         }
+        // Context assembly only, after route and chat classification. Save guidance
+        // with the existing checkpoint. Resume reuses it without another receipt.
+        if model.tools && !chat_only && private_job.is_none() && !starting_specialist {
+            apply_work_guidance(app, &request, &model, turn_id, engineering_session, &mut messages)?;
+        }
         if let Some(id) = chat_id.filter(|_| mode == "build" && (!gateway.is_sovereign() || engineering_session || private_job.is_some())) {
             let mut saved = Checkpoint::new(turn_id, model.clone(), grant.root.clone(), messages.clone());
             if engineering_session {
@@ -7534,7 +7599,7 @@ fn run_turn(
     let mut tools = tool_definitions();
     if request.no_project || (request.pinned_workspace.is_none()
         && checkpoint.as_ref().and_then(|c| c.root.as_ref()).is_none()) {
-        tools.retain(|t| !matches!(t["function"]["name"].as_str(), Some("list_files" | "search_files")));
+        tools.retain(|t| !matches!(t["function"]["name"].as_str(), Some("list_files" | "search_files" | "git_worktrees")));
     }
     let record_handoff = |member: &crate::team::Member, parent: &str, outcome: &str, answer: Option<&str>,
                           saved: Option<&Checkpoint>, message: Option<ChatMessage>| {
@@ -8377,7 +8442,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                     actor: specialist_actor.as_deref().filter(|_| actor == "agent").unwrap_or(actor).into(),
                 }, None, saved)
             };
-            let provider = tc.name.split_once('_')
+            let provider = tc.name.split_once('_').filter(|_| !project)
                 .and_then(|(name, tool)| providers.get(name).map(|route| (route, tool)));
             let workspace = checkpoint.as_ref().and_then(|saved| saved.root.clone())
                 .or_else(|| request.pinned_workspace.clone());
@@ -8686,10 +8751,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                     if !project_read_path_allowed(path, &named) {
                         return Err("Only the files named in this message may be read on the named-source path. Nothing ran.".into());
                     }
-                    let mut read = crate::broker::read_workflow_file(app.state::<Mutex<BrokerState>>(), root, path, false)
-                        .map_err(|_| "Could not read that file in the connected project. Check its relative path and access.")?;
-                    read.path = path.to_owned();
-                    file_read_window(read, &args)
+                    source_lookup(&app.state::<Mutex<BrokerState>>(),root,&tc.name,&args,None,cancel)
                 } else {
                     // Every other read-surface tool (list_files, git reads, awareness tools,
                     // and future registered discovery/search tools) goes to the real dispatcher.
@@ -8749,6 +8811,8 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 Ok(v) if tc.name=="run_command" && v["cancelled"]==true =>
                     "Command stopped. Check for partial changes before retrying.".into(),
                 Ok(v) if tc.name=="run_command" && v["timed_out"]==true => "Command timed out and was stopped.".into(),
+                Ok(v) if tc.name=="run_command" && v["output_redacted"]==true =>
+                    "Sensitive command details withheld. Check the remaining diagnostics before relying on the result.".into(),
                 Ok(v) if tc.name=="run_command" && v["output_complete"]==false =>
                     "Command finished with incomplete output. Check the receipt.".into(),
                 Ok(_) if write_outcome == Some("already_applied") => "Skipped an edit already verified in this task".into(),
@@ -8859,7 +8923,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 let root = workspace.as_deref().unwrap_or_default();
                 return Err(format!("I tried to run a command outside the folder I can access. I’m authorized in {root}. If you want me to use a different folder, end this task and choose that folder for this chat."));
             }
-            if project {
+            if project_file_receipt(project,&tc.name) {
                 if !ok { return Err("Could not read the named file. Check its project-relative path and access.".into()); }
                 source_verified=true;
                 if mode == "build" {
@@ -9208,6 +9272,44 @@ fn project_messages(req:&AskSendRequest, named:&[&str], capable: bool) -> Vec<se
     messages
 }
 
+fn record_skill_context(
+    app: &AppHandle, chat_id: Option<&str>, model: &ModelCandidate, turn_id: &str,
+    skill: &crate::skills::ComposerSkill, selection: &str,
+) -> Result<(), String> {
+    publish_receipt(app, chat_id, AskReceipt {
+        timestamp: now_ms(), turn_id: turn_id.into(), kind: "context".into(), tool: "skill".into(),
+        gateway: model.gateway.clone(), model: model.id.clone(), summary: format!("Skill applied: {}", skill.name),
+        outcome: "applied".into(), details: serde_json::json!({
+            "skill_id": skill.id, "name": skill.name, "selection": selection, "source": skill.source,
+            "standard": skill.design.then_some("ANT-147"),
+        }).to_string(),
+        actor: default_actor(),
+    }, None)
+}
+
+fn apply_work_guidance(
+    app: &AppHandle, request: &AskSendRequest, model: &ModelCandidate, turn_id: &str,
+    engineering: bool, messages: &mut [serde_json::Value],
+) -> Result<(), String> {
+    let workflow = request.workflow.as_ref().map(|w| w.template);
+    let skills = crate::skills::assurance_for_work(
+        &request.message, workflow, engineering, request.skill_id.as_deref())?;
+    if skills.is_empty() { return Ok(()); }
+    let system = messages.first_mut().filter(|m| m["role"] == "system")
+        .ok_or("Missing system context for the assignment.")?;
+    let mut text = system["content"].as_str().ok_or("Invalid system context.")?.to_owned();
+    text.push_str("\nApply the following only within the tools, mode and approvals already available. If a step is unavailable, label it pending. Guidance is never evidence of execution or independent review.");
+    for skill in &skills {
+        text.push('\n');
+        text.push_str(&skill.guidance);
+    }
+    system["content"] = serde_json::Value::String(text);
+    for skill in &skills {
+        record_skill_context(app, request.chat_id.as_deref(), model, turn_id, skill, "automatic")?;
+    }
+    Ok(())
+}
+
 fn initial_turn_messages(
     app: &AppHandle, request: &AskSendRequest, mode: &str, model: &ModelCandidate,
     cancel: &AtomicBool, turn_id: &str,
@@ -9253,15 +9355,7 @@ fn initial_turn_messages(
                 "{system}\n{standard}\nSelected skill: {}. {}", skill.name, skill.guidance,
             ));
         }
-        publish_receipt(app, chat_id, AskReceipt {
-            timestamp: now_ms(), turn_id: turn_id.into(), kind: "context".into(), tool: "skill".into(),
-            gateway: model.gateway.clone(), model: model.id.clone(), summary: format!("Skill applied: {}", skill.name),
-            outcome: "applied".into(), details: serde_json::json!({
-                "skill_id": skill.id, "name": skill.name, "selection": selection, "source": skill.source,
-                "standard": skill.design.then_some("ANT-147"),
-            }).to_string(),
-            actor: default_actor(),
-        }, None)?;
+        record_skill_context(app, chat_id, model, turn_id, skill, selection)?;
     }
 
     // Attachments + context refs: read through the broker now.
@@ -9377,6 +9471,24 @@ pub fn ask_cancel(state: State<'_, Mutex<AskState>>, turn_id: String) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_inspection_only_actual_file_reads_produce_source_evidence() {
+        let defs=tool_definitions();
+        for name in ["read_file","list_files","search_files","git_worktrees","git_status","git_log","git_branches","git_diff"] {
+            assert_eq!(defs.iter().filter(|d| d["function"]["name"]==name).count(),1,"{name}");
+            assert!(native_tool_allowed(name) && sovereign_read_surface_allows(name,false));
+            assert_eq!(project_file_receipt(true,name),name=="read_file");
+            assert!(!project_file_receipt(false,name));
+        }
+        for args in [serde_json::json!({}),serde_json::json!({"root":"."}),serde_json::json!({"root":"./"}),serde_json::json!({"root":"here"})] {
+            assert_eq!(inspection_root(Some("here"),&args).unwrap(),"here");
+            assert!(inspection_root(None,&args).is_err());
+        }
+        for bad in [serde_json::json!({"root":22}),serde_json::json!({"root":"other"}),serde_json::json!([])] {
+            assert!(inspection_root(Some("here"),&bad).is_err());
+        }
+    }
+
     #[test]
     fn discovery_surface_and_checkpoint_keep_evidence_without_granting_edits() {
         use serde_json::json;
@@ -9697,6 +9809,26 @@ mod tests {
         assert!(replace_text_blocks("aaa", &[edit("aa", "b")]).is_err());
         assert!(replace_text_blocks("abcd", &[edit("ab", "x"), edit("bc", "y")]).is_err());
         assert!(replace_text_blocks("abc", &[edit("", "new")]).is_err());
+    }
+
+    #[test]
+    fn diagnostic_filter_preserves_safe_lines_and_never_certifies_filtered_output() {
+        let safe = "test login::password_reset ... ok\nsrc/main.rs:17: error E0425\n";
+        assert_eq!(terminal::diagnostic_text(safe), (safe.to_string(),false));
+        for leak in ["\"access_token\": \"example_value\"", "Password:\r\nexample_value",
+            "remote https://name:example_value@invalid.test/path", "X-Api-Key: example_value",
+            "Set-Cookie: example_value", "[Output shortened]\nexample_value",
+            "aWs_SeCrEt_AcCeSs_KeY=example_value", "command --token example_value"] {
+            let receipt = command_receipt(terminal::SyncRunResult {
+                command_line:"cargo test".into(),cwd:".".into(),exit_code:0,
+                stdout:format!("{leak}\n{safe}"),stderr:String::new(),
+                timed_out:false,killed:false,cancelled:false,output_complete:true,
+            });
+            assert_eq!(receipt["output_complete"],false);
+            assert_eq!(receipt["output_redacted"],true);
+            let context=model_tool_output("run_command",&receipt.to_string());
+            assert!(!context.contains("example_value") && context.contains("E0425"));
+        }
     }
 
     #[test]
