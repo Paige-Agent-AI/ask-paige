@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
@@ -657,14 +658,24 @@ fn spawn_and_manage(
 }
 
 fn kill_process_tree(pid: u32) -> Result<(), String> {
-    let status = Command::new("taskkill")
+    use std::os::windows::process::CommandExt;
+    // No project or PATH lookup. This receives only an owned child's PID.
+    let mut stop = Command::new(r"C:\Windows\System32\taskkill.exe")
+        .creation_flags(0x08000000)
         .args(["/F", "/T", "/PID", &pid.to_string()])
-        .status()
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn()
         .map_err(|e| format!("failed to run taskkill: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("taskkill exited with {status}"))
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = stop.try_wait().map_err(|e| e.to_string())? {
+            return status.success().then_some(()).ok_or_else(|| format!("taskkill exited with {status}"));
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = stop.kill();
+            return Err("Process tree stop could not be verified.".into());
+        }
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -684,6 +695,8 @@ pub struct SyncRunResult {
     pub stderr: String,
     pub timed_out: bool,
     pub killed: bool,
+    pub cancelled: bool,
+    pub output_complete: bool,
     pub command_line: String,
     pub cwd: String,
 }
@@ -698,19 +711,21 @@ pub fn run_to_completion(
     args: &[String],
     cwd: Option<&str>,
     approved: bool,
+    cancel: &AtomicBool,
 ) -> Result<SyncRunResult, String> {
     let workdir = resolve_cwd(cwd)?;
-    run_to_completion_at(command, args, &workdir, approved)
+    run_to_completion_at(command, args, &workdir, approved, cancel)
 }
 
 /// Ask PAIGE checks the broker root and obtains native confirmation before calling this.
 pub(crate) const SPAWN_FAILED: &str = "failed to spawn process: ";
 
-pub(crate) fn run_confirmed_workflow_test(command: &str, args: &[String], workdir: &Path) -> Result<SyncRunResult, String> {
-    run_to_completion_at(command, args, workdir, false)
+pub(crate) fn run_confirmed_workflow_test(command: &str, args: &[String], workdir: &Path, cancel: &AtomicBool) -> Result<SyncRunResult, String> {
+    run_to_completion_at(command, args, workdir, false, cancel)
 }
 
-fn run_to_completion_at(command: &str, args: &[String], workdir: &Path, approved: bool) -> Result<SyncRunResult, String> {
+fn run_to_completion_at(command: &str, args: &[String], workdir: &Path, approved: bool, cancel: &AtomicBool) -> Result<SyncRunResult, String> {
+    if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
     let command = command.trim().to_string();
     let risk = classify_command(&command, args);
     if risk == TerminalRisk::Privileged && !approved {
@@ -759,29 +774,55 @@ fn run_to_completion_at(command: &str, args: &[String], workdir: &Path, approved
             .env("CARGO_INCREMENTAL","0").env("CARGO_PROFILE_TEST_DEBUG","0")
             .env("CARGO_PROFILE_DEV_DEBUG","0").env("RUST_TEST_THREADS","2");
     }
+    supervise(&mut cmd, command_line, workdir, cancel, Duration::from_secs(SYNC_TIMEOUT_SECS))
+}
+
+pub(crate) const STOP_UNKNOWN: &str = "Command may still be running. Check its effects before retrying.";
+
+// Keep draining after the capture limit so a verbose test cannot deadlock on a full pipe.
+// Preserve the last diagnostics and distinguish a shortened or broken stream from success.
+fn capture(mut pipe: impl std::io::Read) -> (String, bool) {
+    use std::io::Read;
+    let mut data = Vec::new();
+    let first = pipe.by_ref().take((SYNC_MAX_OUTPUT_BYTES + 1) as u64).read_to_end(&mut data);
+    let mut complete = first.is_ok();
+    if data.len() > SYNC_MAX_OUTPUT_BYTES {
+        const HALF: usize = SYNC_MAX_OUTPUT_BYTES / 2;
+        let mut tail = std::collections::VecDeque::from(data.split_off(HALF));
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    tail.drain(..tail.len() + n - HALF);
+                    tail.extend(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => { complete = false; break; }
+            }
+        }
+        data.extend_from_slice(b"\n[Output shortened]\n");
+        data.extend(tail);
+    }
+    if !complete { data.extend_from_slice(b"\n[Output interrupted]\n"); }
+    let full = complete && data.len() <= SYNC_MAX_OUTPUT_BYTES && std::str::from_utf8(&data).is_ok();
+    (String::from_utf8_lossy(&data).into_owned(), full)
+}
+
+fn supervise(cmd: &mut Command, command_line: String, workdir: &Path, cancel: &AtomicBool, timeout: Duration) -> Result<SyncRunResult, String> {
+    if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
     let mut child = cmd.spawn().map_err(|e| format!("{SPAWN_FAILED}{e}"))?;
     let pid = child.id();
-    let mut stdout_pipe = child.stdout.take().ok_or("failed to capture stdout")?;
-    let mut stderr_pipe = child.stderr.take().ok_or("failed to capture stderr")?;
+    let stdout_pipe = child.stdout.take().ok_or(STOP_UNKNOWN)?;
+    let stderr_pipe = child.stderr.take().ok_or(STOP_UNKNOWN)?;
+    let (tx_out, rx_out) = mpsc::channel();
+    let (tx_err, rx_err) = mpsc::channel();
+    thread::spawn(move || { let _ = tx_out.send(capture(stdout_pipe)); });
+    thread::spawn(move || { let _ = tx_err.send(capture(stderr_pipe)); });
 
-    let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>();
-    let (tx_err, rx_err) = mpsc::channel::<Vec<u8>>();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        if std::io::Read::read_to_end(&mut stdout_pipe, &mut buf).is_err() {
-            // A partial stream may end with a complete-looking test summary.
-            buf.extend_from_slice(b"\n[stdout read interrupted]\n");
-        }
-        let _ = tx_out.send(buf);
-    });
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut buf);
-        let _ = tx_err.send(buf);
-    });
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(SYNC_TIMEOUT_SECS);
+    let deadline = std::time::Instant::now() + timeout;
     let mut timed_out = false;
+    let mut cancelled = false;
     let mut killed = false;
     let exit_code;
     loop {
@@ -791,35 +832,38 @@ fn run_to_completion_at(command: &str, args: &[String], workdir: &Path, approved
                 break;
             }
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    timed_out = true;
+                cancelled = cancel.load(Ordering::Acquire);
+                if cancelled || std::time::Instant::now() >= deadline {
+                    timed_out = !cancelled;
+                    let tree = kill_process_tree(pid);
+                    if tree.is_err() { let _ = child.kill(); }
+                    let until = std::time::Instant::now() + Duration::from_secs(2);
+                    while child.try_wait().map_err(|_| STOP_UNKNOWN)?.is_none() {
+                        if std::time::Instant::now() >= until { return Err(STOP_UNKNOWN.into()); }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    tree.map_err(|_| STOP_UNKNOWN)?;
                     killed = true;
-                    let _ = kill_process_tree(pid);
-                    exit_code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+                    exit_code = -1;
                     break;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return Err(format!("failed to wait for process: {e}")),
+            Err(_) => return Err(STOP_UNKNOWN.into()),
         }
     }
 
-    let stdout_bytes = rx_out.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
-    let stderr_bytes = rx_err.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
-    let cap = |b: Vec<u8>| -> String {
-        let cut = &b[..b.len().min(SYNC_MAX_OUTPUT_BYTES)];
-        let s = String::from_utf8_lossy(cut).to_string();
-        if b.len() > SYNC_MAX_OUTPUT_BYTES {
-            format!("{s}\n... [output truncated at {} bytes]", SYNC_MAX_OUTPUT_BYTES)
-        } else {
-            s
-        }
-    };
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    let received = |rx: mpsc::Receiver<(String, bool)>| rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+        .unwrap_or_else(|_| ("[Output unavailable]".into(), false));
+    let (stdout, out_ok) = received(rx_out);
+    let (stderr, err_ok) = received(rx_err);
 
     Ok(SyncRunResult {
         exit_code,
-        stdout: cap(stdout_bytes),
-        stderr: cap(stderr_bytes),
+        stdout, stderr,
+        output_complete: out_ok && err_ok && !killed,
+        cancelled,
         timed_out,
         killed,
         command_line,
@@ -999,6 +1043,55 @@ pub fn terminal_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_capture_drains_without_losing_late_errors() {
+        let mut data = vec![b'a'; SYNC_MAX_OUTPUT_BYTES * 4];
+        data.extend_from_slice(b"late diagnostic");
+        let (text, full) = capture(&data[..]);
+        assert!(!full && text.ends_with("late diagnostic") && text.len() < SYNC_MAX_OUTPUT_BYTES + 64);
+        assert!(capture(&data[..SYNC_MAX_OUTPUT_BYTES]).1);
+        assert!(!capture(&data[..SYNC_MAX_OUTPUT_BYTES+1]).1);
+        assert!(!capture(&[255][..]).1);
+    }
+
+    #[test]
+    fn command_lifetime_fixture() {
+        if std::env::var("PAIGE_CHILD_FIXTURE").as_deref() != Ok("terminal-sleep") { return; }
+        eprintln!("fixture started");
+        thread::sleep(Duration::from_secs(12));
+        eprintln!("fixture finished");
+    }
+
+    #[test]
+    fn command_lifetime_cancel_timeout_and_normal_exit() {
+        let _scope = crate::secrets::scope_test_config_dir("terminal_lifetime");
+        let temp = std::env::temp_dir();
+        let exe = std::env::current_exe().unwrap();
+        let run = |slow: bool, cancel: &AtomicBool, seconds| {
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--exact", "terminal::tests::command_lifetime_fixture", "--nocapture"])
+                .env("PAIGE_CHILD_FIXTURE", if slow {"terminal-sleep"} else {"quick"})
+                .current_dir(&temp).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            supervise(&mut cmd,"fixture".into(),&temp,cancel,Duration::from_secs(seconds))
+        };
+        let cancel = AtomicBool::new(false);
+        let normal = run(false,&cancel,8).unwrap();
+        assert!(normal.output_complete && normal.exit_code == 0 && normal.stdout.contains("1 passed"));
+        assert!(!normal.cancelled && !normal.killed && !normal.timed_out);
+        let timeout = run(true,&cancel,1).unwrap();
+        assert!(timeout.timed_out && !timeout.cancelled && timeout.killed && !timeout.output_complete);
+        let stopped = thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(900));
+                cancel.store(true,Ordering::Release);
+            });
+            run(true,&cancel,20).unwrap()
+        });
+        assert!(stopped.cancelled && stopped.killed && !stopped.timed_out && !stopped.output_complete);
+        assert!(stopped.stderr.contains("fixture started") && !stopped.stderr.contains("fixture finished"));
+        assert!(matches!(run(true,&cancel,1), Err(e) if e=="cancelled"));
+    }
 
     #[test]
     fn classify_known_commands() {

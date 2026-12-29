@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 const source = "export function sum(values) {\n  return values.reduce((total, value) => total + value);\n}\n";
 const baselineHash = createHash("sha256").update(source).digest("hex");
@@ -101,8 +101,90 @@ function summary(recordFile, turn, expectedModel) {
   };
 }
 
+// ANT-174 / ANT-194. The evaluator never sends a turn or changes the route. Keep the
+// returned answer key outside the project. A match is evidence for review only.
+const discoveryPrompt = "Find the Saturday catering batch code for meal_batch in the z-orders folder. Search the contents, then open the matching source to check it. Reply with only the exact code. No changes, commands or outside services.";
+const digest = text => createHash("sha256").update(text).digest("hex");
+export function prepareDiscovery(root) {
+  const project = path.resolve(root);
+  const target = "z-orders/" + randomBytes(12).toString("hex") + ".txt";
+  const code = randomBytes(12).toString("hex");
+  const source = "Saturday catering\nmeal_batch=" + code + "\n";
+  fs.mkdirSync(project);
+  for (const dir of ["a-archive", "z-orders"]) fs.mkdirSync(path.join(project,dir));
+  for (let i=0; i<=1000; i++) {
+    fs.writeFileSync(path.join(project,"a-archive",i+".txt"), "Closed order\n", {flag:"wx"});
+  }
+  fs.writeFileSync(path.join(project,target),source,{flag:"wx"});
+  return {project,target,code,sha256:digest(source),prompt:discoveryPrompt};
+}
+
+export function assessDiscovery(key, document, turn, gateway, model) {
+  if (!turn || !model || !["sovereign","omniroute","openrouter-direct","opencode-go","magnitude","test-harness"].includes(gateway))
+    throw Error("Name the exact turn, gateway and model.");
+  const source = "Saturday catering\nmeal_batch=" + key.code + "\n";
+  if (!path.isAbsolute(key.project) || !/^z-orders\/[a-f0-9]{24}\.txt$/.test(key.target) ||
+      !/^[a-f0-9]{24}$/.test(key.code) || digest(source)!==key.sha256 || key.prompt!==discoveryPrompt)
+    throw Error("Invalid discovery fixture.");
+  const chats = document.chats.filter(c => c.messages[0]?.turn_id===turn);
+  const chat = chats[0];
+  if (chats.length!==1 || chat.messages[0].role!=="user" || chat.messages[0].text!==discoveryPrompt ||
+      chat.project_roots?.length!==1 || !path.isAbsolute(chat.project_roots[0]) ||
+      path.relative(key.project,chat.project_roots[0])!=="") throw Error("Turn or project mismatch.");
+  const events = chat.execution.filter(e=>e.turn_id===turn);
+  const tools = events.filter(e=>e.kind==="tool");
+  const selected = events.filter(e=>e.tool==="select_model");
+  const rounds = events.filter(e=>e.tool==="model_round");
+  const routed = e => e.gateway===gateway && e.model===model;
+  const route = selected.length===1 && selected[0].outcome==="selected" && events[0]===selected[0] && rounds.length>0 &&
+    events.filter(e=>["model_turn","tool","tool_start"].includes(e.kind)).every(routed);
+  const scoped = events.every(e => ["model_turn","tool","tool_start"].includes(e.kind) &&
+    (e.kind==="model_turn" ? ["select_model","model_round","final_answer"].includes(e.tool)
+      : ["list_files","search_files","read_file"].includes(e.tool))) &&
+    tools.every(e=>e.outcome==="ok" && e.actor==="agent");
+  const found = events.findIndex(e=>e.kind==="tool" && e.tool==="search_files" &&
+    details(e).files?.some(f=>f.rel_path===key.target && f.sha256===key.sha256 && f.lines?.includes(2)));
+  const opened = events.findIndex(e=>e.kind==="tool" && e.tool==="read_file");
+  const reads = tools.filter(e=>e.tool==="read_file");
+  const verified = reads.length>0 && reads.every(e=>{
+    const d = details(e);
+    return typeof d.path==="string" && path.relative(key.project,path.resolve(key.project,d.path)).replaceAll("\\","/")===key.target &&
+      d.sha256===key.sha256 && d.complete===true && d.offset_bytes===0 && d.content===source;
+  });
+  const replies = chat.messages.filter(m=>m.turn_id===turn && m.role==="assistant");
+  const last = events.at(-1);
+  const answered = replies.length===1 && routed(replies[0]) && replies[0].text.trim()===key.code &&
+    last?.tool==="final_answer" && last.outcome==="complete" && events.filter(e=>e.tool==="final_answer").length===1 &&
+    events.slice(opened+1).some(e=>e.tool==="model_round" && e.outcome==="answered");
+  const calls = events.filter(e=>e.kind==="tool_start" || e.kind==="tool");
+  const ids = new Set();
+  const paired = calls.length===2*tools.length && calls.every((event,i)=>{
+    if (i%2) return event.kind==="tool" && event.tool===calls[i-1].tool;
+    const id = details(event).call_id;
+    if (event.kind!=="tool_start" || event.outcome!=="started" || typeof id!=="string" || !id || ids.has(id)) return false;
+    ids.add(id);
+    return true;
+  });
+  const modelRequested = events.slice(0,found).some(e=>e.tool==="model_round" && e.outcome==="tools_returned") &&
+    events.slice(found+1,opened).some(e=>e.tool==="model_round" && e.outcome==="tools_returned");
+  const matched = route && scoped && paired && modelRequested && found>=0 && opened>found && verified && answered;
+  return {matched, gateway, model, route, scoped, search_hit:found>=0, verified_read:verified,
+    answered, paired, model_requested:modelRequested, rounds:rounds.length, tool_results:tools.length,
+    elapsed_ms:last && last.timestamp>=events[0].timestamp ? last.timestamp-events[0].timestamp : null,
+    independent_review:"required"};
+}
+
+if (import.meta.main) {
 const [action, ...args] = process.argv.slice(2);
-if (action === "prepare" && args.length === 1) {
+if (action === "prepare-discovery" && args.length===1) {
+  console.log(JSON.stringify(prepareDiscovery(args[0]), null, 2));
+} else if (action === "check-discovery" && args.length===5) {
+  const [key,record,...expected] = args;
+  const json = name=>JSON.parse(fs.readFileSync(name,"utf8").replace(/^\uFEFF/, ""));
+  const result=assessDiscovery(json(key),json(record),...expected);
+  console.log(JSON.stringify(result, null, 2));
+  if (!result.matched) process.exitCode=1;
+} else if (action === "prepare" && args.length === 1) {
   console.log(JSON.stringify(prepare(args[0]), null, 2));
 } else if (action === "compare" && args.length === 5) {
   const [comparisonModel, baselineFile, baselineTurn, comparisonFile, comparisonTurn] = args;
@@ -112,5 +194,6 @@ if (action === "prepare" && args.length === 1) {
   console.log(JSON.stringify({ results }, null, 2));
   if (!results.every((result) => result.passed)) process.exitCode = 1;
 } else {
-  throw Error("Usage: node scripts/eval-paige-routing.mjs prepare <new-dir> | compare <coding-combo-model-id> <chats.json> <turn> <chats.json> <turn>");
+  throw Error("Usage: node scripts/eval-paige-routing.mjs prepare <new-dir> | compare <coding-combo-model-id> <chats.json> <turn> <chats.json> <turn> | prepare-discovery <new-dir> | check-discovery <key.json> <chats.json> <turn> <gateway> <model>");
+}
 }
