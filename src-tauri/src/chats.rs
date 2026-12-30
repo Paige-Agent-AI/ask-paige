@@ -11,7 +11,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
+pub(crate) mod review_draft;
 use crate::ask::AskReceipt;
+
+#[tauri::command(async)]
+pub(crate) fn chat_review_draft(app: AppHandle, chat_id: String, request: review_draft::Request) -> Result<review_draft::Snapshot,String> {
+    review_draft::access_native(app, chat_id, request)
+}
 use crate::broker::{self, BrokerState};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
@@ -255,6 +261,8 @@ pub struct ChatsFile {
     pub active_id: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     checkpoints: HashMap<String, Checkpoint>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    review_drafts: HashMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +274,7 @@ pub struct ChatsStore {
     pub active_id: Option<String>,
     next_id: u64,
     checkpoints: HashMap<String, Checkpoint>,
+    review_drafts: HashMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -288,7 +297,7 @@ impl ChatsStore {
     }
 
     fn load(path: &Path) -> Result<Self, String> {
-        let mut store = ChatsStore { chats: Vec::new(), active_id: None, next_id: 1, checkpoints: HashMap::new() };
+        let mut store = ChatsStore { chats: Vec::new(), active_id: None, next_id: 1, checkpoints: HashMap::new(), review_drafts: HashMap::new() };
         match fs::read(path) {
             Ok(bytes) => {
                 let file: ChatsFile = serde_json::from_slice(&bytes)
@@ -299,6 +308,7 @@ impl ChatsStore {
                 store.chats = file.chats;
                 store.active_id = file.active_id;
                 store.checkpoints = file.checkpoints;
+                store.review_drafts = file.review_drafts;
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(format!("Could not open chat history: {error}")),
@@ -316,6 +326,7 @@ impl ChatsStore {
             chats: self.chats.clone(),
             active_id: self.active_id.clone(),
             checkpoints: self.checkpoints.clone(),
+            review_drafts: self.review_drafts.clone(),
         };
         let json = serde_json::to_vec(&body)
             .map_err(|e| format!("serialize chats: {e}"))?;
@@ -407,6 +418,7 @@ impl ChatsStore {
         let pos = self.chats.iter().position(|c| c.id == id)
             .ok_or_else(|| format!("chat not found: {id}"))?;
         self.chats.remove(pos);
+        review_draft::erase(&mut self.review_drafts, id);
         self.checkpoints.remove(id);
         if self.active_id.as_deref() == Some(id) {
             self.active_id = self.chats.first().map(|c| c.id.clone());
@@ -1388,7 +1400,7 @@ mod tests {
     }
 
     fn fresh_store() -> ChatsStore {
-        let mut s = ChatsStore { chats: Vec::new(), active_id: None, next_id: 1, checkpoints: HashMap::new() };
+        let mut s = ChatsStore { chats: Vec::new(), active_id: None, next_id: 1, checkpoints: HashMap::new(), review_drafts: HashMap::new() };
         let a = s.new_chat(vec!["C:\\repo".into()], 1_000);
         let b = s.new_chat(vec![], 2_000);
         assert_eq!(a.id != b.id, true);

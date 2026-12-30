@@ -330,6 +330,10 @@ fn verify_artifact(app: &AppHandle, run: &WorkflowRun, artifact: &ResearchArtifa
 // Local read of an existing saved response. This is neither a write proposal
 // nor a source-backed Research run. Never select a different turn on failure.
 fn answer_copy(chat: &Chat, turn: &str, sha: &str) -> Result<Vec<u8>, String> {
+    crate::word_report::answer_docx(checked_answer_text(chat, turn, sha)?)
+}
+
+pub(crate) fn checked_answer_text<'a>(chat: &'a Chat, turn: &str, sha: &str) -> Result<&'a str, String> {
     use sha2::{Digest, Sha256};
     const STALE: &str = "Select the completed PAIGE Sovereign answer again.";
     if chat.archived || turn.is_empty()
@@ -363,7 +367,7 @@ fn answer_copy(chat: &Chat, turn: &str, sha: &str) -> Result<Vec<u8>, String> {
         }
     }
     if !finished { return Err(STALE.into()); }
-    crate::word_report::answer_docx(text)
+    Ok(text)
 }
 
 #[cfg(test)]

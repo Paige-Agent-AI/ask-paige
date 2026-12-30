@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { notificationWindow, type Notice, type Report } from "../ask/activityProjection";
+import { useMemo, useCallback, useEffect, useRef, useState } from "react";
 import { hostAdapter, HostAdapterError } from "../adapter";
 import { invoke, listen, type UnlistenFn } from "../adapter/core";
 import { followAcceptedTurn, HOSTED_CONVERSATION_EVENT, type AcceptedTurn, type HostedConversationEvent, type HostedReply } from "../adapter/web";
@@ -8,7 +9,6 @@ import type {
   AskReceipt,
   AskStatus,
   AskTurnStarted,
-  ChatToolEvent,
   GatewayHealth,
   ModelCandidate,
   ModelSelection,
@@ -50,7 +50,8 @@ export interface UseAskResult {
   clearError: () => void;
   cancelNotice: string | null;
   selection: ModelSelection | null;
-  toolEvents: ChatToolEvent[];
+  toolEvents: Report[];
+  activity: Notice[];
   receipts: AskReceipt[];
   liveActivity: AskReceipt[];
   liveText: string;
@@ -88,9 +89,10 @@ export function useAsk(): UseAskResult {
   const clearError = useCallback(() => setError(null), []);
   const [cancelNotice, setCancelNotice] = useState<string | null>(null);
   const [selection, setSelection] = useState<ModelSelection | null>(null);
-  const [toolEvents, setToolEvents] = useState<ChatToolEvent[]>([]);
+  const [activity, setActivity] = useState<Notice[]>([]);
+  const toolEvents = useMemo(() => activity.flatMap(a => "report" in a ? [a.report] : []), [activity]);
   const [receipts, setReceipts] = useState<AskReceipt[]>([]);
-  const [liveActivity, setLiveActivity] = useState<AskReceipt[]>([]);
+  const liveActivity = useMemo(() => activity.flatMap(a => "receipt" in a ? [a.receipt] : []), [activity]);
   const [liveText, setLiveText] = useState("");
   const [settledTurn, setSettledTurn] = useState<string | null>(null);
   const [hostedReply, setHostedReply] = useState<HostedReply | null>(null);
@@ -177,6 +179,7 @@ export function useAsk(): UseAskResult {
 
   useEffect(() => {
     let mounted = true;
+    const observed = notificationWindow();
     const subs: UnlistenFn[] = [];
     async function subscribe<T extends { turn_id: string }>(name: string, accept: (payload: T) => void) {
       const unsubscribe = await listen<T>(name, ({ payload }) => {
@@ -191,6 +194,7 @@ export function useAsk(): UseAskResult {
       else unsubscribe();
     }
     const settle = (id: string) => {
+      observed.clear();
       setSettledTurn(id);
       pendingSend.current = null;
       setPhase(null);
@@ -213,17 +217,20 @@ export function useAsk(): UseAskResult {
         setPhase(null);
         if (typeof payload.text === "string") setLiveText((previous) => previous + payload.text);
       }),
-      subscribe<{ turn_id: string; tool: string }>("ask-tool-start", (payload) => {
+      subscribe<{ turn_id: string; tool: string; call_id: string }>("ask-tool-start", (payload) => {
         setPhase(null);
-        setToolEvents((prev) => [...prev, { tool: payload.tool, ok: true, summary: "Started", timestamp: Date.now() }]);
+        const report = observed.start(payload);
+        setActivity(prev => [...prev, {report}]);
       }),
       subscribe<ToolResultEvent>("ask-tool-result", (payload) => {
+        const report = observed.result(payload);
+        if (!report) return;
         setPhase(null);
-        setToolEvents((prev) => [...prev, { tool: payload.tool, ok: payload.ok, summary: payload.summary, timestamp: Date.now() }]);
+        setActivity(prev => [...prev, {report}]);
       }),
       subscribe<AskReceipt>("ask-activity", (payload) => {
         setPhase(null);
-        setLiveActivity((previous) => [...previous, payload]);
+        setActivity(prev => [...prev, {receipt:payload}]);
       }),
     ];
     if (hostAdapter.isNative) {
@@ -251,6 +258,7 @@ export function useAsk(): UseAskResult {
     listenersReady.current = Promise.all(subscriptions).then(() => {});
     void listenersReady.current.catch(() => {});
     return () => {
+      observed.clear();
       mounted = false;
       subs.forEach((unsubscribe) => unsubscribe());
     };
@@ -286,8 +294,7 @@ export function useAsk(): UseAskResult {
       setCancelNotice(null);
       setSettledTurn(null);
       setHostedReply(null);
-      setToolEvents([]);
-      setLiveActivity([]);
+      setActivity([]);
       setLiveText("");
       try {
         await listenersReady.current;
@@ -517,6 +524,7 @@ export function useAsk(): UseAskResult {
     cancelNotice,
     selection,
     toolEvents,
+    activity,
     receipts,
     liveActivity,
     liveText,

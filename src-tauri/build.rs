@@ -110,6 +110,7 @@ fn main() {
         "chat_select",
         "chat_pin_workspace",
         "chat_rename",
+        "chat_review_draft",
         "chat_archive",
         "chat_delete",
         "chat_export",

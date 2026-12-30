@@ -131,6 +131,7 @@ const allowed = new Set([
   "allow-chat-select",
   "allow-chat-pin-workspace",
   "allow-chat-rename",
+    "allow-chat-review-draft",
   "allow-chat-archive",
   "allow-chat-delete",
   "allow-chat-export",

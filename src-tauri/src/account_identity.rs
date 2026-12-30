@@ -124,6 +124,25 @@ impl AccountIdentityState {
         })
     }
 
+    // Private draft recovery must never use the registry's display fallback.
+    pub(crate) fn review_account(&self) -> Result<String, String> {
+        let stale = "Reopen the original account to restore drafts.";
+        let active = self.active_account()?;
+        match std::fs::read(Self::path()?) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && active.id == BUILTIN_ID => (),
+            Ok(bytes) => {
+                let disk: Registry = serde_json::from_slice(&bytes).map_err(|_| stale)?;
+                let mut ids = std::collections::HashSet::new();
+                if !disk.accounts.iter().all(|a| valid_account(a) && ids.insert(&a.id))
+                    || disk.accounts.iter().filter(|a| a.active).collect::<Vec<_>>() != vec![&active] {
+                    return Err(stale.into());
+                }
+            }
+            _ => return Err(stale.into()),
+        }
+        Ok(format!("{}:{}", active.id, active.created_at))
+    }
+
     pub fn active_account(&self) -> Result<AccountIdentity, String> {
         let s = self.summary()?;
         s.accounts.into_iter().find(|a| a.id == s.active_id).ok_or("No active account.".into())
