@@ -103,3 +103,21 @@ search_public_web: helper stack now has real call sites — tool_definitions (se
   paged register reads, connector labels, frontend activity label for search_public_web, F-06
   lib.rs warning cleanup, in-app updates Stage A, multi-project/simultaneous conversations, PAIGE
   agent creation/coordination, six-stage ledger maintenance.
+
+
+## Update 2026-12-30 ~19:0x ET — Sovereign/native web research pathway implemented (owner checkpoint item 1)
+
+Reconciliation result (verified file:line at 3f868b7/40c6951):
+- GENUINE operation-specific network authorization (untouched, web_search.rs): read_public_url ->
+  public-URL/SSRF validation (https-only, public hosts/IPs, no redirects, caps, untrusted_data);
+  search_public_web -> app-side loopback OmniRoute /search with its own key/permission errors,
+  duckduckgo-free zero-cost assertion, query caps, cancellation. These are route-independent.
+- ARTIFICIAL restriction reconciled: web tools were absent from sovereign/native lane predicates.
+  Now: sovereign_read_surface_allows + awareness_tool + engineering_tool + EngineeringV1 local_tool
+  + native_tool_allowed include read_public_url + search_public_web. Send-gate + dispatch validators
+  consume the predicates and accept them by construction; Plain sovereign lane stays empty;
+  conversation intent gate unchanged; native chat-only stays text-only; native slash /read //web
+  refusal unchanged; relay/cost/credential controls untouched.
+- Test added: sovereign_and_native_surfaces_offer_authorized_public_web_tools_without_weakening_gates;
+  existing exclusion pins updated. Suite 443/443+2 (commit pending push). Live/installed L3 spot
+  check on a Sovereign session still required before promotion claim.
