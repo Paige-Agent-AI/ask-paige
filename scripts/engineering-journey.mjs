@@ -82,7 +82,7 @@ export function wholeFixtureRead(read, source, native = false) {
 // receipts append a turn id, and checkpoints are stored outside each chat.
 // An unrelated chat may legitimately be paused. Only grade tool evidence for
 // the selected turns, including after completed earlier conversations.
-export function savedProjectEvidence(document, chat, turns, traceMatched, engineering = false) {
+export function savedProjectEvidence(document, chat, turns, traceMatched, engineering = false, artifacts = []) {
   const problems = new Set();
   const check = (condition, reason) => { if (!condition) problems.add(reason); };
   check(traceMatched, "trace mismatch");
@@ -101,6 +101,7 @@ export function savedProjectEvidence(document, chat, turns, traceMatched, engine
   check(recorded.length === users.length && new Set(recorded).size === recorded.length &&
     recorded.every((id, index) => text(id) && users[index] === id), "inconsistent recorded turns");
   check(!document.chats.some(other => other !== chat && (
+    (Array.isArray(other.messages) && other.messages.some(m => turns.includes(m?.turn_id))) ||
     (Array.isArray(other.recorded_turn_ids) && other.recorded_turn_ids.some(id => turns.includes(id))) ||
     (Array.isArray(other.execution) && other.execution.some(e => turns.includes(e?.turn_id))) ||
     (Array.isArray(other.workflow_runs) && other.workflow_runs.some(run => turns.includes(run?.turn_id))))),
@@ -122,9 +123,12 @@ export function savedProjectEvidence(document, chat, turns, traceMatched, engine
     const terminal = recorded.indexOf(turn);
     check(terminal > previousTerminal && terminal === recorded.lastIndexOf(turn), "recorded terminal order");
     const runs = chat.workflow_runs === undefined ? [] : chat.workflow_runs;
-    check(Array.isArray(runs) && (engineering
-      ? runs.length === 1 && runs[0].turn_id === turn && Number.isSafeInteger(runs[0].requested_at) &&
-        runs[0].requested_at >= 0 && runs[0].requested_at <= events[0]?.timestamp
+    const expected = engineering ? [turn] : artifacts;
+    const run = runs?.[expected.indexOf(turn)];
+    check(Array.isArray(runs) && (expected.includes(turn)
+      ? runs.length === expected.length && run?.turn_id === turn && Number.isSafeInteger(run.requested_at) &&
+        run.requested_at >= 0 && run.requested_at <= events[0]?.timestamp &&
+        (previousEvent < 0 || chat.execution[previousEvent].timestamp <= run.requested_at)
       : runs.every(run => text(run?.turn_id) && run.turn_id !== turn)), "saved workflow identity");
     for (const event of events) {
       if (event.kind !== "tool" || event.tool !== "read_file") continue;

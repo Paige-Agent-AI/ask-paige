@@ -34,7 +34,8 @@ test("fresh business data and sealed follow-up are separate from the work folder
 // Receipt-shaped examples only. No workbook or calculated answers.
 function sample(t) {
   const { key, read } = fixture(t);
-  const chat = { project_roots: [key.project], messages: [], execution: [], workflow_runs: [], recorded_turn_ids: [] };
+  const chat = { id: "trial", archived: false, no_project: false, project_bound_from: 0,
+    project_roots: [key.project], messages: [], execution: [], workflow_runs: [], recorded_turn_ids: [] };
   const route = { gateway: "omniroute", model: "fixture-model" };
   const data = { reported_model: route.model, provider: "fixture-provider" };
   const clock = () => 1000 + chat.execution.length;
@@ -54,7 +55,7 @@ function sample(t) {
       const content = read(ref.path, ref === key.change ? "operator" : "project");
       add("tool_start", "read_file", "started", { call_id: turn + ref.path });
       add("tool", "read_file", "ok", { path: ref.path, sha256: ref.sha256, content, offset_bytes: 0,
-        total_bytes: ref.bytes, delivered_bytes: ref.bytes, complete: true, next_offset_bytes: null });
+        size: ref.bytes, start_line: 1, total_bytes: ref.bytes, delivered_bytes: ref.bytes, complete: true, next_offset_bytes: null });
     }
     add("model_turn", "model_round", "answered", { ...data, finish_reason: "stop", returned_tool_calls: 0 });
     add("model_turn", "final_answer", "complete", {});
@@ -83,7 +84,7 @@ function sample(t) {
   save("first");
   inspect("read-change", [key.change]);
   save("second");
-  const check = () => assessAshley(key, { chats: [chat] }, "first", "second", route.gateway, route.model);
+  const check = () => assessAshley(key, { version: 1, chats: [chat] }, "first", "second", route.gateway, route.model);
   return { chat, key, check };
 }
 
@@ -97,6 +98,59 @@ test("links two native saves to their preceding reads while leaving independent 
   assert.equal(result.owner_acceptance, "unconfirmed");
   assert.equal(result.session_break, "unconfirmed");
   assert.equal(result.workbook_inspection, "required separately");
+  assert.equal(result.source_delivery_to_workbook_model, "unconfirmed");
+  assert.equal(result.independent_authorship, "unconfirmed");
+});
+
+test("a pending, stale, cross-chat or impossible source history never proves inspection", t => {
+  const {chat,key}=sample(t);
+  const grade = (main, other=[], checkpoints={}) => assessAshley(key,
+    {version:1,chats:[main,...other],checkpoints},"first","second","omniroute","fixture-model");
+  for (const delta of [{archived:true},{project_bound_from:1},{resume:{}}])
+    assert.equal(grade({...chat,...delta}).matched,false);
+  assert.equal(grade(chat,[{messages:[chat.messages[0]]}]).matched,false);
+  assert.equal(grade(chat,[],{trial:{}}).matched,false);
+  for (const delta of [{truncated:true},{size:2},{start_line:2}]) {
+    const c=structuredClone(chat);
+    const read=c.execution.find(e=>e.kind==="tool");
+    read.details=JSON.stringify({...JSON.parse(read.details),...delta});
+    assert.equal(grade(c).matched,false);
+  }
+  chat.workflow_runs[0].requested_at-=2;
+  assert.equal(grade(chat).matched,false);
+});
+
+test("a failed model response, premature discovery or context inside approval blocks the trace", t => {
+  const {chat,key,check}=sample(t);
+  const round=chat.execution.find(e=>e.tool==="model_round");
+  const original=round.details;
+  round.details=JSON.stringify({...JSON.parse(original),http_status:403});
+  assert.equal(check().matched,false);
+  round.details=original;
+  const at=chat.execution.findIndex(e=>e.tool==="create_excel_workbook");
+  const skill={...chat.execution[at-1],kind:"context",tool:"skill",outcome:"applied",
+    details:JSON.stringify({selection:"automatic",skill_id:"source-verification",name:"Source verification"})};
+  chat.execution.splice(at-1,0,skill);
+  assert.equal(check().matched,true);
+  chat.execution.splice(at-1,1);
+  chat.execution.splice(at+1,0,{...skill,timestamp:chat.execution[at+1].timestamp});
+  assert.equal(check().matched,false);
+  chat.execution.splice(at+1,1);
+  for (const gateway of ["sovereign","magnitude","test-harness","opencode-go","unknown"]) {
+    const c=structuredClone(chat);
+    for (const item of [...c.execution,...c.messages]) if(item.gateway) item.gateway=gateway;
+    assert.equal(assessAshley(key,{version:1,chats:[c]},"first","second",gateway,"fixture-model").matched,false);
+  }
+  const page=chat.execution.findIndex(e=>e.kind==="tool_start");
+  const d=JSON.parse(chat.execution[page-1].details);
+  chat.execution[page-1].details=JSON.stringify({...d,returned_tool_calls:d.returned_tool_calls+1});
+  const e=chat.execution[page];
+  const result={...e,tool:"search_files",kind:"tool",outcome:"ok"};
+  chat.execution.splice(page,0,{...e,tool:"search_files",details:'{"call_id":"find"}'},result);
+  result.details=JSON.stringify({files:[{rel_path:"bookings.csv"}]});
+  assert.equal(check().matched,true);
+  result.details=JSON.stringify({files:[{rel_path:"correction.csv"}]});
+  assert.equal(check().matched,false);
 });
 
 test("a chat-selected Research workflow has one unrouted native prefix", t => {

@@ -33,6 +33,7 @@ export function observedRoute(events, gateway, requested, {artifact = false} = {
     } else if (event.kind === "model_turn" && event.tool === "model_round") {
       if (pending !== 0 || active !== null || answered) return false;
       const round = details(event);
+      if (round.http_status != null && round.http_status !== 200) return false;
       pending = round.returned_tool_calls;
       if (event.outcome === "tools_returned") return pending > 0 && round.finish_reason === "tool_calls";
       answered = event.outcome === "answered" && pending === 0 && round.finish_reason === "stop";

@@ -2264,7 +2264,7 @@ fn prepare_excel_workbook(
         return Err("The workbook filename must end in .xlsx.".into());
     }
     let (book, summaries) = spreadsheet::Workbook::from_request(args.clone())?;
-    let content = book.to_xlsx()?;
+    let (content,checked_cells) = book.checked_xlsx()?;
     let (target, before_sha) = crate::broker::workflow_file_checksum(
         app.state::<Mutex<BrokerState>>(), &workflow.workspace_root, &path, true,
     )?;
@@ -2274,7 +2274,8 @@ fn prepare_excel_workbook(
     let edit = continuation::FileEdit { path: target, sha256: hex::encode(sha2::Sha256::digest(&content)) };
     Ok(PreparedWrite {
         relative_path: path, edit, content, before_sha, targeted: false, already_current: false,
-        preview: Some(serde_json::json!({ "workbook": { "title": book.title, "sheets": summaries } })),
+        preview: Some(serde_json::json!({ "workbook": { "title": book.title, "sheets": summaries,
+            "checked_cells":checked_cells, "check":"serialized_positions_types_values" } })),
     })
 }
 
@@ -9069,7 +9070,11 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 Ok(_) if write_outcome == Some("committed_verified")
                     && matches!(tc.name.as_str(), CREATE_WORD | CREATE_XLSX | CREATE_PDF) =>
                     match tc.name.as_str() {
-                        CREATE_XLSX => "Excel workbook saved and checksum verified".into(),
+                        CREATE_XLSX => match result.as_ref().ok()
+                            .and_then(|v|v["workbook"]["checked_cells"].as_u64()) {
+                            Some(n) => format!("Excel workbook saved. Checked {n} populated cells and the file checksum."),
+                            None => "Excel workbook saved and checksum verified".into(),
+                        },
                         CREATE_PDF => "PDF document saved and checksum verified".into(),
                         _ => "Word report saved and checksum verified".into(),
                     },

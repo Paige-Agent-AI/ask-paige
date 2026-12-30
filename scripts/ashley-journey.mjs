@@ -4,6 +4,7 @@ import path from "node:path";
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { observedRoute } from "./observed-route.mjs";
+import { savedProjectEvidence } from "./engineering-journey.mjs";
 
 const hash = value => createHash("sha256").update(value).digest("hex");
 const fields = {
@@ -92,9 +93,10 @@ function verifiedRead(key, event) {
 }
 
 function validSummary(book) {
-  return text(book?.title) && [...book.title].length <= 120 && Array.isArray(book.sheets) &&
+  return text(book?.title) && !/\p{Cc}/u.test(book.title) && [...book.title].length <= 120 && Array.isArray(book.sheets) &&
     book.sheets.length > 0 && book.sheets.length <= 8 && book.sheets.every(sheet =>
       text(sheet?.name) && [...sheet.name].length <= 31 && !/[\[\]:*?/\\]/.test(sheet.name) &&
+      !/^'|'$|\p{Cc}/u.test(sheet.name) &&
       Number.isSafeInteger(sheet.rows) && sheet.rows >= 1 && sheet.rows <= 500 &&
       Number.isSafeInteger(sheet.columns) && sheet.columns >= 1 && sheet.columns <= 26) &&
     new Set(book.sheets.map(s => s.name.toLowerCase())).size === book.sheets.length;
@@ -152,6 +154,11 @@ export function assessAshley(key, document, firstTurn, revisionTurn, gateway, mo
   const problems = new Set();
   const require = (condition, label) => { if (!condition) problems.add(label); };
   const ids = chat.recorded_turn_ids ?? [];
+  const saved = savedProjectEvidence(document, chat, ids, true, false, outputs);
+  for (const problem of saved.problems) problems.add(problem);
+  // Observational check against this candidate's Research route contract.
+  // This never enables a provider, decides eligibility or confirms access.
+  require(["omniroute","openrouter-direct"].includes(gateway), "unreconciled Research route");
   const log = chat.execution;
   const groups = new Map();
   const routed = e => e?.gateway === gateway && e.model === model;
@@ -196,8 +203,16 @@ export function assessAshley(key, document, firstTurn, revisionTurn, gateway, mo
     providers.add(observed.reported_provider);
     observations.push({ turn: id, ...observed });
     require(events.every(routed) && observed.complete, "model and tool receipts");
-    const trace = events.filter(e => !is(e, "context", "skill", "applied") &&
-      !is(e, "context", "project_memory", "applied"));
+    const trace = [...events];
+    // Context belongs to the initial preparation. An injected event inside
+    // the approval sequence cannot be silently filtered out.
+    while (trace[1]?.kind === "context") {
+      const [e] = trace.splice(1,1);
+      const d = details(e);
+      require((is(e,"context","skill","applied") && d.selection === "automatic" &&
+        text(d.skill_id) && text(d.name)) || (!artifact && is(e,"context","project_memory","applied")),
+        "unexpected context");
+    }
     if (artifact) {
       const version = verifiedSave(key.project, trace, answer, flow);
       require(version, id === firstTurn ? "original native save" : "revision native save");
@@ -209,6 +224,12 @@ export function assessAshley(key, document, firstTurn, revisionTurn, gateway, mo
     }
     require(!flow && inspectionEvents(trace) && routed(answer), "local inspection scope");
     for (const event of trace.filter(e => e.kind === "tool")) {
+      if (["list_files","search_files"].includes(event.tool)) {
+        const visible = versions.get(firstTurn) ? [...key.sources,key.change] : key.sources;
+        const files = details(event).files;
+        require(Array.isArray(files) && files.every(f =>
+          visible.some(ref => normalized(f?.rel_path) === ref.path)), "unexpected discovery result");
+      }
       if (event.tool !== "read_file") continue;
       const file = verifiedRead(key, event);
       require(file, "complete hash-bound source read");
@@ -231,6 +252,7 @@ export function assessAshley(key, document, firstTurn, revisionTurn, gateway, mo
     capability: matched ? "source and save receipts matched" : "unconfirmed",
     authority: "unconfirmed", availability: "unconfirmed", competency: "unconfirmed",
     assurance: "offline receipts only", runtime_route: "unconfirmed", session_break: "unconfirmed",
+    source_delivery_to_workbook_model: "unconfirmed", independent_authorship: "unconfirmed",
     native_approver_identity: "unconfirmed", workbook_inspection: "required separately",
     owner_acceptance: "unconfirmed", independent_review: "required", release_authorized: false };
 }
