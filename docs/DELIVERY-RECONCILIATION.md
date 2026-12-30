@@ -1,0 +1,52 @@
+# Delivery Reconciliation — Rolling Capability Ledger (owner directive Dec 30 §5)
+
+One row per increment. Six accountability states, each evidenced by revision/timestamp:
+1 IMPLEMENTED → 2 INDEPENDENTLY QUALIFIED → 3 RECEIVED BY OPENCODE → 4 INTEGRATED
+→ 5 INSTALLED (Founder Workstation) → 6 SUCCESSFULLY EXERCISED BY PAIGE.
+
+Rule: a claim names its state; no state upgrades by inference. PAIGE can read this file
+(she is instructed to use it for Continuous Capability Awareness / her Feedback Loop).
+
+## Current installed release
+| Field | Value |
+|---|---|
+| Release | **RC22c** — SHA-256 `94E708FD8D662A85C593149E9FD19B8CAFEC89D8445B70E42DF55022A1C69F40` |
+| Source commit | `142cf2ff373c57dedd718eee8917d5b747d6c82c` (branch opencode/combined60-rc3) |
+| Promoted | 2026-12-30 21:23:56Z (ledger promote-intent/promote; GoLive phrase recorded) |
+| Rollback | RC17 `0832E3D9…` snapshotted; RC13 custody deep fallback |
+| Relay | repaired 21:55:37Z via sanctioned -Enroll; supervised ancestry verified; promote.ps1 hardened |
+| Exercised by PAIGE (state 6) | she is in Build mode on RC22c; sovereign route verified; read/git lifecycle tools executed; `attach_project` in-turn FAILS (F-1, fixed in RC23 branch not installed) |
+
+## Increments
+| Increment | Revision | 2 Qualified | 3 Received | 4 Integrated | 5 Installed | 6 Exercised | Notes / blockers |
+|---|---|---|---|---|---|---|---|
+| Codex Receiving 84 foundation (PDF edition rework, assurance catalog, team selection, WDI receipt web_search, workbook scenario UI) | 4362bb6 | 2026-12-30 (Codex, independent review) | 2026-12-30 22:2xZ | RC23 branch `627e46b` | — | — | baseline for 85-87 (their stated base); includes WDI 959a54b web_search blob d1efe388 verified byte-exact |
+| Codex Receiving 85 — verified document recovery | 1dc2341 + recovery patch | 2026-12-30 | 2026-12-30 | RC23 branch `fc23627` | — | — | needs PDF rework (in 84 foundation) for `recover_summary` |
+| Codex Receiving 86 — research-to-document source continuity | 1516457 | 2026-12-30 | 2026-12-30 | RC23 branch `25ec63e` | — | — | WDI dependency satisfied by 84 foundation blob match |
+| Codex Receiving 87 — terminal completion honesty + chat-scoped status | 2237b07 + session patch | 2026-12-30 | 2026-12-30 | RC23 branch `1d7619f` | — | — | supersedes the RC22c terminal_status owner-list overread (privacy-relevant) |
+| F-1 turn-lock re-entrancy (attach_project self-deadlock) | fix by detached investigation agent `rev-attach`; red→green | agent report 2026-12-30 | 2026-12-30 | RC23 branch `838770f` | — | — | 438/438+2; `tsc` 0; remaining F-1 scope C/D (rebind policy, same-turn refresh) = RC24 design |
+| F-06 single-instance guard (taskbar stacking) | path-keyed guard | red/green 411 | 2026-12-30 | RC23 branch `774ed08` | — | — | NOT the stock plugin (identifier-keyed would break zone-parallel testing) |
+| F-07 relay hardening (promote.ps1 tree-kill/port-wait/proof-based sync) | ops script (parse-verified) | n/a | 2026-12-30 | ops (not app artifact) | live | live | trust-policy change (auto-enroll missing anchor) = owner approval pending |
+| WDI 959a54b receipt-aware web_search | 959a54b | 2026-12-30 (WDI) | via 84 foundation | RC23 branch (inside `627e46b`) | — | — | WDI source contract acknowledged (ANT-196) |
+| ANT-197 model ops handover | docs/MODEL-OPS-HANDOVER-ANT197.md | n/a | 2026-12-30 | `6378349` (docs) | — | — | no qualified model increments received yet |
+| In-app updates Stage A (owner requirement Dec 30) | design `docs/IN-APP-UPDATES.md` v2 | — | — | — | — | — | not started (RC24+) |
+| F-01 label split (grant vs session offers) | design | — | — | — | — | — | RC24 |
+| Connector OAuth (Linear/GitHub not signed in) | live config | n/a | n/a | n/a | configured | NOT authenticated | owner one-time sign-ins required |
+
+## Elapsed-time tracker (independent qualification → installed)
+- Receiving 85/86/87: qualified 2026-12-30 21:42–21:54Z → received 22:2xZ → integrated 22:4xZ. Installed: pending RC23 build → promote.
+- Target (directive §2): no increment waits for an unrelated assignment. RC23 = everything green on the branch
+  at cut time; RC24 opens immediately with the next green set.
+
+## Current RC23 intended scope (not yet installed)
+84 foundation, 85, 86, 87, F-1 turn-lock fix, F-06 single-instance guard. All green at `838770f`:
+cargo 438/438+2, tsc 0. Node battery run on integrated tree: result pending (see register).
+Not yet: RC23 build, detached verification, owner promotion.
+
+## Blockers (exact)
+1. RC23 build + independent verification + owner promotion (routine path; branch green).
+2. F-1 residuals C (governed rebind for already-bound chats) + D (same-turn readiness refresh):
+   product-behavior decisions, proposed for RC24 with native confirmation as the authority grant.
+3. Linear + GitHub OAuth credentials — owner-only action; allowlist already armed (18 entries).
+4. Relay trust-policy choice (auto-enroll on missing anchor?) — owner approval required by design.
+5. Node battery on the integrated tree (running).

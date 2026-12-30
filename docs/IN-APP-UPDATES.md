@@ -109,3 +109,32 @@ had NO single-instance behavior at all. Fixed on the RC23 line with a PATH-keyed
 testing; see docs/PAIGE-REPORTED-FINDINGS.md F-06). This matters for updates too: the
 install-on-quit choreography assumes exactly one instance per exe path to sequence the exit ->
 swap -> relaunch; the guard establishes that invariant for free.
+
+
+## Owner directive Dec 30 (v2) — seamless updates + continuous intelligence during updates
+
+Requirements incorporated (binding, from the owner's directive):
+- Automatic discovery of approved releases; availability notifications; background download +
+  cryptographic verification; one intuitive **Update PAIGE** control; safe install at an
+  appropriate time; automatic relaunch where required.
+- Preservation across update: conversations, drafts, projects, credentials and Work.
+- Verified rollback + post-update health checks; clear reporting of newly available capabilities.
+- Keep artifact custody, independent release qualification, signatures, release authority and
+  protected production controls exactly as they are.
+- Customer never manually closes apps, runs PowerShell promotion commands, or reconstructs state.
+
+### Continuous intelligence during application updates (owner directive §2)
+Architectural distinction to implement progressively (NOT a new runtime, part of the existing
+Continuous Operational Intelligence architecture):
+- **Desktop UI process** (the Tauri window/webview) = disposable; restarting it must not take
+  down PAIGE's persistent intelligence: model services on the worker, authorized background Work,
+  scheduled assignments, specialist coordination.
+- **PAIGE's persistent runtime** (worker-side services + long-lived Work store) = survives UI
+  restarts and updates. Where any component genuinely must restart, it checkpoints state and
+  recovers automatically (same discipline Receiving 85 introduced for documents: verify the
+  artifact, never trust history).
+- Consequence for the updater: the swap-and-relaunch choreography only replaces the UI binary;
+  in-flight Work on the worker must continue and reattach to the new window on connect.
+- Relay: the window-change must not orphan the founder relay (F-07 chain is the written warning;
+  promote.ps1 tree-kill + port-wait + dual-proof sync already hardens the transition; any
+  trust-policy change like auto-enroll goes to the owner for approval by design).
