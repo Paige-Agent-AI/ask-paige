@@ -15,6 +15,26 @@ type Action = { action:"read"|"status" } | { action:"save"; revision:string; dra
 // Only in-flight promises cross mounts. No cached drafts or account tokens.
 const tails = new Map<string,Promise<void>>();
 
+// Navigation waits for acknowledged edits. Store only the write barrier,
+// never the plaintext, and release it when the writer leaves.
+const barriers = new Map<string, {wait:Promise<boolean>; flush:()=>void; owner:object; done:boolean}>();
+export function reviewWriteOpen(chat?:string|null) {
+  const gate=chat && barriers.get(chat);
+  if (!gate) return false;
+  gate.flush();
+  return true;
+}
+export async function finishReviewWrites(chat?:string|null) {
+  while (chat) {
+    const gate=barriers.get(chat);
+    if (!gate) return true;
+    gate.flush();
+    const ok=await gate.wait;
+    if(!ok && barriers.get(chat)===gate) return false;
+  }
+  return true;
+}
+
 export function useReviewDraft(chatId?:string) {
   const [display, setDisplay] = useState<{key:object; snapshot?:Snapshot; pending:boolean; failed:boolean}>();
   const queue = useMemo(()=>{
@@ -73,17 +93,29 @@ export function useReviewDraft(chatId?:string) {
       if(scheduledBatch) scheduledBatch.promise=promise;
       const tail=promise.then(()=>{if(tails.get(chatId)===tail) tails.delete(chatId);});
       tails.set(chatId,tail);
+      if(action==="save" || action==="forget") {
+        const gate={wait:promise.then(result=>!!result),flush:()=>scheduledBatch?.flush(),owner:key,done:false};
+        barriers.set(chatId,gate);
+        void gate.wait.then(ok=>{
+          gate.done=true;
+          if ((ok||!live) && barriers.get(chatId)===gate) barriers.delete(chatId);
+        });
+      }
       return promise;
     };
-    return {key, run, mount:()=>{
+    const release=()=>{
+      const gate=chatId && barriers.get(chatId);
+      if (gate && gate.owner===key && gate.done) barriers.delete(chatId!);
+    };
+    return {key, run, release, mount:()=>{
       live=true;
       void run("status");
-      return ()=>{live=false; batch?.flush();};
+      return ()=>{live=false; batch?.flush(); release();};
     }};
   },[chatId]);
   useEffect(queue.mount,[queue]);
   const visible=display?.key===queue.key ? display : undefined;
-  return {run:queue.run, snapshot:visible?.snapshot, pending:!!visible?.pending, failed:!!visible?.failed};
+  return {run:queue.run, release:queue.release, snapshot:visible?.snapshot, pending:!!visible?.pending, failed:!!visible?.failed};
 }
 export type ReviewHandle = ReturnType<typeof useReviewDraft>;
 
@@ -91,6 +123,8 @@ export type ReviewHandle = ReturnType<typeof useReviewDraft>;
 // imports. A selected reply must still exist in the saved conversation.
 export async function restoreReview(copy:ReviewCopy, versions:readonly DraftVersion[],
   replies?:ReadonlyMap<string,{turnId:string;text:string}>) {
+  if (versions.some(version=>version.format==="website"))
+    throw new Error("Close the website review before reopening a saved document.");
   const reply=copy.sourceId.startsWith("reply:");
   const ext=copy.sourceId.startsWith("text:")?"txt":"md";
   if (reply && replies?.get(copy.sourceId.slice(6))?.text!==copy.original)

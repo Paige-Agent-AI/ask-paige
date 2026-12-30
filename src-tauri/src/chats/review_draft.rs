@@ -119,8 +119,12 @@ fn apply(
         if record.scope != scope {
             return Err(STALE.into());
         }
-        if let Some(copy) = &record.draft {
-            copy.validate(chat)?;
+        // Once a source is no longer qualified, the owner must still be
+        // able to see the recovery indicator and remove this exact revision.
+        if matches!(request, Request::Read | Request::Save { .. }) {
+            if let Some(copy) = &record.draft {
+                copy.validate(chat)?;
+            }
         }
         record.draft
     } else {
@@ -305,6 +309,55 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn retired_source_allows_only_status_and_removal() {
+        let (_g, id) = setup("review_retired");
+        ChatsStore::access(true, |s| {
+            let chat = s.find(&id).unwrap();
+            let scope = digest(
+                serde_json::to_vec(&(
+                    "review-v1",
+                    "owner",
+                    &id,
+                    chat.created_at,
+                    chat.no_project,
+                    &chat.project_roots,
+                    chat.project_bound_from,
+                    Option::<FolderIdentity>::None,
+                ))
+                .unwrap(),
+            );
+            let key = format!("{}:{scope}", digest(&id));
+            let record = Sealed {
+                scope,
+                nonce: "prior".into(),
+                draft: Some(Copy {
+                    source_id: "reply:turn-missing".into(),
+                    ..copy("offline")
+                }),
+            };
+            s.review_drafts.insert(
+                key,
+                STANDARD.encode(secrets::dpapi_protect(
+                    &serde_json::to_vec(&record).unwrap(),
+                )?),
+            );
+            Ok(())
+        })
+        .unwrap();
+        let status = access(&id, Request::Status).unwrap();
+        assert!(status.draft.is_none() && status.retained == Some(false));
+        assert!(access(&id, Request::Read).is_err());
+        assert!(access(&id, save(&status.revision, "replacement")).is_err());
+        access(
+            &id,
+            Request::Forget {
+                revision: status.revision,
+            },
+        )
+        .unwrap();
+        assert!(access(&id, Request::Read).unwrap().draft.is_none());
+    }
     #[test]
     fn reject_changed_scope_corruption_and_invalid_source() {
         let (_g, id) = setup("review_scope");

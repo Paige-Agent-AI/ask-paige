@@ -57,7 +57,7 @@ export function DraftRevision({source, disabled, onEditing, onCreate, recovery, 
   const canAdd = !disabled && !busy && changed && !!body.trim();
   return <div className="paige-draft-edit" role="group" aria-labelledby={id}>
     <label id={id} htmlFor={id+"-body"}>Edit a copy</label>
-    <textarea id={id+"-body"} ref={input} value={body} readOnly={busy}
+    <textarea id={id+"-body"} ref={input} value={body} readOnly={busy || disabled}
       onChange={e=>{
         const value=e.currentTarget.value;
         setBody(value);
@@ -70,8 +70,8 @@ export function DraftRevision({source, disabled, onEditing, onCreate, recovery, 
     {keep && <span className="draft-review-status" role="status">{recovery?.pending ? "Saving…" :
       recovery?.failed || current?.completed || current?.body!==body ? "Latest edits haven’t been saved. Keep this copy open." : "All edits saved"}</span>}
     <div className="draft-review-actions">
-      {keep && recovery?.failed &&
-        <Button type="button" size="sm" disabled={busy || recovery.pending} onClick={()=>setKeep(false)}>Continue as temporary copy</Button>}
+      {recovery?.failed &&
+        <Button type="button" size="sm" disabled={busy || recovery.pending} onClick={()=>{recovery.release();setKeep(false);}}>Continue as temporary copy</Button>}
       {!hasBom && recovery?.snapshot && ((!keep && !occupied) || (keep && recovery.failed)) &&
         <Button type="button" size="sm" disabled={busy||disabled||recovery.pending} onClick={async()=>{
           const token=generation.current;
