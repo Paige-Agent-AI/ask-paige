@@ -12,7 +12,12 @@ pub(crate) const CREATE: &str = "create_word_report";
 pub(crate) fn definition() -> serde_json::Value {
     serde_json::json!({"type":"function","function":{
         "name":CREATE,
-        "description":"Prepare an editable Word report and open owner review. Use a new .docx filename and cite read_official_source results using [source_id]. For a local report based only on one selected workbook, cite [workbook] in a paragraph instead.",
+        // F-2 (round-8): the [workbook] sentence REMOVED from the live tool description. The only
+// production creation path (report_from_args -> from_markdown) resolves read_official_source
+// IDs; the workbook-citation route (from_workbook/authoring) is cfg(test) until the shared
+// dispatcher integration lands. Advertising a syntax the product cannot execute burns model
+// rounds and misstates the contract - description must equal dispatch, always.
+"description":"Prepare an editable Word report and open owner review. Use a new .docx filename and cite read_official_source results using [source_id].",
         "parameters":{"type":"object","required":["path","content"],"additionalProperties":false,"properties":{
             "path":{"type":"string","description":"New .docx filename relative to the pinned project"},
             "content":{"type":"string","description":"Report Markdown with one # title, ## sections, one plain paragraph per line and optional - bullets. Use [source_id] to cite. Omit inline formatting, links and a separate references section."}
@@ -154,7 +159,7 @@ impl Report {
                     .ok_or("Close each [source_id] citation.")?;
                 let source = sources
                     .get(id)
-                    .ok_or("Use a verified source ID or [workbook] for a selected workbook.")?;
+                    .ok_or("Use a verified source ID from this turn's read_official_source results.")?; // F-2: [workbook] route pending dispatcher integration
                 let index = match used.iter().position(|used| *used == id) {
                     Some(index) => index,
                     None => {
