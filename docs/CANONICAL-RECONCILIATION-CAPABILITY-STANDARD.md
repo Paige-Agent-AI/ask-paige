@@ -270,3 +270,45 @@ Executive Intelligence restoration in the twenty-domain taxonomy) remain DISTINC
 superseded; specialist handback without self-final-certification; fixed retry counts alone
 are not a recovery policy; skill proposals from legitimate tested gaps with consent, not
 unrestricted self-modification.
+
+## 10. Delivery + Self-Development frameworks (adopted 2026-12-29 late ET)
+
+Two records became canonical same evening: **PAIGE Capability-to-Outcome Delivery Standard**
+and **PAIGE Continuous Self-Development & Creation Framework**. Canonical byte copies are not
+yet synced to the local reference folder (Linear bodies unreadable from this seat), so this
+section reconciles the OWNER MESSAGE text; byte-level mapping follows when the reference files
+land (procedure proven twice already). Explicitly: these COMPLEMENT Alpha A.B.C - no competing
+milestones, no new approval gates, no new restrictions on PAIGE's engineering role.
+
+### 10.1 Delivery cycle -> how this program runs it
+Deliver capability -> ship its COMPLEMENTARY USABLE WORKFLOW (the owner's pairing rule; our
+journey files and What-PAIGE-did surfaces are the workflow half) -> measure with actual
+customer + performance evidence -> repeat. Concretely: every RC item in the release records
+now names its user-visible workflow, and the Capacity Performance Framework rows (accepted
+outcomes, autonomous execution, human independence) become the evidence feed - PAIGE's real
+workstation accomplishments are the measurement, not suite counts (suites stay necessary,
+never sufficient).
+
+### 10.2 Seven self-development capacities -> existing + planned surfaces
+| # | Capacity | Program surface today | Gap / next |
+|---|---|---|---|
+| 1 | Agent-accessible engineering environments | Her bound project + git worktrees (ANT-174 territory), isolated paige-live area | Round-7 verified no IPC bypass; extend: her own branch/worktree creation via provision_worktree (native confirm) |
+| 2 | Evidence-based self-diagnosis | capabilities_status, read_acceptance_register, honest refusals | J-176 IS the diagnosis instrument; feed findings back as her records, not just ours |
+| 3 | Authorized tool/skill/workflow/agent/software creation | Skill proposals (paige-live/proposals), governed self-improvement = ANT-175 | Qualification + consent paths exist; live creation cycle unproven - window item |
+| 4 | Independent comparative evaluation | Benchmark docs (Replica §1, Model Fabric), non-author reviews | Add: her evaluations as evidence artifacts under the SAME independence rules (she reports, lane verifies) |
+| 5 | Experience-to-skill learning | Reusable flows proposed from legit tested gaps (owner disposition: not arbitrary installs) | Needs the persisted-experience recall already merged (RC17 memory masking, recall binding) - live cycle open |
+| 6 | Isolated experimentation + governed progressive delivery | Her worktree, isolated profiles, Z-zone custody model mirrored for her | Formalize: her experiments never touch mainline - same rule the lanes obey |
+| 7 | Continuous maintenance + optimization | Register discipline, drift checks, review arcs | Her participation = proposals + receipts, reviewed like any contributor's |
+
+Sequencing: items 1-2 are usable NOW on RC17 (provable in the ordinary window); 3-5 convert
+with J-174/J-177 and ANT-175 progression; 6-7 are process commitments this lane already models.
+No new gates: every row runs through EXISTING authorization, security, financial and release
+controls - the frameworks describe the loop, the controls stay owner-held.
+
+### 10.3 Team posture (owner directive 4)
+OpenCode: end-to-end lead (integration, releases, installed verification). Codex: capabilities
++ complementary workflows, handbacks through the single branch/registry/process. PAIGE:
+assignments continue, contribution to her own development increasing per 10.2. Success metric
+adopted verbatim: **what PAIGE can genuinely accomplish on the Owner's workstation** - the
+register's live-window entries become the scoreboard; engineering suites remain gate, not
+proof.
