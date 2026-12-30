@@ -1,3 +1,5 @@
+import { readTable } from "../ask/workbookScenario";
+import { WorkbookScenario } from "../ask/ScenarioReview";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "../adapter/core";
 import { Button } from "../components/Button";
@@ -56,6 +58,9 @@ function duplicateHints(outputs: Output[]) {
 
 // Remount for each selection. A late read must never replace a different file's preview.
 function OutputPreview({ chatId, output, children }: { chatId: string; output: Output; children: ReactNode }) {
+  const table=output.tool==="create_excel_workbook" && output.preview==="text";
+  const [book,setBook]=useState<ReturnType<typeof readTable>>();
+  const [compare,setCompare]=useState(false);
   const [content, setContent] = useState<string>();
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -66,14 +71,19 @@ function OutputPreview({ chatId, output, children }: { chatId: string; output: O
       if (!disposed && typeof reader.result === "string") setContent(reader.result);
     };
     reader.onerror = () => { if (!disposed) setFailed(true); };
-    invoke<ArrayBuffer>("workflow_read_output", { chatId, outputId: output.id })
+    invoke<ArrayBuffer>("workflow_read_output", { chatId, outputId: output.id, ...(table?{table:true}:{}) })
       .then((bytes) => {
         if (disposed) return;
         if (output.preview === "image") {
           reader.readAsDataURL(new Blob([bytes], { type: "image/png" }));
         } else {
           // Markdown and HTML stay inert, including links, scripts and external images.
-          setContent(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+          const raw=new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          if(table) {
+            const verified=readTable(raw,output);
+            setBook(verified);
+            setContent(verified.readback);
+          } else setContent(raw);
         }
       })
       .catch(() => { if (!disposed) setFailed(true); });
@@ -92,9 +102,14 @@ function OutputPreview({ chatId, output, children }: { chatId: string; output: O
   return <>
     {(output.preview === "html" || output.preview === "markdown") &&
       <p className="outputs-source">{output.preview === "html" ? "HTML" : "Markdown"} source</p>}
-    {content
+    {book && <Button size="sm" type="button" aria-expanded={compare}
+      onClick={()=>setCompare(!compare)}>{compare?"Close comparison · discard estimates":"Compare a scenario"}</Button>}
+    {book && compare ? <>
+      <p>Local preview · Leaving this output clears your estimates.</p>
+      <WorkbookScenario data={book}/>
+    </> : content
     ? <pre tabIndex={0} role="region" aria-label={`Preview of ${fileName(output)}`}>{content}</pre>
-    : <p>This file is empty.</p>}{children}</>;
+    : <p>This file is empty.</p>}{!compare && children}</>;
 }
 
 interface Options {
@@ -235,7 +250,7 @@ function OutputList({ chatId, target, previousId, onSelectFile, onReset, onProje
           <summary>{selected.bytes.toLocaleString()} {selected.bytes === 1 ? "byte" : "bytes"} · {new Date(selected.timestamp).toLocaleString()}</summary>
           <p>SHA-256 <code>{selected.sha256}</code></p>
         </details>
-        <OutputPreview key={selected.id} chatId={chatId} output={selected}>
+        <OutputPreview key={JSON.stringify([chatId,selected.id,selected.sha256])} chatId={chatId} output={selected}>
           <div className="outputs-actions">
             {selected.decision === "pending" && <>
               <Button type="button" size="sm" variant="primary" aria-disabled={!!busy}
