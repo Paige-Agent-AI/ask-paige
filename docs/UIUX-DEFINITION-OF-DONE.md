@@ -53,3 +53,29 @@ Every entry below reached the workstation before someone (owner or coordinator) 
 ## What I will NOT do
 Ship "additional source code" as progress (owner's words). A release whose diff the customer
 cannot feel gets labeled dormant in every record, exactly like RC19/RC20's authoring rows.
+
+## EFES alignment (owner directive, Dec 30 afternoon)
+
+This definition is now subordinate to the canonical **PAIGE Experience-First Engineering
+Standard** (updated in Linear; local byte-verified reference pending sync - same procedure as
+prior references). Mapping of the nine-step EFES cycle to this lane's machinery:
+
+| EFES step | Lane mechanism |
+|---|---|
+| 1 understand intent | assignment briefs + Solution-Oriented recovery sequence (reconciliation §8/§10) |
+| 2 Replica benchmark | instruction-only pinned reference; findings into design notes BEFORE implementation (this cycle's new binding order) |
+| 3 design/exercise UI first | prototype-before-feature rule: any capability PR needs a UI walkthrough (screenshots/UIA capture or prototype run) in its handback; dormant-UX hold (RC21 precedent) enforces it retroactively |
+| 4 capabilities | the engineering itself, unchanged controls |
+| 5 workflows | complementary-workflow pairing (Delivery Standard §10.1) |
+| 6 integrate into CX | mounts: composition merges (RC21 ui-replay as the pattern) with tsc + suites + DoD gates |
+| 7 independent verify | round-11+ experience pass INSIDE the existing independent-review structure (a practice within existing assurance, NOT a new Alpha gate - per owner) |
+| 8 progressive release | established promotion controls, one window, no batching |
+| 9 measure + repeat | Capacity Performance rows incl. new Experience section; UI/UX never frozen - improvements ride the same cadence whenever evidence shows better |
+
+Pearl & Mulberry design identity + Unslop requirements (project AGENTS/UI-DESIGN standard) are
+binding on every mount: no banner-repeat of navigated destinations, compact contextual hierarchy,
+tokens over bespoke styling, unslop review of the final rendered experience before handoff -
+the RC21 mounts get exactly that treatment in the round-11 experience pass.
+PAIGE's interface-design capability (research→design→evaluate→improve her own UI) is added to
+the self-development ladder (§10.2 rows 3-5) as FUTURE assignments post-J-174; her sealed arc
+is untouched by anything on this page.
