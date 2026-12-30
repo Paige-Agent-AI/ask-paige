@@ -87,7 +87,7 @@ export function DraftRevision({source, disabled, onEditing, onCreate, recovery, 
         setBusy(true);
         try {
           const added=await onCreate(source,body,keep);
-          if (token===generation.current && added) {setKeep(false);setBody(null);}
+          if (token===generation.current && added) {recovery?.release();setKeep(false);setBody(null);}
         } finally { if (token===generation.current) setBusy(false); }
       }}>{busy?"Adding…":"Add version"}</Button>
       <Button type="button" variant="ghost" size="sm" disabled={busy || (keep && (recovery?.pending || recovery?.failed || current?.completed))} onClick={async()=>{
@@ -100,6 +100,7 @@ export function DraftRevision({source, disabled, onEditing, onCreate, recovery, 
           if (!cleared) return;
           setKeep(false);
         }
+        recovery?.release();
         returning.current=true;
         setBody(null);
       }}>{keep?"Discard saved draft":"Discard edits"}</Button>

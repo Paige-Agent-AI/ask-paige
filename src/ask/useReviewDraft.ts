@@ -98,7 +98,7 @@ export function useReviewDraft(chatId?:string) {
         barriers.set(chatId,gate);
         void gate.wait.then(ok=>{
           gate.done=true;
-          if ((ok||!live) && barriers.get(chatId)===gate) barriers.delete(chatId);
+          if ((ok || !live || action==="forget") && barriers.get(chatId)===gate) barriers.delete(chatId);
         });
       }
       return promise;
