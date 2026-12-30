@@ -887,7 +887,7 @@ fn engineering_tool(name:&str)->bool {
     // with native confirmation. Product-role limitation removed; authorization untouched.
     matches!(name, "capabilities_status" | "read_acceptance_register" | "provision_worktree"
         | "git_status" | "git_log" | "git_branches" | "git_worktrees"
-        | "git_create_branch" | "git_create_worktree"
+        | "git_create_branch" | "git_create_worktree" | "git_commit"
         | "attach_project" | "discover_projects")
         // RC23-P1: publish tool visible on BUILD surfaces only while the owner keeps the
         // config flag on; the handler refuses every non-paige/** ref even if visibility slips.
