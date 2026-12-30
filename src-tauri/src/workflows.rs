@@ -104,7 +104,8 @@ impl WorkflowTemplate {
 // handler-restricted to paige/** refs, so the workflow scope never silently widens to remote writes.
 Self::EngineeringV1 => matches!(name, "read_file" | "list_files" | "search_files" | "write_file" | "run_command"
     | "git_status" | "git_log" | "git_diff" | "git_branches" | "git_worktrees"
-    | "git_create_branch" | "git_create_worktree" | "git_commit"),
+    | "git_create_branch" | "git_create_worktree" | "git_commit"
+    | "terminal_run" | "terminal_status"),
             Self::ResearchV1 => matches!(name, "read_file" | "list_files" | "search_files" | "write_file"),
             Self::VisualQaV1 => matches!(name, "read_file" | "write_file" | "run_command"),
         }
@@ -177,6 +178,18 @@ Self::EngineeringV1 => matches!(name, "read_file" | "list_files" | "search_files
                         return Err("Stage only project-relative paths inside the worktree.".into());
                     }
                 }
+            }
+        }
+        // RC22b shell parity: arbitrary managed execution, platform-classified, owner-approved
+        // natively for privileged commands; bound to the workflow worktree, argv-only.
+        if name == "terminal_run" {
+            let command = args["command"].as_str().unwrap_or_default().trim();
+            if command.is_empty() || command.contains('|') || command.contains('&')
+                || command.contains('>') || command.contains('<') || command.contains(';') {
+                return Err("Pass one executable plus an argument vector - no shell operators.".into());
+            }
+            if args.get("cwd").is_some_and(|c| c.as_str() != Some(root)) {
+                return Err("The terminal is bound to the selected workflow worktree.".into());
             }
         }
         if name == "git_create_worktree" {

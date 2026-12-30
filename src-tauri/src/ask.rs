@@ -888,7 +888,8 @@ fn engineering_tool(name:&str)->bool {
     matches!(name, "capabilities_status" | "read_acceptance_register" | "provision_worktree"
         | "git_status" | "git_log" | "git_branches" | "git_worktrees"
         | "git_create_branch" | "git_create_worktree" | "git_commit"
-        | "attach_project" | "discover_projects")
+        | "attach_project" | "discover_projects"
+        | "terminal_run" | "terminal_status")
         // RC23-P1: publish tool visible on BUILD surfaces only while the owner keeps the
         // config flag on; the handler refuses every non-paige/** ref even if visibility slips.
         || (name == "git_push" && crate::secrets::GatewayConfig::for_decisions().paige_push_enabled)
@@ -3057,6 +3058,43 @@ fn dispatch_tool(
             }
             let result = crate::project::git_commit_cmd(proj, root.to_string(), message.to_string())?;
             Ok(serde_json::json!({ "result": result }))
+        }
+        "terminal_run" => {
+            if mode != "build" {
+                return Err("PLAN mode does not run arbitrary commands".to_string());
+            }
+            let root = workspace.ok_or("The terminal needs the bound worktree.")?;
+            let command = args.get("command").and_then(|c| c.as_str()).ok_or("missing command")?
+                .trim().to_string();
+            if command.is_empty() || command.contains('|') || command.contains('&')
+                || command.contains('>') || command.contains('<') || command.contains(';') {
+                return Err("Pass one executable plus an argument vector - no shell operators.".into());
+            }
+            let cwd = args.get("cwd").and_then(|c| c.as_str()).unwrap_or(root);
+            if std::path::Path::new(cwd) != std::path::Path::new(root) {
+                return Err("The terminal is bound to the authorized worktree root.".into());
+            }
+            let argv: Vec<String> = args.get("args").and_then(|a| a.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_string).collect())
+                .unwrap_or_default();
+            let tstate = app.state::<Mutex<crate::terminal::TerminalState>>();
+            match crate::terminal::terminal_execute(app.clone(), tstate,
+                crate::terminal::TerminalExecuteRequest {
+                    command, args: argv, cwd: Some(root.to_string()),
+                    env: Default::default(),
+                })? {
+                crate::terminal::TerminalExecuteResponse::Session(session) => Ok(serde_json::json!(session)),
+                crate::terminal::TerminalExecuteResponse::ApprovalRequired { reason, command_line, .. } =>
+                    // Token deliberately withheld from the model: only the owner's panel holds it.
+                    Err(format!("The owner must approve this command in the terminal panel first: {command_line} ({reason})")),
+            }
+        }
+        "terminal_status" => {
+            if mode != "build" {
+                return Err("PLAN mode does not inspect terminals".to_string());
+            }
+            let tstate = app.state::<Mutex<crate::terminal::TerminalState>>();
+            Ok(serde_json::json!({ "sessions": crate::terminal::terminal_list(tstate) }))
         }
         "git_push" => {
             if mode != "build" {
@@ -5986,7 +6024,8 @@ pub fn ask_set_reasoning_level(level: String) -> Result<serde_json::Value, Strin
 fn native_tool_allowed(name: &str) -> bool {
     matches!(name, "read_file" | "list_files" | "search_files" | "write_file" | "run_command"
         | "git_status" | "git_log" | "git_diff" | "git_branches" | "git_worktrees" | "git_create_branch"
-        | "git_create_worktree" | "git_commit" | "git_push" | crate::workbench_plan::SUBMIT)
+        | "git_create_worktree" | "git_commit" | "git_push" | "terminal_run" | "terminal_status"
+        | crate::workbench_plan::SUBMIT)
 }
 
 fn tool_definitions() -> Vec<serde_json::Value> {
@@ -6186,6 +6225,56 @@ fn tool_definitions() -> Vec<serde_json::Value> {
             }
         }),
                 serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "terminal_run",
+                "description": "Run a managed terminal command inside the authorized worktree (argv form, no shell operators). The platform classifies risk; privileged commands require the owner's native approval in the terminal panel before anything runs. BUILD mode only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "One executable" },
+                        "args": { "type": "array", "items": { "type": "string" }, "description": "Argument vector" },
+                        "cwd": { "type": "string", "description": "Must equal the authorized worktree root" }
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "terminal_status",
+                "description": "List managed terminal sessions with status, exit and output-completeness. Read-only. BUILD mode only.",
+                "parameters": { "type": "object", "properties": {}, "additionalProperties": false }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "terminal_run",
+                "description": "Run a managed terminal command inside the authorized worktree (argv form, no shell operators). The platform classifies risk; privileged commands require the owner's native approval in the terminal panel before anything runs. BUILD mode only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "One executable" },
+                        "args": { "type": "array", "items": { "type": "string" }, "description": "Argument vector" },
+                        "cwd": { "type": "string", "description": "Must equal the authorized worktree root" }
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "terminal_status",
+                "description": "List managed terminal sessions with status, exit and output-completeness. Read-only. BUILD mode only.",
+                "parameters": { "type": "object", "properties": {}, "additionalProperties": false }
+            }
+        }),
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "git_push",
@@ -11183,13 +11272,15 @@ assert!(!sovereign_lane_allows(SovereignLane::ReadSurface, "write_file", false))
                      "git_status", "git_log", "git_diff", "git_branches", "git_worktrees",
                      "git_create_branch", "git_create_worktree", "git_commit",
                      "capabilities_status", "read_acceptance_register", "provision_worktree",
-                     "attach_project", "discover_projects", crate::workbench_plan::SUBMIT] {
+                     "attach_project", "discover_projects", "terminal_run", "terminal_status",
+                     crate::workbench_plan::SUBMIT] {
             assert!(engineering_tool(tool), "{tool} must stay offered on the build lane (mandate Dec 30)");
         }
         // ...and the workflow retain that actually gates build turns agrees (no dead predicate):
         let wt = crate::workflows::WorkflowTemplate::EngineeringV1;
         for tool in ["write_file", "run_command", "git_status", "git_log", "git_diff", "git_branches",
-                     "git_worktrees", "git_create_branch", "git_create_worktree", "git_commit"] {
+                     "git_worktrees", "git_create_branch", "git_create_worktree", "git_commit",
+                     "terminal_run", "terminal_status"] {
             assert!(wt.local_tool(tool), "EngineeringV1 must retain {tool} - engineering_tool alone is not enough");
         }
         // The retired restriction must STAY retired in guidance, not just in predicates:
