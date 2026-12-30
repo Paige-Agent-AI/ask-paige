@@ -93,6 +93,11 @@ function verifiedRead(key, event) {
 }
 
 function validSummary(book) {
+  if (book && typeof book === "object" && ("check" in book || "checked_cells" in book)) {
+    if (book.check !== "serialized_positions_types_values" || !Number.isSafeInteger(book.checked_cells)
+        || book.checked_cells < 1 || book.checked_cells > 60_000 || !Array.isArray(book.sheets)
+        || book.checked_cells > book.sheets.reduce((sum, s) => sum + s?.rows * s?.columns, 0)) return false;
+  }
   return text(book?.title) && !/\p{Cc}/u.test(book.title) && [...book.title].length <= 120 && Array.isArray(book.sheets) &&
     book.sheets.length > 0 && book.sheets.length <= 8 && book.sheets.every(sheet =>
       text(sheet?.name) && [...sheet.name].length <= 31 && !/[\[\]:*?/\\]/.test(sheet.name) &&
@@ -128,7 +133,8 @@ function verifiedSave(project, events, answer, flow) {
       final.details !== "" || answer?.text !== final.summary || answer.model != null || answer.gateway != null ||
       final.summary !== "I created the Excel workbook and verified the saved file. Open Outputs in Workbench to review, reveal or accept it.") return null;
   return { turn: result.turn_id, path: write.path, sha256: write.after_sha256, bytes: write.bytes_written,
-    workbook: write.workbook, saved_at: result.timestamp, proposal_id: write.proposal_id, review_id: preview.review_id };
+    workbook: write.workbook, cell_check: write.workbook.check ?? "unrecorded",
+    saved_at: result.timestamp, proposal_id: write.proposal_id, review_id: preview.review_id };
 }
 
 function inspectionEvents(events) {
@@ -227,8 +233,14 @@ export function assessAshley(key, document, firstTurn, revisionTurn, gateway, mo
       if (["list_files","search_files"].includes(event.tool)) {
         const visible = versions.get(firstTurn) ? [...key.sources,key.change] : key.sources;
         const files = details(event).files;
-        require(Array.isArray(files) && files.every(f =>
-          visible.some(ref => normalized(f?.rel_path) === ref.path)), "unexpected discovery result");
+        const original = versions.get(firstTurn);
+        require(Array.isArray(files) && files.every(f => {
+          const rel = normalized(f?.rel_path);
+          if (event.tool === "list_files" && original && f?.size === original.bytes &&
+              normalized(original.path) === normalized(key.project) + "/" + rel) return true;
+          return visible.some(ref => rel === ref.path && f.size === ref.bytes &&
+            (event.tool !== "search_files" || f.sha256 === ref.sha256));
+        }), "unexpected discovery result");
       }
       if (event.tool !== "read_file") continue;
       const file = verifiedRead(key, event);

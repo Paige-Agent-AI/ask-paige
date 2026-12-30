@@ -147,10 +147,35 @@ test("a failed model response, premature discovery or context inside approval bl
   const e=chat.execution[page];
   const result={...e,tool:"search_files",kind:"tool",outcome:"ok"};
   chat.execution.splice(page,0,{...e,tool:"search_files",details:'{"call_id":"find"}'},result);
-  result.details=JSON.stringify({files:[{rel_path:"bookings.csv"}]});
+  result.details=JSON.stringify({files:[{rel_path:"bookings.csv",size:key.sources[0].bytes,sha256:key.sources[0].sha256}]});
   assert.equal(check().matched,true);
-  result.details=JSON.stringify({files:[{rel_path:"correction.csv"}]});
+  result.details=JSON.stringify({files:[{rel_path:"correction.csv",size:key.change.bytes,sha256:key.change.sha256}]});
   assert.equal(check().matched,false);
+});
+
+test("reopening the project may list its verified original and rejects incorrect preflight metadata", t => {
+  const {chat,check}=sample(t);
+  assert.equal(check().original.cell_check,"unrecorded");
+  const page=chat.execution.findIndex(e=>e.turn_id==="read-change" && e.kind==="tool_start");
+  const round=chat.execution[page-1];
+  round.details=JSON.stringify({...JSON.parse(round.details),returned_tool_calls:2});
+  const e={...chat.execution[page],tool:"list_files"};
+  const result={...e,kind:"tool",outcome:"ok"};
+  chat.execution.splice(page,0,{...e,details:'{"call_id":"list"}'},result);
+  for (const [rel_path,size,valid] of [["other.xlsx",4000,false],["first.xlsx",4001,false],["first.xlsx",4000,true]]) {
+    result.details=JSON.stringify({files:[{rel_path,size}]});
+    assert.equal(check().matched,valid);
+  }
+  for (const [kind,n,valid] of [["failed",1,false],["serialized_positions_types_values",-1,false],
+      ["serialized_positions_types_values",29,false],["serialized_positions_types_values",24,true]]) {
+    for (const entry of chat.execution.filter(e=>e.turn_id==="first" &&
+        ["awaiting_review","committed_verified"].includes(e.outcome))) {
+      const d=JSON.parse(entry.details);
+      Object.assign((d.preview??d).workbook,{check:kind,checked_cells:n});
+      entry.details=JSON.stringify(d);
+    }
+    assert.equal(check().matched,valid);
+  }
 });
 
 test("a chat-selected Research workflow has one unrouted native prefix", t => {
