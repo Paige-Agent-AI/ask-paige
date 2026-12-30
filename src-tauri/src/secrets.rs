@@ -210,6 +210,11 @@ pub struct SovereignProbe {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct GatewayConfig {
+    // RC23-P1 (default OFF; owner enables per operator decision). Exposes the git_push tool
+    // on BUILD surfaces ONLY; the push handler independently refuses every non-paige/** ref.
+    #[serde(default)]
+    pub paige_push_enabled: bool,
+
 /// Owner-configured sovereign inference endpoint (OpenAI-compatible base
 /// URL, runtime-configured, never hardcoded). http is permitted only for
 /// loopback (the SSM tunnel case); https anywhere.
@@ -328,6 +333,7 @@ fn default_selection() -> String {
 impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
+        paige_push_enabled: false,
 sovereign_base_url: None,
 sovereign_key_protected: None,
             sovereign_reasoning_verified: false,

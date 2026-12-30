@@ -887,8 +887,11 @@ fn engineering_tool(name:&str)->bool {
     // with native confirmation. Product-role limitation removed; authorization untouched.
     matches!(name, "capabilities_status" | "read_acceptance_register" | "provision_worktree"
         | "git_status" | "git_log" | "git_branches" | "git_worktrees"
-        | "git_create_branch" | "git_create_worktree" | "git_commit"
+        | "git_create_branch" | "git_create_worktree"
         | "attach_project" | "discover_projects")
+        // RC23-P1: publish tool visible on BUILD surfaces only while the owner keeps the
+        // config flag on; the handler refuses every non-paige/** ref even if visibility slips.
+        || (name == "git_push" && crate::secrets::GatewayConfig::for_decisions().paige_push_enabled)
         || name==crate::workbench_plan::SUBMIT || crate::workflows::WorkflowTemplate::EngineeringV1.local_tool(name)
 }
 
@@ -3054,6 +3057,20 @@ fn dispatch_tool(
             }
             let result = crate::project::git_commit_cmd(proj, root.to_string(), message.to_string())?;
             Ok(serde_json::json!({ "result": result }))
+        }
+        "git_push" => {
+            if mode != "build" {
+                return Err("PLAN mode does not publish work".to_string());
+            }
+            if !crate::secrets::GatewayConfig::for_decisions().paige_push_enabled {
+                return Err("Publishing is disabled by owner configuration".to_string());
+            }
+            let root = args.get("root").and_then(|r| r.as_str()).ok_or("missing root")?;
+            // same live-registry authority as content reads; revoked/unverifiable cannot publish
+            scoped_reads_live(root)?;
+            let proj = app.state::<Mutex<crate::project::ProjectState>>();
+            let out = crate::project::git_push_cmd(proj, root.to_string())?;
+            Ok(serde_json::json!({ "result": out }))
         }
         "capabilities_status" => Ok(capabilities_snapshot(app, mode, workspace)),
         "read_acceptance_register" => Ok(acceptance_register_digest()),
@@ -5969,7 +5986,7 @@ pub fn ask_set_reasoning_level(level: String) -> Result<serde_json::Value, Strin
 fn native_tool_allowed(name: &str) -> bool {
     matches!(name, "read_file" | "list_files" | "search_files" | "write_file" | "run_command"
         | "git_status" | "git_log" | "git_diff" | "git_branches" | "git_worktrees" | "git_create_branch"
-        | "git_create_worktree" | "git_commit" | crate::workbench_plan::SUBMIT)
+        | "git_create_worktree" | "git_commit" | "git_push" | crate::workbench_plan::SUBMIT)
 }
 
 fn tool_definitions() -> Vec<serde_json::Value> {
@@ -6168,7 +6185,22 @@ fn tool_definitions() -> Vec<serde_json::Value> {
                 }
             }
         }),
-        serde_json::json!({
+                serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "git_push",
+                "description": "Publish the CURRENT paige/** development branch to origin. BUILD mode, owner-enabled only; mainline and other refs are always refused.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "root": { "type": "string", "description": "Authorized project root path" }
+                    },
+                    "required": ["root"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+serde_json::json!({
             "type": "function",
             "function": {
                 "name": "git_commit",

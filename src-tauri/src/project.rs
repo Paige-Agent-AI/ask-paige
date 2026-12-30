@@ -1259,6 +1259,41 @@ pub fn git_add_cmd(
     git_add(&s, &root, &paths)
 }
 
+pub(crate) fn push_branch_allowed(branch: &str) -> bool {
+    let mut parts = branch.split('/');
+    matches!(parts.next(), Some("paige")) && parts.next().is_some_and(|seg| !seg.is_empty() && !seg.contains(".."))
+        && branch.len() >= 8 && !branch.contains("..")
+}
+
+/// RC23-P1 (owner: publishing is a ladder, not a permanent role limit).
+/// Push the CURRENT branch to origin ONLY for paige/** development branches; every
+/// other ref (main/master/release/codex/others) is refused HERE regardless of what
+/// any surface exposes. Visibility is a second layer: owner config flag, default OFF.
+/// Per-push native confirm arrives with the RC23 UI pass.
+fn git_push(state: &ProjectState, root: &str) -> Result<String, String> {
+    let cwd = validate_git_root(state, root)?;
+    let branch = run_workflow_git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map_err(|e| format!("Could not resolve the current branch: {e}"))?
+        .trim().to_string();
+    if !push_branch_allowed(&branch) {
+        return Err(format!("Push refused: `{branch}` is not a paige/** development branch. Mainline and other refs are owner/lane governed."));
+    }
+    let head = run_workflow_git(&cwd, &["rev-parse", "HEAD"])
+        .map_err(|e| format!("No committed HEAD to publish: {e}"))?.trim().to_string();
+    let out = run_workflow_git(&cwd, &["push", "origin", &format!("refs/heads/{branch}:refs/heads/{branch}")])
+        .map_err(|e| format!("Publish failed: {e}"))?;
+    Ok(format!("published {branch} @ {}{}", &head[..12.min(head.len())], if out.trim().is_empty() { "" } else { "\n" }))
+}
+
+#[tauri::command]
+pub fn git_push_cmd(
+    state: tauri::State<std::sync::Mutex<ProjectState>>,
+    root: String,
+) -> Result<String, String> {
+    let s = state.lock().unwrap();
+    git_push(&s, &root)
+}
+
 #[tauri::command]
 pub fn git_commit_cmd(
     state: tauri::State<std::sync::Mutex<ProjectState>>,
@@ -1276,6 +1311,16 @@ pub fn git_commit_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_allowlist_is_paige_branches_only() {
+        assert!(push_branch_allowed("paige/live-journey-174"));
+        assert!(push_branch_allowed("paige/orchard-qualification"));
+        for denied in ["main", "master", "release/rc22", "codex/ui-composition-1230", "paige/", "feature/paige-x", "paige/..", "HEAD"] {
+            assert!(!push_branch_allowed(denied), "{denied} must never be pushable by PAIGE");
+        }
+    }
+
 
     #[cfg(windows)]
     #[test]
