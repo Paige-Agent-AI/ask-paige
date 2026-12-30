@@ -19,6 +19,12 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+# NOTE: tauri-plugin-single-instance was evaluated and deliberately NOT used: its mutex
+# name is derived from the app identifier (verified in platform_impl/windows.rs:
+# `{identifier}-sim`), and every build from this tree - mainline AND the Z1 zone
+# workspaces PAIGE runs side by side - shares com.paige.desktop. An identifier-keyed
+# guard would refuse a zone instance whenever the owner app is running, breaking release
+# testing. The fix is path-keyed instead, in lib.rs (claim_instance_or_focus_existing).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 jiff = { version = "=0.2.46", default-features = false, features = ["std", "tzdb-bundle-platform"] }
@@ -38,7 +44,7 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.39.1"
-windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_Security"] }
 
 [features]
 default = []

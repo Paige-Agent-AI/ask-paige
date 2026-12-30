@@ -91,6 +91,135 @@ fn fixture_ready() -> bool {
     true
 }
 
+/// Instance mutex name derived from the executable PATH, not the product identifier.
+#[cfg(windows)]
+fn instance_key(exe: &std::path::Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let normalized = exe.to_string_lossy().to_lowercase();
+    let normalized = normalized.trim_start_matches(r"\\?\");
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    normalized.hash(&mut h);
+    format!("Local\\PAIGE-SI-{:016x}", h.finish())
+}
+
+/// A second launch of the SAME executable restores and focuses the existing window and
+/// exits, instead of stacking duplicate instances (owner, Dec 30: repeated taskbar clicks
+/// opened five Ask PAIGE windows; OpenCode and Codex focus-and-return).
+///
+/// Deliberately path-keyed, not identifier-keyed: the Z1 zone workspaces run other builds
+/// of this product side by side (the owner's mainline plus a candidate under test), and the
+/// stock plugin's identifier-scoped mutex would block exactly the parallel release testing
+/// that keeps builds safe. Two launches of the same path converge; different paths stay
+/// independent by construction.
+///
+/// Fail-open by design: if the guard cannot enumerate, we still boot rather than leave the
+/// owner staring at nothing - a visible duplicate instance is recoverable, an invisible
+/// launch is not.
+#[cfg(windows)]
+fn claim_instance_or_focus_existing() {
+    use windows::core::{BOOL, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, LPARAM, ERROR_ALREADY_EXISTS, HWND};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, CreateMutexW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    struct Scan<'a> {
+        my_exe: &'a str,
+        my_pid: u32,
+        focused: bool,
+    }
+
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mutex_name: Vec<u16> = instance_key(&exe).encode_utf16().chain(std::iter::once(0)).collect();
+    let mutex = match unsafe { CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) } {
+        Ok(h) => h,
+        Err(_) => return, // a guard that cannot initialize must never veto booting
+    };
+    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        // Ownership held for the process lifetime; the kernel releases it at exit.
+        std::mem::forget(mutex);
+        return;
+    }
+
+    let my_path = {
+        let n = exe.to_string_lossy().to_lowercase();
+        n.trim_start_matches(r"\\?\").to_string()
+    };
+    let mut ctx = Scan { my_exe: &my_path, my_pid: std::process::id(), focused: false };
+    unsafe extern "system" fn scan(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Scan<'_>);
+        if (!IsWindowVisible(hwnd)).into() || GetWindowTextLengthW(hwnd) == 0 {
+            return true.into();
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.my_pid {
+            return true.into();
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return true.into();
+        };
+        let mut buf = [0u16; 4096];
+        let mut size = buf.len() as u32;
+        let same_path = QueryFullProcessImageNameW(
+            handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size,
+        )
+        .is_ok_and(|()| {
+            let other = String::from_utf16_lossy(&buf[..size as usize]).to_lowercase();
+            other.trim_start_matches(r"\\?\") == ctx.my_exe
+        });
+        let _ = CloseHandle(handle);
+        if !same_path {
+            return true.into();
+        }
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+        ctx.focused = true;
+        false.into() // stop on the first window we raised
+    }
+    let lp = LPARAM(&raw mut ctx as isize);
+    unsafe { let _ = EnumWindows(Some(scan), lp); }
+    unsafe { let _ = CloseHandle(mutex); }
+    if ctx.focused {
+        std::process::exit(0);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod instance_guard_tests {
+    use super::instance_key;
+    use std::path::Path;
+
+    #[test]
+    fn same_path_different_casing_is_one_instance() {
+        let a = instance_key(Path::new(r"C:\Users\t\AppData\Local\PaigeDesktop\ant174\paige-desktop.exe"));
+        let b = instance_key(Path::new(r"c:\users\t\appdata\local\paigedesktop\ant174\PAIGE-DESKTOP.EXE"));
+        assert_eq!(a, b, "NTFS paths are case-insensitive; casing must not fork instances");
+        assert!(a.starts_with("Local\\PAIGE-SI-"));
+    }
+
+    #[test]
+    fn verbatim_prefix_is_normalized() {
+        let plain = instance_key(Path::new(r"C:\apps\rc\paige-desktop.exe"));
+        let verbatim = instance_key(Path::new(r"\\?\C:\apps\rc\paige-desktop.exe"));
+        assert_eq!(plain, verbatim, "Win32 canonicalization noise must not fork instances");
+    }
+
+    #[test]
+    fn zone_workspaces_never_share_a_key_with_mainline() {
+        // The entire reason this guard is path-keyed: the owner's app and a zone candidate
+        // run side by side on purpose. A collision here would silently veto the candidate.
+        let mainline = instance_key(Path::new(r"C:\Users\t\AppData\Local\PaigeDesktop\ant174\paige-desktop.exe"));
+        let zone = instance_key(Path::new(r"C:\Users\t\AppData\Local\PaigeZones\RC23\paige-desktop.exe"));
+        assert_ne!(mainline, zone);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(all(feature = "insecure-test-bypass", not(test)))]
@@ -103,6 +232,11 @@ pub fn run() {
     // Load the single dynamic scope registry before any broker/terminal state
     // exists: it is the root authority for every subsequent check.
     if !offline { scope::init(); }
+    // Converge duplicate launches BEFORE any state exists (no store writes, no relay, no
+    // windows). Fixture/QA runs are exempt: automated harnesses may launch the same exe
+    // repeatedly by design.
+    #[cfg(windows)]
+    if !offline { claim_instance_or_focus_existing(); }
     tauri::Builder::default()
         .manage(Mutex::new(BrokerState::new()))
         .manage(Mutex::new(TerminalState::new()))
