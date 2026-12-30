@@ -43,3 +43,39 @@ Every PAIGE session handback -> findings appended here with lane verification (c
 re-scoped) -> severity -> RC cycle placement. The verifier kit checks her claims against the
 branch/receipt store; the lane claims are cross-checked against hers. Neither side grades its
 own homework.
+
+
+## The PAIGE Self-Development Feedback Loop (owner-ratified Dec 30 - permanent, canonical)
+
+Ratified by the owner as part of the Continuous Self-Development & Creation Framework. This
+queue (F-nn entries) is the loop's intake surface. The seven phases are binding process, with
+ownership noted per phase:
+
+1. **Discovery** - PAIGE independently identifies a capability or customer-experience deficiency
+   from inside the installed product (origin: F-01, her RC17 write=true observation, owner-valued).
+2. **Substantiation** - she investigates, reproduces, and substantiates it: receipts, code paths,
+   exact reproduction steps - never vibes; explicit non-exhaustiveness notes where she could not
+   read everything (her F-4 role-name handling is the reference standard).
+3. **Assignment creation** - she authors an actionable engineering assignment (scope, acceptance,
+   verification plan) against the correct lane; assignments cite this queue entry.
+4. **Implementation or coordination** - she implements the fix herself within authorized scope,
+   or coordinates specialist agents (team routing) - never both unowned; lane boundaries from
+   THREE-WAY-OWNERSHIP-BOUNDARIES.md apply to her-created assignments like any other.
+5. **Independent verification + release qualification** - non-author review, normal RC cycle,
+   owner promotion. She does not self-certify; her own verification of her own work never counts
+   as the independent pass (the same rule the lanes live under).
+6. **Installed verification** - she re-runs the original reproduction against her ACTUAL installed
+   environment and records the outcome (probe-style evidence, not inference from merged code).
+7. **Learning capture + repeat** - she persists the lesson (her ORG-AWARENESS.md / skills layer),
+   proposes reusable methods where warranted, and re-enters at phase 1.
+
+End-state (owner): PAIGE manages the entire loop within her authorized responsibilities without
+lane initiation. Until then, the lane mirrors every entry with disposition (confirmed/denied/
+re-scoped) and lane placement, exactly like reviewer findings. The loop introduces NO new gates:
+phase 5 IS the existing independent-assurance machinery.
+
+Epistemic ladder, binding on every phase-6 claim (owner's four distinctions, codified in
+CAPABILITY-EXECUTABILITY.md): CONFIGURED (allowlist/registry entry exists) != AVAILABLE (live
+credential + tool appears in THIS session's surface) != EXECUTED (a receipt proves it ran with
+outcome) != CUSTOMER FUNCTION (the installed product delivers the end-to-end experience, verified
+post-install). A claim must name its rung; no rung upgrades another by implication.

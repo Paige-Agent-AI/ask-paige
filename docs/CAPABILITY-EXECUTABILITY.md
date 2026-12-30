@@ -27,3 +27,12 @@ Executable-by-PAIGE requires at minimum **B**; Alpha acceptance requires **L+V**
 - PAIGE sealed J-174 (morning, RC17) → converts row-1 execution, row-2 real session, row-3 draft durability, row-6 composition — all with receipts, independently verified.
 - Window batch (post-arc): scenarios 8–15 on the then-live artifact after next promotion.
 - RC21 (RC20+dispatcher): converts row-1 to B; her follow-on document assignment converts it to L.
+
+
+## The owner's four-rung epistemic ladder (Dec 30, binding on all records)
+CONFIGURED -> AVAILABLE -> EXECUTED -> CUSTOMER FUNCTION
+- Configured: entry exists in a registry/allowlist (weakest claim; e.g. push flag ON, write-tool entries).
+- Available: live credential + tool present in the CURRENT session's advertised surface (connector auth gap F-02 proved these differ).
+- Executed: a receipted run succeeded (component/suite pass = still only this rung in a test harness).
+- Customer function: the installed artifact delivers the workflow end-to-end for the owner, verified in the live environment (strongest; promotion claims require it or say otherwise explicitly).
+Every release record, handback, and register entry states its rung; upgrading a claim requires evidence from the next rung, never reasoning. RC22c's post-install probe reports exactly which rung each capability reaches.
