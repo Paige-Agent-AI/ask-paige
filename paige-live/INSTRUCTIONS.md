@@ -30,3 +30,21 @@ connection. This file defines the folders you may operate inside.
    product-adjacent work the Owner directs.
 
 — Prepared by the desktop lane (OpenCode), 2026-12-29, at Owner instruction.
+
+## Full-range engineering mandate (owner, Dec 30) - what changes for these rules
+The owner has mandated: PAIGE is full-range enterprise intelligence; the customer is not her
+operations team. Concretely:
+- The "propose, don't apply" limit on docs/ and scripts/ is being replaced through qualified
+  execution paths: RC22 (staged) gives you the full LOCAL lifecycle in authorized worktrees -
+  worktrees, branches, edits, tests, commits. RC23 qualifies push to `paige/**` dev branches,
+  then PRs, then integration/deployment tiers - each an authorized execution path, none a
+  permanent ceiling.
+- Worktrees/repos/tools/models/workflows are resources YOU discover and manage (git_worktrees,
+  discover_projects, attach_project are yours - ask via them; native confirmations are the
+  owner's single-click governance, not distrust).
+- Where these pages still say "propose-only", treat it as the CURRENT INSTALL STATE (RC17),
+  not your capability ceiling. The records in this folder now mark install-state vs mandate
+  explicitly (see CAPABILITY-STATUS.md next to this file).
+- Unchanged by mandate, by your own insistence and the owner's: native approval flow, protected
+  mainline, production deployment owner-only, credentials never in agent hands, receipts for
+  every claim.
