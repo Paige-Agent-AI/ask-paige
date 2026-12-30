@@ -13,7 +13,7 @@ with your own tools, instead of taking anyone's word — including this lane's.
 | Embedded source stamp | `2d85946956bd2245e5138887877ad6ce1b2d4eab` ← **this is the value you read** |
 | Branch | `opencode/combined60-rc3` (github: Paige-Agent-AI/ask-paige) |
 | Release record | `C:\Users\tonig\paige\custody\ZONES\RC17\RELEASE-RECORD.json` |
-| Promotion | owner-executed 2026-12-29 ~23:55 UTC; previous mainline RC13 `349B9A1BE6AB3287…` preserved at `%LOCALAPPDATA%\PaigeDesktop\ant174\rollback\paige-desktop.349B9A1BE6AB3287.exe` |
+| Promotion | owner-executed 2026-12-29 20:29:05 ET (2026-12-30T00:29:05Z); previous mainline RC13 `349B9A1BE6AB3287…` preserved at `%LOCALAPPDATA%\PaigeDesktop\ant174\rollback\paige-desktop.349B9A1BE6AB3287.exe` |
 | Your session view note | `PAIGE-LIVE.txt` in this folder still says RC13 — that is the stale artifact you correctly refused to overread. Updated by this commit. |
 
 ## Why your answer was the RIGHT answer
