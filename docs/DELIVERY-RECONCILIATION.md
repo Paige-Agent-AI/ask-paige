@@ -50,3 +50,28 @@ Not yet: RC23 build, detached verification, owner promotion.
 3. Linear + GitHub OAuth credentials — owner-only action; allowlist already armed (18 entries).
 4. Relay trust-policy choice (auto-enroll on missing anchor?) — owner approval required by design.
 5. Node battery on the integrated tree (running).
+
+
+## Update 2026-12-30 ~18:0x ET — WDI reconciliation + Receiving 88 received (RC24 line)
+
+### WDI disposition (owner checkpoint #1)
+Research stack `18b5b9f..49790ad` (6 commits: b43e6f7, dba1376, 502e5ed, 47d0297,
+786d8e2, 49790ad) and browser stack `59be0aa..0532039` (2 commits: b5ee288, 0532039)
+RECEIVED into RC24 line (commit 0d1c88a), whole stacks only (single commit cherry-picks
+fail by design: 49790ad needs 786d8e2+; 0532039 needs b5ee288). Clean dry-apply at
+d83b640; 68/68 node tests green in-tree. EVAL/DECISION MODULES ONLY
+(scripts/ant196-research/*, scripts/ant196-browser/*) — zero Rust/runtime changes.
+Adjacent unreceived WDI: 75e9411 resource-workflow eval (scripts/ant196-resource/*).
+
+### Model-callable web wiring — verified state at d83b640 (file:line evidence)
+| Link | Wired? |
+|---|---|
+| read_public_url (model tool) | TRUE — ask.rs:6051 def, :2783 dispatch, :6433 intent-gated, injected into request body :1644-1645 |
+| public-read result into SAME-turn generation | TRUE — ask.rs:9413 continuation::tool_result → next round |
+| selected public read into authoring requests (Rec-86) | TRUE — outputs/public_read.rs resolve, authoring.rs:866-873 |
+| model-callable web SEARCH (search_public_web) | FALSE — helper exists web_search.rs:14/134/153/160, ZERO call sites in ask.rs (not in tool_definitions, dispatch, predicates) |
+| stored /read /web receipts into later-turn generation | FALSE by design (slash commands; scoped_history skips web exchanges, ask.rs:3651) |
+→ RC24 wiring item: surface search_public_web as a model tool (definition + dispatch + predicate + intent gating) and confirm evidence delivery. Owner-visible capability gap: PAIGE cannot call web search as a tool today.
+
+### Codex Receiving 88 (conversation/drafts/continuity) — RECEIVED
+Patch blob sha256 AC0B682A00993C887C95C5F87A4806FF34E515EB807B3AE1913E103A2A6F7772 (verified); 6 files (TurnActivity, activityProjection, useAsk, AskPaige screen/css). Applied clean on 1d7619f-tree; tsc 0; node 24/24 (activity-projection, composer-draft, chat-intent). Committed f7b1881 (RC24 line). Awaiting installed qualification.
