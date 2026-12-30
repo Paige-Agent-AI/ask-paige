@@ -187,6 +187,9 @@ These are the reviewer's item-7 integration cases — the unit tier cannot reach
     activity; neutral preparing-status for conversation-only turns.
 13. J-176 five-dimension 0/0/0 investigation and J-177 recovery sequence
 
+14. Strict saved-journey mode (savedProjectEvidence) run against ONE REAL reopened multi-message chat in the window (round-7 LOW: exact per-turn 2-message shape may legitimately reject real chats - availability check before the checker is trusted as a gate).
+15. Independent answer_sha256 replay verification (field inert until a consumer checks it) + confirmation of no duplicate activity indicators after the ask-tool-result publish-move.
+
 RC16 credit rules (independent disposition, binding on ALL scenarios above while RC16 is the
 live mainline): (C2) 'complete read'/'inspected' may be credited ONLY from a contiguous
 offset-0-to-total_bytes receipt union under one consistent sha256; a single offset>0 window,
