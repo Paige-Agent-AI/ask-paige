@@ -5,6 +5,7 @@ import path from 'node:path';
 import {createRequire} from 'node:module';
 const {chromium}=createRequire(import.meta.url)(process.env.PW_CORE);
 const out=process.env.EVIDENCE;
+const workbookOnly=process.argv.includes('--workbook-only');
 const browser=await chromium.launch({executablePath:process.env.PW_BIN,headless:true});
 const errors=[];
 try {
@@ -17,7 +18,7 @@ for(const [width,height,theme] of [[1366,850,'light'],[740,720,'dark'],[1024,768
    if(u.origin!=='https://fixture.invalid'||(!['/','/paige-command-mark.svg','/favicon.png'].includes(u.pathname)&&!/^\/assets\/[\w.-]+$/.test(u.pathname))) return route.abort();
    return route.fulfill({path:path.resolve('dist',u.pathname==='/'?'index.html':u.pathname.slice(1))});
  });
- await page.addInitScript(({theme,width})=>{
+ await page.addInitScript(({theme,width,workbookOnly})=>{
    localStorage.setItem('paige.startup','instant');localStorage.setItem('paige.appearance',theme);
    window.isTauri=true;
    window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
@@ -28,7 +29,9 @@ for(const [width,height,theme] of [[1366,850,'light'],[740,720,'dark'],[1024,768
    const row={path:'Survey/Field notes.html',turn_id:'t1',id:'a',decision:'pending',bytes:1378,timestamp:1700000000000,preview:'html',can_reveal:true,sha256:'e'.repeat(64),tool:'write_file'};
    const files=[row,{...row,id:'b',path:'Weather/Field notes.html'}, {...row,id:'c',path:'Work/Survey results.xlsx',preview:'none',can_reveal:false}];
    const report = files[2];
-   const pdf = theme==='dark';
+   const pdf = !workbookOnly && theme==='dark';
+   if(workbookOnly)report.preview='text';
+   if(workbookOnly)files.push({...report,id:'d',path:'Work/Earlier.docx',sha256:'f'.repeat(64),tool:'create_word_report'});
    if(pdf) report.path='Work/Survey results.pdf';
    report.tool=pdf?'create_pdf_document':'create_excel_workbook';
    chat.messages[0].turn_id=chat.messages[1].turn_id='t1';
@@ -63,6 +66,10 @@ for(const [width,height,theme] of [[1366,850,'light'],[740,720,'dark'],[1024,768
        }
        if(cmd==='workflow_read_output'){
         if(f.mode==='stale')throw new Error('Changed');
+        if(workbookOnly && args.outputId==='d')return new TextEncoder().encode(
+          '# Earlier\nResult [1].\n\nSources\n[1] Source https://example.org/report\n').buffer;
+        if(workbookOnly && args.outputId==='c')return new TextEncoder().encode(
+          'Areas\nA1 "Area"   B1 "Figures"\nA2 —   B2 0\nA3 FALSE   B3 "=<img src=x>"\n').buffer;
         if(f.mode==='late'&&args.outputId==='a')await new Promise(r=>{f.release=r});
         return new TextEncoder().encode(args.outputId==='a'?'<h1>Winter survey</h1>\n<p>Snow cover remained steady at four sites.</p>':'Second version').buffer;
        }
@@ -77,7 +84,7 @@ for(const [width,height,theme] of [[1366,850,'light'],[740,720,'dark'],[1024,768
      if(cmd.startsWith('plugin:event|'))return 1;
      throw new Error("Not connected in fixture");
     }};
- },{theme,width});
+ },{theme,width,workbookOnly});
  const screenshot=async name=>page.screenshot({path:path.join(out,(width===1024||width===640?width+'-':'')+theme+'-'+name+'.png')});
  const mode=async m=>page.evaluate(v=>window.fixture.mode=v,m);
  try {
@@ -86,6 +93,48 @@ for(const [width,height,theme] of [[1366,850,'light'],[740,720,'dark'],[1024,768
  await link.waitFor();
  if(width<=720 && await page.locator('#ask-left-panel').count())await page.locator('#ask-left-toggle').click();
  const chat=page.locator('.ask-main');
+ if(workbookOnly){
+   await link.click();
+   const pane=page.locator('#workbench-view-Outputs');
+   const preview=pane.getByRole('region',{name:'Preview of Survey results.xlsx'});
+   const refresh=()=>pane.getByRole('button',{name:'Refresh',exact:true}).click();
+   const fits=async()=>assert(await pane.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+   await preview.waitFor();
+   assert.match(await preview.textContent(),/A2 —   B2 0\nA3 FALSE   B3 "=<img src=x>"/);
+   assert.equal(await pane.locator('img').count(),0);
+   await preview.focus();
+   assert(await preview.evaluate(el=>document.activeElement===el));
+   await fits();await screenshot('workbook');
+   await pane.getByRole('radio',{name:/Earlier\.docx/}).check();
+   const word=pane.getByRole('region',{name:'Preview of Earlier.docx'});
+   await word.waitFor();
+   assert.match(await word.textContent(),/Result \[1\]\.\n\nSources\n\[1\] Source https:\/\/example.org\/report/);
+   assert.equal(await word.getByRole('link').count(),0);
+   assert.equal(await preview.count(),0);
+   await fits();await screenshot('word');
+   await pane.getByRole('radio',{name:/Survey results\.xlsx/}).check();
+   await preview.waitFor();
+   assert.equal(await word.count(),0);
+   await mode('stale');await refresh();
+   await pane.getByRole('alert').filter({hasText:/preview this file/}).waitFor();
+   assert.equal(await preview.count(),0);
+   assert.equal(await pane.getByRole('button',{name:'Accept',exact:true}).count(),0);
+   await mode('list');await refresh();await preview.waitFor();
+   await mode('denied');await refresh();
+   await pane.getByText(/couldn’t verify the files/).waitFor();
+   assert.equal(await pane.locator('pre').count(),0);
+   await fits();await screenshot('workbook-denied');
+   await mode('empty');await refresh();
+   await pane.getByText(/That version is no longer available/).waitFor();
+   await pane.getByRole('button',{name:'See current files'}).click();
+   await pane.getByText('0 verified files',{exact:true}).waitFor();
+   assert.equal(await pane.locator('pre').count(),0);
+   await fits();await screenshot('workbook-empty');
+   assert(await page.evaluate(()=>window.fixture.calls.every(([cmd,id])=>
+     cmd==='workflow_outputs'||(cmd==='workflow_read_output'&&['c','d'].includes(id)))));
+   console.log('PASS',width,theme,'inert workbook, stale, refreshed, denied, empty');
+   continue;
+ }
  const auto=chat.getByRole('button',{name:'Model: PAIGE Auto',exact:true});
  const picker=chat.getByRole('region',{name:'Choose a model'});
  const checkClean=async()=>{

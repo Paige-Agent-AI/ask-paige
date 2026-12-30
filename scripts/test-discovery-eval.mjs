@@ -66,7 +66,7 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   const execution = [
     event("select_model","selected"),event("model_round","tools_returned"),
     event("search_files","started",{call_id:"one"},"tool_start"),
-    event("search_files","ok",{files:[{rel_path:target,sha256,lines:[2]}]},"tool"),
+    event("search_files","ok",{files:[{rel_path:target,size:Buffer.byteLength(content),sha256,lines:[2]}]},"tool"),
     event("model_round","tools_returned"),
     event("read_file","started",{call_id:"two"},"tool_start"),
     event("read_file","ok",{path:target,content,sha256,complete:true,offset_bytes:0},"tool"),
@@ -124,6 +124,84 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   const reopened=evaluate(JSON.parse(JSON.stringify(saved)));
   assert.equal(reopened.saved_project.matched,true,JSON.stringify(reopened.saved_project));
   assert.match(reopened.mode_source,/operator/);
+  // C2/C5. Only native, ordered bytes count. The known batch code, a
+  // whole-file search checksum and an EOF flag are all available without them.
+  const big=prepareDiscovery(path.join(dir.path,"large"),"70kb");
+  const raw=fs.readFileSync(path.join(big.project,big.target));
+  assert.equal(raw.length,70000);
+  const long=structuredClone(saved);
+  const largeChat=long.chats[0];
+  largeChat.project_roots=[big.project];
+  for(const id of ["p","b"]) {
+    const reply=largeChat.messages.find(m=>m.turn_id===id && m.role==="assistant");
+    reply.text=reply.text.replace(code,big.code).replace(target,big.target);
+    const log=largeChat.execution;
+    const pos=log.findIndex(e=>e.turn_id===id && e.kind==="tool" && e.tool==="read_file");
+    log[pos-6].details=JSON.stringify({files:[{rel_path:big.target,size:raw.length}]});
+    log[pos-3].details=JSON.stringify({files:[{rel_path:big.target,size:raw.length,sha256:big.sha256,lines:[2]}]});
+    const parts=[];
+    let line=1;
+    for(let at=0;at<raw.length;){
+      let end=Math.min(at+12000,raw.length);
+      while((raw[end]&192)===128)end--;
+      const content=raw.toString("utf8",at,end);
+      const complete=end===raw.length;
+      const window={path:big.target,sha256:big.sha256,size:raw.length,total_bytes:raw.length,
+        offset_bytes:at,start_line:line,delivered_bytes:end-at,content,complete,next_offset_bytes:complete?null:end};
+      if(!complete)window.notice="TRUNCATED: bytes "+at+".."+end+" of "+raw.length+
+        ' delivered. The file is NOT fully read - call read_file again for this path with offset_bytes='+
+        end+' and expected_sha256="'+big.sha256+'" (this also proves the file did not change between reads). '+
+        'Do not summarize or propose against this file until complete=true is received.';
+      parts.push({...log[pos-2]}, {...log[pos-1],details:JSON.stringify({call_id:"page"+at})},
+        {...log[pos],details:JSON.stringify(window)});
+      at=end;line+=content.split("\n").length-1;
+    }
+    log.splice(pos-2,3,...parts);
+  }
+  largeChat.execution.forEach((e,i)=>e.timestamp=i+1);
+  const gradeLarge=record=>assessMatchedDiscovery(big,record,"p","b",meta.gateway,meta.model);
+  const actual=gradeLarge(long);
+  assert.equal(actual.saved_project.matched,true,JSON.stringify(actual));
+  assert.equal(actual.build.inspection,"contiguous");
+  for(const [id,limit] of [["p",17],["b",32]]) {
+    const extra=structuredClone(long);
+    const log=extra.chats[0].execution;
+    const start=log.findIndex(e=>e.turn_id===id && e.tool==="model_round");
+    const insert=()=>{
+      const copies=structuredClone(log.slice(start,start+3));
+      copies[1].details=JSON.stringify({call_id:"list-"+log.length});
+      log.splice(start,0,...copies);
+      log.forEach((e,i)=>e.timestamp=i+1);
+    };
+    while(log.filter(e=>e.turn_id===id && e.tool==="model_round").length<limit)insert();
+    assert.equal(gradeLarge(extra).saved_project.matched,true);
+    insert();
+    assert.equal(gradeLarge(extra).read_trace_match,false);
+  }
+  const inconsistent=structuredClone(long);
+  const hit=inconsistent.chats[0].execution.find(e=>e.turn_id==="b"&&e.kind==="tool"&&e.tool==="search_files");
+  hit.details=hit.details.replace('"size":70000','"size":1');
+  assert.equal(gradeLarge(inconsistent).read_trace_match,false);
+  for(const change of [
+    (log,i)=>log.splice(i-2,15), // EOF alone, with all valid final-page fields
+    (log,i)=>log.splice(i+1,3), // one missing middle page
+    (log,i)=>log[i+3].actor="another",
+    (log,i)=>log[i+3].model="wrong",
+    ...[d=>d.content="Z"+d.content.slice(1),d=>d.offset_bytes++,d=>d.start_line++,
+      d=>d.total_bytes++,d=>d.path=target,d=>d.sha256=sha256,d=>d.complete=true,
+      d=>d.next_offset_bytes=0,d=>d.notice="Wrong page",d=>d.delivered_bytes--].map(mutate=>(log,i)=>{
+        const d=JSON.parse(log[i+3].details);mutate(d);log[i+3].details=JSON.stringify(d);
+      })
+  ]) {
+    const bad=structuredClone(long);
+    const log=bad.chats[0].execution;
+    change(log,log.findIndex(e=>e.turn_id==="b" && e.kind==="tool" && e.tool==="read_file"));
+    const result=gradeLarge(bad);
+    assert.equal(result.plan.inspection,"contiguous");
+    assert.equal(result.build.inspection,"partial_or_unconfirmed");
+    assert.equal(result.read_trace_match,false);
+    assert.equal(result.saved_project.matched,false);
+  }
   const single=structuredClone(saved);
   single.chats[0].project_bound_from=0;
   single.chats[0].execution.forEach((e,i)=>e.timestamp ??= i);
@@ -136,12 +214,6 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
     c=>c.recorded_turn_ids=["turn","b","p"], c=>c.recorded_turn_ids=["turn","p"],
     c=>c.recorded_turn_ids.push("b"), c=>c.no_project=true,
     c=>c.workflow_runs=[{turn_id:"b",template:"engineering_v1"}],
-    c=>{
-      const e=c.execution.find(e=>e.turn_id==="b" && e.tool==="read_file" && e.kind==="tool");
-      const fields=JSON.parse(e.details);
-      delete fields.size;
-      e.details=JSON.stringify(fields);
-    },
     (c,f)=>f.chats.push({id:c.id,messages:[],execution:[]}),
     (c,f)=>f.chats.push({id:"other",messages:[],execution:[{turn_id:"p"}]}),
     (c,f)=>f.checkpoints={[c.id]:{turn_id:"b"}},
@@ -175,6 +247,7 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   assert.equal(assess([half("p"),half("b")]),false);
   for (const mutate of [
     e=>e.splice(2,2), e=>e[6].model="different", e=>e[9].details="{}",
+    e=>{const d=JSON.parse(e[9].details);delete d.size;e[9].details=JSON.stringify(d);},
     e=>e.splice(5,0,event("run_command","ok",{},"tool")),
     ...[{offset_bytes:1},{size:42},{truncated:true},{next_offset_bytes:0},{start_line:2}]
       .map(patch=>e=>e[9].details=JSON.stringify({...JSON.parse(e[9].details),...patch}))

@@ -3,7 +3,7 @@ function details(event) {
   try { return JSON.parse(event.details) ?? {}; } catch { return {}; }
 }
 
-export function observedRoute(events, gateway, requested, {artifact = false} = {}) {
+export function observedRoute(events, gateway, requested, {artifact = false, artifactTool = "create_excel_workbook"} = {}) {
   const rounds=events.filter(e=>e.kind==="model_turn" && e.tool==="model_round").map(details);
   const label=s=>typeof s==="string" && /^[a-zA-Z0-9 ._:/-]{1,128}$/.test(s) && s.trim() ? s : null;
   const models=[...new Set(rounds.map(r=>label(r.reported_model)))];
@@ -41,10 +41,11 @@ export function observedRoute(events, gateway, requested, {artifact = false} = {
     }
     return true;
   });
-  // Excel ends at the verified write. Requiring another model round here
+  // Office saves end at the verified write. Requiring another model round here
   // would reward a fabricated answer and reject the native completion.
   const write=events.at(-2), final=events.at(-1);
-  const terminal=artifact ? !answered && write?.kind==="tool" && write.tool==="create_excel_workbook"
+  const terminal=artifact ? !answered && write?.kind==="tool" &&
+    ["create_excel_workbook","create_word_report"].includes(artifactTool) && write.tool===artifactTool
     && write.outcome==="committed_verified" && final.kind==="workflow" && final.tool==="final_answer"
     && final.outcome==="complete" && !!final.turn_id && events.every(e=>e.turn_id===final.turn_id
       && e.gateway===gateway && e.model===requested && (e.tool!=="final_answer" || e===final))

@@ -78,6 +78,52 @@ export function wholeFixtureRead(read, source, native = false) {
       (!native && !Object.hasOwn(read, field)) || read[field] === value);
 }
 
+// ANT-194 C2. An end-of-file flag from a nonzero offset is not proof of
+// inspection. Reconstruct only a contiguous native chain, inside one turn.
+// A gap, retry or interleaved identity needs review. Never emit file contents.
+export function nativeReadCoverage(events) {
+  let chain, files = 0, bytes = 0;
+  const partial = { complete: false, files: null, bytes: null };
+  for (const e of events) {
+    if (e.kind !== "tool" || e.tool !== "read_file") continue;
+    const d = details(e);
+    if (e.outcome !== "ok" || !text(d.path) || typeof d.content !== "string" ||
+        !d.content.isWellFormed() || d.content.includes("\0") ||
+        typeof d.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(d.sha256) ||
+        !Number.isSafeInteger(d.total_bytes) || d.total_bytes < 0 || d.size !== d.total_bytes ||
+        Object.hasOwn(d,"error") || (Object.hasOwn(d,"truncated") && d.truncated !== false)) return partial;
+    const identity = [e.turn_id,e.actor,e.gateway,e.model,d.path,d.sha256,d.total_bytes];
+    if (!chain) chain = { identity, offset: 0, line: 1, digest: createHash("sha256") };
+    const n = Buffer.byteLength(d.content), end = chain.offset + n;
+    const eof = end === d.total_bytes;
+    const notice = "TRUNCATED: bytes " + chain.offset + ".." + end + " of " + d.total_bytes +
+      " delivered. The file is NOT fully read - call read_file again for this path with offset_bytes=" +
+      end + ' and expected_sha256="' + d.sha256 + '" (this also proves the file did not change between reads). ' +
+      "Do not summarize or propose against this file until complete=true is received.";
+    // The native minimum requested window is four bytes. It may end
+    // earlier only if the next whole code point would cross the boundary.
+    if (chain.short && (!n || chain.short + Buffer.byteLength(String.fromCodePoint(d.content.codePointAt(0))) <= 4))
+      return partial;
+    chain.short = n < 4 ? n : 0;
+    if (Buffer.byteLength(JSON.stringify(d)) > 24000 ||
+        (eof ? Object.hasOwn(d,"notice") : d.notice !== notice)) return partial;
+    if (identity.some((v,i)=>v !== chain.identity[i]) || !identity.slice(0,4).every(text) ||
+        (n === 0 && d.total_bytes !== 0) || n > 12000 || end > d.total_bytes ||
+        d.offset_bytes !== chain.offset || d.start_line !== chain.line ||
+        d.delivered_bytes !== n || d.complete !== eof || d.next_offset_bytes !== (eof ? null : end)) return partial;
+    chain.digest.update(d.content);
+    chain.offset = end;
+    chain.line += d.content.split("\n").length - 1;
+    if (eof) {
+      if (chain.digest.digest("hex") !== d.sha256) return partial;
+      bytes += end;
+      files++;
+      chain = undefined;
+    }
+  }
+  return chain || !files ? partial : { complete: true, files, bytes };
+}
+
 // ChatsFile v1 (chats.rs): binding starts at a message index, terminal
 // receipts append a turn id, and checkpoints are stored outside each chat.
 // An unrelated chat may legitimately be paused. Only grade tool evidence for
@@ -130,12 +176,8 @@ export function savedProjectEvidence(document, chat, turns, traceMatched, engine
         run.requested_at >= 0 && run.requested_at <= events[0]?.timestamp &&
         (previousEvent < 0 || chat.execution[previousEvent].timestamp <= run.requested_at)
       : runs.every(run => text(run?.turn_id) && run.turn_id !== turn)), "saved workflow identity");
-    for (const event of events) {
-      if (event.kind !== "tool" || event.tool !== "read_file") continue;
-      const read = details(event);
-      check(typeof read.content === "string" && wholeFixtureRead(read, read.content, true),
-        "incomplete native read metadata");
-    }
+    if (events.some(e => e.kind === "tool" && e.tool === "read_file"))
+      check(nativeReadCoverage(events).complete, "incomplete native read metadata");
     previousMessage = last;
     previousEvent = end;
     previousTerminal = terminal;

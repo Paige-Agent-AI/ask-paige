@@ -1,6 +1,6 @@
 """Read-only check of two native PAIGE Excel saves against a private manifest.
 
-Run with python -I -B scripts/verify-ashley-workbooks.py KEY RESULT MAP PROJECT ORIGINAL REVISION
+Run with python -I -B scripts/verify-ashley-workbooks.py KEY RESULT MAP PROJECT ORIGINAL REVISION [COMPANION]
 Use explicit absolute paths. RESULT is the matched assessAshley JSON. After
 both saves, map cells in each bookings.csv and costs.csv data row, in source
 order, as JSON lists under bookings and costs. Keys are the CSV column names.
@@ -282,13 +282,78 @@ def check_book(data, summary, expected_cells):
         sheet, ref = address.rsplit("!", 1)
         require(sheet in bounds and 1 <= int(ref[1:]) <= bounds[sheet][0] and ord(ref[0])-64 <= bounds[sheet][1],
                 "Cell map points outside the receipt dimensions")
-        require(same_value(values.get(address), value), "Source data, type or total mismatch at " + address)
+        require(same_value(values.get(address), value), "Source data, type or total mismatch")
     require(all(address in expected_cells or type(value) is str for address, value in values.items()),
             "Unmapped numbers or payment flags need independent review")
     return static, bounds, {k: v for k, v in values.items() if k not in expected_cells}
 
 
-def verify(key_path, result_path, map_path, project, original, revision):
+# Static parts of the reviewed native local-only report format. Bind the exact
+# styles and relationships so new hidden content, links or fields fail closed.
+WORD_STATIC = {
+    "[Content_Types].xml": "365d0715969b46b83fa5e1492f13ef28a7d17dddab267a4f9587bbf667751c2b",
+    "_rels/.rels": "92919269846b31394b6e87d828dcaf06a46db36d3ac8c5d8c115564876fa8440",
+    "word/styles.xml": "ac7a87be51d888e836426e57d75def11dc3487191dc8d58b642f73d7ba16fec9",
+    "word/_rels/document.xml.rels": "9e57de2015b505c3fbded8db60fc064ff0798579c015689f6c2fceb1496c4784",
+}
+WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def check_companion(data, row, digest):
+    """Read the native report independently. Never evaluate fields or follow links."""
+    part = "word/document.xml"
+    with zipfile.ZipFile(io.BytesIO(data)) as doc:
+        require(set(doc.namelist()) == set(WORD_STATIC) | {part} and len(doc.infolist()) == 5
+                and all(not f.flag_bits & 1 and f.compress_type == zipfile.ZIP_STORED for f in doc.infolist())
+                and sum(f.file_size for f in doc.infolist()) <= 2_000_000, "Unexpected Word package")
+        for name, expected_hash in WORD_STATIC.items():
+            require(hashlib.sha256(doc.read(name)).hexdigest() == expected_hash, "Unsupported Word layout or relationship")
+        xml = doc.read(part).decode("utf-8")
+    require("<!" not in xml and "<?" not in xml and "\x00" not in xml, "Unexpected Word declaration")
+    root = ET.fromstring(xml)
+
+    def shape(node, name, children=(), attrs=None):
+        require(node.tag == WORD_NS + name and node.attrib == (attrs or {}) and not node.tail
+                and (name == "t" or not node.text)
+                and [c.tag for c in node] == [WORD_NS + tag for tag in children], "Unexpected Word content")
+
+    count = row["block_count"]
+    require(type(count) is int and 1 <= count <= 48 and row["cited_workbook_sha256"] == digest,
+            "Wrong workbook citation or block count")
+    shape(root, "document", ["body"])
+    body = root[0]
+    shape(body, "body", ["p"] * (count + 4) + ["sectPr"])
+    shape(body[-1], "sectPr", ["pgSz", "pgMar"])
+    for node, name, attrs in [(body[-1][0], "pgSz", dict(w="12240", h="15840")),
+                              (body[-1][1], "pgMar", dict(top="1080", right="1260", bottom="1080",
+                                                         left="1260", header="720", footer="720", gutter="0"))]:
+        shape(node, name, attrs={WORD_NS+k: v for k, v in attrs.items()})
+    parts = []
+    for p in body[:-1]:
+        shape(p, "p", ["pPr", "r"])
+        shape(p[0], "pPr", ["pStyle"])
+        style = p[0][0].get(WORD_NS+"val")
+        shape(p[0][0], "pStyle", attrs={WORD_NS+"val": style})
+        shape(p[1], "r", ["t"])
+        t = p[1][0]
+        shape(t, "t", attrs={"{http://www.w3.org/XML/1998/namespace}space": "preserve"})
+        require(t.text and t.text == t.text.strip(), "Blank or padded Word text")
+        parts.append((style, t.text))
+    require(parts[0][0] == "Title" and parts[-3:] == [
+        ("Heading1", "Sources"), ("Source", "[1] Selected workbook · version " + digest[:12]),
+        ("Source", "SHA-256 " + digest)], "Word report does not cite the revised workbook")
+    blocks = []
+    for style, line in parts[1:-3]:
+        if style == "Bullet":
+            require(line.startswith("•  "), "Malformed bullet")
+            line = line[3:]
+        blocks.append([{"Heading1": "heading", "Normal": "paragraph", "Bullet": "bullet"}[style], line])
+    require(any(style == "paragraph" and "[1]" in line for style, line in blocks), "No workbook citation in prose")
+    preview = json.dumps([parts[0][1], blocks, digest], ensure_ascii=False, separators=(",", ":"))
+    require(hashlib.sha256(preview.encode()).hexdigest() == row["text_sha256"], "Word content differs from review")
+
+
+def verify(key_path, result_path, map_path, project, original, revision, companion=None):
     require(project.is_absolute() and project.is_dir() and project.resolve(strict=True) == project,
             "An explicit local project directory is required")
     inputs = [read(p) for p in (key_path, result_path, map_path)]
@@ -303,8 +368,28 @@ def verify(key_path, result_path, map_path, project, original, revision):
         cells = expected(tables, mapping, label == "revision")
         signatures.append(check_book(read(filename, version), version["workbook"], cells))
     require(signatures[0] == signatures[1], "Unrelated workbook content changed")
+    # Legacy workbook-only receipts have none of these fields. Reject partial new receipts.
+    word = result.get("companion")
+    fields = {"companion_status", "companion_inspection", "companion", "companion_problems", "workbooks_matched"}
+    if fields.intersection(result):
+        status, inspection = (("not requested", "not requested") if word is None
+                              else ("receipts matched", "required separately"))
+        require(fields.issubset(result) and result["companion_status"] == status
+                and result["companion_inspection"] == inspection and result["companion_problems"] == []
+                and result["workbooks_matched"] is True, "Incomplete or inconsistent companion evidence")
+    require((word is None) == (companion is None), "Supply the separate Word file for a companion receipt")
+    if companion is not None:
+        require(result["companion_status"] == "receipts matched" and result["workbooks_matched"] is True
+                and not result["companion_problems"] and companion.is_relative_to(project)
+                and str(companion) == word["path"] and companion.suffix.lower() == ".docx"
+                and type(word["turn"]) is str and word["turn"].strip() and type(word["saved_at"]) is int
+                and all(not companion.samefile(p) and word["turn"] != r["turn"] and word["saved_at"] > r["saved_at"]
+                        for p, r in [(original, result["original"]), (revision, result["revision"])]),
+                "A separate, later Word companion in the same project is required")
+        check_companion(read(companion, word), word, result["revision"]["sha256"])
     return {"verified": True, "versions": 2, "mapped_cells_per_version": len(cells),
-            "scope": "Hash-bound static data, types, totals and correction only",
+            "scope": "Static data, types, totals and correction. Report meaning requires separate review.",
+            "word_verified": word is not None, "companion_sha256": word["sha256"] if word else None,
             "manifest_sha256": hashlib.sha256(inputs[0]).hexdigest(),
             "matched_result_sha256": hashlib.sha256(inputs[1]).hexdigest(),
             "map_sha256": hashlib.sha256(inputs[2]).hexdigest(),
@@ -314,9 +399,10 @@ def verify(key_path, result_path, map_path, project, original, revision):
 
 if __name__ == "__main__":
     try:
-        require(len(sys.argv) == 7, "Supply KEY RESULT MAP PROJECT ORIGINAL REVISION")
+        require(len(sys.argv) in (7, 8), "Supply KEY RESULT MAP PROJECT ORIGINAL REVISION [COMPANION]")
         print(json.dumps(verify(*map(Path, sys.argv[1:])), indent=2))
-    except Exception as exc:
-        reason = str(exc) if type(exc) is ValueError else "Missing, malformed or unsupported evidence"
+    except Exception:
+        # OS, CSV and date parsing exceptions can include private paths or values.
+        reason = "Missing, malformed or unsupported evidence"
         print(json.dumps({"verified": False, "reason": reason, "release_authorized": False}))
         sys.exit(1)

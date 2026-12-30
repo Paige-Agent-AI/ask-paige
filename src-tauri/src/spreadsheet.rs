@@ -20,7 +20,7 @@ const MAX_TOTAL_BYTES: usize = 2_000_000;
 
 /// One cell value. Numbers are stored as IEEE doubles; booleans as Excel
 /// TRUE/FALSE; everything else inline strings. Empty = skipped.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum Cell {
     Number(f64),
@@ -34,13 +34,13 @@ impl Cell {
     }
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct Sheet {
     pub name: String,
     pub rows: Vec<Vec<Cell>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Workbook {
     pub title: String,
     pub sheets: Vec<Sheet>,
@@ -54,6 +54,102 @@ pub(crate) struct SheetSummary {
 }
 
 impl Workbook {
+    /// Reopen only PAIGE's own deterministic, broker-verified packages.
+    /// Cell data comes from the file. The receipt supplies sheet names and
+    /// dimensions, including trailing empty columns absent from the XML.
+    /// No general XLSX imports, external relationships or formula evaluation.
+    pub(crate) fn reopen_native(bytes:&[u8], summary:&serde_json::Value) -> Result<Self,String> {
+        use std::io::Read;
+        const BAD:&str="The workbook no longer matches its saved version. Open the original file to review it.";
+        let title=summary["title"].as_str().ok_or(BAD)?;
+        let sheets=summary["sheets"].as_array().filter(|s| !s.is_empty() && s.len()<=MAX_SHEETS).ok_or(BAD)?;
+        if bytes.len()>MAX_TOTAL_BYTES {return Err(BAD.into());}
+        let mut package=zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_|BAD)?;
+        if package.len()!=5+sheets.len() {return Err(BAD.into());}
+        let mut restored=Vec::new();
+        let mut cells=0usize;
+        for (i,sheet) in sheets.iter().enumerate() {
+            let height=sheet["rows"].as_u64().filter(|n| (1..=MAX_ROWS as u64).contains(n)).ok_or(BAD)?;
+            let width=sheet["columns"].as_u64().filter(|n| *n<=MAX_COLS as u64).ok_or(BAD)? as usize;
+            let entry=package.by_name(&format!("xl/worksheets/sheet{}.xml",i+1)).map_err(|_|BAD)?;
+            if entry.compression()!=CompressionMethod::Stored || entry.size()>bytes.len() as u64 {
+                return Err(BAD.into());
+            }
+            let mut xml=String::new();
+            entry.take(bytes.len() as u64+1).read_to_string(&mut xml).map_err(|_|BAD)?;
+            let mut rest=xml.split_once("<sheetData>").ok_or(BAD)?.1;
+            let mut rows=Vec::new();
+            for line in 1..=height {
+                rest=rest.strip_prefix(&format!("<row r=\"{line}\">")).ok_or(BAD)?;
+                let mut row=Vec::new();
+                for col in 0..width {
+                    let address=format!("<c r=\"{}{line}\"",column_letter(col));
+                    let Some(after)=rest.strip_prefix(&address) else {
+                        row.push(Cell::Text(String::new()));
+                        continue;
+                    };
+                    let after=if line==1 {after.strip_prefix(" s=\"1\"").ok_or(BAD)?} else {after};
+                    let (body,next)=after.split_once("</c>").ok_or(BAD)?;
+                    let cell=match body {
+                        " t=\"b\"><v>0</v>"=>Cell::Bool(false),
+                        " t=\"b\"><v>1</v>"=>Cell::Bool(true),
+                        _ if body.starts_with("><v>")=>{
+                            let number=body.strip_prefix("><v>").and_then(|s|s.strip_suffix("</v>"))
+                                .and_then(|s|s.parse::<f64>().ok()).filter(|n|n.is_finite()).ok_or(BAD)?;
+                            Cell::Number(number)
+                        }
+                        _=>{
+                            let raw=body.strip_prefix(" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+                                .and_then(|s|s.strip_suffix("</t></is>")).ok_or(BAD)?;
+                            // Decode exactly once, so a literal "&lt;" stays literal.
+                            Cell::Text(raw.replace("&lt;","<").replace("&gt;",">").replace("&quot;","\"")
+                                .replace("&apos;","'").replace("&amp;","&"))
+                        }
+                    };
+                    row.push(cell);
+                    cells+=1;
+                    rest=next;
+                }
+                rest=rest.strip_prefix("</row>").ok_or(BAD)?;
+                rows.push(row);
+            }
+            if rest!="</sheetData></worksheet>" {return Err(BAD.into());}
+            restored.push(Sheet{name:sheet["name"].as_str().ok_or(BAD)?.to_owned(),rows});
+        }
+        if (summary.get("check").is_some() || summary.get("checked_cells").is_some())
+            && (summary["check"]!="serialized_positions_types_values" || summary["checked_cells"]!=cells) {
+            return Err(BAD.into());
+        }
+        let (book,_) = Self::from_request(serde_json::json!({"title":title,"sheets":restored}))?;
+        if book.to_xlsx()?!=bytes {return Err(BAD.into());}
+        Ok(book)
+    }
+
+    /// Local, inert text for the existing Outputs preview. Quote all strings
+    /// to distinguish "0", "false" and literal formula text from typed values.
+    pub(crate) fn readback(&self) -> String {
+        use std::fmt::Write;
+        let mut text=String::new();
+        for sheet in &self.sheets {
+            if !text.is_empty() {text.push('\n');}
+            let _=writeln!(text,"{}",sheet.name);
+            for (r,row) in sheet.rows.iter().enumerate() {
+                for (c,cell) in row.iter().enumerate() {
+                    if c>0 {text.push_str("   ");}
+                    let _=write!(text,"{}{} ",column_letter(c),r+1);
+                    match cell {
+                        Cell::Text(t) if t.is_empty()=>text.push('—'),
+                        Cell::Text(t)=>{let _=write!(text,"{t:?}");}
+                        Cell::Bool(b)=>text.push_str(if *b {"TRUE"} else {"FALSE"}),
+                        Cell::Number(n)=>text.push_str(&fmt_number(*n)),
+                    }
+                }
+                text.push('\n');
+            }
+        }
+        text
+    }
+
     /// Validate the request shape BEFORE any file is produced. Fail-closed:
     /// names must be Excel-legal and unique, bounds are enforced, non-finite
     /// numbers and control characters are rejected.
@@ -371,6 +467,57 @@ mod tests {
         b.sheets[0].rows=original;
         b.sheets[0].rows[2].pop();
         assert!(b.check_cells(&bytes).is_err());
+    }
+
+    #[test]
+    fn reopen_exact_cells_and_revise_a_separate_copy_after_serialization() {
+        use serde_json::json;
+        let (book,sheets)=Workbook::from_request(json!({"title":"Stock",
+            "sheets":[{"name":"Counts & stock","rows":[["SKU","Prior","Count","Posted"],
+                ["001","","",false],["002","",0,true],[],["A<&lt;>\"'","",12.5]]},
+                {"name":"Notes","rows":[["Original"],["=inert"],["🚚"]]}]})).unwrap();
+        let (original,n)=book.checked_xlsx().unwrap();
+        let receipt=json!({"title":book.title,"sheets":sheets,"checked_cells":n,
+            "check":"serialized_positions_types_values"});
+        drop(book);
+        let prior=Workbook::reopen_native(&original,&receipt).unwrap();
+        assert_eq!(prior.sheets[0].rows[4][0],Cell::Text("A<&lt;>\"'".into()));
+        assert_eq!(prior.sheets[0].rows[2][2],Cell::Number(0.0));
+        assert_eq!(prior.sheets[0].rows[1][2],Cell::Text(String::new()));
+        assert_eq!(prior.sheets[0].rows[2][3],Cell::Bool(true));
+        let mut update=serde_json::to_value(&prior).unwrap();
+        assert_eq!(update["sheets"][0]["rows"][4][2],12.5);
+        update["sheets"][0]["rows"][4][2]=json!(19.25);
+        let (revised,_)=Workbook::from_request(update).unwrap();
+        let (revision,changed_count)=revised.checked_xlsx().unwrap();
+        assert_ne!(original,revision);
+        assert_eq!(n,changed_count);
+        let mut read_again=Workbook::reopen_native(&revision,&receipt).unwrap();
+        assert_eq!(read_again.sheets[0].rows[4][2],Cell::Number(19.25));
+        read_again.sheets[0].rows[4][2]=Cell::Number(12.5);
+        assert_eq!(read_again.to_xlsx().unwrap(),original);
+        assert_eq!(prior.to_xlsx().unwrap(),original);
+    }
+
+    #[test]
+    fn reject_inconsistent_or_repacked_workbook_before_preview() {
+        use serde_json::json;
+        let (book,sheets)=Workbook::from_request(request()).unwrap();
+        let (mut bytes,n)=book.checked_xlsx().unwrap();
+        let proof=json!({"title":book.title,"sheets":sheets,"checked_cells":n,
+            "check":"serialized_positions_types_values"});
+        assert!(Workbook::reopen_native(&bytes,&proof).is_ok());
+        for (name,invalid) in [("rows",json!(501)),("columns",json!(27)),("name",json!("Other"))] {
+            let mut wrong=proof.clone();
+            wrong["sheets"][0][name]=invalid;
+            assert!(Workbook::reopen_native(&bytes,&wrong).is_err());
+        }
+        let mut wrong=proof.clone();
+        wrong["checked_cells"]=json!(n+1);
+        assert!(Workbook::reopen_native(&bytes,&wrong).is_err());
+        bytes.push(0);
+        assert!(Workbook::reopen_native(&bytes,&proof).is_err());
+        assert!(Workbook::reopen_native(&bytes[..16],&proof).is_err());
     }
 
     #[test]

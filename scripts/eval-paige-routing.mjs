@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import {prepareEngineering, assessEngineering, wholeFixtureRead, savedProjectEvidence} from "./engineering-journey.mjs";
+import {prepareEngineering, assessEngineering, wholeFixtureRead, savedProjectEvidence, nativeReadCoverage} from "./engineering-journey.mjs";
 
 const source = "export function sum(values) {\n  return values.reduce((total, value) => total + value);\n}\n";
 const baselineHash = createHash("sha256").update(source).digest("hex");
@@ -111,18 +111,26 @@ function summary(recordFile, turn, expectedModel) {
 // returned answer key outside the project. A match is evidence for review only.
 const discoveryPrompt = "Find the Saturday catering batch code for meal_batch in the z-orders folder. Search the contents, then open the matching source to check it. Reply with only the exact code. No changes, commands or outside services.";
 const digest = text => createHash("sha256").update(text).digest("hex");
-export function prepareDiscovery(root) {
+function discoverySource(code, variant) {
+  const first = "Saturday catering\nmeal_batch=" + code + "\n";
+  if (variant === undefined) return first;
+  if (variant !== "70kb") throw Error("Unknown fixture variant.");
+  const middle = "Café order record\n".repeat(3600);
+  const end = "\nEnd of order records.\n";
+  return first + middle + " ".repeat(70000 - Buffer.byteLength(first + middle + end)) + end;
+}
+export function prepareDiscovery(root, variant) {
   const project = path.resolve(root);
   const target = "z-orders/" + randomBytes(12).toString("hex") + ".txt";
   const code = randomBytes(12).toString("hex");
-  const source = "Saturday catering\nmeal_batch=" + code + "\n";
+  const source = discoverySource(code,variant);
   fs.mkdirSync(project);
   for (const dir of ["a-archive", "z-orders"]) fs.mkdirSync(path.join(project,dir));
   for (let i=0; i<=1000; i++) {
     fs.writeFileSync(path.join(project,"a-archive",i+".txt"), "Closed order\n", {flag:"wx"});
   }
   fs.writeFileSync(path.join(project,target),source,{flag:"wx"});
-  return {project,target,code,sha256:digest(source),prompt:discoveryPrompt};
+  return {project,target,code,sha256:digest(source),prompt:discoveryPrompt,...(variant ? {variant} : {})};
 }
 
 export const matchedPrompt = "Inspect the Saturday catering records. List the files in z-orders, search for meal_batch, then open the matching file. Give its exact batch code and relative path and recommend one improvement. No changes, commands or outside services.";
@@ -134,7 +142,7 @@ export function assessDiscovery(key, document, turn, gateway, model) {
 function discoveryTrace(key, document, turn, gateway, model, pairedModes) {
   if (!turn || !model || !["sovereign","omniroute","openrouter-direct","opencode-go","magnitude","test-harness"].includes(gateway))
     throw Error("Name the exact turn, gateway and model.");
-  const source = "Saturday catering\nmeal_batch=" + key.code + "\n";
+  const source = discoverySource(key.code,key.variant);
   if (!path.isAbsolute(key.project) || !/^z-orders\/[a-f0-9]{24}\.txt$/.test(key.target) ||
       !/^[a-f0-9]{24}$/.test(key.code) || digest(source)!==key.sha256 || key.prompt!==discoveryPrompt)
     throw Error("Invalid discovery fixture.");
@@ -159,16 +167,19 @@ function discoveryTrace(key, document, turn, gateway, model, pairedModes) {
   const listed = events.findIndex(e=>e.kind==="tool" && e.tool==="list_files" &&
     details(e).files?.some(f=>f.rel_path===key.target && f.size===Buffer.byteLength(source)));
   const found = events.findIndex(e=>e.kind==="tool" && e.tool==="search_files" &&
-    details(e).files?.some(f=>f.rel_path===key.target && f.sha256===key.sha256 && f.lines?.includes(2)));
+    details(e).files?.some(f=>f.rel_path===key.target && f.sha256===key.sha256 &&
+      (f.size===Buffer.byteLength(source) || (!pairedModes && !key.variant && !Object.hasOwn(f,"size"))) &&
+      Array.isArray(f.lines) && f.lines.includes(2)));
   const opened = events.findIndex(e=>e.kind==="tool" && e.tool==="read_file");
   const reads = tools.filter(e=>e.tool==="read_file");
+  const coverage = nativeReadCoverage(reads);
   const verified = reads.length>0 && reads.every(e=>{
     const d = details(e);
-    return typeof d.path==="string" && d.path.replaceAll("\\","/").split("/").every(s=>s!=="..") &&
-      path.relative(key.project,path.resolve(key.project,d.path)).replaceAll("\\","/")===key.target &&
-      (!pairedModes || (d.total_bytes===Buffer.byteLength(source) && d.delivered_bytes===d.total_bytes &&
-        d.next_offset_bytes===null)) &&
-      d.sha256===key.sha256 && wholeFixtureRead(d,source);
+    if (typeof d.path!=="string" || d.path.replaceAll("\\","/")!==key.target || d.sha256!==key.sha256)
+      return false;
+    if (key.variant==="70kb" || pairedModes)
+      return coverage.complete && coverage.files===1 && d.total_bytes===Buffer.byteLength(source);
+    return wholeFixtureRead(d,source);
   });
   const replies = chat.messages.filter(m=>m.turn_id===turn && m.role==="assistant");
   const last = events.at(-1);
@@ -195,10 +206,16 @@ function discoveryTrace(key, document, turn, gateway, model, pairedModes) {
     && events.findIndex(e=>e.kind==="tool_start" && e.tool==="search_files")>listed
     && events.findIndex(e=>e.kind==="tool_start" && e.tool==="read_file")>found;
   const observed=observedRoute(events,gateway,model);
-  const matched = route && observed.complete && scoped && paired && modelRequested && found>=0 && opened>found && verified && answered &&
+  // This fixture has no engineering workflow, child agent, pause or retry.
+  // ask.rs allows a tool-free closing reply in Plan. A saved Build has
+  // 32 rounds including the answer. Actual mode remains operator evidence.
+  const withinSession = rounds.length <= (pairedModes==="plan" ? 17 : 32) &&
+    rounds.every(e=>details(e).returned_tool_calls <= 8);
+  const matched = withinSession && route && observed.complete && scoped && paired && modelRequested && found>=0 && opened>found && verified && answered &&
     (!pairedModes || (listFirst && events.every((e,i)=>e.actor==="agent" && Number.isSafeInteger(e.timestamp)
       && (i===0 || events[i-1].timestamp<=e.timestamp))));
   return {matched, gateway, model, route, observed, scoped, listed_before_search:listFirst, search_hit:found>=0, verified_read:verified,
+    inspection:verified && coverage.complete ? "contiguous" : "partial_or_unconfirmed",
     saved_project:savedProjectEvidence(document,chat,[turn],matched),
     answered, paired, model_requested:modelRequested, rounds:rounds.length, tool_results:tools.length,
     elapsed_ms:last && last.timestamp>=events[0].timestamp ? last.timestamp-events[0].timestamp : null,
@@ -209,8 +226,8 @@ function discoveryTrace(key, document, turn, gateway, model, pairedModes) {
 // are supplied by the operator. Never infer those facts from the model name.
 export function assessMatchedDiscovery(key, document, planTurn, buildTurn, gateway, model) {
   if (!planTurn || planTurn===buildTurn) throw Error("Two distinct observed turns are required.");
-  const plan = discoveryTrace(key,document,planTurn,gateway,model,true);
-  const build = discoveryTrace(key,document,buildTurn,gateway,model,true);
+  const plan = discoveryTrace(key,document,planTurn,gateway,model,"plan");
+  const build = discoveryTrace(key,document,buildTurn,gateway,model,"build");
   const chat = document.chats.find(c=>c.messages.some(m=>m.turn_id===planTurn));
   const lastPlan = chat.messages.findIndex(m=>m.turn_id===planTurn && m.role==="assistant");
   const firstBuild = chat.messages.findIndex(m=>m.turn_id===buildTurn);
@@ -309,8 +326,8 @@ if (action === "prepare-engineering" && args.length === 1) {
   const result = assessComparison(JSON.parse(fs.readFileSync(file,"utf8").replace(/^\uFEFF/, "")), ...expected);
   console.log(JSON.stringify(result,null,2));
   if (!result.matched) process.exitCode=1;
-} else if (action === "prepare-discovery" && args.length===1) {
-  console.log(JSON.stringify(prepareDiscovery(args[0]), null, 2));
+} else if (["prepare-discovery","prepare-discovery-70kb"].includes(action) && args.length===1) {
+  console.log(JSON.stringify(prepareDiscovery(args[0],action==="prepare-discovery" ? undefined : "70kb"), null, 2));
 } else if (action === "check-discovery" && args.length===5) {
   const [key,record,...expected] = args;
   const json = name=>JSON.parse(fs.readFileSync(name,"utf8").replace(/^\uFEFF/, ""));
