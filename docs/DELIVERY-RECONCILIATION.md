@@ -79,3 +79,6 @@ Patch blob sha256 AC0B682A00993C887C95C5F87A4806FF34E515EB807B3AE1913E103A2A6F77
 
 ### RC23 independent verification (detached rev-rc23) — SAFE TO PROMOTE
 Fidelity byte-level PASS; 438/438+2 green; break-experiments (a) TurnLock and (b) F-06 casing both ARMED (fail on break, restored byte-exact); (c) terminal_status dispatch scoping unpinned -> RC24 test item; F-06 warning cleanup -> RC24. No unexplained drift.
+
+### RC24 update: model-callable web search WIRED (commit on RC24 line)
+search_public_web: helper stack now has real call sites — tool_definitions (search_tool_definition), dispatch arm (dispatch_web_search -> web_search::model_search_payload), intent gating (public-web turns retain both web tools), system-prompt guidance, inspection summary, receipts. Gated identically to read_public_url (not on local-only/native or sovereign surfaces; requires connected web-search route). 441/441+2 with 3 new tests + static tripwire proof. Frontend note: activityProjection maps web_search->Web search, not search_public_web (RC24 UI label follow-up).
