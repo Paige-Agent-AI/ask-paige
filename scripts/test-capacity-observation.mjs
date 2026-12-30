@@ -192,6 +192,8 @@ test("mixed completion, rejection and missing decisions keep distinct denominato
   function additional(suffix) {
     const other = structuredClone(input.outcomes[0]);
     other.outcome_id += suffix;
+    other.objectives[0].verification_ref += suffix;
+    other.independence.ref += suffix;
     other.attempts[0].receipt_ref += suffix;
     for (const field of ["journey", "acceptance", "review"]) {
       other[field].ref += suffix;
@@ -224,6 +226,8 @@ test("a review can support only one outcome, even with distinct decisions and jo
   const input = example();
   const second = structuredClone(input.outcomes[0]);
   second.outcome_id = "out-2";
+  second.objectives[0].verification_ref = "objective-proof-2";
+  second.independence.ref = "observation-2";
   second.attempts[0].receipt_ref = "second-2";
   for (const field of ["journey", "review", "acceptance"]) second[field].receipt_ref = "second-2";
   second.journey.ref = "trace-2";
@@ -314,5 +318,54 @@ test("path-like identifiers cannot be echoed in output", () => {
     input.outcomes[0].work_id = "work-1";
     input.outcomes[0].evidence_tier = path;
     assert.ok(!JSON.stringify(assessCapacity(input)).includes(path));
+  }
+});
+
+test("independence needs reconciled zero avoidable help, even when every customer control is present", () => {
+  for (const [observed, attributed, expected] of [
+    [1, 1, 0], [1, 0, null], [0, 1, null], [undefined, 0, null],
+    [0, undefined, null], [undefined, undefined, null], [0, 0, 1],
+  ]) {
+    const input = example();
+    const row = input.outcomes[0];
+    row.attempts[0].human.avoidable_interventions = observed;
+    row.objectives[0].avoidable_interventions = attributed;
+    assert.equal(assessCapacity(input).human_independence.rate, expected, JSON.stringify([observed, attributed]));
+  }
+  const noObjectives = example();
+  delete noObjectives.outcomes[0].objectives;
+  assert.equal(assessCapacity(noObjectives).human_independence.rate, null);
+  const retry = example();
+  const [row] = retry.outcomes;
+  row.attempts[0].attempt = 2;
+  row.attempts.unshift({ ...attempt(1), receipt_ref: "failed", status: "failed" });
+  assert.equal(assessCapacity(retry).human_independence.rate, 1);
+  delete row.attempts[0].human.avoidable_interventions;
+  assert.equal(assessCapacity(retry).human_independence.rate, null);
+});
+
+test("objective and independence evidence cannot be copied from a different outcome", () => {
+  for (const ref of ["receipt-1", "REVIEW-1", "trace-1", "decision-1", "objective-proof", "observation-1",
+    "criteria-1", "case-1", "consent-1", "comparison-1"]) {
+    for (const role of ["objective", "independence"]) {
+      const input = example();
+      const other = structuredClone(input.outcomes[0]);
+      other.work_id = "work-2";
+      other.outcome_id = "out-2";
+      other.attempts[0].receipt_ref = "receipt-2";
+      for (const field of ["journey", "acceptance", "review"]) {
+        other[field].ref += "-2";
+        other[field].receipt_ref = "receipt-2";
+      }
+      other.objectives[0].verification_ref = "proof-2";
+      other.independence.ref = "observation-2";
+      input.outcomes.push(other);
+      assert.equal(assessCapacity(input).human_independence.rate, 1);
+      if (role === "objective") other.objectives[0].verification_ref = ref;
+      else other.independence.ref = ref;
+      const report = assessCapacity(input);
+      assert.equal(report.autonomous_execution.rate, null, role + "/" + ref);
+      assert.equal(report.human_independence.rate, null, role + "/" + ref);
+    }
   }
 });

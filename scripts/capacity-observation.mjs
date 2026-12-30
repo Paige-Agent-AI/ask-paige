@@ -80,15 +80,23 @@ function breakdown(attempts, name, fields) {
   return { ...coverage(values), estimated: records.some(r => r?.kind === "estimated") };
 }
 
-// A review is bound to one final receipt. Quarantine both sides of a collision,
-// including a review reused as a different outcome's decision or receipt.
-function conflictingEvidence(rows) {
+// Only shared criteria, assumptions and segment references may recur. They
+// cannot serve as proof of a particular objective, decision or receipt.
+function conflictingEvidence(rows, segment) {
+  const shared = [segment.consent_ref, segment.baseline,
+    ...rows.flatMap(r => [r.acceptance?.criteria_ref, r.value?.assumptions_ref])];
+  const reserved = new Set(shared.filter(id).map(ref => ref.toLowerCase()));
   const owners = new Map();
   const conflicts = new Set();
   for (const row of rows) {
-    for (const ref of [row.review?.ref, row.journey?.ref, row.acceptance?.ref, ...row.attempts.map(a => a.receipt_ref)]) {
+    const objectives = row.objectives ?? [];
+    require(Array.isArray(objectives), "Expected objective observations.");
+    const evidence = [row.review?.ref, row.journey?.ref, row.acceptance?.ref, row.independence?.ref,
+      ...objectives.map(o => o?.verification_ref), ...row.attempts.map(a => a.receipt_ref)];
+    for (const ref of evidence) {
       if (!id(ref)) continue;
       const key = ref.toLowerCase();
+      if (reserved.has(key)) conflicts.add(row);
       if (owners.has(key)) {
         conflicts.add(row);
         conflicts.add(owners.get(key));
@@ -177,15 +185,18 @@ function outcome(row, segment, conflicts) {
   const priced = comparable && !costs.missing && id(segment.currency) && count(value?.amount) &&
     id(value.assumptions_ref) && value.excludes_time === true &&
     ["incremental_value", "avoided_cost"].includes(value.type) && ["realized", "estimated"].includes(value.kind);
-  const independent = credited && id(independence?.ref) && [...barriers, ...controls].every(k => bool(independence[k]))
-    ? barriers.every(k => !independence[k]) && controls.every(k => independence[k]) : null;
   const objectives = row.objectives ?? [];
   require(Array.isArray(objectives) && objectives.every(o => id(o?.id)) &&
     new Set(objectives.map(o => o.id)).size === objectives.length, "Use distinct objective IDs.");
   // Conflicting attempt and objective counts leave attribution unresolved.
   const observedHelp = attempts.map(a => a.human?.avoidable_interventions);
   const attributedHelp = objectives.map(o => o.avoidable_interventions);
-  const helpCovered = observedHelp.every(count) && attributedHelp.every(count) && sum(observedHelp) === sum(attributedHelp);
+  const helpCovered = objectives.length > 0 && observedHelp.every(count) && attributedHelp.every(count) &&
+    sum(observedHelp) === sum(attributedHelp);
+  const independent = credited && helpCovered && objectives.every(o => o.eligible === false || id(o.verification_ref)) &&
+    id(independence?.ref) && [...barriers, ...controls].every(k => bool(independence[k]))
+    ? observedHelp.every(n => n === 0) && barriers.every(k => !independence[k]) && controls.every(k => independence[k])
+    : null;
   return {
     work_id: row.work_id, outcome_id: row.outcome_id, attempts: attempts.length,
     attempt_statuses: attempts.map(a => a.status ?? "unknown"),
@@ -229,7 +240,7 @@ export function assessCapacity(input) {
   require(input.currency == null || (typeof input.currency === "string" && /^[A-Z]{3}$/.test(input.currency)),
     "Use one currency or leave it unknown.");
   const original = uniqueRows(input.outcomes);
-  const conflicts = conflictingEvidence(original);
+  const conflicts = conflictingEvidence(original, input);
   const rows = original.map(row => outcome(row, input, conflicts));
   const attempts = original.flatMap(r => r.attempts);
   const status = value => rows.filter(r => r.status === value).length;

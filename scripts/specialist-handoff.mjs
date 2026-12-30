@@ -31,11 +31,15 @@ function validMember(member) {
 function checkKey(key, turn, gateway, model) {
   const {project, path, lead, child, bytes, sha256} = key;
   const safe = s => s.split("/").every(part => part && part !== "." && part !== ".." && !/[:\p{Cc}"]/u.test(part));
+  // Mirror the lexical broker exclusions. The offline tool cannot establish
+  // canonicalization, reparse-point checks or a live grant.
+  const reserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+  const allowedPart = part => !reserved.test(part) && !(part.includes("~") && /\d/.test(part));
   requireMatch(text(turn) && text(model) && ["omniroute", "openrouter-direct"].includes(gateway) &&
     validMember(lead) && validMember(child) && lead.slug !== child.slug &&
     text(project) && /^(?:[A-Za-z]:)?\//.test(slashes(project)) &&
     safe(slashes(project).replace(/^(?:[A-Za-z]:)?\//, "")) && text(path) && safe(slashes(path)) &&
-    Buffer.byteLength(path) <= 240 && !/[. ](?:\/|$)/.test(slashes(path)) &&
+    Buffer.byteLength(path) <= 240 && !/[. ](?:\/|$)/.test(slashes(path)) && slashes(path).split("/").every(allowedPart) &&
     validHash(sha256) && Number.isSafeInteger(bytes) && bytes > 0 && bytes <= 512 * 1024, "operator key or route");
 }
 
@@ -43,6 +47,12 @@ function checkKey(key, turn, gateway, model) {
 // Do not infer that an incidental mention, a saved picker selection or a later
 // quoted path requested this child read.
 function checkRequest(message, key) {
+  // team.rs mentioned_slugs ignores trailing ASCII punctuation except - and _.
+  const handles = message.split(/\p{White_Space}+/u).filter(word => word.startsWith("@"))
+    .map(word => word.slice(1).replace(/[\x21-\x2c\x2e-\x2f\x3a-\x40\x5b-\x5e\x60\x7b-\x7e]+$/, ""))
+    .filter(slug => /^[A-Za-z0-9_-]+$/.test(slug));
+  requireMatch(handles.length && handles.every(slug => slug.toLowerCase() === key.lead.slug),
+    "ambiguous specialist request");
   const instruction = message.trim().split(/\s+/u, 1)[0];
   const action = message.trim().slice(instruction.length).trimStart();
   const delegate = /^(?:please )?delegate [^.;\n]* to (?:a (?:supporting|temporary) specialist|another specialist|another agent|a supporting agent)\b/i;
@@ -51,7 +61,7 @@ function checkRequest(message, key) {
   const reads = clauses.map(s => s.trimStart()).filter(s =>
     /^(?:have them call |ask them to call |their task is to call )\x60?read_file\x60?(?:\s|$)/i.test(s));
   const requested = /^(?:have them call |ask them to call |their task is to call )(?:\x60read_file\x60|read_file)\s+with path\s*"([^"]+)"/i.exec(reads[0]);
-  requireMatch(instruction === actor(key.lead) && (delegate.test(action) || direct.test(action)) &&
+  requireMatch(instruction.toLowerCase() === actor(key.lead) && (delegate.test(action) || direct.test(action)) &&
     reads.length === 1 && requested && slashes(requested[1]) === slashes(key.path), "explicit supporting read request");
 }
 
@@ -69,29 +79,30 @@ function verifyAnswer(d, full) {
 }
 
 function verifyPages(pages, key, link) {
-  const digest = createHash("sha256");
-  const relative = slashes(key.path);
-  const absolute = slashes(key.project) + "/" + relative;
-  let offset = 0, line = 1;
-  for (const {read} of pages) {
-    requireMatch(typeof read.content === "string" && read.content.isWellFormed() && !read.content.includes("\0"),
-      "UTF-8 file content");
-    const bytes = Buffer.byteLength(read.content);
+  // savedProjectEvidence has already verified every chain, its identity,
+  // byte and line positions, content hash and EOF. Require exactly one.
+  requireMatch(pages.length && pages.every(({read}, i) => read.complete === (i === pages.length - 1)),
+    "expected one complete child read");
+  const first = pages[0].read;
+  requireMatch(slashes(first.path) === slashes(key.path) && first.sha256 === key.sha256 &&
+    first.total_bytes === key.bytes, "requested file identity");
+  for (const [index, {read}] of pages.entries()) {
+    const {offset_bytes: offset, delivered_bytes: bytes, complete: eof} = read;
     const end = offset + bytes;
-    const eof = end === key.bytes;
-    requireMatch(text(read.path) && read.path === pages[0].read.path && [relative, absolute].includes(slashes(read.path)) &&
-      read.sha256 === key.sha256 && read.size === key.bytes && read.total_bytes === key.bytes &&
-      bytes > 0 && bytes <= 12000 && end <= key.bytes && read.offset_bytes === offset &&
-      read.start_line === line && read.delivered_bytes === bytes && read.complete === eof &&
-      read.next_offset_bytes === (eof ? null : end) && (!Object.hasOwn(read, "truncated") || read.truncated === false) &&
-      (eof ? !Object.hasOwn(read, "notice") : text(read.notice) &&
-        read.notice.startsWith("TRUNCATED: bytes " + offset + ".." + end + " of " + key.bytes + " delivered.")) &&
-      !Object.hasOwn(read, "error"), "continuous native read metadata");
-    digest.update(read.content);
-    offset = end;
-    line += read.content.split("\n").length - 1;
+    const notice = "TRUNCATED: bytes " + offset + ".." + end + " of " + key.bytes +
+      " delivered. The file is NOT fully read - call read_file again for this path with offset_bytes=" +
+      end + ' and expected_sha256="' + key.sha256 + '" (this also proves the file did not change between reads). ' +
+      "Do not summarize or propose against this file until complete=true is received.";
+    // Native max_bytes is at least four. A shorter non-final page can only
+    // occur when including the next UTF-8 scalar would cross that boundary.
+    if (!eof && bytes < 4) {
+      const next = pages[index + 1].read.content.codePointAt(0);
+      requireMatch(bytes + Buffer.byteLength(String.fromCodePoint(next)) > 4,
+        "impossible short read window");
+    }
+    requireMatch(Buffer.byteLength(JSON.stringify(read)) <= 24000 &&
+      (eof ? !Object.hasOwn(read, "notice") : read.notice === notice), "native window size or notice");
   }
-  requireMatch(offset === key.bytes && digest.digest("hex") === key.sha256, "whole file bytes or digest");
   requireMatch(link?.actor === actor(key.child) && link.sha256 === key.sha256 && link.total_bytes === key.bytes &&
     link.call_id_sha256 === hash(pages.at(-1).id), "missing or conflicting child read link");
 }
@@ -102,10 +113,7 @@ function inspect(key, document, turn, gateway, model, report) {
   const chat = document.chats.find(c => c.messages?.some(m => m.turn_id === turn));
   requireMatch(chat && Array.isArray(chat.project_roots) && chat.project_roots[0] === project, "saved project");
   const saved = savedProjectEvidence(document, chat, [turn], true);
-  // The shared check only understands single-page files. Defer that one
-  // condition to verifyPages, which must cover every read in this turn.
-  const conflicts = saved.problems.filter(p => p !== "incomplete native read metadata");
-  requireMatch(!conflicts.length, conflicts[0]);
+  requireMatch(saved.matched, saved.problems[0]);
   const leads = chat.specialists?.filter(m => m.slug === lead.slug);
   requireMatch(leads?.length === 1 && leads[0].name === lead.name && leads[0].description === lead.description,
     "saved lead identity or role");
@@ -124,6 +132,7 @@ function inspect(key, document, turn, gateway, model, report) {
       e.model === model && e.gateway === gateway && typeof e.details === "string", "receipt order, actor or route");
     const data = JSON.parse(e.details);
     requireMatch(data && typeof data === "object" && !Array.isArray(data), "receipt details");
+    if (tool === "model_round") requireMatch(data.http_status === 200, "model response status");
     return data;
   }
   function handoff(member, parent, outcome) {
@@ -139,14 +148,16 @@ function inspect(key, document, turn, gateway, model, report) {
     return d;
   }
 
-  take("model_turn", "select_model", "selected", "agent");
+  const selection = take("model_turn", "select_model", "selected", "agent");
+  requireMatch(selection.manual_pin_honored === true &&
+    selection.rationale === "Manual override honored: " + model + " on " + gateway + ".", "explicit model selection");
   while (["skill", "project_memory"].includes(events[index]?.tool))
     take("context", events[index].tool, "applied", "agent");
   handoff(lead, "PAIGE", "assigned");
   // ask.rs records delegation via the assigned child, without a tool_start.
   const dispatch = take("model_turn", "model_round", "tools_returned", actor(lead));
   requireMatch(dispatch.reported_model === model && dispatch.returned_tool_calls === 1 &&
-    dispatch.finish_reason === "tool_calls" && (dispatch.http_status == null || dispatch.http_status === 200),
+    dispatch.finish_reason === "tool_calls",
     "lead delegation round");
   handoff(child, lead.name, "assigned");
   const begin = index, pages = [];

@@ -35,7 +35,9 @@ function fixture({chunks = [source], reply = "Read the title", summary = "Lead r
       required_read_evidence:link, independent_review:false, workspace:project, model_route:{model,gateway}
     });
   }
-  add("model_turn", "select_model", "selected", "agent", {manual_pin_honored:true,rationale:"fixture"});
+  add("model_turn", "select_model", "selected", "agent", {
+    manual_pin_honored:true, rationale:"Manual override honored: fixture/model on omniroute."
+  });
   handoff(lead, "PAIGE");
   round(lead, 1);
   handoff(child, lead.name);
@@ -47,7 +49,10 @@ function fixture({chunks = [source], reply = "Read the title", summary = "Lead r
     add("tool", "read_file", "ok", "@file-reader", {
       path, sha256, content, offset_bytes:start, start_line:line, complete:end === bytes,
       delivered_bytes:n, total_bytes:bytes, size:bytes, next_offset_bytes:end === bytes ? null : end,
-      ...(end === bytes ? {} : {notice:"TRUNCATED: bytes " + start + ".." + end + " of " + bytes + " delivered."})
+      ...(end === bytes ? {} : {notice:"TRUNCATED: bytes " + start + ".." + end + " of " + bytes +
+        " delivered. The file is NOT fully read - call read_file again for this path with offset_bytes=" +
+        end + ' and expected_sha256="' + sha256 + '" (this also proves the file did not change between reads). ' +
+        "Do not summarize or propose against this file until complete=true is received."})
     });
     start = end;
     line += content.split("\n").length - 1;
@@ -94,6 +99,21 @@ test("two ordered reads can share a model round", () => {
   assert.equal(f.check().matched, true);
 });
 
+test("two individually complete reads cannot impersonate one continuous read", () => {
+  const f = fixture();
+  f.edit(4, {returned_tool_calls:2});
+  f.events.splice(7, 0, {...f.events[5],timestamp:f.events[6].timestamp}, {...f.events[6]});
+  f.edit(7, {call_id:"second"});
+  f.edit(-3, d => d.required_read_evidence.call_id_sha256 = hash("second"));
+  assert.deepEqual(f.check().problems, ["expected one complete child read"]);
+});
+
+test("valid file bytes still need the operator's expected digest", () => {
+  const f = paged();
+  f.key.sha256 = hash("unrelated");
+  assert.deepEqual(f.check().problems, ["requested file identity"]);
+});
+
 test("an otherwise coherent path outside native relative_key bounds fails", () => {
   const f = fixture();
   f.key.path = "x".repeat(241);
@@ -105,6 +125,48 @@ test("an otherwise coherent path outside native relative_key bounds fails", () =
 test("a receipt cannot contain an oversized single page or impossible round count", () => {
   assert.equal(fixture({chunks:["a".repeat(12001)]}).check().matched, false);
   assert.equal(fixture({chunks:Array(31).fill("line\n")}).check().matched, false);
+});
+
+test("only the same addressed lead can recur, regardless of case or trailing punctuation", () => {
+  const f = fixture();
+  f.chat.messages[0].text += " Return the result to @REVIEWER!";
+  assert.equal(f.check().matched, true);
+  f.chat.messages[0].text += " Consult @another_2, too.";
+  assert.equal(f.check().matched, false);
+});
+
+test("all rounds require their own response status", () => {
+  for (const index of [2, 4, -4, -2]) {
+    const f = paged();
+    f.edit(index, data => delete data.http_status);
+    assert.deepEqual(f.check().problems, ["model response status"]);
+  }
+});
+
+test("only allowed relative source names can be bound to an ordinary child read", () => {
+  for (const [target, allowed] of [["src/con.txt", false], ["src/PRN", false], ["Lpt9.rs/a", false],
+    ["src/COM1.txt", false], ["src/LONGFI~1.rs", false], ["src/console.rs", true], ["src/.gitignore", true]]) {
+    const f = fixture();
+    f.key.path = target;
+    f.edit(6, {path:target});
+    f.chat.messages[0].text = f.chat.messages[0].text.replace(path, target);
+    assert.equal(f.check().matched, allowed, target);
+  }
+  const f = fixture();
+  f.edit(6, {path:project + "\\" + path});
+  assert.equal(f.check().matched, false);
+});
+
+test("serialized page size includes JSON escapes and the read metadata", () => {
+  assert.equal(fixture({chunks:['"'.repeat(12000)]}).check().matched, false);
+  assert.equal(fixture({chunks:['"'.repeat(6000), '"'.repeat(6000)]}).check().matched, true);
+});
+
+test("minimum requested window still permits a short final page and multibyte boundaries", () => {
+  for (const chunks of [["a", "b"], ["ab", "é"], ["abc", "d"]])
+    assert.equal(fixture({chunks}).check().matched, false);
+  for (const chunks of [["a"], ["abcd", "e"], ["a", "🪴"], ["ab", "€"], ["abc", "é"]])
+    assert.equal(fixture({chunks}).check().matched, true);
 });
 
 test("UTF-8 pages bind the final read call and allow a verifiable shortened lead answer", () => {
@@ -130,6 +192,16 @@ test("a shortened supporting answer cannot be reconstructed from its digest", ()
 });
 
 const failures = {
+  "missing selection details": f => f.events[0].details = "{}",
+  "pin not honored": f => f.edit(0, {manual_pin_honored:false}),
+  "contradictory selection rationale": f => f.edit(0, {rationale:"Automatic selection"}),
+  "missing manual pin": f => f.edit(0, d => delete d.manual_pin_honored),
+  "missing rationale": f => f.edit(0, d => delete d.rationale),
+  "second addressed lead": f => f.chat.messages[0].text += " @another",
+  "missing every model response status": f => f.events.forEach((e, i) => {
+    if (e.tool === "model_round") f.edit(i, d => delete d.http_status);
+  }),
+  "wrong continuation hash in notice": f => f.edit(6, d => d.notice = d.notice.replace(d.sha256, hash("other"))),
   "different saved project": f => f.chat.project_roots[0] += "2",
   "conflicting message history": f => f.chat.messages[1].tool_events = [{tool:"write_file"}],
   "contradictory notice": f => f.edit(6, {notice:"TRUNCATED: bytes 1..3 of 8 delivered."}),
