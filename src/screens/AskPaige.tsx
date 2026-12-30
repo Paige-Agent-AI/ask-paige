@@ -2378,7 +2378,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const worktreeGate = !hosted && !!pinnedWorkspace && !ask.busy
     && (sendError ?? "").includes("linked Git worktree");
   const provisionWorktree = () => void withChatAction(async () => {
-    if (!pinnedWorkspace) return;
+    if (!pinnedWorkspace || !(await allowReviewTransition())) return;
     setProvisioning(true);
     try {
       const base = (activeChat?.title ?? "engineering").toLowerCase()
@@ -2862,7 +2862,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 )}
                 {windowed && <div className="ask-download-status">Used recent messages for this reply. Your full chat is saved.</div>}
                 {!hosted && m.turn_id && activeChat && (interrupted || (m.role === "assistant" && activeChat.recorded_turn_ids.includes(m.turn_id))) &&
-                  <TurnActivity key={JSON.stringify(["activity",activeChat.id,m.turn_id])} rows={records.length ? records : legacyRows(m.tool_events ?? [])}
+                  <TurnActivity key={JSON.stringify(["activity",activeChat.id,m.turn_id])} interrupted={interrupted} rows={records.length ? records : legacyRows(m.tool_events ?? [])}
                     inspect={!interrupted && records.length ? button=>showEvidence(m.turn_id ?? null,"Activity",button) : undefined} />}
                 {hosted && tools.length > 0 && (
                   <div className="ask-msg-evidence-inline" title={tools.join(", ")}>Confirmed tools: {tools.join(", ")}</div>
