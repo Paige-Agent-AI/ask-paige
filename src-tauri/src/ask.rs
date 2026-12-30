@@ -1102,6 +1102,37 @@ fn read_surface_advertises(name: &str, unlock: bool, has_named_sources: bool) ->
 /// (sha present, complete=false) satisfied require_current_read and could certify a write
 /// against content the model never fully received. proposal_evidence already refused partial
 /// windows (ask.rs ~9196); now every consumer honors the same flag.
+// Derive activity from the returned evidence. Never interpolate source
+// material, search terms, URLs, or file names into an activity label.
+fn inspection_summary(tool:&str, value:&serde_json::Value) -> String {
+    match tool {
+        "read_file" => {
+            if value["complete"] == true && read_window_complete(value) {
+                "Read the complete file".into()
+            } else {
+                "Read a file section. Coverage is incomplete.".into()
+            }
+        }
+        "list_files" | "search_files" => {
+            let Some(files)=value["files"].as_array() else { return "Check the discovery receipt".into(); };
+            let mut summary=format!("Files returned on this page: {}",files.len());
+            if value["truncated"]==true {summary.push_str(" · more pages available");}
+            if let Some(n)=value["skipped"].as_u64().filter(|n| *n>0) {
+                summary.push_str(&format!(" · skipped {n} entries"));
+            }
+            summary
+        }
+        crate::workbench_plan::RESEARCH => {
+            let other=value.get("comparison_source");
+            let count=if other.is_some() {2} else {1};
+            let partial=value["truncated"]!=false || other.is_some_and(|x| x["truncated"]!=false);
+            format!("Official references retrieved: {count}{}",if partial {" · partial text"} else {""})
+        }
+        _ => format!("Read {} characters{}", value["characters"].as_u64().unwrap_or_default(),
+            if value["truncated"]==false {""} else {" · partial page"}),
+    }
+}
+
 fn read_window_complete(value: &serde_json::Value) -> bool {
     value.get("complete").and_then(|c| c.as_bool()).unwrap_or(true)
         && value.get("truncated").and_then(|t| t.as_bool()) != Some(true)
@@ -2233,7 +2264,7 @@ fn prepare_excel_workbook(
         return Err("The workbook filename must end in .xlsx.".into());
     }
     let (book, summaries) = spreadsheet::Workbook::from_request(args.clone())?;
-    let content = book.to_xlsx()?;
+    let (content,checked_cells) = book.checked_xlsx()?;
     let (target, before_sha) = crate::broker::workflow_file_checksum(
         app.state::<Mutex<BrokerState>>(), &workflow.workspace_root, &path, true,
     )?;
@@ -2243,7 +2274,8 @@ fn prepare_excel_workbook(
     let edit = continuation::FileEdit { path: target, sha256: hex::encode(sha2::Sha256::digest(&content)) };
     Ok(PreparedWrite {
         relative_path: path, edit, content, before_sha, targeted: false, already_current: false,
-        preview: Some(serde_json::json!({ "workbook": { "title": book.title, "sheets": summaries } })),
+        preview: Some(serde_json::json!({ "workbook": { "title": book.title, "sheets": summaries,
+            "checked_cells":checked_cells, "check":"serialized_positions_types_values" } })),
     })
 }
 
@@ -3940,7 +3972,7 @@ impl Drop for PreparingTurn<'_> {
         if !self.transferred && let Ok(state)=self.state.lock(){state.unregister_turn(&self.id)}
     }
 }
-fn emit_turn_phase(app:&AppHandle,turn:&str,summary:&str) {
+pub(crate) fn emit_turn_phase(app:&AppHandle,turn:&str,summary:&str) {
     let _ = app.emit("ask-progress", &serde_json::json!({"turn_id":turn,"summary":summary}));
 }
 
@@ -7772,12 +7804,15 @@ fn run_turn(
         tools.retain(|t| !matches!(t["function"]["name"].as_str(), Some("list_files" | "search_files" | "git_worktrees")));
     }
     let record_handoff = |member: &crate::team::Member, parent: &str, outcome: &str, answer: Option<&str>,
-                          saved: Option<&Checkpoint>, message: Option<ChatMessage>| {
+                          saved: Option<&Checkpoint>, message: Option<ChatMessage>,
+                          read:Option<&crate::team::SupportingReadLink>| {
         publish_with_checkpoint(app, chat_id, AskReceipt {
             timestamp: now_ms(), turn_id: turn_id.into(), kind: "handoff".into(),
             tool: DESKTOP_DELEGATE.into(), gateway: model.gateway.clone(), model: model.id.clone(),
             summary: match outcome {
                 "assigned" => format!("{parent} assigned work to {}.", member.name),
+                _ if answer.is_some_and(|text|text.len()>4000) =>
+                    format!("{} replied. This receipt contains a shortened answer.",member.name),
                 "replied" => format!("{} replied in this chat.", member.name),
                 _ => format!("{} returned their result to {parent}.", member.name),
             },
@@ -7785,13 +7820,17 @@ fn run_turn(
             details: json!({
                 "name": member.name, "slug": member.slug, "parent": parent,
                 "assignment": member.description, "answer": answer.map(|text| truncate(text, 4000)),
+                "answer_bytes":answer.map(str::len),
+                "answer_truncated":answer.is_some_and(|text|text.len()>4000),
+                "answer_sha256":answer.map(|s|hex::encode(sha2::Sha256::digest(s.as_bytes()))),
+                "required_read_evidence":read, "independent_review":false,
                 "workspace": request.pinned_workspace, "model_route": {"model": model.id, "gateway": model.gateway},
             }).to_string(),
             actor: format!("@{}", member.slug),
         }, message, saved)
     };
     if starting_specialist && let Some(run) = &specialist {
-        record_handoff(&run.lead, "PAIGE", "assigned", None, checkpoint.as_ref(), None)?;
+        record_handoff(&run.lead, "PAIGE", "assigned", None, checkpoint.as_ref(), None, None)?;
     }
     if let Some(workflow) = &request.workflow {
         tools.retain(|tool| tool["function"]["name"].as_str()
@@ -7936,7 +7975,7 @@ fn run_turn(
         && ChatsStore::team(id)?.is_none()
         && let Some(lead) = crate::team::outcome_lead(&ChatsStore::specialists(id)?, &request.message)?
     {
-        record_handoff(&lead, "PAIGE", "assigned", None, None, None)?;
+        record_handoff(&lead, "PAIGE", "assigned", None, None, None, None)?;
         specialist = Some(crate::team::DesktopHandoff::new(lead, false));
         selected_lead = true;
     }
@@ -8467,6 +8506,8 @@ fn run_turn(
                 let handoff = json!({
                     "supporting_specialist": child.slug,
                     "required_read_verified": run.read_verified(),
+                    "required_read_evidence":run.read_link(&child),
+                    "result_truncated":outcome.text.len()>4000,
                     "independent_review": false,
                     "result": truncate(&outcome.text, 4000),
                 });
@@ -8476,7 +8517,7 @@ fn run_turn(
                     saved.messages.push(context);
                     saved.specialist = Some(run.clone());
                 }
-                record_handoff(&child, &run.lead.name, "completed", Some(&outcome.text), checkpoint.as_ref(), None)?;
+                record_handoff(&child, &run.lead.name, "completed", Some(&outcome.text), checkpoint.as_ref(), None, run.read_link(&child))?;
                 continue;
             }
             if let Some(window) = review_window.as_ref() {
@@ -8510,7 +8551,7 @@ fn run_turn(
             };
             if let Some(run) = &specialist {
                 let handoff_outcome = if run.assistant_used { "completed" } else { "replied" };
-                record_handoff(&run.lead, "PAIGE", handoff_outcome, Some(&outcome.text), None, Some(message))?;
+                record_handoff(&run.lead, "PAIGE", handoff_outcome, Some(&outcome.text), None, Some(message), None)?;
             } else {
                 publish_receipt(app, chat_id, receipt, Some(message))?;
             }
@@ -8625,7 +8666,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 }
                 match result {
                     Ok(child) => {
-                        record_handoff(&child, &run.lead.name, "assigned", None, checkpoint.as_ref(), None)?;
+                        record_handoff(&child, &run.lead.name, "assigned", None, checkpoint.as_ref(), None, None)?;
                         progress.observe(DESKTOP_DELEGATE, &output);
                     }
                     Err(error) => publish_with_checkpoint(app, chat_id, AskReceipt {
@@ -8995,11 +9036,11 @@ above are being answered now; re-issue {name} if it is still needed.")));
             if result.as_ref().is_err_and(|error| error == crate::chats::REVIEW_CHANGED) {
                 return Err(crate::chats::REVIEW_CHANGED.into());
             }
-            let mut supporting_complete = false;
+            let mut supporting_link = None;
             if tc.name == "read_file" && provider.is_none()
                 && let (Some(root), Ok(value)) = (workspace.as_deref(), result.as_mut()) {
                 if let Some(run) = specialist.as_mut() {
-                    supporting_complete = run.record_coverage(root,value);
+                    supporting_link = run.record_coverage(root,value,&tc.id);
                 } else {
                     crate::broker::discovery::record_coverage(&mut read_progress,root,value);
                 }
@@ -9037,11 +9078,16 @@ above are being answered now; re-issue {name} if it is still needed.")));
                     format!("The {} write outcome is unknown. Check the provider before retrying.", provider.map_or("provider", |(route, _)| route.name())),
                 Ok(_) if write_outcome == Some("declined") => "The provider change was declined.".into(),
                 Ok(_) if tc.name == SUBMIT_PLAN => "Workbench plan saved".into(),
-                Ok(_) if tc.name == READ_SOURCE => "Official source read".into(),
+                Ok(value) if ok && matches!(tc.name.as_str(), READ_SOURCE | crate::web_search::READ_TOOL
+                    | "read_file" | "list_files" | "search_files") => inspection_summary(&tc.name,value),
                 Ok(_) if write_outcome == Some("committed_verified")
                     && matches!(tc.name.as_str(), CREATE_WORD | CREATE_XLSX | CREATE_PDF) =>
                     match tc.name.as_str() {
-                        CREATE_XLSX => "Excel workbook saved and checksum verified".into(),
+                        CREATE_XLSX => match result.as_ref().ok()
+                            .and_then(|v|v["workbook"]["checked_cells"].as_u64()) {
+                            Some(n) => format!("Excel workbook saved. Checked {n} populated cells and the file checksum."),
+                            None => "Excel workbook saved and checksum verified".into(),
+                        },
                         CREATE_PDF => "PDF document saved and checksum verified".into(),
                         _ => "Word report saved and checksum verified".into(),
                     },
@@ -9101,7 +9147,9 @@ above are being answered now; re-issue {name} if it is still needed.")));
             }
             if ok && !uncertain && tc.name == "read_file"
                 && let Some(run) = specialist.as_mut() {
-                if supporting_complete {run.confirm_supporting_read();}
+                if let Some(link)=supporting_link {
+                    run.confirm_supporting_read(link);
+                }
                 if let Some(saved) = checkpoint.as_mut() {
                     saved.specialist = Some(run.clone());
                 }
@@ -9119,6 +9167,16 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 value.to_string()
             } else {output.clone()};
             record(kind, status, &summary, evidence, "agent", checkpoint.as_ref())?;
+            // Verified artifacts and restart boundaries can end a turn right
+            // here. Publish the persisted result once, before either return.
+            let _ = app.emit("ask-tool-result", &ToolResultEvent {
+                turn_id: turn_id.into(), tool: tc.name.clone(), call_id: tc.id.clone(),
+                ok: ok && !uncertain && write_outcome != Some("declined"), summary: summary.clone(),
+                output: if wait_for_restart || matches!(tc.name.as_str(), READ_SOURCE | crate::web_search::READ_TOOL
+                    | "read_file" | "list_files" | "search_files" | CREATE_WORD | CREATE_XLSX | CREATE_PDF) {
+                    String::new()
+                } else { truncate(&output, 2000) },
+            });
             if wait_for_restart {
                 return Err(RESTART_FOR_TESTS.into());
             }
@@ -9126,11 +9184,6 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 && write_outcome == Some("committed_verified") {
                 return finish_artifact(app, chat_id, turn_id, &model, &tc.name);
             }
-            let _ = app.emit("ask-tool-result", &ToolResultEvent {
-                turn_id: turn_id.into(), tool: tc.name.clone(), call_id: tc.id.clone(),
-                ok: ok && !uncertain && write_outcome != Some("declined"), summary: summary.clone(),
-                output: truncate(&output, 2000),
-            });
             if outside_workspace {
                 let root = workspace.as_deref().unwrap_or_default();
                 return Err(format!("I tried to run a command outside the folder I can access. I’m authorized in {root}. If you want me to use a different folder, end this task and choose that folder for this chat."));
@@ -10024,6 +10077,40 @@ mod tests {
             TextReplacement { old_text: "\none\ntwo".into(), new_text: "\nnew\ntext".into() },
         ];
         assert_eq!(replace_text_blocks(source, &edits).unwrap(), "header\r\nnew\r\ntext\r\nfooter\r\nend\r\n");
+    }
+
+    #[test]
+    fn suffix_at_eof_is_not_a_verified_project_inspection() {
+        let content = "unseen\nvisible".to_owned();
+        let source = crate::broker::FileReadResult {
+            path: "src/example.ts".into(), sha256: "a".repeat(64),
+            size: content.len() as u64, content,
+        };
+        let mut suffix=file_read_window(source.clone(), &serde_json::json!({"start_line":2})).unwrap();
+        assert_eq!(suffix["content"],"visible");
+        assert!(read_window_complete(&suffix), "historical EOF flag alone is insufficient");
+        let mut coverage=None;
+        crate::broker::discovery::record_coverage(&mut coverage,"approved",&mut suffix);
+        assert!(!read_window_complete(&suffix));
+        assert_eq!(suffix["next_offset_bytes"],0);
+        assert!(inspection_summary("read_file",&suffix).contains("incomplete"));
+        let mut whole=file_read_window(source,&serde_json::json!({})).unwrap();
+        crate::broker::discovery::record_coverage(&mut coverage,"approved",&mut whole);
+        assert!(read_window_complete(&whole));
+        assert!(inspection_summary("read_file",&whole).contains("complete file"));
+    }
+
+    #[test]
+    fn inspection_progress_reports_partial_coverage_without_private_text() {
+        let page=serde_json::json!({"files":[{"path":"SENSITIVE"}],"skipped":2,"truncated":true});
+        let status=inspection_summary("search_files",&page);
+        assert!(status.contains("more") && status.contains("skipped") && !status.contains("SENSITIVE"));
+        let pair=serde_json::json!({"excerpt":"SENSITIVE","truncated":false,
+            "comparison_source":{"excerpt":"SECOND","truncated":true}});
+        let status=inspection_summary(crate::workbench_plan::RESEARCH,&pair);
+        assert!(status.contains("2") && status.contains("partial") && !status.contains("SENSITIVE"));
+        assert!(inspection_summary(crate::web_search::READ_TOOL,&serde_json::json!({
+            "characters":7,"truncated":true})).contains("partial"));
     }
 
     #[test]

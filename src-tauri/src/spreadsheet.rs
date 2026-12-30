@@ -119,6 +119,77 @@ impl Workbook {
         Ok((book, summaries))
     }
 
+    /// Only for new proposals. Replaying a historical receipt must still
+    /// reproduce the original bytes, even if delivery checks have advanced.
+    pub(crate) fn checked_xlsx(&self) -> Result<(Vec<u8>, usize), String> {
+        let mut seen=std::collections::HashSet::new();
+        for (i,sheet) in self.sheets.iter().enumerate() {
+            if !seen.insert(sheet.name.to_uppercase()) || sheet.name.encode_utf16().count()>31 {
+                return Err("Use distinct worksheet names of at most 31 Excel characters.".into());
+            }
+            for (r,row) in sheet.rows.iter().enumerate() {
+                for (c,cell) in row.iter().enumerate() {
+                    let Cell::Number(n)=cell else {continue};
+                    let address=format!("sheet {}, {}{}", i+1,column_letter(c),r+1);
+                    // Numeric identifiers can be rounded when parsed as f64,
+                    // even if the rounded result has many trailing zeros.
+                    let digits=n.abs().to_string().replace('.', "");
+                    if (n.fract()==0.0 && n.abs()>=1e15)
+                        || digits.trim_matches('0').len()>15 || (*n!=0.0 && n.abs()<f64::MIN_POSITIVE) {
+                        return Err(format!("Excel may change the value at {address}. Store exact identifiers as text or confirm the intended precision before retrying."));
+                    }
+                }
+            }
+        }
+        let bytes=self.to_xlsx()?;
+        let count=self.check_cells(&bytes)?;
+        Ok((bytes,count))
+    }
+
+    /// Reopen only our own in-memory, size-bounded, uncompressed output.
+    /// Independently walk expected row/column coordinates including blanks.
+    /// This checks transcription, never the business meaning of the numbers.
+    fn check_cells(&self, bytes:&[u8]) -> Result<usize,String> {
+        use std::io::Read;
+        let mut package=zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "Workbook could not be reopened.")?;
+        let mut count=0;
+        for (index,sheet) in self.sheets.iter().enumerate() {
+            let mut xml=String::new();
+            let part=format!("xl/worksheets/sheet{}.xml",index+1);
+            let entry=package.by_name(&part).map_err(|_| "Worksheet is missing.")?;
+            if entry.size()>MAX_TOTAL_BYTES as u64 || entry.compression()!=CompressionMethod::Stored {
+                return Err("Unexpected worksheet encoding.".into());
+            }
+            entry.take(MAX_TOTAL_BYTES as u64+1).read_to_string(&mut xml).map_err(|_| "Worksheet read failed.")?;
+            let mut data=xml.split_once("<sheetData>").ok_or("Missing worksheet data.")?.1;
+            for (r,row) in sheet.rows.iter().enumerate() {
+                let line=r+1;
+                data=data.strip_prefix(&format!("<row r=\"{line}\">")).ok_or("Worksheet row mismatch.")?;
+                for (c,cell) in row.iter().enumerate() {
+                    if cell.blank() {continue;}
+                    let column=char::from(b'A'+c as u8);
+                    let cell_data=data.strip_prefix(&format!("<c r=\"{column}{line}\""))
+                        .ok_or("Worksheet column mismatch.")?;
+                    let cell_data=if r==0 {cell_data.strip_prefix(" s=\"1\"").ok_or("Missing header style.")?} else {cell_data};
+                    let (value,rest)=cell_data.split_once("</c>").ok_or("Incomplete worksheet cell.")?;
+                    let valid=match cell {
+                        Cell::Number(n)=> value.strip_prefix("><v>").and_then(|s|s.strip_suffix("</v>"))
+                            .and_then(|s|s.parse::<f64>().ok())==Some(*n),
+                        Cell::Bool(b)=> value==if *b {" t=\"b\"><v>1</v>"} else {" t=\"b\"><v>0</v>"},
+                        Cell::Text(text)=> value.strip_prefix(" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+                            .and_then(|s|s.strip_suffix("</t></is>")).is_some_and(|raw| raw==escape_xml(text)),
+                    };
+                    if !valid {return Err(format!("Workbook value mismatch at {column}{line}."));}
+                    count+=1;
+                    data=rest;
+                }
+                data=data.strip_prefix("</row>").ok_or("Unexpected worksheet cell.")?;
+            }
+            if data!="</sheetData></worksheet>" {return Err("Unexpected worksheet rows.".into());}
+        }
+        Ok(count)
+    }
+
     /// Produce deterministic .xlsx bytes (stored entries, fixed timestamps).
     pub fn to_xlsx(&self) -> Result<Vec<u8>, String> {
         let opts = SimpleFileOptions::default()
@@ -230,7 +301,7 @@ fn escape_xml(text: &str) -> String {
 pub(crate) fn definition() -> serde_json::Value {
     serde_json::json!({"type":"function","function":{
         "name":CREATE,
-        "description":"Create an editable Excel workbook (.xlsx) with real sheets and typed cells, then open owner review. Row 1 of each sheet renders as a bold header. Use numbers for money/quantities, not formatted strings.",
+        "description":"Create an editable Excel workbook (.xlsx) with real sheets and typed cells, then open owner review. Row 1 is a bold header. Use numbers for money and quantities (up to 15 significant digits). Use text for exact identifiers and an empty string for missing values. A zero is a value. Check your arithmetic separately.",
         "parameters":{"type":"object","required":["path","title","sheets"],"additionalProperties":false,"properties":{
             "path":{"type":"string","description":"New .xlsx filename relative to the pinned project"},
             "title":{"type":"string","description":"Short workbook title"},
@@ -263,6 +334,43 @@ mod tests {
                 "rows": [["growth", 0.03]]
             }]
         })
+    }
+
+    #[test]
+    fn refuse_silent_numeric_loss_in_new_workbooks_but_keep_text_ids_and_historical_replay() {
+        let book = |cell: serde_json::Value| Workbook::from_request(serde_json::json!({
+            "title":"Inventory", "sheets":[{"name":"Stock","rows":[["SKU","Price"],["",cell]]}]
+        })).unwrap().0;
+        for value in [serde_json::json!(12345678901234567_u64),serde_json::json!(1.234567890123456_f64),
+                      serde_json::json!(1e-310),serde_json::json!(1.1e308)] {
+            let b=book(value);
+            assert!(b.to_xlsx().is_ok(), "historical deterministic replay remains available");
+            assert!(b.checked_xlsx().unwrap_err().contains("B2"));
+        }
+        for value in [serde_json::json!("0012345678901234567"),serde_json::json!(0),
+            serde_json::json!(-1234567890123.45),serde_json::json!(false)] {
+            assert_eq!(book(value).checked_xlsx().unwrap().1,3);
+        }
+    }
+
+    #[test]
+    fn verify_serialized_cell_positions_types_and_values() {
+        let (mut b,_)=Workbook::from_request(serde_json::json!({
+            "title":"Rooms", "sheets":[{"name":"List","rows":[["Key","Base","Paid"],["A&B","",true],["",19.9,0]]}]
+        })).unwrap();
+        let (bytes,count)=b.checked_xlsx().unwrap();
+        assert_eq!(count,7);
+        assert!(b.check_cells(&bytes[..bytes.len()/2]).is_err());
+        let original=b.sheets[0].rows.clone();
+        for change in [vec![Cell::Text("A&B".into()),Cell::Bool(true)],
+            vec![Cell::Text("A&B".into()),Cell::Text("".into()),Cell::Number(1.0)],
+            vec![Cell::Text("A&B".into()),Cell::Text("".into()),Cell::Bool(false)]] {
+            b.sheets[0].rows[1]=change;
+            assert!(b.check_cells(&bytes).is_err());
+        }
+        b.sheets[0].rows=original;
+        b.sheets[0].rows[2].pop();
+        assert!(b.check_cells(&bytes).is_err());
     }
 
     #[test]

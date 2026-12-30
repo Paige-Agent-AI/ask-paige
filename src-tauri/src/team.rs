@@ -105,6 +105,16 @@ pub(crate) fn requested_supporting_read(message: &str) -> Result<Option<Supporti
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum SupportingRead { Required, RetrySent, Verified }
 
+/// Evidence for the completed read only. Never a grant or review verdict.
+/// Join to the same turn's actor, final tool_start and covered read receipt.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct SupportingReadLink {
+    actor: String,
+    sha256: String,
+    total_bytes: u64,
+    call_id_sha256: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct DesktopHandoff {
     pub(crate) lead: Member,
@@ -125,13 +135,15 @@ pub(crate) struct DesktopHandoff {
     // Previous checkpoints could set Verified on the last page alone.
     #[serde(default,skip_serializing_if="Option::is_none")]
     coverage_version: Option<u8>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    supporting_read_link: Option<SupportingReadLink>,
 }
 
 impl DesktopHandoff {
     pub(crate) fn new(lead: Member, handoff_requested: bool) -> Self {
         Self { lead, assistant: None, assistant_used: false, handoff_retry_sent: false,
             handoff_requested, supporting_read: None, supporting_read_path: None, supporting_progress: None,
-            coverage_version: None, lead_progress: None }
+            coverage_version: None, lead_progress: None, supporting_read_link: None }
     }
 
     pub(crate) fn requires_supporting_read(&self) -> bool {
@@ -153,16 +165,36 @@ impl DesktopHandoff {
             .to_string_lossy().replace('\\', "/") == actual
     }
 
-    pub(crate) fn record_coverage(&mut self, root: &str, value: &mut Value) -> bool {
+    // A raw EOF flag cannot mint a link. Bind only the native page which
+    // closed this actor's contiguous read of the requested source.
+    pub(crate) fn record_coverage(&mut self, root: &str, value: &mut Value, call_id: &str) -> Option<SupportingReadLink> {
+        use sha2::{Digest, Sha256};
         let cursor = if self.assistant.is_some() { &mut self.supporting_progress } else { &mut self.lead_progress };
         crate::broker::discovery::record_coverage(cursor,root,value);
-        self.requires_supporting_read() && value["complete"] == true
-            && value["path"].as_str().is_some_and(|p| self.matches_supporting_read_path(Some(root),p))
+        if !self.requires_supporting_read() || value["complete"] != true || call_id.trim().is_empty()
+            || !self.matches_supporting_read_path(Some(root),value["path"].as_str()?) {
+            return None;
+        }
+        Some(SupportingReadLink {
+            actor:format!("@{}",self.assistant.as_ref()?.slug),
+            sha256:value["sha256"].as_str()?.to_owned(),
+            total_bytes:value["total_bytes"].as_u64()?,
+            call_id_sha256:hex::encode(Sha256::digest(call_id.as_bytes())),
+        })
     }
 
-    pub(crate) fn confirm_supporting_read(&mut self) {
+    pub(crate) fn confirm_supporting_read(&mut self, link:SupportingReadLink) {
+        if !self.requires_supporting_read() || link.actor.strip_prefix('@')!=Some(self.active().slug.as_str()) {
+            return;
+        }
+        self.supporting_read_link=Some(link);
         self.supporting_read=Some(SupportingRead::Verified);
         self.coverage_version=Some(1);
+    }
+
+    pub(crate) fn read_link(&self, child:&Member) -> Option<&SupportingReadLink> {
+        self.supporting_read_link.as_ref().filter(|link|
+            self.read_verified() && link.actor.strip_prefix('@')==Some(child.slug.as_str()))
     }
 
     pub(crate) fn finish_support(&mut self, answer: &str) -> Result<Option<Member>, String> {
@@ -747,24 +779,37 @@ mod tests {
             "content":"test","offset_bytes":start,"size":8,"total_bytes":8,"delivered_bytes":4,
             "next_offset_bytes":if start==0{Some(4)}else{None},"complete":start==4});
         let root=r"C:\work";
-        assert!(!saved.record_coverage(root,&mut page(4,"a")));
-        assert!(!saved.record_coverage(root,&mut page(0,"a")));
+        assert!(saved.record_coverage(root,&mut page(4,"a"),"read").is_none());
+        assert!(saved.record_coverage(root,&mut page(0,"a"),"read").is_none());
         assert!(saved.finish_support("I read one page").is_err());
         let mut saved:DesktopHandoff=serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
-        assert!(!saved.record_coverage(root,&mut page(4,"b")));
-        assert!(saved.record_coverage(root,&mut page(4,"a")));
-        saved.confirm_supporting_read();
+        assert!(saved.record_coverage(root,&mut page(4,"b"),"read").is_none());
+        let link=saved.record_coverage(root,&mut page(4,"a"),"last-page").unwrap();
+        assert!(!saved.read_verified());
+        saved.confirm_supporting_read(link);
+        assert!(saved.read_link(&saved.lead).is_none());
         let mut legacy=serde_json::to_value(&saved).unwrap();
         legacy.as_object_mut().unwrap().remove("coverage_version");
         legacy["supporting_progress"]=json!(["src/checkout.rs","old-hash",4,8]);
         let mut previous:DesktopHandoff=serde_json::from_value(legacy).unwrap();
         assert!(previous.requires_supporting_read());
         assert!(!previous.read_verified());
+        assert!(previous.read_link(previous.active()).is_none());
         assert!(previous.finish_support("Old claim").is_err());
         let mut saved:DesktopHandoff=serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
         assert!(saved.read_verified());
         assert!(saved.finish_support(" ").is_err());
-        assert_eq!(saved.finish_support("Read the file").unwrap().unwrap().slug,"verifier");
+        let child=saved.finish_support("Read the file").unwrap().unwrap();
+        assert_eq!(child.slug,"verifier");
+        let link=serde_json::to_value(saved.read_link(&child).unwrap()).unwrap();
+        assert_eq!(link["total_bytes"],8);
+        assert_eq!(link["sha256"],"a".repeat(64));
+        assert_eq!(link["actor"],"@verifier");
+        assert!(!link.to_string().contains("last-page") && link.get("content").is_none());
+        let mut legacy=serde_json::to_value(&saved).unwrap();
+        legacy.as_object_mut().unwrap().remove("supporting_read_link");
+        let old:DesktopHandoff=serde_json::from_value(legacy).unwrap();
+        assert!(old.read_verified() && old.read_link(&child).is_none());
         assert!(saved.finish_support("Second result").unwrap().is_none());
         assert_eq!(saved.active().slug,"sam");
     }

@@ -65,6 +65,85 @@ const text = value => typeof value === "string" && value.trim().length > 0;
 // Compare strings only. Never read a path or run a command supplied by a receipt.
 const normalize = value => text(value) ? value.replace(/^\\\\\?\\/, "").replaceAll("\\", "/").toLowerCase() : null;
 const same = (a, b) => text(a) && normalize(a) === normalize(b);
+
+// Older trace extracts omit some window fields. Even those extracts cannot
+// contradict their content. The saved-file check requires the native fields.
+export function wholeFixtureRead(read, source, native = false) {
+  const bytes = Buffer.byteLength(source);
+  const expected = { size: bytes, start_line: 1, total_bytes: bytes,
+    delivered_bytes: bytes, next_offset_bytes: null };
+  return read.complete === true && read.offset_bytes === 0 && read.content === source &&
+    (!Object.hasOwn(read, "truncated") || read.truncated === false) &&
+    Object.entries(expected).every(([field, value]) =>
+      (!native && !Object.hasOwn(read, field)) || read[field] === value);
+}
+
+// ChatsFile v1 (chats.rs): binding starts at a message index, terminal
+// receipts append a turn id, and checkpoints are stored outside each chat.
+// An unrelated chat may legitimately be paused. Only grade tool evidence for
+// the selected turns, including after completed earlier conversations.
+export function savedProjectEvidence(document, chat, turns, traceMatched, engineering = false, artifacts = []) {
+  const problems = new Set();
+  const check = (condition, reason) => { if (!condition) problems.add(reason); };
+  check(traceMatched, "trace mismatch");
+  check(document.version === 1 && text(chat.id) &&
+    document.chats.filter(other => other.id === chat.id).length === 1, "saved chat identity");
+  const bound = chat.project_bound_from;
+  check(chat.archived === false && chat.no_project === false && chat.team == null &&
+    Number.isSafeInteger(bound) && bound >= 0 && chat.messages[bound]?.role === "user" &&
+    chat.project_roots?.length === 1, "project binding");
+  const pending = document.checkpoints === undefined ? {} : document.checkpoints;
+  check(chat.resume == null && pending && typeof pending === "object" && !Array.isArray(pending) &&
+    !Object.hasOwn(pending, chat.id) && !Object.values(pending).some(c => turns.includes(c?.turn_id)),
+    "pending or ambiguous checkpoint");
+  const recorded = Array.isArray(chat.recorded_turn_ids) ? chat.recorded_turn_ids : [];
+  const users = chat.messages.filter(m => m.role === "user").map(m => m.turn_id);
+  check(recorded.length === users.length && new Set(recorded).size === recorded.length &&
+    recorded.every((id, index) => text(id) && users[index] === id), "inconsistent recorded turns");
+  check(!document.chats.some(other => other !== chat && (
+    (Array.isArray(other.messages) && other.messages.some(m => turns.includes(m?.turn_id))) ||
+    (Array.isArray(other.recorded_turn_ids) && other.recorded_turn_ids.some(id => turns.includes(id))) ||
+    (Array.isArray(other.execution) && other.execution.some(e => turns.includes(e?.turn_id))) ||
+    (Array.isArray(other.workflow_runs) && other.workflow_runs.some(run => turns.includes(run?.turn_id))))),
+    "ambiguous turn identity");
+  let previousMessage = -1, previousEvent = -1, previousTerminal = -1;
+  for (const turn of turns) {
+    const first = chat.messages.findIndex(m => m.turn_id === turn);
+    const last = chat.messages.findLastIndex(m => m.turn_id === turn);
+    check(text(turn) && first >= bound && first > previousMessage && last === first + 1 &&
+      chat.messages[first]?.role === "user" && chat.messages[last]?.role === "assistant",
+      "turn outside bound conversation");
+    const start = chat.execution.findIndex(e => e.turn_id === turn);
+    const end = chat.execution.findLastIndex(e => e.turn_id === turn);
+    const events = chat.execution.slice(start, end + 1);
+    check(start > previousEvent && end > start && events.every((e, i) =>
+      e.turn_id === turn && Number.isSafeInteger(e.timestamp) && e.timestamp >= 0 &&
+      (!i || e.timestamp >= events[i - 1].timestamp)),
+      "saved execution order");
+    const terminal = recorded.indexOf(turn);
+    check(terminal > previousTerminal && terminal === recorded.lastIndexOf(turn), "recorded terminal order");
+    const runs = chat.workflow_runs === undefined ? [] : chat.workflow_runs;
+    const expected = engineering ? [turn] : artifacts;
+    const run = runs?.[expected.indexOf(turn)];
+    check(Array.isArray(runs) && (expected.includes(turn)
+      ? runs.length === expected.length && run?.turn_id === turn && Number.isSafeInteger(run.requested_at) &&
+        run.requested_at >= 0 && run.requested_at <= events[0]?.timestamp &&
+        (previousEvent < 0 || chat.execution[previousEvent].timestamp <= run.requested_at)
+      : runs.every(run => text(run?.turn_id) && run.turn_id !== turn)), "saved workflow identity");
+    for (const event of events) {
+      if (event.kind !== "tool" || event.tool !== "read_file") continue;
+      const read = details(event);
+      check(typeof read.content === "string" && wholeFixtureRead(read, read.content, true),
+        "incomplete native read metadata");
+    }
+    previousMessage = last;
+    previousEvent = end;
+    previousTerminal = terminal;
+  }
+  return { matched: !problems.size, problems: [...problems],
+    limitation: "Snapshot consistency only. Verify authenticity, actual reopen, mode, executable, live grants and effects independently." };
+}
+
 function details(event) {
   try { return JSON.parse(event?.details) ?? {}; } catch { return {}; }
 }
@@ -155,9 +234,9 @@ function verifyTrace(events, root) {
     start("read_file");
     const read = take("tool", "read_file", "ok");
     const file = ["src/lib.rs", "src/tests.rs"].find(f => same(read.path, root + "/" + f));
-    require(file && !inspected.has(file) && read.content === files[file] && read.sha256 === hash(files[file]) &&
-      read.complete === true && read.offset_bytes === 0 && read.delivered_bytes === files[file].length &&
-      read.total_bytes === files[file].length, "complete fixture reads");
+    require(file && !inspected.has(file) && wholeFixtureRead(read, files[file]) &&
+      read.sha256 === hash(files[file]) && read.delivered_bytes === Buffer.byteLength(files[file]) &&
+      read.total_bytes === read.delivered_bytes, "complete fixture reads");
     inspected.set(file, read.sha256);
   }
   start("submit_workbench_plan");
@@ -241,6 +320,7 @@ export function assessEngineering(key, document, turn, gateway, model) {
   const matched = scope && messages && route && ordered && !problems.length;
   const final = details(events.at(-1));
   return { matched, scope, messages, route, ordered, problems, observed,
+    saved_project: savedProjectEvidence(document, chat, [turn], matched, true),
     observed_test_passes: matched ? final.observed_test_passes : null,
     // Workflows.tsx checks two additional flags absent from the session final receipt.
     ui_count_visible: matched && final.verified === true && final.file_readback_verified === true,

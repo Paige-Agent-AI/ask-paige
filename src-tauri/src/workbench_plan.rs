@@ -154,7 +154,8 @@ impl PlanState {
             // Fixed catalog only. Model and user text never enter a URL.
             let response = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(12)).build()
                 .get(download).call().map_err(|_| "The official source could not be reached.")?;
-            if response.status() != 200 || response.content_type() != "text/plain" {
+            if response.status() != 200 || response.header("content-range").is_some()
+                || response.content_type() != "text/plain" {
                 return Err("The official source did not return its expected text.".into());
             }
             let mut bytes = Vec::new();

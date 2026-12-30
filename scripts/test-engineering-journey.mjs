@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { resolveChatIntent } from "../src/conversationIntent.ts";
@@ -100,7 +102,8 @@ function sample(t, fromChat = true) {
   for (const [file, content] of [["src/lib.rs", source], ["src/tests.rs", tests]]) {
     start("read_file");
     add("tool", "read_file", "ok", { path: path.join(root, file), sha256: hash(content), content, complete: true,
-      offset_bytes: 0, total_bytes: content.length, delivered_bytes: content.length, next_offset_bytes: null });
+      size: content.length, start_line: 1, offset_bytes: 0, total_bytes: content.length,
+      delivered_bytes: content.length, next_offset_bytes: null });
     inspected.push({ path: file, sha256: hash(content) });
   }
   start("submit_workbench_plan");
@@ -140,6 +143,72 @@ test("matches a complete synthetic trace without granting acceptance, commit, or
   assert.equal(result.git_commit, "unverified");
   assert.equal(result.independent_review, "required");
   assert.equal(result.owner_acceptance, "pending");
+  assert.equal(result.saved_project.matched, false);
+});
+
+test("a saved Engineering result needs a bound, completed turn with no pending work", t => {
+  const { key, chat } = sample(t);
+  Object.assign(chat, { id: "chat-e-1", project_bound_from: 0, recorded_turn_ids: ["build"],
+    archived: false, no_project: false });
+  const original = { version: 1, chats: [chat], active_id: chat.id };
+  const assess = file => assessEngineering(key, file, "build", "sovereign", "local-model");
+  const saved = assess(JSON.parse(JSON.stringify(original)));
+  assert.equal(saved.saved_project.matched, true, JSON.stringify(saved.saved_project));
+  assert.equal(saved.owner_acceptance, "pending");
+  const unrelated = { ...original, checkpoints: { another: { turn_id: "other" } } };
+  assert.equal(assess(unrelated).saved_project.matched, true);
+  for (const change of [
+    (c, f) => f.version = 2,
+    c => c.resume = { turn_id: "build" },
+    (c, f) => f.checkpoints = { [c.id]: { turn_id: "other" } },
+    (c, f) => f.checkpoints = { other: { turn_id: "build" } },
+    (c, f) => f.checkpoints = [],
+    c => c.recorded_turn_ids.push("build"),
+    c => c.recorded_turn_ids.unshift("missing"),
+    c => c.project_bound_from = 1,
+    c => c.no_project = true,
+    c => c.archived = true,
+    c => c.team = {},
+    c => c.workflow_runs[0].requested_at = 10000,
+    c => delete c.id,
+    c => delete c.recorded_turn_ids,
+    c => delete c.project_bound_from,
+  ]) {
+    const copy = structuredClone(original);
+    change(copy.chats[0], copy);
+    const result = assess(copy);
+    assert.equal(result.matched, true, String(change));
+    assert.equal(result.saved_project.matched, false, String(change));
+    assert.ok(result.saved_project.problems.length);
+  }
+});
+
+test("CLI grades the trace by default and can require a completed saved project", t => {
+  const { key, chat } = sample(t);
+  const keyFile = path.join(path.dirname(key.project), "key.json");
+  const file = path.join(path.dirname(key.project), "synthetic.json");
+  fs.writeFileSync(keyFile, JSON.stringify(key));
+  const run = (...flags) => {
+    const cli = fileURLToPath(new URL("./eval-paige-routing.mjs", import.meta.url));
+    const result = spawnSync(process.execPath, [cli, "check-engineering", keyFile, file,
+      "build", "sovereign", "local-model", ...flags], { encoding: "utf8", windowsHide: true });
+    assert.ifError(result.error);
+    assert.equal(result.stderr, "");
+    return { status: result.status, ...JSON.parse(result.stdout) };
+  };
+  const strict = "--require-saved-project";
+  fs.writeFileSync(file, JSON.stringify({ chats: [chat] }));
+  const trace = run();
+  assert.equal(trace.status, 0);
+  assert.equal(trace.exit_criterion, "trace_only");
+  assert.equal(run(strict).status, 1);
+  Object.assign(chat, { id: "chat-1-1", archived: false, no_project: false, project_bound_from: 0,
+    recorded_turn_ids: ["build"] });
+  fs.writeFileSync(file, JSON.stringify({ version: 1, chats: [chat] }));
+  const saved = run(strict);
+  assert.equal(saved.status, 0);
+  assert.equal(saved.exit_criterion, "saved_project");
+  assert.equal(saved.saved_project.matched, true);
 });
 
 test("explicit workflow requires no automatic selection receipt", t => {
@@ -200,6 +269,10 @@ test("rejects mixed, incomplete, replayed and contradictory evidence", t => {
     "old timestamp": () => execution.at(-1).timestamp = 1,
     "reused call": () => change("read_file", "started", { call_id: "call-3" }, 1),
     "partial read": () => change("read_file", "ok", { complete: false }),
+    "truncated complete read": () => change("read_file", "ok", { truncated: true }),
+    "wrong byte size": () => change("read_file", "ok", { size: 0 }),
+    "wrong starting line": () => change("read_file", "ok", { start_line: 2 }),
+    "continuation after EOF": () => change("read_file", "ok", { next_offset_bytes: 0 }, 1),
     "substituted tests": () => change("read_file", "ok", { sha256: "deadbeef" }, 1),
     "changed plan": () => change("submit_workbench_plan", "ok", { plan: { test_command: "cargo test" } }),
     "missing native confirmation": () => execution.splice(execution.findIndex(e => e.outcome === "confirmed"), 1),
