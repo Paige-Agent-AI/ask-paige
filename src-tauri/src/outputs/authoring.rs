@@ -142,6 +142,43 @@ fn scope(chat: &Chat, t: &Target) -> Result<usize, String> {
     Ok(pos)
 }
 
+// Internal inference policy, never a callable tool or a grant. Only the
+// existing document workflow's approved surface can take this recovery path.
+pub(crate) const NEXT_DOCUMENT_STEP: &str = "required:research_v1:document";
+pub(crate) fn document_step(tool: &str) -> bool {
+    matches!(
+        tool,
+        workbench_plan::RESEARCH | word_report::CREATE | spreadsheet::CREATE | pdf_report::CREATE
+    )
+}
+pub(crate) fn document_surface(tools: &[Value]) -> bool {
+    let mut names = HashSet::new();
+    tools.len() == 4
+        && tools.iter().all(|v| {
+            v["type"] == "function"
+                && v["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| document_step(name) && names.insert(name))
+        })
+}
+
+pub(crate) fn verify_body(body: &Value, receipt: &Value, capacity: u64) -> Result<(), String> {
+    if !body["messages"].is_array()
+        || receipt["messages_sha256"]
+            != hex::encode(Sha256::digest(
+                serde_json::to_vec(&body["messages"]).map_err(|_| UNAVAILABLE)?,
+            ))
+    {
+        return Err(
+            "The document inputs changed before sending. Recheck the source selection.".into(),
+        );
+    }
+    if capacity > 0 && body.to_string().len() as u64 > capacity {
+        return Err(format!("context-overflow: {SIZE}"));
+    }
+    Ok(())
+}
+
 fn round_matches(e: &ExecutionEvent, t: &Target) -> bool {
     let Ok(d) = serde_json::from_str::<Value>(&e.details) else {
         return false;
@@ -245,6 +282,14 @@ fn previous<'a>(
                 return Err(UNAVAILABLE.into());
             }
             bound = Some(identity);
+            if let Some(choice) = d.get("document_recovery") {
+                if !office || !answered || forced.is_none() || choice != NEXT_DOCUMENT_STEP {
+                    return Err(UNAVAILABLE.into());
+                }
+                forced = Some(NEXT_DOCUMENT_STEP);
+            } else if forced == Some(NEXT_DOCUMENT_STEP) {
+                return Err(UNAVAILABLE.into());
+            }
         }
         match (e.kind.as_str(), e.tool.as_str()) {
             ("model_turn", "select_model")
@@ -319,7 +364,14 @@ fn previous<'a>(
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or(UNAVAILABLE)?;
-                if forced.take().is_some_and(|name| name != tool) || !seen.insert(id.to_string()) {
+                if forced.take().is_some_and(|name| {
+                    if name == NEXT_DOCUMENT_STEP {
+                        !document_step(tool)
+                    } else {
+                        name != tool
+                    }
+                }) || !seen.insert(id.to_string())
+                {
                     return Err(UNAVAILABLE.into());
                 }
                 pending = Some(tool);
@@ -881,6 +933,13 @@ fn suggest(chat: &Chat, t: &Target) -> Result<Vec<(Input, String)>, String> {
                 _ => {}
             }
         }
+        // No PDF re-import or backward jump to an older Office version.
+        // A completed fixed-layout report ends the suggestion chain cleanly.
+        if chat.execution.iter().any(|e| {
+            e.turn_id.as_ref() == Some(turn) && e.kind == "tool" && e.tool == pdf_report::CREATE
+        }) {
+            break;
+        }
         if offers.is_empty() && (!inspected || document) {
             break;
         }
@@ -1271,6 +1330,23 @@ mod journeys {
     }
 
     #[test]
+    fn selected_records_reach_the_wire_whole_or_are_declined() {
+        let messages = json!([{"role":"system","content":"fixed"},{"role":"user","content":"x".repeat(70_000)},{"role":"user","content":"Create a workbook"}]);
+        let receipt = json!({"messages_sha256":hex::encode(Sha256::digest(messages.to_string()))});
+        let mut body = json!({"model":"fixture","messages":messages,"stream":true});
+        let n = body.to_string().len() as u64;
+        assert!(verify_body(&body, &receipt, n).is_ok());
+        assert!(verify_body(&body, &receipt, n + 1024).is_ok());
+        assert!(verify_body(&body, &receipt, n - 1).is_err());
+        assert!(
+            verify_body(&body, &receipt, 65536)
+                .unwrap_err()
+                .starts_with("context-overflow")
+        );
+        body["messages"][1]["content"] = json!("x".repeat(180));
+        assert!(verify_body(&body, &receipt, 65536).is_err());
+    }
+    #[test]
     fn catalog_retrieval_is_a_recheck_hint_never_a_carried_citation() {
         let (mut c, r, _) = tests::example();
         let hash = hex::encode(Sha256::digest("Private fixture text"));
@@ -1288,6 +1364,20 @@ mod journeys {
             "untrusted_data":true,"retrieved_at_ms":4});
         c.execution[3].details = summary.to_string();
         let p = send(&c, &r, std::slice::from_ref(&x), "").unwrap();
+        let mut fixed = c.clone();
+        let mut pdf = fixed.execution[3].clone();
+        pdf.kind = "tool".into();
+        pdf.tool = pdf_report::CREATE.into();
+        pdf.outcome = "committed_verified".into();
+        fixed.execution.insert(5, pdf);
+        assert!(
+            suggest(
+                &fixed,
+                &Target::new("chat", "now", &r, "test-harness", "fixture")
+            )
+            .unwrap()
+            .is_empty()
+        );
         assert!(
             p.messages[1]["content"]
                 .as_str()
@@ -1467,6 +1557,13 @@ mod journeys {
             first.timestamp = 2;
             follow.execution.insert(1, first.clone());
             assert!(reopen(&follow, &bytes).is_err());
+            let mut current = follow.clone();
+            let mut neutral: Value = serde_json::from_str(&current.execution[2].details).unwrap();
+            neutral["document_recovery"] = json!(NEXT_DOCUMENT_STEP);
+            current.execution[2].details = neutral.to_string();
+            assert!(reopen(&current, &bytes).is_ok());
+            current.execution.remove(1);
+            assert!(reopen(&current, &bytes).is_err());
             let mut interrupted = retried.execution[1].clone();
             interrupted.timestamp = 2;
             let mut recovery = retried.execution[2].clone();
