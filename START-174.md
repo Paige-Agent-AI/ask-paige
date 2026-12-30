@@ -42,3 +42,10 @@ against the real codebase.
 
 Questions you can ask the lane through Antonio anytime. Otherwise: when the task is unsealed,
 it's yours. — Engineering lane, 2026-12-30
+
+## Lane baseline notes (recorded at equip time — not hints)
+- `npm run test:affordance` baseline at your start point: unit 10/10, wiring 4/4, exit 0.
+  A warm node_modules junction is already wired into this worktree for npm scripts.
+- The affordance suites deliberately contain the checks the lane has authored SO FAR.
+  Whatever your assignment requires beyond them is yours to discover, write first as a
+  failing test, and then make real. Do not ask the lane what the new test should be.
