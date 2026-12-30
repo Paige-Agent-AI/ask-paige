@@ -1,0 +1,420 @@
+diff --git a/src-tauri/src/chats.rs b/src-tauri/src/chats.rs
+index 94ef59d..586e828 100644
+--- a/src-tauri/src/chats.rs
++++ b/src-tauri/src/chats.rs
+@@ -11,7 +11,13 @@ use std::fs::{self, OpenOptions};
+ use std::io::{ErrorKind, Write};
+ use std::path::Path;
+ 
++pub(crate) mod review_draft;
+ use crate::ask::AskReceipt;
++
++#[tauri::command(async)]
++pub(crate) fn chat_review_draft(app: AppHandle, chat_id: String, request: review_draft::Request) -> Result<review_draft::Snapshot,String> {
++    review_draft::access_native(app, chat_id, request)
++}
+ use crate::broker::{self, BrokerState};
+ use std::sync::Mutex;
+ use tauri::{AppHandle, Manager};
+@@ -255,6 +261,8 @@ pub struct ChatsFile {
+     pub active_id: Option<String>,
+     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+     checkpoints: HashMap<String, Checkpoint>,
++    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
++    review_drafts: HashMap<String, String>,
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -266,6 +274,7 @@ pub struct ChatsStore {
+     pub active_id: Option<String>,
+     next_id: u64,
+     checkpoints: HashMap<String, Checkpoint>,
++    review_drafts: HashMap<String, String>,
+ }
+ 
+ #[derive(Serialize)]
+@@ -288,7 +297,7 @@ impl ChatsStore {
+     }
+ 
+     fn load(path: &Path) -> Result<Self, String> {
+-        let mut store = ChatsStore { chats: Vec::new(), active_id: None, next_id: 1, checkpoints: HashMap::new() };
++        let mut store = ChatsStore { chats: Vec::new(), active_id: None, next_id: 1, checkpoints: HashMap::new(), review_drafts: HashMap::new() };
+         match fs::read(path) {
+             Ok(bytes) => {
+                 let file: ChatsFile = serde_json::from_slice(&bytes)
+@@ -299,6 +308,7 @@ impl ChatsStore {
+                 store.chats = file.chats;
+                 store.active_id = file.active_id;
+                 store.checkpoints = file.checkpoints;
++                store.review_drafts = file.review_drafts;
+             }
+             Err(error) if error.kind() == ErrorKind::NotFound => {}
+             Err(error) => return Err(format!("Could not open chat history: {error}")),
+@@ -316,6 +326,7 @@ impl ChatsStore {
+             chats: self.chats.clone(),
+             active_id: self.active_id.clone(),
+             checkpoints: self.checkpoints.clone(),
++            review_drafts: self.review_drafts.clone(),
+         };
+         let json = serde_json::to_vec(&body)
+             .map_err(|e| format!("serialize chats: {e}"))?;
+@@ -407,6 +418,7 @@ impl ChatsStore {
+         let pos = self.chats.iter().position(|c| c.id == id)
+             .ok_or_else(|| format!("chat not found: {id}"))?;
+         self.chats.remove(pos);
++        review_draft::erase(&mut self.review_drafts, id);
+         self.checkpoints.remove(id);
+         if self.active_id.as_deref() == Some(id) {
+             self.active_id = self.chats.first().map(|c| c.id.clone());
+@@ -1388,7 +1400,7 @@ mod tests {
+     }
+ 
+     fn fresh_store() -> ChatsStore {
+-        let mut s = ChatsStore { chats: Vec::new(), active_id: None, next_id: 1, checkpoints: HashMap::new() };
++        let mut s = ChatsStore { chats: Vec::new(), active_id: None, next_id: 1, checkpoints: HashMap::new(), review_drafts: HashMap::new() };
+         let a = s.new_chat(vec!["C:\\repo".into()], 1_000);
+         let b = s.new_chat(vec![], 2_000);
+         assert_eq!(a.id != b.id, true);
+diff --git a/src-tauri/src/account_identity.rs b/src-tauri/src/account_identity.rs
+index 08bfd5b..73be32d 100644
+--- a/src-tauri/src/account_identity.rs
++++ b/src-tauri/src/account_identity.rs
+@@ -124,6 +124,25 @@ impl AccountIdentityState {
+         })
+     }
+ 
++    // Private draft recovery must never use the registry's display fallback.
++    pub(crate) fn review_account(&self) -> Result<String, String> {
++        let stale = "Reopen the original account to restore drafts.";
++        let active = self.active_account()?;
++        match std::fs::read(Self::path()?) {
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound && active.id == BUILTIN_ID => (),
++            Ok(bytes) => {
++                let disk: Registry = serde_json::from_slice(&bytes).map_err(|_| stale)?;
++                let mut ids = std::collections::HashSet::new();
++                if !disk.accounts.iter().all(|a| valid_account(a) && ids.insert(&a.id))
++                    || disk.accounts.iter().filter(|a| a.active).collect::<Vec<_>>() != vec![&active] {
++                    return Err(stale.into());
++                }
++            }
++            _ => return Err(stale.into()),
++        }
++        Ok(format!("{}:{}", active.id, active.created_at))
++    }
++
+     pub fn active_account(&self) -> Result<AccountIdentity, String> {
+         let s = self.summary()?;
+         s.accounts.into_iter().find(|a| a.id == s.active_id).ok_or("No active account.".into())
+diff --git a/src-tauri/src/workflows.rs b/src-tauri/src/workflows.rs
+index 24bd185..5c106db 100644
+--- a/src-tauri/src/workflows.rs
++++ b/src-tauri/src/workflows.rs
+@@ -330,6 +330,10 @@ fn verify_artifact(app: &AppHandle, run: &WorkflowRun, artifact: &ResearchArtifa
+ // Local read of an existing saved response. This is neither a write proposal
+ // nor a source-backed Research run. Never select a different turn on failure.
+ fn answer_copy(chat: &Chat, turn: &str, sha: &str) -> Result<Vec<u8>, String> {
++    crate::word_report::answer_docx(checked_answer_text(chat, turn, sha)?)
++}
++
++pub(crate) fn checked_answer_text<'a>(chat: &'a Chat, turn: &str, sha: &str) -> Result<&'a str, String> {
+     use sha2::{Digest, Sha256};
+     const STALE: &str = "Select the completed PAIGE Sovereign answer again.";
+     if chat.archived || turn.is_empty()
+@@ -363,7 +367,7 @@ fn answer_copy(chat: &Chat, turn: &str, sha: &str) -> Result<Vec<u8>, String> {
+         }
+     }
+     if !finished { return Err(STALE.into()); }
+-    crate::word_report::answer_docx(text)
++    Ok(text)
+ }
+ 
+ #[cfg(test)]
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index c555171..fe1d33b 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -244,6 +244,7 @@ ask::ask_set_reasoning_level,
+             chats::chat_select,
+             chats::chat_pin_workspace,
+             chats::chat_rename,
++            chats::chat_review_draft,
+             chats::chat_archive,
+             chats::chat_delete,
+             chats::chat_export,
+diff --git a/src-tauri/build.rs b/src-tauri/build.rs
+index 3fa2579..3d0257e 100644
+--- a/src-tauri/build.rs
++++ b/src-tauri/build.rs
+@@ -110,6 +110,7 @@ fn main() {
+         "chat_select",
+         "chat_pin_workspace",
+         "chat_rename",
++        "chat_review_draft",
+         "chat_archive",
+         "chat_delete",
+         "chat_export",
+diff --git a/src-tauri/capabilities/default.json b/src-tauri/capabilities/default.json
+index 4df7846..4f3b85a 100644
+--- a/src-tauri/capabilities/default.json
++++ b/src-tauri/capabilities/default.json
+@@ -67,6 +67,7 @@
+     "allow-chat-select",
+     "allow-chat-pin-workspace",
+     "allow-chat-rename",
++    "allow-chat-review-draft",
+     "allow-chat-archive",
+     "allow-chat-delete",
+     "allow-chat-export",
+diff --git a/scripts/test-security-config.mjs b/scripts/test-security-config.mjs
+index d2d0a69..dc391c5 100644
+--- a/scripts/test-security-config.mjs
++++ b/scripts/test-security-config.mjs
+@@ -131,6 +131,7 @@ const allowed = new Set([
+   "allow-chat-select",
+   "allow-chat-pin-workspace",
+   "allow-chat-rename",
++    "allow-chat-review-draft",
+   "allow-chat-archive",
+   "allow-chat-delete",
+   "allow-chat-export",
+diff --git a/src/screens/AskPaige.tsx b/src/screens/AskPaige.tsx
+index 836eb72..14d2c3e 100644
+--- a/src/screens/AskPaige.tsx
++++ b/src/screens/AskPaige.tsx
+@@ -1,3 +1,4 @@
++import { finishReviewWrites, reviewWriteOpen } from "../ask/useReviewDraft";
+ import { liveRows, savedRows, legacyRows } from "../ask/activityProjection";
+ import { TurnActivity } from "../ask/TurnActivity";
+ import { useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+@@ -1880,6 +1881,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
+ 
+   const newChat = (initialText = "", websiteEntry: WebsiteDraft | null = null, fromHistory = false, temporary = false) => {
+     if (!historyLoaded || websiteDraftRecovery !== null || chatAction.current || ask.busy) return false;
++    if (!hosted && reviewWriteOpen(activeChatId)) {
++      setChatError("Finish saving your draft in Versions before leaving this chat.");
++      return false;
++    }
+     if (!hosted) ask.clearError();
+     setTemporaryDraft(hosted && temporary);
+     if (!activeChatId && !initialText && !websiteEntry) {
+@@ -2085,6 +2090,11 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
+   };
+ 
+   const openSelectedChat = useEffectEvent((id: string) => void withChatAction(async () => {
++    if (!hosted && activeChatId !== id && !(await finishReviewWrites(activeChatId))) {
++      setChatError("The latest edit is still open. Check Versions before leaving this chat.");
++      navigation?.navigate({screen:"ask",chat:activeChatId,panel:"Versions"},true);
++      return;
++    }
+     if (activeChatId === id) {
+       if (compactHistory) setLeftOpen(false);
+       if (compact) setRightOpen(false);
+@@ -3462,9 +3472,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
+             </div>
+             <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Versions"
+               aria-labelledby="workbench-tab-Versions" hidden={workbenchTab !== "Versions"}>
+-              <WorkbenchVersions key={versionsKey} versionsCache={versionCache.current} conversationKey={versionsKey}
++              <WorkbenchVersions key={JSON.stringify([versionsKey, activeChat?.created_at,activeChat?.archived,pinnedWorkspace,grantedWorkspace,noProject,owner?.ownerAccount])} versionsCache={versionCache.current} conversationKey={versionsKey}
+                 selectedDocument={workbenchTab === "Versions" ? askRoute?.document : undefined}
+-                replies={savedReplies} chatId={activeChat?.id} revisionBlock={revisionBlock}
++                replies={savedReplies} chatId={activeChat?.temporary || activeChat?.archived ? undefined : activeChat?.id} revisionBlock={revisionBlock}
+                 focusRequest={documentFocus} onFocused={() => setDocumentFocus(undefined)} disabled={ask.busy || chatPending}
+                 onRevise={canReviseReply ? (turn) => {
+                   const reply = savedReplies.get(turn);
+diff --git a/src/screens/WorkbenchVersions.tsx b/src/screens/WorkbenchVersions.tsx
+index 4bcad93..1c01954 100644
+--- a/src/screens/WorkbenchVersions.tsx
++++ b/src/screens/WorkbenchVersions.tsx
+@@ -1,3 +1,4 @@
++import { useReviewDraft, restoreReview, type ReviewCopy } from "../ask/useReviewDraft";
+ import { DraftRevision } from "../ask/DraftRevision";
+ import { addLocalRevision } from "../ask/localRevision";
+ import { hostAdapter } from "../adapter";
+@@ -57,8 +58,24 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+   const input = useRef<HTMLInputElement>(null);
+   const readRequest = useRef(0);
+   const id = useId();
++  const recoverable = !!chatId && chatId === conversationKey && hostAdapter.isNative;
++  const recovery = useReviewDraft(recoverable ? chatId : undefined);
++  const [restored,setRestored] = useState<ReviewCopy>();
++  const [removal,setRemoval] = useState<string>();
++  const confirmClear = !!removal && removal===recovery.snapshot?.revision;
++  const [privateReview,setPrivateReview] = useState(false);
++  const liveReplies = useRef(replies);
++  useLayoutEffect(()=>{liveReplies.current=replies;},[replies]);
++  useLayoutEffect(()=>{
++    if (privateReview && recovery.failed && !recovery.snapshot) {
++      setVersions([]);setSelectedId("");setEditing(null);setPrivateReview(false);
++      setComparisonId("");setComparing(false);setRestored(undefined);
++    }
++  },[privateReview,recovery.failed,recovery.snapshot]);
+   const [editingId, setEditing] = useState<string | null>(null);
+   const editing = editingId !== null;
++  useLayoutEffect(()=>{if (!editing) setRestored(undefined);},[editing]);
++  const retained = recovery.snapshot?.retained!=null;
+   const displayedId = editingId ?? selectedDocument ?? selectedId;
+   const documents = useMemo(() => [...versions, ...Array.from(replies?.values() ?? [], (reply, i) => ({
+     id: "reply:" + reply.turnId, turnId: reply.turnId, body: reply.text, format: "markdown" as const,
+@@ -72,8 +89,11 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+     (picker.closest(".draft-review-picker") ?? picker).scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});
+     onFocused?.();
+   }, [focusRequest, selected?.id, onFocused]);
++  useLayoutEffect(()=>{
++    if (editingId && !selected) {setEditing(null);setRestored(undefined);}
++  }, [editingId,selected]);
+   const alternatives = documents.filter((version) => version.id !== displayedId);
+-  const comparison = alternatives.find((version) => version.id === comparisonId) ?? alternatives[alternatives.length - 1];
++  const comparison = alternatives.find((version) => version.id === comparisonId) ?? (privateReview && comparisonId ? undefined : alternatives[alternatives.length - 1]);
+ 
+   useEffect(() => () => { readRequest.current += 1; }, []);
+ 
+@@ -90,7 +110,40 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+     return () => { scopeRef.current++; readRequest.current++; };
+   }, [conversationKey, selected?.id, selected?.body, disabled]);
+ 
+-  async function addVersion(source: {id: string; body: string; format: string}, body:string) {
++  async function resumeReview() {
++    if (!recoverable || !conversationKey || editing || reading || saving || disabled) return;
++    const request=++readRequest.current, scope=scopeRef.current;
++    const current=()=>request===readRequest.current && scope===scopeRef.current;
++    if (versions.some(v=>v.format==="website")) {
++      setError("Clear the website preview to reopen this draft. Your saved copy is safe.");
++      return;
++    }
++    setReading(true);
++    setError("");
++    setMessage("");
++    try {
++      setRemoval(undefined);
++      const snapshot=await recovery.run("read");
++      if (!current() || !snapshot?.draft) return;
++      const copy=snapshot.draft;
++      const next=await restoreReview(copy,versions,replies);
++      if (!current()) return;
++      if(copy.sourceId.startsWith("reply:") && liveReplies.current?.get(copy.sourceId.slice(6))?.text!==copy.original)
++        throw new Error("Original reply changed");
++      setPrivateReview(true);
++      setVersions(next.history);
++      setComparisonId(copy.sourceId);
++      setComparing(copy.completed);
++      setSelectedId(next.id);
++      if (!copy.completed) {setRestored(copy); setEditing(copy.sourceId);}
++      onSelectDocument?.(next.id);
++      setMessage(copy.completed?"Saved version reopened.":"Draft restored. Continue editing.");
++    } catch {
++      if(current()) setError("Couldn’t restore this draft. Reopen its original conversation and check the review files.");
++    } finally {if(current()) setReading(false);}
++  }
++
++  async function addVersion(source: {id: string; body: string; format: string}, body:string, keep:boolean) {
+     if (source !== selected || !hostAdapter.isNative || !conversationKey || reading || saving || disabled) return false;
+     const request=++readRequest.current, scope=scopeRef.current;
+     const current=()=>request===readRequest.current && scope===scopeRef.current;
+@@ -101,7 +154,25 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+       const next=await addLocalRevision(source,body,versions);
+       if (!current()) return false;
+       const added=next[next.length-1];
+-      versionsCache?.set(conversationKey,next);
++      if (keep) {
++        const saved=await recovery.run("save",{sourceId:source.id,original:source.body,body,completed:true});
++        if (!current() && !saved) return false;
++        if (saved && !current()) {
++          // The write was acknowledged while the view was changing.
++          // Resume via a fresh protected read, never submit another save.
++          setMessage("Version saved. Reopen the saved version to compare.");
++          setEditing(null);setRestored(undefined);
++          return true;
++        }
++        if (!saved) {setError("The version couldn’t be saved. Your edit is still open.");return false;}
++      }
++      if (keep) setPrivateReview(true);
++      else if (privateReview) {
++        // Preserve later local work, never cache protected originals.
++        const prior=versionsCache?.get(conversationKey) ?? [];
++        versionsCache?.set(conversationKey,[...prior,added]);
++      }
++      else versionsCache?.set(conversationKey,next);
+       setVersions(next);
+       newRevision.current=added.id;
+       setComparisonId(source.id);
+@@ -109,7 +180,7 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+       setEditing(null);
+       setSelectedId(added.id);
+       onSelectDocument?.(added.id);
+-      setMessage("Copy added to this review. Download it to keep it after reload.");
++      setMessage(keep ? "Version saved on this device." : "Copy added to this review. Download it to keep it after reload.");
+       return true;
+     } catch (error) {
+       if (current()) setError(error instanceof Error ? error.message : "The copy could not be added.");
+@@ -129,7 +200,10 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+       const added = history.length - versions.length;
+       if (added) {
+         setVersions(history);
+-        if (conversationKey) versionsCache?.set(conversationKey, history);
++        if (conversationKey) {
++          const prior=versionsCache?.get(conversationKey) ?? [];
++          versionsCache?.set(conversationKey, privateReview ? [...prior,...history.slice(versions.length)] : history);
++        }
+         const id = history[history.length - 1].id;
+         setSelectedId(id);
+         onSelectDocument?.(id);
+@@ -148,6 +222,7 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+     if (editing || reading || saving) return;
+     readRequest.current++;
+     setVersions([]);
++    setPrivateReview(false);
+     if (conversationKey) versionsCache?.delete(conversationKey);
+     onSelectDocument?.();
+     setSelectedId("");
+@@ -191,6 +266,33 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+   return (
+     <section className="draft-review" aria-label="Draft versions">
+       <p className="draft-review-status" role="status">{reading ? "Opening drafts…" : saveStatus || message}</p>
++      {recoverable && recovery.failed && !recovery.pending && <p role="alert" className="draft-review-error">
++        Draft recovery unavailable. Check the conversation and its access.{" "}
++        {!editing && <Button type="button" size="sm" onClick={()=>void recovery.run("status")}>Check again</Button>}
++      </p>}
++      {retained && !editing && <div className="draft-review-actions">
++        <Button type="button" size="sm" disabled={reading || saving || disabled || recovery.pending}
++          onClick={resumeReview}>{recovery.snapshot?.retained?"Reopen saved version":"Resume draft"}</Button>
++        <Button type="button" size="sm" variant="ghost" disabled={reading || saving || disabled || recovery.pending}
++          onClick={async()=>{
++            if (!confirmClear) {setRemoval(recovery.snapshot?.revision);return;}
++            const scope=scopeRef.current;
++            setReading(true);
++            const gone=await recovery.run("forget",undefined,removal);
++            if(scope!==scopeRef.current) return;
++            setReading(false);
++            if (gone) {
++              setMessage("Recovery copy removed.");setRemoval(undefined);
++              if(privateReview) {
++                const kept=versionsCache?.get(conversationKey ?? "") ?? [];
++                const picked=kept[kept.length-1]?.id;
++                setVersions(kept);
++                setPrivateReview(false);setComparing(false);setSelectedId(picked ?? "");onSelectDocument?.(picked);
++              }
++            }
++          }}>{confirmClear?"Confirm removal":"Remove recovery copy"}</Button>
++        {confirmClear && <Button type="button" size="sm" disabled={recovery.pending} onClick={()=>setRemoval(undefined)}>Cancel</Button>}
++      </div>}
+       {error && <p className="draft-review-error" role="alert">{error}</p>}
+       {editing && selectedDocument && selectedDocument !== editingId &&
+         <p role="status">Add or discard your edits before opening another version.</p>}
+@@ -224,7 +326,7 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+             Download selected version
+           </Button>}
+           {hostAdapter.isNative && conversationKey && !versions.some(version=>version.format==="website") &&
+-            <DraftRevision key={selected.id} source={selected} disabled={!!disabled || reading || saving} onCreate={addVersion} onEditing={setEditing} />}
++            <DraftRevision key={selected.id} source={selected} recovery={recoverable ? recovery : undefined} restored={restored} disabled={!!disabled || reading || saving} onCreate={addVersion} onEditing={setEditing} />}
+           {comparison && <Button type="button" variant="ghost" size="sm" aria-pressed={comparing}
+             onClick={() => setComparing((open) => !open)}>Compare versions</Button>}
+         </div>
+@@ -262,7 +364,7 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+         {versions.length > 0 && <Button type="button" variant="ghost" size="sm" disabled={editing || reading || saving}
+           onClick={clearVersions}>Clear local versions</Button>}
+       </div>
+-        <p className="draft-review-help">Local versions close on reload or sign-out. Download any copies you want to keep.</p>
++        <p className="draft-review-help">Only a draft you choose to keep is saved here. Download other copies before leaving.</p>
+       </div>
+     </section>
+   );

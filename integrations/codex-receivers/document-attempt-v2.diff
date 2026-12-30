@@ -1,0 +1,21 @@
+--- a/src-tauri/src/ask.rs
++++ b/src-tauri/src/ask.rs
+@@ -8317,6 +8317,18 @@
+                 *advertised.borrow_mut() = tools.iter()
+                     .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                     .collect::<std::collections::HashSet<String>>();
++                let _document_workspace = if let Some(flow) = word_flow {
++                    if request.pinned_workspace.as_deref() != Some(flow.workspace_root.as_str()) {
++                        return Err("Reopen this document’s saved project before continuing.".into());
++                    }
++                    let binding = require_workflow_binding(app, flow)?;
++                    crate::outputs::authoring::verify_attempt(
++                        chat_id.ok_or(PRIVATE_WORK_BLOCKED)?, turn_id, &flow.workspace_root, &grant,
++                        || crate::broker::broker_status(app.state::<Mutex<BrokerState>>()),
++                    )?;
++                    if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
++                    Some(binding)
++                } else { None };
+                 model_round.set(true);
+                 let result = stream_chat(prepared.as_ref().map(|p|&p.receipt),engineering_session, &gateway, request.sovereign_endpoint.as_deref(), api_key.as_deref(), &model.id, outbound, tools,
+                     required_tool, cancel, on_delta, started, &mut evidence, model.context_bytes, effort.as_deref(), reasoning);

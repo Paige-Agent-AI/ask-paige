@@ -1,0 +1,160 @@
+diff --git a/src/screens/WorkbenchVersions.tsx b/src/screens/WorkbenchVersions.tsx
+index a90a41d..b2b8de2 100644
+--- a/src/screens/WorkbenchVersions.tsx
++++ b/src/screens/WorkbenchVersions.tsx
+@@ -1,3 +1,6 @@
++import { DraftRevision } from "../ask/DraftRevision";
++import { addLocalRevision } from "../ask/localRevision";
++import { hostAdapter } from "../adapter";
+ import { useLayoutEffect, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+ import Markdown from "react-markdown";
+ import { Button } from "../components/Button";
+@@ -54,7 +57,9 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+   const input = useRef<HTMLInputElement>(null);
+   const readRequest = useRef(0);
+   const id = useId();
+-  const displayedId = selectedDocument ?? selectedId;
++  const [editingId, setEditing] = useState<string | null>(null);
++  const editing = editingId !== null;
++  const displayedId = editingId ?? selectedDocument ?? selectedId;
+   const documents = useMemo(() => [...versions, ...Array.from(replies?.values() ?? [], (reply, i) => ({
+     id: "reply:" + reply.turnId, turnId: reply.turnId, body: reply.text, format: "markdown" as const,
+     name: "Reply " + (i + 1) + " · " + reply.text.trim().split("\n")[0].replace(/^#+\s*/, "").replace(/\*\*/g, "").slice(0, 65)
+@@ -72,14 +77,55 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+ 
+   useEffect(() => () => { readRequest.current += 1; }, []);
+ 
++  const scopeRef = useRef(0);
++  const newRevision = useRef<string | null>(null);
++  useLayoutEffect(() => {
++    scopeRef.current++;
++    readRequest.current++;
++    setReading(false);
++    if (newRevision.current === selected?.id) {
++      newRevision.current = null;
++      if (!versionPicker.current?.closest("[hidden]")) versionPicker.current?.focus();
++    }
++    return () => { scopeRef.current++; readRequest.current++; };
++  }, [conversationKey, selected?.id, selected?.body, disabled]);
++
++  async function addVersion(source: {id: string; body: string; format: string}, body:string) {
++    if (source !== selected || !hostAdapter.isNative || !conversationKey || reading || saving || disabled) return false;
++    const request=++readRequest.current, scope=scopeRef.current;
++    const current=()=>request===readRequest.current && scope===scopeRef.current;
++    setReading(true);
++    setError("");
++    setSaveStatus("");
++    try {
++      const next=await addLocalRevision(source,body,versions);
++      if (!current()) return false;
++      const added=next[next.length-1];
++      versionsCache?.set(conversationKey,next);
++      setVersions(next);
++      newRevision.current=added.id;
++      setComparisonId(source.id);
++      setComparing(true);
++      setEditing(null);
++      setSelectedId(added.id);
++      onSelectDocument?.(added.id);
++      setMessage("Copy added to this review. Download it to keep it after reload.");
++      return true;
++    } catch (error) {
++      if (current()) setError(error instanceof Error ? error.message : "The copy could not be added.");
++      return false;
++    } finally { if (current()) setReading(false); }
++  }
++
+   async function openVersions(files: readonly File[]) {
+-    if (!files.length) return;
++    if (reading || editing || saving || !files.length) return;
++    const scope = scopeRef.current;
+     const request = ++readRequest.current;
+     setReading(true);
+     setError("");
+     try {
+       const history = await readDraftVersions(files, versions);
+-      if (readRequest.current !== request) return;
++      if (scopeRef.current !== scope || readRequest.current !== request) return;
+       const added = history.length - versions.length;
+       if (added) {
+         setVersions(history);
+@@ -90,15 +136,17 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+       }
+       setMessage(added ? `${history.length} ${history.length === 1 ? "version" : "versions"} open` : "These versions are already open.");
+     } catch (failure) {
+-      if (readRequest.current === request) {
++      if (scopeRef.current === scope && readRequest.current === request) {
+         setError(failure instanceof Error ? failure.message : "The selected drafts could not be opened.");
+       }
+     } finally {
+-      if (readRequest.current === request) setReading(false);
++      if (scopeRef.current === scope && readRequest.current === request) setReading(false);
+     }
+   }
+ 
+   function clearVersions() {
++    if (editing || reading || saving) return;
++    readRequest.current++;
+     setVersions([]);
+     if (conversationKey) versionsCache?.delete(conversationKey);
+     onSelectDocument?.();
+@@ -144,6 +192,8 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+     <section className="draft-review" aria-label="Draft versions">
+       <p className="draft-review-status" role="status">{reading ? "Opening drafts…" : saveStatus || message}</p>
+       {error && <p className="draft-review-error" role="alert">{error}</p>}
++      {editing && selectedDocument && selectedDocument !== editingId &&
++        <p role="status">Add or discard your edits before opening another version.</p>}
+       {selectedDocument && !selected && <p role="status">{selectedDocument.startsWith("reply:") ? "This reply isn’t available in this chat." : "Reopen the original file to restore this preview."}</p>}
+       {documents.length > 0 && !selected && <div className="draft-review-picker">
+         <label htmlFor={id + "-version"}>Preview version</label>
+@@ -158,7 +208,7 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+       {selected && <>
+         <div className="draft-review-picker">
+           <label htmlFor={id + "-version"}>{"turnId" in selected ? "Saved in this chat" : "Preview version"}</label>
+-          <select ref={versionPicker} id={id + "-version"} value={displayedId} onChange={(event) => {
++          <select ref={versionPicker} disabled={editing || reading || saving} id={id + "-version"} value={displayedId} onChange={(event) => {
+             setSelectedId(event.currentTarget.value);
+             onSelectDocument?.(event.currentTarget.value);
+           }}>
+@@ -167,12 +217,14 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+         </div>
+         <div className="draft-review-actions">
+           {"turnId" in selected ? chatId && <>
+-            <Button type="button" variant="primary" size="sm" disabled={!onRevise} aria-describedby={revisionBlock ? id+"-revision" : undefined}
++            <Button type="button" variant="primary" size="sm" disabled={!onRevise || editing || reading || saving} aria-describedby={revisionBlock ? id+"-revision" : undefined}
+               onClick={() => onRevise?.(selected.turnId)}>Revise with PAIGE</Button>
+-            <DocumentCopy key={selected.id} chatId={chatId} turnId={selected.turnId} text={selected.body} disabled={!!disabled} />
+-          </> : <Button type="button" variant="secondary" size="sm" disabled={saving} onClick={() => downloadVersion(selected)}>
++            <DocumentCopy key={selected.id} chatId={chatId} turnId={selected.turnId} text={selected.body} disabled={!!disabled || editing} />
++          </> : <Button type="button" variant="secondary" size="sm" disabled={editing || saving || reading} onClick={() => downloadVersion(selected)}>
+             Download selected version
+           </Button>}
++          {hostAdapter.isNative && conversationKey && !versions.some(version=>version.format==="website") &&
++            <DraftRevision key={selected.id} source={selected} disabled={!!disabled || reading || saving} onCreate={addVersion} onEditing={setEditing} />}
+           {comparison && <Button type="button" variant="ghost" size="sm" aria-pressed={comparing}
+             onClick={() => setComparing((open) => !open)}>Compare versions</Button>}
+         </div>
+@@ -199,18 +251,18 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
+       </>}
+       <div className="draft-review-import">
+       <div className="draft-review-actions">
+-        <input ref={input} type="file" multiple accept=".md,.markdown,.txt,.html,.htm" hidden
++        <input ref={input} disabled={editing || reading || saving} type="file" multiple accept=".md,.markdown,.txt,.html,.htm" hidden
+           aria-label="Draft version files" onChange={(event) => {
+             const files = Array.from(event.currentTarget.files ?? []);
+             event.currentTarget.value = "";
+             void openVersions(files);
+           }} />
+-        <Button type="button" variant={documents.length ? "ghost" : "primary"} size="sm" disabled={reading}
++        <Button type="button" variant={documents.length ? "ghost" : "primary"} size="sm" disabled={editing || reading || saving}
+           onClick={() => input.current?.click()}>{replies?.size ? "Import drafts" : versions.length ? "Add versions" : "Open versions"}</Button>
+-        {versions.length > 0 && <Button type="button" variant="ghost" size="sm" disabled={reading}
+-          onClick={clearVersions}>Clear imported files</Button>}
++        {versions.length > 0 && <Button type="button" variant="ghost" size="sm" disabled={editing || reading || saving}
++          onClick={clearVersions}>Clear local versions</Button>}
+       </div>
+-        <p className="draft-review-help">Imported Markdown, text and HTML previews close on reload or sign-out.</p>
++        <p className="draft-review-help">Local versions close on reload or sign-out. Download any copies you want to keep.</p>
+       </div>
+     </section>
+   );
