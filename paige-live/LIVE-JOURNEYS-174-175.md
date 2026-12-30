@@ -144,3 +144,28 @@ Scripted live scenario exercising the adopted recovery sequence end to end:
 Evidence: full receipt stream (named refusals, retries, recovery, the composition proposal),
 independent non-author check of claims vs receipts. Credit under existing ANT-194/195 +
 twenty-domain rows - no new gate, no new ID.
+
+---
+
+## Seal reconciliation — environment doctrine + RC22 (owner directive, Dec 30)
+
+The owner corrected the enablement doctrine mid-arc: PAIGE's assignment must not depend on
+customer-managed worktrees. Adjustments, stated as amendments to the seal (NOT a re-seal):
+
+1. **Sealed task + authorship unchanged**: Task C statement (Linear anchor on ANT-174), base
+   `2d85946`, deliverable branch `paige/live-journey-174` @ `cd9cbb3`, blindness attestation,
+   freeze rule — all remain exactly as sealed.
+2. **Runtime reconciliation**: the arc spans two installed binaries by design —
+   investigation phase on RC17 (receipts banked: 70+ events, 9 tool types), execution phase
+   (edit→test→COMMIT) on **RC22**, because RC17 never offers `git_commit` (audit found the
+   commit tool invisible on every surface — the seal as originally sequenced was
+   uncompletable ON RC17; stated plainly instead of blamed on her). Each commit is verified
+   against the branch/base regardless of which binary produced it; the verifier kit is unchanged.
+3. **Environment autonomy**: from RC22 she manages worktrees/branches herself
+   (create/select/provision/commit locally; never push; she names the integration destination
+   in EVIDENCE-174.md and the lane reviews + pulls). The old "no pushes AND ask owner to bind"
+   pattern is retired as product design — owner ruling: that made the customer the operations team.
+4. **Promotion sequencing corrected** (this lane's prior error): RC22 is now the priority
+   install precisely BECAUSE it completes her capability set — the no-binary-swap-mid-arc rule
+   applied to RC21-style feature drift, not to unblocking the sealed work itself. Owner's
+   window call; no other control changes.

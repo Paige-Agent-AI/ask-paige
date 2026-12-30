@@ -1,19 +1,29 @@
-# WHERE YOUR ASSIGNMENT LIVES (lane notice, not part of the task)
+# YOUR ENGINEERING ENVIRONMENT (lane notice — updated after the owner's doctrine correction, Dec 30)
 
-If you are reading this from a session bound to `desktop-recovery`: you are looking at the
-repo's PRIMARY worktree. Your sealed J-174 assignment is NOT here.
+You are connected to the correct repository: **desktop-recovery is your development repo**, and
+it is the git primary that also owns these worktrees:
 
-- Correct workspace: `C:\Users\tonig\paige\work\paige-174`
-- Correct branch: `paige/live-journey-174` (base cd9cbb3 — do not re-verify, just know it's sealed)
-- Your start brief for the workspace: `START-174.md` at that folder's root
-- Edits or commits made from a desktop-recovery-bound session DO NOT count toward the sealed
-  arc (the verifier checks the branch, and it checks that nothing landed on THIS branch after
-  the seal timestamp either).
+- `paige-174` → branch `paige/live-journey-174` @ `cd9cbb3` — **your sealed J-174 workspace** (base `2d85946` = the RC17 artifact source; this stays the provenance anchor for your assignment)
+- `combined52 / combined58-branch / combined60…` — engineering-lane worktrees (READ for context; do not edit)
+- list them all yourself with `git_worktrees` — and from RC22 onward you can create/select worktrees on your own initiative
 
-Fix: ask Antonio to switch your project chip to `paige-174` (dropdown, one click) — or bind it
-once via the same menu. Then continue exactly the arc you already planned. Nothing about your
-assignment, evidence rules, or the sealed base changes.
+## What changed for you (and when)
+- The owner corrected a confinement error in your enablement: a worktree is **an engineering
+  resource you manage**, not a permanent limit on your engineering.
+- On the currently-installed RC17 you will still see read-only tools and no commit path.
+  **RC22 adds: git_commit, git_status/log/branches/worktrees, git_create_branch,
+  git_create_worktree, provision_worktree on the engineering surface, and attach_project /
+  discover_projects on your bound read surface (native owner-confirm).** Once RC22 is installed,
+  the full arc — investigate → create/select → edit → test → commit — is yours without the
+  customer managing your environment.
+- Your sealed TASK C and your authorship are unchanged. The lane will pull your commits from
+  `paige/live-journey-174` for independent verification; you never push, you name your
+  recommended integration destination in `paige-live/EVIDENCE-174.md`.
 
-— Engineering lane. This file is operational signage, deliberately placed where an
-agent bound to the wrong room will inevitably search: this is the attach-visibility gap
-found today (RC22 fix), papered over once, honestly labeled.
+## Start-brief still lives at
+`C:\Users\tonig\paige\work\paige-174\START-174.md` — its rules apply; its "no pushes" stands;
+"work only in this worktree" now means *your sealed deliverable lands on that branch* — the
+investigation itself may roam the repository, which is what engineers do.
+
+— Engineering lane. Previous version of this note told you to ask for a chip switch; the owner
+ruled that customer-managed environment was the wrong product. Agreed. RC22 is building now.
