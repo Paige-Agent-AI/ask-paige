@@ -166,6 +166,28 @@ These are the reviewer's item-7 integration cases — the unit tier cannot reach
 6. **Awareness honesty**: on an awareness turn, the model can name its four tools and its limits, and `attach_project` yields a native confirmation, not a silent grant.
 7. **PAIGE's own demonstration (owner item 3/4, closes ANT-194 only when done by HER)**: bound `desktop-recovery`, plain-language request → she reads, then writes `paige-live/` file → native per-edit approval → applied with readback receipt + commit, all through her sovereign intelligence.
 
+## L3 window scenarios added from the expanded standard + round-6 (2026-12-29 late)
+
+8. Ordinary-language project-bound discovery on the PROMOTED artifact (owner-recorded RC13
+   regression: Full-access label, bound project, "no tools executed" on 27B): plain request ->
+   native list/search/complete-read turns with receipts; UI label must match effective grant,
+   exact mode, per-turn advertised set; original session state preserved, isolated test profile.
+9. Card-less automatic Build: legitimate authorized Build request WITHOUT workflow card or
+   grammar; activation from structural facts only; native approvals unchanged; Plan capabilities
+   inherited, not reset.
+10. Matched Plan/Build on ONE saved real chat (grader run against REAL receipts, not fixtures);
+    same-chat switch/reopen keeps mode, scope, history order-complete.
+11. Specialist-bearing chat Build send (round-6 M-1 invariant change): selected outcome-lead
+    path starts Build; verify handoff refusal of private_build, per-call settle, coverage-bound
+    certification, no self-delegation, child history truthful; multi-actor completed-child
+    remains UNQUALIFIED until this passes.
+12. Customer-visible progress two-layer check (owner observation): first confirm dispatch
+    actually runs (layer 1); then event propagation/render/persistence incl. reopen preservation
+    and model/mode changes (layer 2); state vocabulary from receipt statuses; no synthetic
+    activity; neutral preparing-status for conversation-only turns.
+13. J-176 five-dimension 0/0/0 investigation and J-177 recovery sequence (see
+    paige-live/LIVE-JOURNEYS-174-175.md - owner dispositions quoted there verbatim).
+
 ## Deliberately NOT proposed (conflicts with fixed constraints)
 
 - Silent fallback chains across providers (only opt-in, receipted, announced).
