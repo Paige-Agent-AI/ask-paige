@@ -82,3 +82,24 @@ Fidelity byte-level PASS; 438/438+2 green; break-experiments (a) TurnLock and (b
 
 ### RC24 update: model-callable web search WIRED (commit on RC24 line)
 search_public_web: helper stack now has real call sites — tool_definitions (search_tool_definition), dispatch arm (dispatch_web_search -> web_search::model_search_payload), intent gating (public-web turns retain both web tools), system-prompt guidance, inspection summary, receipts. Gated identically to read_public_url (not on local-only/native or sovereign surfaces; requires connected web-search route). 441/441+2 with 3 new tests + static tripwire proof. Frontend note: activityProjection maps web_search->Web search, not search_public_web (RC24 UI label follow-up).
+
+
+## Update 2026-12-30 ~18:4x ET — RC24 line progress; RC23 staged awaiting owner promotion
+
+- Owner promoted RC23 at 23:33:48Z: LIVE on owner mainline 860CDF42... (installed hash == custody artifact). Relay sync failed again (dead-PID taskkill stderr aborted sync before pin update) - repaired via sanctioned repair-relay-rc23.ps1 (pin 860CDF42, anchor re-enrolled, supervisor 196772, Ready 23:43:02Z, listener 94556); promote.ps1 hardened (cmd-wrapped guarded taskkill). State: INSTALLED; EXERCISED BY PAIGE pending her next session.
+- Item 2 (terminal-status dispatch gap) CLOSED on RC24 line: commit 87b4ea0 adds static dispatch
+  pin `terminal_status_dispatch_is_chat_and_worktree_scoped` (asserts dispatch arm calls
+  terminal::chat_sessions(tstate.inner(), id, root), never terminal_list; helper signature pin).
+  Break-proven armed (swap -> FAIL; restored byte-exact). Suite 442/442+2 green.
+- Item 1 (Sovereign/native web research reconciliation) IN FLIGHT: detached agent rev-sovereign-web
+  @3f868b7. Verified at code level: web read/search are app-local operations (ureq, READ_ROUTE label),
+  NOT routed through the inference gateway -> the sovereign/native exclusion is lane policy, not a
+  network-path limitation. Agent tasked to design+implement the qualified pathway (allow web tools on
+  sovereign + native surfaces under the existing web-operation authorization; preserve untrusted_data,
+  no auto consent, no relay/financial change; update pins/tests).
+- Item 3 (accelerated receiving): no new arrivals since Receiving 88 (conv88 latest == 0a1a58d,
+  already received f7b1881); WDI clean at 49790ad (received 0d1c88a).
+- Queue behind (RC24): same-turn readiness refresh (D), governed rebind (C), F-01 label split,
+  paged register reads, connector labels, frontend activity label for search_public_web, F-06
+  lib.rs warning cleanup, in-app updates Stage A, multi-project/simultaneous conversations, PAIGE
+  agent creation/coordination, six-stage ledger maintenance.
