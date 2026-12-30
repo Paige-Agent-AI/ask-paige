@@ -4457,7 +4457,13 @@ pub fn ask_send(
     let app2 = app.clone();
     let turn_id2 = turn_id.clone();
     let chat_id = request.chat_id.clone();
+    // F-1 (RC22c): the turn lock transfers to the conversation thread; until adopted
+    // there, no thread may re-enter it. From adoption on, tools dispatched inside this
+    // turn (attach_project → chat pin / broker grant) re-acquire their own turn lock
+    // instead of self-contending it - the class fixed for provision_worktree in project.rs.
+    guard.handoff();
     std::thread::spawn(move || {
+        guard.adopt();
         let ask_state = app2.state::<Mutex<AskState>>();
         let chat_id = request.chat_id.clone();
         let route = if git_action.is_some() {
@@ -4753,7 +4759,9 @@ pub fn ask_resume(
     let model = saved.model.clone();
     let flag = state.lock().unwrap().register_turn(turn_id.clone());
     let started = AskTurnStarted { turn_id: turn_id.clone(), chat_id: Some(chat_id.clone()), selection };
+    guard.handoff();
     std::thread::spawn(move || {
+        guard.adopt();
         let ask_state = app.state::<Mutex<AskState>>();
         let request = AskSendRequest {
             request_id:None, explicit_build:false, message: String::new(), mode: "build".into(), attachments: Vec::new(), context_refs: Vec::new(),
@@ -4842,7 +4850,7 @@ fn settle_run(
     turn_id: &str,
     chat_id: Option<&str>,
     route: (String, String),
-    guard: Option<std::fs::File>,
+    guard: Option<crate::chats::TurnLock>,
     result: Result<serde_json::Value, String>,
 ) {
     state.lock().unwrap().unregister_turn(turn_id);

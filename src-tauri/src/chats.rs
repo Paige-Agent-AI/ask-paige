@@ -287,13 +287,74 @@ pub(crate) struct ProjectMemoryEntry {
     verified_steps: Vec<String>,
 }
 
+/// Re-entrant turn lock (F-1, RC22c). A model-dispatched tool runs INSIDE the active
+/// turn while the guard taken by `ask_send`/`ask_resume` is still alive on the turn's
+/// thread; re-acquisition by that owning thread must succeed, or the remedy deadlocks
+/// by construction ("Could not acquire the active turn lock: ... would block", the
+/// same class already fixed once for `provision_worktree`, see project.rs). The OS
+/// advisory lock stays bound to the original handle, and every other thread still
+/// sees would-block, so turn serialization against UI commands and other instances
+/// of the app is unchanged.
+#[derive(Debug)]
+pub(crate) struct TurnLock {
+    file: Option<fs::File>,
+}
+
+enum TurnLockOwner { Idle, Held(std::thread::ThreadId), HandingOff }
+
+static TURN_LOCK_OWNER: Mutex<TurnLockOwner> = Mutex::new(TurnLockOwner::Idle);
+
+impl TurnLock {
+    /// Called on the command thread immediately before the guard moves to the turn
+    /// thread. While handed off, no thread may re-enter, so a second concurrent send
+    /// cannot ride along on the in-flight lock.
+    pub(crate) fn handoff(&self) {
+        if self.file.is_some() {
+            *TURN_LOCK_OWNER.lock().unwrap_or_else(|error| error.into_inner()) = TurnLockOwner::HandingOff;
+        }
+    }
+
+    /// Called as the turn thread's first action. Tools dispatched from there
+    /// (attach_project → chat pin / broker grant) then re-enter their own turn lock.
+    pub(crate) fn adopt(&self) {
+        if self.file.is_some() {
+            *TURN_LOCK_OWNER.lock().unwrap_or_else(|error| error.into_inner())
+                = TurnLockOwner::Held(std::thread::current().id());
+        }
+    }
+}
+
+impl Drop for TurnLock {
+    fn drop(&mut self) {
+        if self.file.is_some() {
+            *TURN_LOCK_OWNER.lock().unwrap_or_else(|error| error.into_inner()) = TurnLockOwner::Idle;
+        }
+    }
+}
+
 impl ChatsStore {
-    pub fn lock_turn() -> Result<fs::File, String> {
+    pub fn lock_turn() -> Result<TurnLock, String> {
         let lock = OpenOptions::new().create(true).read(true).write(true).truncate(false)
             .open(config_dir()?.join("chats-turn.lock"))
             .map_err(|e| format!("Could not open the active turn lock: {e}"))?;
-        lock.try_lock().map_err(|e| format!("Could not acquire the active turn lock: {e}"))?;
-        Ok(lock)
+        let me = std::thread::current().id();
+        match lock.try_lock() {
+            Ok(()) => {
+                *TURN_LOCK_OWNER.lock().unwrap_or_else(|error| error.into_inner())
+                    = TurnLockOwner::Held(me);
+                Ok(TurnLock { file: Some(lock) })
+            }
+            Err(error) => {
+                let reentrant = matches!(&*TURN_LOCK_OWNER.lock().unwrap_or_else(|e| e.into_inner()),
+                    TurnLockOwner::Held(owner) if *owner == me);
+                if reentrant {
+                    // This handle closes unlocked; the real guard keeps holding the OS lock.
+                    Ok(TurnLock { file: None })
+                } else {
+                    Err(format!("Could not acquire the active turn lock: {error}"))
+                }
+            }
+        }
     }
 
     fn load(path: &Path) -> Result<Self, String> {
@@ -1362,6 +1423,24 @@ mod tests {
         }).unwrap();
         assert!(send(&second, "wrong").is_err());
         assert_eq!(send(&second, "work").unwrap().0, second);
+    }
+
+    /// RC22c F-1 red fixture: a model-dispatched tool (attach_project → chat pin /
+    /// broker grant) runs INSIDE the active turn while the guard taken by `ask_send`
+    /// is still held on the turn's own thread. Re-acquisition by that same turn must
+    /// succeed, or the remedy deadlocks by construction. Live receipt: "Could not
+    /// acquire the active turn lock: lock acquisition failed because the operation
+    /// would block" (chat-139, turn-18f6257fc39c7e40-138312-1, 2026-12-30T21:44:23.885Z).
+    #[test]
+    fn active_turn_lock_is_reentrant_for_tools_inside_the_holding_turn() {
+        let _scope = crate::secrets::scope_test_config_dir("turnlock_reentry");
+        let held = super::ChatsStore::lock_turn().expect("first acquisition");
+        let again = super::ChatsStore::lock_turn();
+        assert!(again.is_ok(),
+            "in-turn tool could not re-acquire the turn lock its own turn already holds: {}",
+            again.unwrap_err());
+        drop(again);
+        drop(held);
     }
 
     use super::*;
