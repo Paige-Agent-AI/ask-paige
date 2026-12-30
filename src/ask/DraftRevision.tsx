@@ -6,7 +6,7 @@ type Source = { id: string; body: string; format: string };
 type Props = {
   source: Source;
   disabled: boolean;
-  onEditing: (editing: boolean) => void;
+  onEditing: (sourceId: string | null) => void;
   onCreate: (source: Source, body: string) => Promise<boolean>;
 };
 
@@ -27,9 +27,9 @@ export function DraftRevision({source, disabled, onEditing, onCreate}: Props) {
   }, [source.id,source.body]);
   const editing = body !== null;
   useLayoutEffect(() => {
-    onEditing(editing);
-    return () => onEditing(false);
-  }, [editing, onEditing]);
+    onEditing(editing ? source.id : null);
+    return () => onEditing(null);
+  }, [editing, onEditing, source.id]);
   useLayoutEffect(() => {
     if (editing) input.current?.focus();
     else if (returning.current) { document.getElementById(id)?.focus(); returning.current=false; }
