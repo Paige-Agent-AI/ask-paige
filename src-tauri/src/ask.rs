@@ -6716,7 +6716,11 @@ mod route12_tests {
         assert!(bound.validate_new_branch("linked","feature/test-123").is_ok());
         assert!(bound.validate_new_branch("other","feature/test-123").is_err());
         assert!(bound.validate_new_branch("linked","--force").is_err());
-        assert!(!bound.local_tool("git_create_branch"));
+        // RC22b (owner full-range mandate, Dec 30): the automatic Build card now carries the
+        // FULL LOCAL LADDER - branch/worktree creation are managed engineering resources,
+        // not forbidden actions. The real invariants (bound-root validation, plan-attached
+        // equivalence with the card path) are asserted above and below this line.
+        assert!(bound.local_tool("git_create_branch"));
         assert!(private_build(&req,"plan",true,false).is_none());
         assert!(private_build(&req,"build",true,true).is_none());
         assert!(ChatsStore::begin_checked_turn(Some(&id),"bad","x".into(),false,req.workflow.clone(),Some("wrong")).is_err());
@@ -11072,6 +11076,24 @@ assert!(!sovereign_lane_allows(SovereignLane::ReadSurface, "write_file", false))
         for n in quoted_names("fn awareness_tool(") {
             if !predicate_names.iter().any(|p| p == &n) { predicate_names.push(n); }
         }
+        // BUILD-LANE COVERAGE (round-12 finding 2: the tripwire was blind to the entire
+        // engineering lane - both break-experiments passed silently). Offer-set truth now
+        // lives in engineering_tool AND the workflow template's EngineeringV1 arm (the
+        // retain that actually gates build turns), so both are scanned here, and the
+        // workflow file is under scan too - cross-file drift included.
+        for n in quoted_names("fn engineering_tool(") {
+            if !predicate_names.iter().any(|p| p == &n) { predicate_names.push(n); }
+        }
+        const WORKFLOWS_SOURCE: &str = include_str!("workflows.rs");
+        {
+            let mark = WORKFLOWS_SOURCE.find("Self::EngineeringV1 => matches!(")
+                .expect("EngineeringV1 local_tool arm vanished from workflows.rs - relocate this pin");
+            let stmt = &WORKFLOWS_SOURCE[mark..mark + 800];
+            let stmt = &stmt[..stmt.find("),").map(|e| e + 2).unwrap_or(stmt.len())];
+            for n in extract(stmt) {
+                if !predicate_names.iter().any(|p| p == &n) { predicate_names.push(n); }
+            }
+        }
         // L-1 (round-6): read_exchange's recall allow-list in continuation.rs is a
         // hand-maintained copy - the exact list-rot pattern round 5 punished. Drift fails
         // closed (new reads simply lose recall), but it must not silently DISAGREE with the
@@ -11086,7 +11108,7 @@ assert!(!sovereign_lane_allows(SovereignLane::ReadSurface, "write_file", false))
             assert!(predicate_names.iter().any(|p| p == n),
                 "read_exchange grants recall to {n}, which no surface predicate admits anymore");
         }
-        assert!(predicate_names.len() >= 13,
+        assert!(predicate_names.len() >= 15,
             "predicate extraction found only {} names - the scan is blind if the predicates move format", predicate_names.len());
         let defs: Vec<String> = tool_definitions().iter()
             .filter_map(|d| d["function"]["name"].as_str().map(str::to_string)).collect();
@@ -11149,6 +11171,34 @@ assert!(!sovereign_lane_allows(SovereignLane::ReadSurface, "write_file", false))
         assert!(ASK_SOURCE.replace("\r\n", "\n")
             .contains("if result.as_ref().is_ok_and(read_window_complete) {\n                    source_verified=true;"),
             "source_verified must remain gated on read_window_complete");
+    }
+
+    #[test]
+    fn build_lane_ladder_is_pinned_positive() {
+        // Round-12 finding: predicate scanning catches ADDED names without arms, but a REMOVED
+        // offer silently shrinks the lane - nothing failed when git_commit was deleted from
+        // engineering_tool. Positive membership pins (owner full-range mandate Dec 30): the
+        // build lane MUST keep offering the complete local engineering ladder.
+        for tool in ["read_file", "list_files", "search_files", "write_file", "run_command",
+                     "git_status", "git_log", "git_diff", "git_branches", "git_worktrees",
+                     "git_create_branch", "git_create_worktree", "git_commit",
+                     "capabilities_status", "read_acceptance_register", "provision_worktree",
+                     "attach_project", "discover_projects", crate::workbench_plan::SUBMIT] {
+            assert!(engineering_tool(tool), "{tool} must stay offered on the build lane (mandate Dec 30)");
+        }
+        // ...and the workflow retain that actually gates build turns agrees (no dead predicate):
+        let wt = crate::workflows::WorkflowTemplate::EngineeringV1;
+        for tool in ["write_file", "run_command", "git_status", "git_log", "git_diff", "git_branches",
+                     "git_worktrees", "git_create_branch", "git_create_worktree", "git_commit"] {
+            assert!(wt.local_tool(tool), "EngineeringV1 must retain {tool} - engineering_tool alone is not enough");
+        }
+        // The retired restriction must STAY retired in guidance, not just in predicates:
+        assert!(!wt.guidance().contains("Do not commit"), "guidance still forbids committed work");
+        assert!(wt.guidance().contains("COMMIT it yourself"), "guidance must teach the ladder positively");
+        // Permanent exclusions (owner-distinction: his approval, her capability): no template
+        // may silently widen to remote publication; push exists ONLY as dispatch+flag+ref-rules.
+        assert!(!wt.local_tool("git_push"), "publication never enters the workflow template implicitly");
+        assert!(!sovereign_read_surface_allows("git_push", true));
     }
 
     #[test]
