@@ -3,8 +3,8 @@ import type { ExecutionEvent } from "../types/chats";
 
 type Start = Pick<ToolResultEvent, "turn_id" | "tool" | "call_id">;
 export type Report = Start & { summary: string; ok: boolean; timestamp: number; stage: "start" | "result"; pair?: number; conflict?: boolean };
-export type Notice = {report: Report} | {receipt: AskReceipt};
-export type ActivityRow = { index: number; title: string; state: string; attention: boolean; conflict?: boolean };
+export type Notice = {report: Report} | {receipt: AskReceipt; update?: string};
+export type ActivityRow = { update?: string; index: number; title: string; state: string; attention: boolean; conflict?: boolean };
 
 const id = (v: unknown): v is string => typeof v === "string" && v.trim() !== "" && v.trim() === v && v.length <= 512;
 
@@ -48,6 +48,8 @@ export function notificationWindow() {
 }
 
 const actions = new Map(Object.entries({
+  terminal_run:"Terminal command", terminal_status:"Command status",
+  discover_projects:"Project search", attach_project:"Project connection",
   list_files:"File list", read_file:"Read file", search_files:"File search",
   capabilities_status:"Access check", read_acceptance_register:"Register lookup",
   git_status:"Git status", git_log:"Git history", git_worktrees:"Git worktrees",
@@ -139,7 +141,14 @@ function fromReceipt(e:ExecutionEvent, index:number): ActivityRow | undefined {
     } catch { /* A status without the matching receipt cannot verify a save. */ }
   }
   const record = row(index,e.tool,state);
-  if (e.kind === "handoff") record.title = "Specialist handoff";
+  if (e.kind === "handoff") {
+    record.title = "Specialist handoff";
+    const stage = new Map([["assigned", "Assigned"], ["replied", "Reply received"], ["completed", "Handoff complete"]]).get(e.outcome);
+    if (stage) {
+      record.state = stage;
+      record.attention = false;
+    }
+  }
   if (e.kind === "approval") record.title = "Approval";
   return record;
 }
@@ -161,6 +170,10 @@ export function liveRows(events:readonly Notice[], turn:string) {
   if (id(turn)) for (const event of events) {
     if ("receipt" in event) {
       if(event.receipt.turn_id !== turn) continue;
+      if (event.receipt.kind === "model_turn" && event.receipt.tool === "model_round"
+          && event.receipt.outcome === "tools_returned" && event.update?.trim()) {
+        rows.push({index:rows.length,title:"PAIGE",state:"Progress update",attention:false,update:event.update});
+      }
       const item=fromReceipt(event.receipt,rows.length);
       if(item) rows.push(item);
       continue;

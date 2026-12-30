@@ -863,9 +863,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const authorizedWorkspace = broker.status?.root;
   const noProject = !!activeChat?.no_project;
   const selectedRoot = pinnedWorkspace ?? (activeChatId ? null : pendingWorkspace);
-  const selectedAccess = !!(!noProject && selectedRoot && broker.status?.granted
+  const accessUncertain = !!broker.status?.scope_unverifiable;
+  const selectedAccess = !!(!noProject && !accessUncertain && selectedRoot && broker.status?.granted
     && broker.status.read && authorizedWorkspace === selectedRoot);
-  const pinnedReady = !pinnedWorkspace || (broker.status?.read && authorizedWorkspace === pinnedWorkspace);
+  const pinnedReady = !pinnedWorkspace || selectedAccess;
   // A Build turn with no folder is not a safe sandbox, it is an empty workspace: she can
   // still answer, research and draft, but no file exists for her to edit. The control
   // states that instead of letting Build look armed.
@@ -932,10 +933,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     : activeStep ? liveMessage
     : waiting.text;
   const waitTone = waiting.tone;
-  const workspaceAccess = noProject ? "No project selected"
-    : !pinnedWorkspace ? "Workspace optional"
-    : pinnedReady ? "Authorized"
-    : broker.status?.read ? "Wrong workspace authorized"
+  const workspaceAccess = accessUncertain ? "Access could not be verified"
+    : noProject || !selectedRoot ? "No project selected"
+    : selectedAccess ? (broker.status?.write ? "Project access granted" : "Read-only project")
+    : broker.status?.read && authorizedWorkspace !== selectedRoot ? "A different project has access"
     : "Access needed";
 
   const refreshChats = async (preferredId = activeChatId, expected?: HostedReply): Promise<ChatListResult> => {
@@ -1278,6 +1279,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
       });
     return () => { current = false; };
   }, [visible]);
+  const projectWarning = accessUncertain ? "Access unverified"
+    : selectedRoot && !selectedAccess ? "Check project access"
+    : selectedAccess && !broker.status?.write && scopeMode === "full" ? "Read-only project" : null;
   const scopeLabel = scopeMode === "observe" ? "Observe"
     : scopeMode === "full" ? "Full access"
     : scopeMode === "selected" ? "Selected scope"
@@ -1472,6 +1476,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         throw new Error("The project changed before sending. Check your folder and try again.");
       }
       sendId = pinned.id;
+      // This draft now belongs to the acknowledged chat, even if sending fails.
+      if (!hosted) drafts.current.delete("");
       if (input) writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), pinned.id), input);
       clearComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), null));
       setChats(prev => [pinned, ...prev.filter(c => c.id !== pinned.id)]);
@@ -1506,6 +1512,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
       if (keepTypedDraft) writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), started.chat_id), input);
       finishActiveWebsiteDraft();
       const startedId = started.chat_id;
+      // Never repopulate New chat from a snapshot taken before this send.
+      if (!hosted && activeChatId === null) drafts.current.delete("");
       if (interruptedSend.current) void ask.cancel();
       else submittedVoice.current = { turn: started.turn_id, chat: startedId, voiceSession: initiatingVoice };
       if (activeChatId !== startedId) navigation?.navigate({ screen: "ask", chat: startedId, panel: askRoute?.panel }, true);
@@ -2490,8 +2498,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         <WorkspaceHistoryButtons />
         <div className="ask-topbar-conversation">
           {reading ? <h1 className="ask-topbar-title" title={reading.title}>{reading.title}</h1> : <>
-          {!hosted && <span className="ask-scope-chip" title={`Computer Access: ${scopeLabel} ${scopeNote}`}
-            data-mode={scopeMode ?? ""}>{scopeLabel}</span>}
+          {!hosted && <span className="ask-scope-chip" title={`Computer access setting: ${scopeLabel}. ${workspaceAccess}. ${scopeNote}`}
+            data-mode={projectWarning ? "" : scopeMode ?? ""}>{projectWarning ?? scopeLabel}</span>}
           {pinnedWorkspace && <span className="ask-breadcrumb" title={pinnedWorkspace}>
             <FolderIcon width={14} height={14} aria-hidden /> <span>{folderName(pinnedWorkspace)}</span>
             <ChevronRightIcon width={12} height={12} aria-hidden />
@@ -2972,6 +2980,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                       <Button size="sm" variant="ghost" onClick={(event) => showEvidence(progressTurn, "Activity", event.currentTarget)}>View activity</Button>}
                   </div>
                 )}
+                {!hosted && showLiveReply && runVisible && ask.activeTurnId &&
+                  <TurnActivity live key={ask.activeTurnId} rows={liveRows(ask.activity, ask.activeTurnId)} />}
                 {ask.liveText ? (
                   <div className="ask-streaming-text" role="status" aria-live="polite" aria-label="PAIGE is replying">
                     <Markdown skipHtml disallowedElements={["a", "img"]} unwrapDisallowed>{ask.liveText}</Markdown>
@@ -2980,8 +2990,6 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 ) : null}
                 {livePlan && <button type="button" className="ask-whatpdid-toggle"
                   onClick={(event) => showEvidence(livePlan.turn_id ?? null, "Plan", event.currentTarget)}>View plan</button>}
-                {!hosted && showLiveReply && runVisible && ask.activeTurnId &&
-                  <TurnActivity live key={ask.activeTurnId} rows={liveRows(ask.activity, ask.activeTurnId)} />}
                 {liveTools.length > 0 && (
                   <div className="ask-live-activity" role="status" aria-live="polite" aria-label="Recent tool activity">
                     {liveTools.map((event, index) => (
@@ -3017,7 +3025,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
           <div className="ask-composer" inert={!hosted && !historyLoaded}>
             {/* Keep desktop failures next to the draft without moving the reader's transcript position. */}
             {!hosted && sendError && <div className="ask-error-banner ask-draft-error" role="alert">
-              {connectionMessage(sendError)}
+              <span>{connectionMessage(sendError)}</span>
+              {!!input.trim() && !chatPending && !ask.busy && !activeChat?.archived && !projectPicker && !websiteDraftRecovery && <button type="button" className="ask-edit-unsent" onClick={() => inputRef.current?.focus()}>Edit draft</button>}
             </div>}
             {worktreeGate && <div className="ask-hosted-status" role="alert">
               <span>Your folder is the main checkout. Engineering needs an isolated linked worktree; PAIGE can create one from the current commit without touching your files.</span>
@@ -3208,12 +3217,13 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               <div className="ask-project-picker-actions">
                 {!pinnedReady && <Button variant="secondary" size="sm" disabled={chatPending || ask.busy}
                   onClick={() => openProject(pinnedWorkspace, true)}>Review access</Button>}
-                <Button variant="secondary" size="sm" disabled={projectChangeBlocked} onClick={detachProject}>No project</Button>
+                <Button variant="secondary" size="sm" disabled={projectChangeBlocked} onClick={detachProject}>Disconnect from this chat</Button>
                 <Button variant="ghost" size="sm" disabled={chatPending} onClick={() => setProjectPicker(false)}>Cancel</Button>
               </div>
             </Card>}
             {projectPicker && !pinnedWorkspace && <Card className="ask-palette ask-project-picker">
               <div className="ask-palette-title">Choose a project for this chat</div>
+              <small>Saved folders aren’t shared with this chat until you connect one.</small>
               {homeSaved && projectHome && (
                 <button type="button" className="ask-palette-item ask-project-choice"
                   disabled={chatPending || ask.busy} onClick={() => openProject(projectHome)}>
@@ -3239,7 +3249,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   setPendingWorkspace(null);
                   setProjectPicker(false);
                   requestAnimationFrame(() => inputRef.current?.focus());
-                })}>No project</Button>
+                })}>Continue without a project</Button>
               </div>
             </Card>}
             {!savedTask && <AttachmentTray items={staged.entries}
@@ -3422,11 +3432,11 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   else setProjectPicker((open) => !open);
                 }}
                 projectPickerOpen={projectPicker}
-                accessLabel={scopeMode === "full" ? "Full access"
+                accessLabel={projectWarning ?? (scopeMode === "full" ? "Full access"
                   : scopeMode === "observe" ? "Observe — read only"
-                  : scopeMode === "selected" ? "Selected access" : "Access unavailable"}
-                accessFull={scopeMode === "full"}
-                accessTitle={`Computer Access: ${scopeLabel}. ${scopeNote}`}
+                  : scopeMode === "selected" ? "Selected access" : "Access unavailable")}
+                accessFull={scopeMode === "full" && !projectWarning}
+                accessTitle={`Computer access setting: ${scopeLabel}. ${workspaceAccess}. ${scopeNote}`}
                 menuTriggerNode={!hosted && <><button type="button" ref={menuButton} className="ap-btn icon" aria-label="More message options"
                   aria-expanded={composerMenu !== null} aria-controls="ask-composer-options"
                   disabled={!historyLoaded || ask.busy || chatPending || !!savedTask || !!activeChat?.archived}

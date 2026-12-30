@@ -2047,3 +2047,35 @@
 @media (pointer: coarse) {
   .ask-route-list .pd-button { min-block-size: var(--pd-touch-target); }
 }
+
+/* One viewport row. Let the history scroll while the editor stays in reach. */
+.ask:not(.ask-hosted) .ask-layout { grid-template-rows: minmax(0,1fr); }
+.ask:not(.ask-hosted) .ask-transcript-shell { min-inline-size: 0; }
+.ask:not(.ask-hosted) .ask-transcript { min-block-size: 0; }
+.ask:not(.ask-hosted) .ask-composer { flex: none; margin-block-start: auto; }
+.ask:not(.ask-hosted) .ap-inputrow textarea { max-height: clamp(56px, 18dvh, 12rem); }
+.ask:not(.ask-hosted) .ask-draft-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding-block: 6px;
+}
+.ask-draft-error > span { flex: 1 1 15rem; min-width: 0; }
+.ask-edit-unsent {
+  background: transparent;
+  color: var(--pd-accent);
+  font: inherit;
+  font-weight: 600;
+  min-height: 28px;
+  border: 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.ask-edit-unsent:focus-visible { outline: 2px solid var(--pd-focus); outline-offset: -2px; }
+@media (max-height: 620px) {
+  .ask:not(.ask-hosted) .ap-inputrow textarea { max-height: clamp(56px, 14dvh, 90px); }
+  .ask:not(.ask-hosted) .ask-main { padding-bottom: 8px; }
+  .ask:not(.ask-hosted) .ap-ctxline { padding-block: 5px; }
+}

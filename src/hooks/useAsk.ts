@@ -94,6 +94,9 @@ export function useAsk(): UseAskResult {
   const [receipts, setReceipts] = useState<AskReceipt[]>([]);
   const liveActivity = useMemo(() => activity.flatMap(a => "receipt" in a ? [a.receipt] : []), [activity]);
   const [liveText, setLiveText] = useState("");
+  // Only public answer deltas enter this buffer. Tool input and raw receipts
+  // are never treated as narration. Reset before accepting a new turn.
+  const answerRound = useRef("");
   const [settledTurn, setSettledTurn] = useState<string | null>(null);
   const [hostedReply, setHostedReply] = useState<HostedReply | null>(null);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
@@ -215,7 +218,10 @@ export function useAsk(): UseAskResult {
     const subscriptions = [
       subscribe<{ turn_id: string; text: string }>("ask-delta", (payload) => {
         setPhase(null);
-        if (typeof payload.text === "string") setLiveText((previous) => previous + payload.text);
+        if (typeof payload.text === "string") {
+          answerRound.current += payload.text;
+          setLiveText(answerRound.current);
+        }
       }),
       subscribe<{ turn_id: string; tool: string; call_id: string }>("ask-tool-start", (payload) => {
         setPhase(null);
@@ -230,7 +236,14 @@ export function useAsk(): UseAskResult {
       }),
       subscribe<AskReceipt>("ask-activity", (payload) => {
         setPhase(null);
-        setActivity(prev => [...prev, {receipt:payload}]);
+        let update: string | undefined;
+        if (hostAdapter.isNative && payload.kind === "model_turn" && payload.tool === "model_round") {
+          if (payload.outcome === "tools_returned") update = answerRound.current.trim() || undefined;
+          // Never present the incomplete text of a retried round as an answer.
+          if (payload.outcome !== "answered") setLiveText("");
+          answerRound.current = "";
+        }
+        setActivity(prev => [...prev, {receipt:payload, update}]);
       }),
     ];
     if (hostAdapter.isNative) {
@@ -295,6 +308,7 @@ export function useAsk(): UseAskResult {
       setSettledTurn(null);
       setHostedReply(null);
       setActivity([]);
+      answerRound.current = "";
       setLiveText("");
       try {
         await listenersReady.current;
