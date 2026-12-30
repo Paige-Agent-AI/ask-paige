@@ -1,0 +1,23 @@
+.paige-draft-edit {
+  display: grid;
+  gap: var(--pd-space-2);
+  flex: 1 0 100%;
+  min-inline-size: 0;
+}
+.paige-draft-edit label { color: var(--pd-text); font-weight: 600; }
+.paige-draft-edit textarea {
+  font: inherit;
+  line-height: 1.55;
+  resize: vertical;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 11rem;
+  max-block-size: 54vh;
+  color: var(--pd-text);
+  background: var(--pd-bg-input);
+  border: 1px solid var(--pd-border-strong);
+  border-radius: var(--pd-radius);
+  padding: var(--pd-space-3);
+  box-sizing: border-box;
+}
+.paige-draft-edit textarea:focus-visible { outline: 2px solid var(--pd-focus); outline-offset: 2px; }
