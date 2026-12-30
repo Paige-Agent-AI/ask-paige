@@ -7658,6 +7658,28 @@ mod intent_tests {
     }
 
     #[test]
+    fn terminal_status_dispatch_is_chat_and_worktree_scoped() {
+        // Verifier-flagged coverage gap (RC23): terminal::chat_sessions is directly tested, but
+        // nothing pinned the DISPATCH arm to keep using it. Swapping the arm back to the
+        // owner-wide terminal_list would leak other conversations' commands and still pass the
+        // suite - this static slice makes that regression RED.
+        const ASK_SOURCE: &str = include_str!("ask.rs");
+        let dispatcher = fn_slice(ASK_SOURCE, "fn dispatch_tool(");
+        let at = dispatcher.find("\"terminal_status\" =>").expect("terminal_status dispatch arm vanished");
+        let arm = &dispatcher[at..];
+        let end = arm.find("\"git_push\" =>").unwrap_or(arm.len());
+        let arm = &arm[..end];
+        assert!(arm.contains("chat_sessions(tstate.inner(), id, root)"),
+            "terminal_status must stay scoped to the calling conversation + worktree");
+        assert!(!arm.contains("terminal_list"),
+            "terminal_status must never fall back to the owner-wide terminal session list");
+        // and the scoped helper itself must keep requiring conversation + workspace identity
+        let terminal_src = include_str!("terminal.rs");
+        let helper = fn_slice(terminal_src, "pub(crate) fn chat_sessions(");
+        assert!(helper.contains("chat: &str") && helper.contains("workspace: &str"));
+    }
+
+    #[test]
     fn search_web_tool_definition_is_unique_and_gated_like_public_read() {
         let defs = tool_definitions();
         assert_eq!(defs.iter().filter(|d| d["function"]["name"] == crate::web_search::SEARCH_TOOL).count(), 1);
