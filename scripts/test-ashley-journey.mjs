@@ -1,0 +1,179 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { createHash } from "node:crypto";
+import { prepareAshley, assessAshley } from "./ashley-journey.mjs";
+
+const hash = text => createHash("sha256").update(text).digest("hex");
+function fixture(t) {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "paige-ashley-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const root = path.join(parent, "trial");
+  const key = prepareAshley(root);
+  const read = (name, area = "project") => fs.readFileSync(path.join(root, area, name), "utf8");
+  return { root, key, read };
+}
+
+test("fresh business data and sealed follow-up are separate from the work folder", t => {
+  const { root, key, read } = fixture(t);
+  assert.throws(() => prepareAshley(root), { code: "EEXIST" });
+  assert.deepEqual(fs.readdirSync(key.project).sort(), ["bookings.csv", "costs.csv"]);
+  assert.deepEqual(fs.readdirSync(path.join(root, "operator")).sort(), ["change.txt", "correction.csv", "original.txt"]);
+  assert.doesNotMatch(read("original.txt", "operator"), /correction|revision|tool|workflow|formula|answer/i);
+  for (const ref of [...key.sources, key.change]) {
+    const contents = read(ref.path, ref === key.change ? "operator" : "project");
+    assert.equal(hash(contents), ref.sha256);
+    assert.equal(Buffer.byteLength(contents), ref.bytes);
+    assert.ok(contents.includes(key.case_id));
+  }
+  assert.notEqual(fixture(t).key.case_id, key.case_id);
+});
+
+// Receipt-shaped examples only. No workbook or calculated answers.
+function sample(t) {
+  const { key, read } = fixture(t);
+  const chat = { project_roots: [key.project], messages: [], execution: [], workflow_runs: [], recorded_turn_ids: [] };
+  const route = { gateway: "omniroute", model: "fixture-model" };
+  const data = { reported_model: route.model, provider: "fixture-provider" };
+  const clock = () => 1000 + chat.execution.length;
+  function start(turn_id, request) {
+    chat.messages.push({ role: "user", text: request, turn_id });
+    chat.recorded_turn_ids.push(turn_id);
+    return (kind, tool, outcome, details, fields) => {
+      chat.execution.push({ ...route, timestamp: clock(), turn_id, kind, tool, outcome,
+        actor: kind === "approval" ? "unknown" : "agent", details: JSON.stringify(details), ...fields });
+    };
+  }
+  function inspect(turn, refs) {
+    const add = start(turn, turn === "read-original" ? read("original.txt", "operator") : read("change.txt", "operator"));
+    add("model_turn", "select_model", "selected", {});
+    add("model_turn", "model_round", "tools_returned", { ...data, finish_reason: "tool_calls", returned_tool_calls: refs.length });
+    for (const ref of refs) {
+      const content = read(ref.path, ref === key.change ? "operator" : "project");
+      add("tool_start", "read_file", "started", { call_id: turn + ref.path });
+      add("tool", "read_file", "ok", { path: ref.path, sha256: ref.sha256, content, offset_bytes: 0,
+        total_bytes: ref.bytes, delivered_bytes: ref.bytes, complete: true, next_offset_bytes: null });
+    }
+    add("model_turn", "model_round", "answered", { ...data, finish_reason: "stop", returned_tool_calls: 0 });
+    add("model_turn", "final_answer", "complete", {});
+    chat.messages.push({ role: "assistant", text: "I checked the records.", turn_id: turn, ...route });
+  }
+  function save(turn) {
+    const add = start(turn, "Can you save that version?");
+    chat.workflow_runs.push({ turn_id: turn, requested_at: clock(), workspace_root: key.project,
+      template: "research_v1", word_report: true });
+    add("model_turn", "select_model", "selected", {});
+    add("model_turn", "model_round", "tools_returned", { ...data, finish_reason: "tool_calls", returned_tool_calls: 1 });
+    const tool = "create_excel_workbook";
+    const proposal = { call_id: "save-" + turn, proposal_id: "proposal-" + turn, path: path.join(key.project, turn + ".xlsx") };
+    const workbook = { title: "Example", sheets: [{ name: "Bookings", rows: 4, columns: 7 }] };
+    add("tool_start", tool, "started", { call_id: proposal.call_id });
+    add("approval", tool, "awaiting_review", { ...proposal, review_id: "review-" + turn, preview: { workbook } });
+    for (const status of ["awaiting_confirmation", "confirmed", "applying"]) add("approval", tool, status, proposal);
+    add("tool", tool, "committed_verified", { proposal_id: proposal.proposal_id, path: proposal.path, workbook,
+      before_sha256: "", after_sha256: hash("synthetic-" + turn), bytes_written: 4000,
+      readback_verified: true, outcome: "committed_verified" });
+    const text = "I created the Excel workbook and verified the saved file. Open Outputs in Workbench to review, reveal or accept it.";
+    add("workflow", "final_answer", "complete", {}, { details: "", summary: text });
+    chat.messages.push({ role: "assistant", text, turn_id: turn, model: null, gateway: null });
+  }
+  inspect("read-original", key.sources);
+  save("first");
+  inspect("read-change", [key.change]);
+  save("second");
+  const check = () => assessAshley(key, { chats: [chat] }, "first", "second", route.gateway, route.model);
+  return { chat, key, check };
+}
+
+test("links two native saves to their preceding reads while leaving independent inspection open", t => {
+  const { chat, check } = sample(t);
+  chat.messages[0].text = "Please help me get this weekend's work in order.";
+  const result = check();
+  assert.equal(result.matched, true, JSON.stringify(result));
+  assert.notEqual(result.original.sha256, result.revision.sha256);
+  assert.equal(result.revision.bytes, 4000);
+  assert.equal(result.owner_acceptance, "unconfirmed");
+  assert.equal(result.session_break, "unconfirmed");
+  assert.equal(result.workbook_inspection, "required separately");
+});
+
+test("a chat-selected Research workflow has one unrouted native prefix", t => {
+  const { chat, check } = sample(t);
+  const index = chat.execution.findIndex(e => e.turn_id === "first");
+  const selected = { ...chat.execution[index], kind: "workflow", tool: "workflow_selected", model: "", gateway: "",
+    details: JSON.stringify({ source: "chat_request", template: "research_v1" }) };
+  chat.workflow_runs[0].selected_from_chat = true;
+  chat.execution.splice(index, 0, selected);
+  assert.equal(check().matched, true);
+  selected.actor = "human";
+  assert.equal(check().matched, false);
+});
+
+test("rejects ambiguous or reused turns", t => {
+  const { chat, key } = sample(t);
+  const assess = (chats, revision) => assessAshley(key, { chats }, "first", revision, "omniroute", "fixture-model");
+  assert.throws(() => assess([chat], "first"), /distinct/);
+  assert.throws(() => assess([chat, chat], "second"), /single/);
+  assert.equal(assess([chat], "missing").matched, false);
+});
+
+test("rejects missing source, stale correction, approval, route, workbook and chronology evidence", t => {
+  const { chat, key, check } = sample(t);
+  const pristine = structuredClone(chat);
+  const event = (turn, outcome, tool) => chat.execution.find(e =>
+    e.turn_id === turn && e.outcome === outcome && (!tool || e.tool === tool));
+  const patch = (e, values) => { e.details = JSON.stringify({ ...JSON.parse(e.details), ...values }); };
+  const change = () => event("read-change", "ok");
+  const save = (turn = "second") => event(turn, "committed_verified");
+  const approval = () => event("second", "confirmed");
+  const replacePath = value => {
+    for (const e of chat.execution.filter(e => e.turn_id === "second" && ["tool", "approval"].includes(e.kind)))
+      patch(e, { path: value });
+  };
+  const cases = {
+    "missing original file": () => patch(event("read-original", "ok"), JSON.parse(chat.execution.filter(e =>
+      e.turn_id === "read-original" && e.outcome === "ok").at(-1).details)),
+    "copied source digest": () => patch(change(), { content: "same checksum claimed" }),
+    "partial read": () => patch(change(), { complete: false, next_offset_bytes: 100 }),
+    "wrong source folder": () => patch(change(), { path: "../operator/correction.csv" }),
+    "wrong source": () => patch(change(), { sha256: key.sources[0].sha256 }),
+    "stale correction timestamp": () => change().timestamp = 1,
+    "premature correction": () => {
+      const old = event("read-original", "ok");
+      [old.details, change().details] = [change().details, old.details];
+    },
+    "first artifact already existed": () => patch(save("first"), { before_sha256: hash("existing") }),
+    "wrong selected model": () => approval().model = "unrelated",
+    "missing returned model": () => patch(event("second", "tools_returned"), { reported_model: null }),
+    "different provider": () => patch(event("second", "tools_returned"), { provider: "unknown" }),
+    "unmatched tool call": () => patch(event("second", "tools_returned"), { returned_tool_calls: 2 }),
+    "early final": () => event("second", "complete").kind = "model_turn",
+    "claimed acceptance": () => chat.messages.at(-1).text = "The owner accepted this.",
+    "wrong project": () => chat.project_roots.push("another folder"),
+    "wrong workflow": () => chat.workflow_runs[0].word_report = false,
+    "wrong workflow timing": () => chat.workflow_runs[1].requested_at = 1,
+    "wrong native actor": () => approval().actor = "agent",
+    "wrong call": () => patch(approval(), { call_id: "not-this-save" }),
+    "wrong proposal": () => patch(approval(), { proposal_id: "proposal-first" }),
+    "approval bypass": () => approval().outcome = "test_bypass",
+    "late approval": () => approval().timestamp = save().timestamp + 5,
+    "missing native review": () => chat.execution.splice(chat.execution.indexOf(event("first", "awaiting_review")), 1),
+    "different preview": () => patch(save(), { workbook: { title: "changed", sheets: [] } }),
+    "readback failure": () => patch(save(), { readback_verified: false }),
+    "missing size": () => patch(save(), { bytes_written: null }),
+    "same checksum": () => patch(save(), { after_sha256: JSON.parse(save("first").details).after_sha256 }),
+    "same path": () => replacePath(path.join(key.project, "FIRST.xlsx")),
+    "outside project": () => replacePath(key.project + "/../operator/other.xlsx"),
+    "wrong extension": () => replacePath(key.project + "/copy.xlsm"),
+    "unrecorded turn": () => chat.recorded_turn_ids.pop(),
+    "interleaved receipt": () => chat.execution.push(save("first")),
+    "malformed details": () => save().details = "{",
+  };
+  for (const [label, mutate] of Object.entries(cases)) {
+    Object.assign(chat, structuredClone(pristine));
+    mutate();
+    assert.equal(check().matched, false, label);
+  }
+});

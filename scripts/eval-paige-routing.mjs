@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import {prepareEngineering, assessEngineering} from "./engineering-journey.mjs";
+import {prepareEngineering, assessEngineering, wholeFixtureRead, savedProjectEvidence} from "./engineering-journey.mjs";
 
 const source = "export function sum(values) {\n  return values.reduce((total, value) => total + value);\n}\n";
 const baselineHash = createHash("sha256").update(source).digest("hex");
@@ -168,7 +168,7 @@ function discoveryTrace(key, document, turn, gateway, model, pairedModes) {
       path.relative(key.project,path.resolve(key.project,d.path)).replaceAll("\\","/")===key.target &&
       (!pairedModes || (d.total_bytes===Buffer.byteLength(source) && d.delivered_bytes===d.total_bytes &&
         d.next_offset_bytes===null)) &&
-      d.sha256===key.sha256 && d.complete===true && d.offset_bytes===0 && d.content===source;
+      d.sha256===key.sha256 && wholeFixtureRead(d,source);
   });
   const replies = chat.messages.filter(m=>m.turn_id===turn && m.role==="assistant");
   const last = events.at(-1);
@@ -199,6 +199,7 @@ function discoveryTrace(key, document, turn, gateway, model, pairedModes) {
     (!pairedModes || (listFirst && events.every((e,i)=>e.actor==="agent" && Number.isSafeInteger(e.timestamp)
       && (i===0 || events[i-1].timestamp<=e.timestamp))));
   return {matched, gateway, model, route, observed, scoped, listed_before_search:listFirst, search_hit:found>=0, verified_read:verified,
+    saved_project:savedProjectEvidence(document,chat,[turn],matched),
     answered, paired, model_requested:modelRequested, rounds:rounds.length, tool_results:tools.length,
     elapsed_ms:last && last.timestamp>=events[0].timestamp ? last.timestamp-events[0].timestamp : null,
     independent_review:"required"};
@@ -217,7 +218,9 @@ export function assessMatchedDiscovery(key, document, planTurn, buildTurn, gatew
   const start = chat.execution.find(e=>e.turn_id===buildTurn);
   const sameChatInOrder = lastPlan>=0 && firstBuild>lastPlan && start?.timestamp>=end?.timestamp;
   const sameProvider = plan.observed.reported_provider===build.observed.reported_provider;
-  return {read_trace_match:plan.matched && build.matched && sameChatInOrder && sameProvider, sameChatInOrder, sameProvider, plan, build,
+  const read_trace_match=plan.matched && build.matched && sameChatInOrder && sameProvider;
+  return {read_trace_match, sameChatInOrder, sameProvider, plan, build,
+    saved_project:savedProjectEvidence(document,chat,[planTurn,buildTurn],read_trace_match),
     mode_source:"operator supplied, verify against UI and dispatch evidence",
     still_required:["exact image","mode and current grant","proposal quality","source unchanged",
       "denials","approved build effects and recovery","independent review"]};
@@ -280,20 +283,27 @@ export function assessComparison(document, turn, gateway, model) {
 
 if (import.meta.main) {
 const [action, ...args] = process.argv.slice(2);
+const requireSaved = ["check-discovery","check-matched-discovery","check-engineering"].includes(action) &&
+  args.at(-1)==="--require-saved-project";
+if (requireSaved) args.pop();
+function printProjectCheck(result) {
+  const criterion = requireSaved ? "saved_project" : "trace_only";
+  const pass = requireSaved ? result.saved_project.matched : (result.read_trace_match ?? result.matched);
+  console.log(JSON.stringify({...result, exit_criterion:criterion},null,2));
+  if (!pass) process.exitCode=1;
+}
 if (action === "prepare-engineering" && args.length === 1) {
   console.log(JSON.stringify(prepareEngineering(args[0]),null,2));
 } else if (action === "check-engineering" && args.length === 5) {
   const [key,file,...expected]=args;
   const json=name=>JSON.parse(fs.readFileSync(name,"utf8").replace(/^\uFEFF/,""));
   const result=assessEngineering(json(key),json(file),...expected);
-  console.log(JSON.stringify(result,null,2));
-  if (!result.matched) process.exitCode=1;
+  printProjectCheck(result);
 } else if (action === "check-matched-discovery" && args.length === 6) {
   const [key,file,...expected] = args;
   const json = name=>JSON.parse(fs.readFileSync(name,"utf8").replace(/^\uFEFF/, ""));
   const result=assessMatchedDiscovery(json(key),json(file),...expected);
-  console.log(JSON.stringify(result,null,2));
-  if (!result.read_trace_match) process.exitCode=1;
+  printProjectCheck(result);
 } else if (action === "check-comparison" && args.length === 4) {
   const [file, ...expected] = args;
   const result = assessComparison(JSON.parse(fs.readFileSync(file,"utf8").replace(/^\uFEFF/, "")), ...expected);
@@ -305,8 +315,7 @@ if (action === "prepare-engineering" && args.length === 1) {
   const [key,record,...expected] = args;
   const json = name=>JSON.parse(fs.readFileSync(name,"utf8").replace(/^\uFEFF/, ""));
   const result=assessDiscovery(json(key),json(record),...expected);
-  console.log(JSON.stringify(result, null, 2));
-  if (!result.matched) process.exitCode=1;
+  printProjectCheck(result);
 } else if (action === "prepare" && args.length === 1) {
   console.log(JSON.stringify(prepare(args[0]), null, 2));
 } else if (action === "compare" && args.length === 5) {
@@ -317,6 +326,6 @@ if (action === "prepare-engineering" && args.length === 1) {
   console.log(JSON.stringify({ results }, null, 2));
   if (!results.every((result) => result.passed)) process.exitCode = 1;
 } else {
-  throw Error("Usage: node scripts/eval-paige-routing.mjs prepare-engineering <new-dir> | check-engineering <key.json> <chats.json> <turn> <gateway> <model> | prepare <new-dir> | compare <coding-combo-model-id> <chats.json> <turn> <chats.json> <turn> | prepare-discovery <new-dir> | check-discovery <key.json> <chats.json> <turn> <gateway> <model> | check-comparison <chats.json> <turn> <gateway> <model> | check-matched-discovery <key.json> <chats.json> <plan-turn> <build-turn> <gateway> <model>");
+  throw Error("Usage: node scripts/eval-paige-routing.mjs prepare-engineering <new-dir> | check-engineering <key.json> <chats.json> <turn> <gateway> <model> [--require-saved-project] | prepare <new-dir> | compare <coding-combo-model-id> <chats.json> <turn> <chats.json> <turn> | prepare-discovery <new-dir> | check-discovery <key.json> <chats.json> <turn> <gateway> <model> [--require-saved-project] | check-comparison <chats.json> <turn> <gateway> <model> | check-matched-discovery <key.json> <chats.json> <plan-turn> <build-turn> <gateway> <model> [--require-saved-project]");
 }
 }

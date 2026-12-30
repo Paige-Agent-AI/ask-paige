@@ -3,7 +3,7 @@ function details(event) {
   try { return JSON.parse(event.details) ?? {}; } catch { return {}; }
 }
 
-export function observedRoute(events, gateway, requested) {
+export function observedRoute(events, gateway, requested, {artifact = false} = {}) {
   const rounds=events.filter(e=>e.kind==="model_turn" && e.tool==="model_round").map(details);
   const label=s=>typeof s==="string" && /^[a-zA-Z0-9 ._:/-]{1,128}$/.test(s) && s.trim() ? s : null;
   const models=[...new Set(rounds.map(r=>label(r.reported_model)))];
@@ -40,7 +40,15 @@ export function observedRoute(events, gateway, requested) {
     }
     return true;
   });
+  // Excel ends at the verified write. Requiring another model round here
+  // would reward a fabricated answer and reject the native completion.
+  const write=events.at(-2), final=events.at(-1);
+  const terminal=artifact ? !answered && write?.kind==="tool" && write.tool==="create_excel_workbook"
+    && write.outcome==="committed_verified" && final.kind==="workflow" && final.tool==="final_answer"
+    && final.outcome==="complete" && !!final.turn_id && events.every(e=>e.turn_id===final.turn_id
+      && e.gateway===gateway && e.model===requested && (e.tool!=="final_answer" || e===final))
+    : answered;
   const complete=identity==="exact" && providers.length===1 && (!needsProvider || !!provider)
-    && ordered && answered && counts && pending===0 && active===null;
+    && ordered && terminal && counts && pending===0 && active===null;
   return {identity,reported_models:models,reported_provider:provider,reported_calls:calls,complete};
 }

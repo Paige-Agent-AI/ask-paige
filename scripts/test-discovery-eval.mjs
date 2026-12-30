@@ -77,6 +77,7 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   ]};
   const grade=c=>assessDiscovery(key,{chats:[c]},"turn",meta.gateway,meta.model);
   assert.equal(grade(chat).matched,true);
+  assert.equal(grade(chat).saved_project.matched,false);
   for(const [details,identity] of [[{},"unknown"],[{reported_model:"other",returned_tool_calls:1},"unreconciled"],
       [{reported_model:"fixture",returned_tool_calls:0},"exact"]]){
     const copy=structuredClone(chat);
@@ -88,6 +89,8 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
     c=>c.execution.splice(2,2),c=>c.execution.splice(4,1),
     c=>c.execution[3].gateway="sovereign", c=>c.execution[6].model="unexpected",
     c=>c.execution[6].details=JSON.stringify({...JSON.parse(execution[6].details),complete:false}),
+    c=>c.execution[6].details=JSON.stringify({...JSON.parse(execution[6].details),truncated:true}),
+    c=>c.execution[6].details=JSON.stringify({...JSON.parse(execution[6].details),next_offset_bytes:0}),
     c=>c.execution[6].details=JSON.stringify({...JSON.parse(execution[6].details),sha256:"wrong"}),
     c=>c.execution[5].details=c.execution[2].details,
     c=>c.execution[6].outcome="denied",c=>c.messages[1].text="guess",
@@ -102,7 +105,7 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   const sequence = (turn_id,base)=>{
     const events=structuredClone(execution);
     const bytes=Buffer.byteLength(content);
-    events[6].details=JSON.stringify({...JSON.parse(events[6].details),total_bytes:bytes,
+    events[6].details=JSON.stringify({...JSON.parse(events[6].details),size:bytes,start_line:1,total_bytes:bytes,
       delivered_bytes:bytes,next_offset_bytes:null});
     events.splice(2,0,event("list_files","started",{call_id:"list"},"tool_start"),
       event("list_files","ok",{files:[{rel_path:target,size:bytes}]},"tool"),
@@ -115,6 +118,41 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
     execution:[...execution,...sequence("p",10),...sequence("b",40)]};
   const assess=(chats,p="p",b="b")=>assessMatchedDiscovery(key,{chats},p,b,meta.gateway,meta.model).read_trace_match;
   assert.equal(assess([paired]),true);
+  const saved={version:1,chats:[{...paired,id:"chat-a-2",archived:false,no_project:false,
+    recorded_turn_ids:["turn","p","b"],project_bound_from:2}]};
+  const evaluate=file=>assessMatchedDiscovery(key,file,"p","b",meta.gateway,meta.model);
+  const reopened=evaluate(JSON.parse(JSON.stringify(saved)));
+  assert.equal(reopened.saved_project.matched,true,JSON.stringify(reopened.saved_project));
+  assert.match(reopened.mode_source,/operator/);
+  const single=structuredClone(saved);
+  single.chats[0].project_bound_from=0;
+  single.chats[0].execution.forEach((e,i)=>e.timestamp ??= i);
+  const read=single.chats[0].execution[6];
+  read.details=JSON.stringify({...JSON.parse(read.details),start_line:1,size:content.length,
+    total_bytes:content.length,delivered_bytes:content.length,next_offset_bytes:null});
+  assert.equal(assessDiscovery(key,single,"turn",meta.gateway,meta.model).saved_project.matched,true);
+  for (const change of [
+    c=>c.project_bound_from=3, c=>c.project_bound_from=-1, c=>delete c.project_bound_from,
+    c=>c.recorded_turn_ids=["turn","b","p"], c=>c.recorded_turn_ids=["turn","p"],
+    c=>c.recorded_turn_ids.push("b"), c=>c.no_project=true,
+    c=>c.workflow_runs=[{turn_id:"b",template:"engineering_v1"}],
+    c=>{
+      const e=c.execution.find(e=>e.turn_id==="b" && e.tool==="read_file" && e.kind==="tool");
+      const fields=JSON.parse(e.details);
+      delete fields.size;
+      e.details=JSON.stringify(fields);
+    },
+    (c,f)=>f.chats.push({id:c.id,messages:[],execution:[]}),
+    (c,f)=>f.chats.push({id:"other",messages:[],execution:[{turn_id:"p"}]}),
+    (c,f)=>f.checkpoints={[c.id]:{turn_id:"b"}},
+    c=>c.execution=[...execution,...sequence("b",40),...sequence("p",10)],
+  ]) {
+    const copy=structuredClone(saved);
+    change(copy.chats[0],copy);
+    const result=evaluate(copy);
+    assert.equal(result.read_trace_match,true,String(change));
+    assert.equal(result.saved_project.matched,false,String(change));
+  }
   const fresh = {...paired,messages:paired.messages.slice(2),execution:paired.execution.slice(execution.length)};
   assert.equal(assess([fresh]),true);
   const overlap=structuredClone(fresh);
@@ -138,7 +176,8 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   for (const mutate of [
     e=>e.splice(2,2), e=>e[6].model="different", e=>e[9].details="{}",
     e=>e.splice(5,0,event("run_command","ok",{},"tool")),
-    e=>e[9].details=JSON.stringify({...JSON.parse(e[9].details),offset_bytes:1})
+    ...[{offset_bytes:1},{size:42},{truncated:true},{next_offset_bytes:0},{start_line:2}]
+      .map(patch=>e=>e[9].details=JSON.stringify({...JSON.parse(e[9].details),...patch}))
   ]) {
     const changed=sequence("b",40);
     mutate(changed);

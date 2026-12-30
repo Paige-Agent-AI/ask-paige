@@ -42,7 +42,12 @@ fn display_text(text: &str, limit: usize) -> String {
     text.chars().filter(|ch| !ch.is_control()).take(limit).collect()
 }
 
-fn parse(value: Value) -> Result<Vec<SearchResult>, String> {
+struct SearchBatch {
+    returned: usize,
+    hits: Vec<SearchResult>,
+}
+
+fn parse(value: Value) -> Result<SearchBatch, String> {
     if value.get("error").is_some_and(|error| !error.is_null())
         || value["provider"].as_str() != Some(FREE_PROVIDER)
         || value["usage"]["search_cost_usd"].as_f64() != Some(0.0) {
@@ -50,17 +55,18 @@ fn parse(value: Value) -> Result<Vec<SearchResult>, String> {
     }
     let results = value["results"].as_array().ok_or("OmniRoute did not return a search result list.")?;
     let mut seen = std::collections::HashSet::new();
-    Ok(results.iter().filter_map(|item| {
+    let hits = results.iter().filter_map(|item| {
         let address = item["url"].as_str()?;
         if address.len() > 2_048 || address.chars().any(char::is_control) { return None; }
         let url = public_url(address).ok()?;
         let title = display_text(item["title"].as_str()?, 200);
         if title.trim().is_empty() || !seen.insert(url.to_string()) { return None; }
         Some(SearchResult { title, url: url.to_string(), snippet: display_text(item["snippet"].as_str().unwrap_or_default(), 500) })
-    }).take(MAX_RESULTS).collect())
+    }).take(MAX_RESULTS).collect();
+    Ok(SearchBatch { returned: results.len(), hits })
 }
 
-fn search(query: &str) -> Result<Vec<SearchResult>, String> {
+fn search(query: &str) -> Result<SearchBatch, String> {
     let key = GatewayConfig::load().omniroute_key()
         .map_err(|_| "PAIGE could not read its OmniRoute connection. Check Models & Connections.")?;
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(22)).build();
@@ -80,35 +86,55 @@ fn search(query: &str) -> Result<Vec<SearchResult>, String> {
     parse(serde_json::from_slice(&bytes).map_err(|_| "OmniRoute returned invalid search data.")?)
 }
 
+fn search_evidence(query: &str, result: Result<SearchBatch,String>, elapsed_ms: u128) -> (String,Value,&'static str) {
+    let mut details = json!({"requested_provider":FREE_PROVIDER,"elapsed_ms":elapsed_ms,
+        "pages_read":0,"untrusted_data":true});
+    let (mut text,outcome) = match result {
+        Ok(batch) => {
+            let count = batch.hits.len();
+            details["provider"] = json!(FREE_PROVIDER);
+            details["retrieved_at_ms"] = json!(now_ms());
+            details["returned_count"] = json!(batch.returned);
+            details["usable_count"] = json!(count);
+            details["omitted_count"] = json!(batch.returned-count);
+            details["results"] = json!(batch.hits);
+            let message = match (batch.returned,count) {
+                (0,_) => "The search returned no matches.".into(),
+                (_,0) => "The search returned entries, but none were usable.".into(),
+                (_,1) => "I found one search result. I haven’t read the page yet.".into(),
+                _ => format!("I found {count} search results. I haven’t read the pages yet."),
+            };
+            if count>0 { return (message,details,"ok"); }
+            (message,"ok")
+        }
+        Err(error) => {
+            details["error"] = json!(error);
+            (error,"error")
+        }
+    };
+    let suggestions = crate::workbench_plan::official_matches(query).into_iter()
+        .map(|(id,title,url)| json!({"source_id":id,"title":title,"url":url,
+            "snippet":"Official catalog suggestion. This page has not been read."}))
+        .collect::<Vec<_>>();
+    if suggestions.is_empty() {
+        text.push_str(" Try a narrower topic or share a public page to inspect.");
+    } else {
+        text.push_str(" Unread suggestions from the built-in catalog — ");
+        text.push_str(&suggestions.iter().filter_map(|entry| entry["title"].as_str()).collect::<Vec<_>>().join(", "));
+    }
+    details["catalog_suggestions"] = json!(suggestions);
+    (text,details,outcome)
+}
+
 pub(crate) fn run(
     app: &tauri::AppHandle, chat_id: Option<&str>, turn_id: &str, query: &str, cancel: &AtomicBool,
 ) -> Result<Value, String> {
     if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
     let clock = Instant::now();
+    crate::ask::emit_turn_phase(app,turn_id,"Searching the public web…");
     let result = search(query);
     if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
-    let elapsed_ms = clock.elapsed().as_millis();
-    let (text, details, outcome) = match result {
-        Ok(results) => {
-            let text = match results.len() {
-                0 => "I searched the public web and didn’t find any matching results.".into(),
-                1 => "I found one result for your web search.".into(),
-                count => format!("I found {count} results for your web search."),
-            };
-            (text, json!({"provider":FREE_PROVIDER,"elapsed_ms":elapsed_ms,"results":results}), "ok")
-        }
-        Err(error) => {
-            let suggestions = crate::workbench_plan::official_matches(query).into_iter()
-                .map(|(id,title,url)| json!({"source_id":id,"title":title,"url":url,
-                    "snippet":"Official catalog suggestion. This page has not been read."}))
-                .collect::<Vec<_>>();
-            let text = if suggestions.is_empty() {error.clone()} else {
-                format!("{error} I found related references in the built-in catalog. These are suggestions, not live search results.")
-            };
-            (text,json!({"requested_provider":FREE_PROVIDER,"elapsed_ms":elapsed_ms,"error":error,
-                "catalog_suggestions":suggestions}),"error")
-        }
-    };
+    let (text,details,outcome) = search_evidence(query,result,clock.elapsed().as_millis());
     publish_receipt(app, chat_id, AskReceipt {
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "tool".into(), tool: "web_search".into(),
         gateway: ROUTE.into(), model: String::new(), summary: text.clone(),
@@ -142,6 +168,24 @@ mod tests {
     }
 
     #[test]
+    fn discovery_never_credits_an_unread_page_or_invents_a_negative_search() {
+        for returned in [0,2] {
+            let (text,d,outcome)=search_evidence("cargo test",Ok(SearchBatch{hits:vec![],returned}),8);
+            assert_eq!(outcome,"ok");
+            assert_eq!(text.contains("no matches"),returned==0);
+            assert_eq!(d["omitted_count"],returned);
+            assert_eq!(d["results"],json!([]));
+            assert_eq!(d["catalog_suggestions"][0]["source_id"],"rust-tests");
+            assert_eq!(d["pages_read"],0);
+        }
+        let (_,d,outcome)=search_evidence("cargo test",Err("Unavailable".into()),7);
+        assert_eq!(outcome,"error");
+        assert!(d.get("returned_count").is_none() && d.get("results").is_none());
+        assert_eq!(d["pages_read"],0);
+        assert_eq!(d["catalog_suggestions"][0]["source_id"],"rust-tests");
+    }
+
+    #[test]
     fn search_result_urls_are_bounded_and_passive() {
         let out = parse(json!({"provider":FREE_PROVIDER,"usage":{"search_cost_usd":0},"results":[
             {"title":"Book","url":"https://doc.rust-lang.org/book/","snippet":"Plain text"},
@@ -150,8 +194,12 @@ mod tests {
             {"title":"Script","url":"javascript:alert(1)"},
             {"title":"Userinfo","url":"https://test@doc.rust-lang.org/book/"}
         ]})).unwrap();
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].title, "Book");
+        assert_eq!(out.hits[0].title, "Book");
+        let (_,details,_) = search_evidence("rust",Ok(out),7);
+        assert_eq!(details["usable_count"],1);
+        assert_eq!(details["omitted_count"],4);
+        assert_eq!(details["pages_read"],0);
+        assert!(details.get("catalog_suggestions").is_none());
         assert!(parse(json!({"provider":"paid","usage":{"search_cost_usd":0},"results":[]})).is_err());
         assert!(parse(json!({"usage":{"search_cost_usd":0},"results":[]})).is_err());
         assert!(parse(json!({"provider":FREE_PROVIDER,"usage":{"search_cost_usd":0.02},"results":[]})).is_err());
@@ -263,32 +311,45 @@ pub(crate) fn read_command(message: &str) -> Result<Option<String>, String> {
     if url.is_empty() || url.split_whitespace().count() != 1 {
         return Err("Use /read followed by exactly one public https:// URL.".into());
     }
+    public_url(&url)?;
     Ok(Some(url))
 }
 
-/// Fetch one owner-supplied public URL with full SSRF + bounds protection and
-/// return the untrusted text (never instructions). Independent of OmniRoute.
+// A server may supply a successful but partial response even without
+// a Range request. Only locally bounded reads carry trustworthy cursors.
+fn checked_page(status:u16, ranged:bool, mime:&str) -> Result<(),String> {
+    match status {
+        206 => return Err("Only part of the page arrived. No source verified.".into()),
+        200 if ranged => return Err("The response indicates a partial page. No source verified.".into()),
+        200 => (),
+        300..=399 => return Err("The address did not return a page. No redirect was followed.".into()),
+        401 | 403 => return Err(format!("The site refused access ({status}). Choose a public source.")),
+        404 => return Err("The page was not found (404). Check the address or use another source.".into()),
+        _ => return Err(format!("The site responded with HTTP {status}. No page verified.")),
+    }
+    match mime.split(';').next().unwrap_or("").trim() {
+        "text/plain" | "text/html" | "application/xhtml+xml" => Ok(()),
+        _ => Err("Choose a public HTML or plain-text page.".into()),
+    }
+}
+
 fn read_url(url: &str) -> Result<Value, String> {
+    let started = Instant::now();
     let parsed = public_url(url)?;
     let agent = public_agent(&parsed)?;
     let safe = parsed.to_string();
     let response = match agent.get(&safe).set("User-Agent", "Ask PAIGE direct read").call() {
-        Ok(r) if (200..300).contains(&r.status()) => r,
-        Ok(r) if matches!(r.status(), 301 | 302 | 303 | 307 | 308) =>
-            return Err("The page redirects; the redirect target was not followed.".into()),
-        Ok(r) if r.status() == 403 => return Err("The site refused PAIGE's read (403).".into()),
-        Ok(r) if r.status() == 404 => return Err("The page was not found (404).".into()),
-        Ok(r) => return Err(format!("The site responded with HTTP {}.", r.status())),
-        Err(_) => return Err("PAIGE could not read the page.".into()),
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(_) => return Err("PAIGE could not reach the page. Try another public source.".into()),
     };
     let ctype = response.header("content-type").unwrap_or("").to_ascii_lowercase();
-    if !ctype.contains("text/html") && !ctype.contains("text/plain") && !ctype.contains("application/xhtml") {
-        return Err("Only HTML or plain-text pages can be read; this is a binary or media response.".into());
-    }
+    checked_page(response.status(), response.header("content-range").is_some(), &ctype)?;
     let mut bytes = Vec::new();
     response.into_reader().take(READ_MAX_BYTES + 1).read_to_end(&mut bytes)
         .map_err(|_| "PAIGE could not read the page body.")?;
-    read_evidence(&safe, &ctype, bytes)
+    let mut value=read_evidence(&safe, &ctype, bytes)?;
+    value["elapsed_ms"]=json!(started.elapsed().as_millis());
+    Ok(value)
 }
 
 fn read_evidence(url: &str, ctype: &str, mut bytes: Vec<u8>) -> Result<Value,String> {
@@ -347,6 +408,7 @@ fn read_receipt(app: &tauri::AppHandle, chat_id: Option<&str>, turn_id: &str, _u
 pub(crate) fn run_read(app: &tauri::AppHandle, chat_id: Option<&str>, turn_id: &str, url: &str, cancel: &AtomicBool) -> Result<Value, String> {
     if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
     let clock = Instant::now();
+    crate::ask::emit_turn_phase(app,turn_id,"Reading the public page…");
     let result = read_url(url);
     let elapsed_ms = clock.elapsed().as_millis();
     if cancel.load(Ordering::Acquire) {return Err("cancelled".into());}
@@ -375,6 +437,18 @@ pub(crate) fn run_read_command(app: &tauri::AppHandle, chat_id: Option<&str>, tu
 #[cfg(test)]
 mod read_tests {
     use super::*;
+
+    #[test]
+    fn incomplete_responses_and_non_public_commands_cannot_count_as_sources() {
+        for status in [201,202,204,206,301,307,401,403,404,429,503] {
+            assert!(checked_page(status,false,"text/plain").is_err());
+        }
+        assert!(checked_page(200,true,"text/html").is_err());
+        assert!(checked_page(200,false,"application/x-text/html").is_err());
+        assert!(checked_page(200,false,"text/html; charset=utf-8").is_ok());
+        assert!(read_command("/read https://127.0.0.1/").is_err());
+        assert!(read_command("/read https://doc.rust-lang.org/book/").unwrap().is_some());
+    }
 
     #[test]
     fn validate_rejects_non_public_targets() {
