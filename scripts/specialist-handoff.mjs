@@ -15,6 +15,18 @@ const validHash = text => typeof text === "string" && /^[0-9a-f]{64}$/.test(text
 const text = s => typeof s === "string" && s.isWellFormed() && !!s.trim();
 const slashes = s => s.replaceAll("\\", "/");
 const catalogue = JSON.parse(readFileSync(new URL("../src/skills.json", import.meta.url), "utf8"));
+
+// github_skills.rs binds an installed skill to owner/repo plus its
+// case-sensitive manifest path. No lookup or proof of installation here.
+function consistentOrigin({skill_id,source}) {
+  if (!/^github-[a-f0-9]{24}$/.test(skill_id) || !text(source)) return false;
+  const parts=/^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/blob\/[a-f0-9]{40}\/([^?#]+)$/.exec(source);
+  if (!parts || /%2f|%5c/i.test(parts[2])) return false;
+  const manifest=decodeURIComponent(parts[2]);
+  const segments=manifest.split("/");
+  return segments.at(-1)==="SKILL.md" && segments.every(s=>s && s!=="." && s!==".." && !/[\\\x00-\x1f]/.test(s)) &&
+    skill_id==="github-"+hash(parts[1].toLowerCase()+"/"+manifest).slice(0,24);
+}
 const actor = member => "@" + member.slug;
 class Mismatch extends Error {}
 function requireMatch(value, reason) {
@@ -147,9 +159,9 @@ function inspect(key, document, turn, gateway, model, report) {
       requireMatch(!memory && text(context.skill_id) && !skills.has(context.skill_id) && text(context.name) &&
         (context.selection === "manual" ? !skills.size :
           context.selection === "automatic" && !design && builtin?.design === true) &&
-        (builtin ? context.source === null && context.name === builtin.name &&
+        (builtin ? context.source === (builtin.source ?? null) && context.name === builtin.name &&
           context.standard === (builtin.design ? "ANT-147" : null) :
-          text(context.source) && context.standard === null), "skill context");
+          consistentOrigin(context) && context.standard === null), "skill context");
       design ||= builtin?.design === true;
       skills.add(context.skill_id);
     } else {

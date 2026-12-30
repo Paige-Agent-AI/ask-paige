@@ -31,6 +31,7 @@ for(const [width,height,theme] of [[1366,850,'light'],[740,720,'dark'],[1024,768
    const report = files[2];
    const pdf = !workbookOnly && theme==='dark';
    if(workbookOnly)report.preview='text';
+   if(workbookOnly)files.push({...report,id:'d',path:'Work/Earlier.docx',sha256:'f'.repeat(64),tool:'create_word_report'});
    if(pdf) report.path='Work/Survey results.pdf';
    report.tool=pdf?'create_pdf_document':'create_excel_workbook';
    chat.messages[0].turn_id=chat.messages[1].turn_id='t1';
@@ -65,6 +66,8 @@ for(const [width,height,theme] of [[1366,850,'light'],[740,720,'dark'],[1024,768
        }
        if(cmd==='workflow_read_output'){
         if(f.mode==='stale')throw new Error('Changed');
+        if(workbookOnly && args.outputId==='d')return new TextEncoder().encode(
+          '# Earlier\nResult [1].\n\nSources\n[1] Source https://example.org/report\n').buffer;
         if(workbookOnly && args.outputId==='c')return new TextEncoder().encode(
           'Areas\nA1 "Area"   B1 "Figures"\nA2 —   B2 0\nA3 FALSE   B3 "=<img src=x>"\n').buffer;
         if(f.mode==='late'&&args.outputId==='a')await new Promise(r=>{f.release=r});
@@ -102,6 +105,16 @@ for(const [width,height,theme] of [[1366,850,'light'],[740,720,'dark'],[1024,768
    await preview.focus();
    assert(await preview.evaluate(el=>document.activeElement===el));
    await fits();await screenshot('workbook');
+   await pane.getByRole('radio',{name:/Earlier\.docx/}).check();
+   const word=pane.getByRole('region',{name:'Preview of Earlier.docx'});
+   await word.waitFor();
+   assert.match(await word.textContent(),/Result \[1\]\.\n\nSources\n\[1\] Source https:\/\/example.org\/report/);
+   assert.equal(await word.getByRole('link').count(),0);
+   assert.equal(await preview.count(),0);
+   await fits();await screenshot('word');
+   await pane.getByRole('radio',{name:/Survey results\.xlsx/}).check();
+   await preview.waitFor();
+   assert.equal(await word.count(),0);
    await mode('stale');await refresh();
    await pane.getByRole('alert').filter({hasText:/preview this file/}).waitFor();
    assert.equal(await preview.count(),0);
@@ -118,7 +131,7 @@ for(const [width,height,theme] of [[1366,850,'light'],[740,720,'dark'],[1024,768
    assert.equal(await pane.locator('pre').count(),0);
    await fits();await screenshot('workbook-empty');
    assert(await page.evaluate(()=>window.fixture.calls.every(([cmd,id])=>
-     cmd==='workflow_outputs'||(cmd==='workflow_read_output'&&id==='c'))));
+     cmd==='workflow_outputs'||(cmd==='workflow_read_output'&&['c','d'].includes(id)))));
    console.log('PASS',width,theme,'inert workbook, stale, refreshed, denied, empty');
    continue;
  }

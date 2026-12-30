@@ -1,5 +1,6 @@
 // Fabricated ChatsFile v1 examples. These do not invoke a desktop or provider.
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { assessSpecialistHandoff } from "./specialist-handoff.mjs";
@@ -104,6 +105,19 @@ test("only distinct, populated context receipts are consistent with specialist d
   const prior={chat_id:"prior",turn_id:"previous",title:"Prior result"};
   const memory=["project_memory",{source_chats:[prior]}];
   assert.equal(check(skill,memory),true);
+  const listed=JSON.parse(readFileSync(new URL("../src/skills.json",import.meta.url),"utf8"));
+  for(const s of listed.filter(s=>s.design)){
+    const record={skill_id:s.id,name:s.name,selection:"manual",source:s.source,standard:"ANT-147"};
+    assert.equal(check(["skill",record]),true);
+    assert.equal(check(skill,["skill",{...record,selection:"automatic"}],memory),true);
+    assert.equal(check(["skill",{...record,source:null}]),false);
+  }
+  const installed={...skill[1],skill_id:"github-"+hash("example/repo/notes/SKILL.md").slice(0,24),
+    source:"https://github.com/Example/Repo/blob/"+"1".repeat(40)+"/notes/SKILL.md"};
+  assert.equal(check(["skill",installed]),true);
+  for(const patch of [{skill_id:"unknown"},{source:"example"},{source:installed.source.replace("notes","other")},
+    {source:installed.source.replace("1".repeat(40),"main")},{selection:"automatic"}])
+    assert.equal(check(["skill",{...installed,...patch}]),false);
   for(const entries of [[skill,skill],[memory,memory],[memory,skill],[skill,second],
     [["skill",{...skill[1],selection:"automatic"}]],[["skill",{}]],[["project_memory",{}]],
     [["project_memory",{source_chats:[prior,prior]}]],[["project_memory",{source_chats:[{...prior,chat_id:"chat"}]}]]])
