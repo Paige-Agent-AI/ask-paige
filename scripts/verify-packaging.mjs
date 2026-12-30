@@ -25,7 +25,13 @@ export function packagingEvidence(exe) {
     customProtocol:tauri.includes("custom-protocol"),mode:flags[0],
     frontend:deps.includes("/dist/index.html") && /\/dist\/assets\/index-[\w-]+\.js\b/.test(deps),
     appTest:app.includes("insecure-test-bypass"),libTest:lib.includes("insecure-test-bypass"),
-    testCommand:image.includes("broker_test_force_readback_failure"),
+    // RC17-window reconciliation (owner query): the COMMAND NAME string is embedded
+    // unconditionally via gen/schemas ACL metadata, so name-scan was true in EVERY
+    // release image since RC13 (validator artifact, never a capability leak - the fn and
+    // its handler registration are cfg(insecure-test-bypass)-gated and the field defaults
+    // false with no ungated setter). Probe the gated BODY literal instead: present only
+    // when the command actually compiled in.
+    testCommand:image.includes("force_readback_failure set to"),
     testGateway:image.includes("TEST-ONLY local harness gateway")
   };
 }
