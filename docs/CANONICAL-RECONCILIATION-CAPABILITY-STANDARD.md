@@ -173,3 +173,100 @@ twenty-domain portfolio; the six outcomes above become the acceptance SHAPE of e
 demonstration, not new denominators. Authorization, security, and independent assurance are
 explicitly preserved: every row above still runs under native approvals, non-author review,
 and owner-executed promotion.
+
+## 9. Expanded canonical reference (SHA-256 773ED0E8...C98E416, 53,275 B, byte-verified 2026-12-29)
+
+The owner-supplied expanded snapshot replaces the v1.0 reference for the FOUR newly adopted
+sections; Linear remains authoritative, this file is the verified working copy. Section-by-
+section reconciliation against ACTUAL implementation:
+
+### 9.1 Project-bound conversation must deliver authorized discovery
+Owner-recorded live evidence (screenshot + transcript, installed RC13 349B9A1B...): Full-access
+label + bound desktop-recovery project, yet 27B repeatedly reported NO tools executed for
+ordinary-language inspection requests. Classified by the owner as the OPEN REGRESSION under
+ANT-194/195 - matching exactly the defect class this branch fixed: prefix-grammar capability
+gate (retired ce753c8), dispatcher result-selection (b1bb5be), lane-model advertise==dispatch
+(eb95abc + closures). RC16 carries all fixes in source and shipped bytes (verified strings).
+**Per the owner's own rule - "no PASS credit from source or offline test" - this stays an
+OPEN regression until the matched live journey passes on the promoted artifact in the isolated
+test profile, preserving the original session state.** L3 scenario 2 is that journey; the
+UI-label-is-not-dispatch rule adds assertions: popover/chip/label vs effective dispatcher
+grant, exact mode, per-turn advertised tools, native call, and gate-failure visibility.
+
+### 9.2 Plan versus Build - matched mode capability acceptance
+Source-level facts the owner recorded (RC13 name-prefix gate; branch lane predicates; governed
+Build entry text) align with our reading. Implementation status: Plan=grounded read/research
+identity, Build=inherit+governed execution, hidden-workflow/syntax NOT required of the
+customer - automatic engineering activation is IN CODE (round-6 confirmed pre-existing at
+RC16, structural facts only, native approval unchanged), and matched-mode GRADERS exist
+(RC17, synthetic-receipt tier). Open: live matched Plan/Build on one saved real chat, the
+ordinary card-less Build turn, and mode/scope/route/remedy self-identification - all L-window
+items. No permission or model-policy expansion anywhere in the lineage.
+
+### 9.3 Five operational dimensions (capability/authority/availability/competency/assurance)
+Mapped to existing authoritative state, not new registers:
+| Dimension | Existing source of truth |
+|---|---|
+| capability | eligibility registry + tool provenance + surface predicates (advertise==dispatch) |
+| authority | scope registry grants/revocations, access_state tri-state, per-call live checks |
+| availability | broker_status/relay state, model connection, route health |
+| competency | model qualification records (coding tier, context, probe/declared provenance) |
+| assurance | custody register tiers (fixture < offline suite < independent review < live window) |
+A roster entry, grant, passing fixture or model self-report proves ONLY its own row - enforced
+by the L-tier separation in the parity plan. J-176 now follows the owner's exact disposition:
+0/0/0 is a SESSION VIEW; investigate canonical-access visibility/binding/gates without
+treating a partial view as an empty organization-wide register; canonical Linear retrieval
+primary, dated provenance-bearing exports explicit fallback only; no self-report substitutes.
+
+### 9.4 Capacity Performance Framework (ECaaS measurement)
+Adopted as measurement SHAPE over existing evidence - no new denominators, no invented
+baselines, no automatic valuation. Mapping: human time returned and economic capacity need
+logged durations/comparators -> the register already timestamps receipts and approvals;
+accepted outcomes -> Work IDs + acceptance outcomes; autonomous execution -> J-174-class
+demonstrations over eligible denominators, useful escalations counted separately (approvals
+NEVER penalized); operational trust -> claim-accuracy findings this arc already records
+(incl. the hash-tail transcription slip and my tripwire attribution error - negatives
+retained); human independence -> grammar-retirement + remedy-surface metrics. Counter-metrics
+(wasted capacity, rework, duplicate effects, abandoned outcomes) map to existing receipt
+statuses. Implementation obligation for this lane: the receipt stream must carry enough
+structure (turn IDs, Work IDs, attempt counts, refusal reasons) to compute every measure
+without new parallel logging - gaps noted where receipts lack durations; scheduled with the
+activity-layer pass (9.5), NOT a new gate.
+
+### 9.5 Customer-visible execution progress (owner observation)
+Observed gap: PAIGE session rendered no activity while peers do. Round-6/this review of
+a5ed033 confirms the components and emitters EXIST and survived merges
+(AskPaige.tsx requested/outcome/recent-tool rows, run-state derivation, saved "What PAIGE
+did", ask-activity emission, useAsk subscription). The owner-recorded session's silence is
+consistent with the FIRST gap (no tools ran -> no events under RC13's defects), with the
+SECOND layer (event propagation/render/persistence) unproven either way - "no assumed root
+cause" is adopted verbatim: the live window must distinguish (1) binding/dispatch from (2)
+UI event lifecycle. Requirements implemented or queued: event-driven progress tied to
+correct chat/Work ID; state vocabulary (requested/running/needs-approval/result/verified/
+denied/cancelled/failed/partial/recovering/finished) = existing receipt statuses, surfaced
+not invented; truthful neutral "preparing response" for conversation-only turns; no
+synthetic activity, no chain-of-thought exposure; history preserved across reopen and
+model/mode changes (RC17's ordered-complete-history snapshot + retention tests cover the
+persistence half).
+
+### 9.6 Solution-oriented recovery sequence -> J-177
+The sequence (understand outcome -> inspect true 5-dimension state -> best qualified authorized
+route -> bounded recovery without duplicate effects -> legitimate partial/alternate with
+disclosed differences -> propose COMPOSITION of a missing capability with prerequisites/test/
+review -> execute in granted isolated scope -> else clear honest stop + constructive next
+step) is adopted as J-177's script. Existing lineage supports most rungs: retry/decay rules,
+checkpoint carry-forward (RC17), refusal receipts with named reasons, remedies in the bound
+prompt. The COMPOSE-AND-BUILD rung ("propose creating the missing capability") is genuinely
+new behavior to verify live - it is PAIGE's ANT-175 governed-self-improvement territory,
+already an assignment, so no new gate: J-177 exercises it, existing records credit it.
+
+### 9.7 Self-assessment disposition (0/0/0, canonical access, identity)
+Owner dispositions adopted directly into J-175/J-176 text (see journey file update): partial
+view is not an empty register; canonical Linear primary with dated-export fallback; build
+identity must reconcile actual executable/stamp/release-record/source, no self-certification
+or guessed SHA (this lane has ALREADY eaten its own short-SHA mis-extension twice - the
+build-script guard is the enforced answer, recorded); the five records (ANT-174/175/194/195 +
+Executive Intelligence restoration in the twenty-domain taxonomy) remain DISTINCT, not
+superseded; specialist handback without self-final-certification; fixed retry counts alone
+are not a recovery policy; skill proposals from legitimate tested gaps with consent, not
+unrestricted self-modification.
