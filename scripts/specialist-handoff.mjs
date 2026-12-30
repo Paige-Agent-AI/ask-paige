@@ -14,6 +14,7 @@ const hash = text => createHash("sha256").update(text).digest("hex");
 const validHash = text => typeof text === "string" && /^[0-9a-f]{64}$/.test(text);
 const text = s => typeof s === "string" && s.isWellFormed() && !!s.trim();
 const slashes = s => s.replaceAll("\\", "/");
+const catalogue = JSON.parse(readFileSync(new URL("../src/skills.json", import.meta.url), "utf8"));
 const actor = member => "@" + member.slug;
 class Mismatch extends Error {}
 function requireMatch(value, reason) {
@@ -137,15 +138,19 @@ function inspect(key, document, turn, gateway, model, report) {
     selection.rationale === "Manual override honored: " + model + " on " + gateway + ".", "explicit model selection");
   // These are observations, never new permission or proof of content.
   const skills = new Set();
-  let memory = false;
+  let memory = false, design = false;
   while (["skill", "project_memory"].includes(events[index]?.tool)) {
     const tool = events[index].tool;
     const context = take("context", tool, "applied", "agent");
     if (tool === "skill") {
-      requireMatch(text(context.skill_id) && !skills.has(context.skill_id) && text(context.name) &&
-        ["manual","automatic"].includes(context.selection) &&
-        (context.source === null || text(context.source)) &&
-        (context.standard === null || context.standard === "ANT-147"), "skill context");
+      const builtin = catalogue.find(s=>s.id === context.skill_id);
+      requireMatch(!memory && text(context.skill_id) && !skills.has(context.skill_id) && text(context.name) &&
+        (context.selection === "manual" ? !skills.size :
+          context.selection === "automatic" && !design && builtin?.design === true) &&
+        (builtin ? context.source === null && context.name === builtin.name &&
+          context.standard === (builtin.design ? "ANT-147" : null) :
+          text(context.source) && context.standard === null), "skill context");
+      design ||= builtin?.design === true;
       skills.add(context.skill_id);
     } else {
       const sources = context.source_chats;

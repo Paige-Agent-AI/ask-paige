@@ -99,11 +99,13 @@ test("only distinct, populated context receipts are consistent with specialist d
       outcome:"applied",details:JSON.stringify(data)})));
     return f.check().matched;
   };
-  const skill=["skill",{skill_id:"code-review",name:"Review",selection:"automatic",source:null,standard:null}];
+  const skill=["skill",{skill_id:"code-review",name:"Code review",selection:"manual",source:null,standard:null}];
+  const second=["skill",{...skill[1],skill_id:"source-verification",name:"Source verification"}];
   const prior={chat_id:"prior",turn_id:"previous",title:"Prior result"};
   const memory=["project_memory",{source_chats:[prior]}];
   assert.equal(check(skill,memory),true);
-  for(const entries of [[skill,skill],[memory,memory],[["skill",{}]],[["project_memory",{}]],
+  for(const entries of [[skill,skill],[memory,memory],[memory,skill],[skill,second],
+    [["skill",{...skill[1],selection:"automatic"}]],[["skill",{}]],[["project_memory",{}]],
     [["project_memory",{source_chats:[prior,prior]}]],[["project_memory",{source_chats:[{...prior,chat_id:"chat"}]}]]])
     assert.equal(check(...entries),false);
 });

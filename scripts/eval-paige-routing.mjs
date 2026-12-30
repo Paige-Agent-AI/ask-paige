@@ -206,7 +206,12 @@ function discoveryTrace(key, document, turn, gateway, model, pairedModes) {
     && events.findIndex(e=>e.kind==="tool_start" && e.tool==="search_files")>listed
     && events.findIndex(e=>e.kind==="tool_start" && e.tool==="read_file")>found;
   const observed=observedRoute(events,gateway,model);
-  const matched = route && observed.complete && scoped && paired && modelRequested && found>=0 && opened>found && verified && answered &&
+  // This fixture has no engineering workflow, child agent, pause or retry.
+  // ask.rs allows a tool-free closing reply in Plan. A saved Build has
+  // 32 rounds including the answer. Actual mode remains operator evidence.
+  const withinSession = rounds.length <= (pairedModes==="plan" ? 17 : 32) &&
+    rounds.every(e=>details(e).returned_tool_calls <= 8);
+  const matched = withinSession && route && observed.complete && scoped && paired && modelRequested && found>=0 && opened>found && verified && answered &&
     (!pairedModes || (listFirst && events.every((e,i)=>e.actor==="agent" && Number.isSafeInteger(e.timestamp)
       && (i===0 || events[i-1].timestamp<=e.timestamp))));
   return {matched, gateway, model, route, observed, scoped, listed_before_search:listFirst, search_hit:found>=0, verified_read:verified,
@@ -221,8 +226,8 @@ function discoveryTrace(key, document, turn, gateway, model, pairedModes) {
 // are supplied by the operator. Never infer those facts from the model name.
 export function assessMatchedDiscovery(key, document, planTurn, buildTurn, gateway, model) {
   if (!planTurn || planTurn===buildTurn) throw Error("Two distinct observed turns are required.");
-  const plan = discoveryTrace(key,document,planTurn,gateway,model,true);
-  const build = discoveryTrace(key,document,buildTurn,gateway,model,true);
+  const plan = discoveryTrace(key,document,planTurn,gateway,model,"plan");
+  const build = discoveryTrace(key,document,buildTurn,gateway,model,"build");
   const chat = document.chats.find(c=>c.messages.some(m=>m.turn_id===planTurn));
   const lastPlan = chat.messages.findIndex(m=>m.turn_id===planTurn && m.role==="assistant");
   const firstBuild = chat.messages.findIndex(m=>m.turn_id===buildTurn);

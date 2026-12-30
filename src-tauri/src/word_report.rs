@@ -34,6 +34,43 @@ struct Block {
 }
 
 impl Report {
+    /// Return only the text and reference links reproduced in this exact
+    /// generated package. Never open a link or surface unrelated source data.
+    pub(crate) fn readback(bytes: &[u8], receipt: &serde_json::Value) -> Result<String, String> {
+        use std::fmt::Write;
+        const BAD: &str = "Could not match the Word preview to this version. Refresh Outputs.";
+        let title = receipt["title"].as_str().ok_or(BAD)?;
+        let blocks = receipt["blocks"].as_array().filter(|b| b.len() <= 48).ok_or(BAD)?;
+        let sources = receipt["sources"].as_array().filter(|s| !s.is_empty()).ok_or(BAD)?;
+        // Reuse the numbered citations already in the saved report, including
+        // repeated references. Re-running the writer binds both the visible
+        // document and the separate Word hyperlink relationships to the file.
+        let mut cited = BTreeMap::new();
+        for (i, value) in sources.iter().enumerate() {
+            let source: Source = serde_json::from_value(value.clone()).map_err(|_| BAD)?;
+            cited.insert((i + 1).to_string(), source);
+        }
+        let mut text = format!("# {title}\n");
+        for block in blocks {
+            let prefix = match block["style"].as_str() {
+                Some("heading") => "## ",
+                Some("bullet") => "- ",
+                Some("paragraph") => "",
+                _ => return Err(BAD.into()),
+            };
+            let _ = writeln!(text, "{prefix}{}", block["text"].as_str().ok_or(BAD)?);
+        }
+        let report = Self::from_markdown(&text, &cited).map_err(|_| BAD)?;
+        if serde_json::to_value(&report).map_err(|_| BAD)? != *receipt || report.to_docx()? != bytes {
+            return Err(BAD.into());
+        }
+        text.push_str("\nSources\n");
+        for (i, source) in report.sources.iter().enumerate() {
+            let _ = writeln!(text, "[{}] {} {}", i + 1, source.title, source.url);
+        }
+        Ok(text)
+    }
+
     pub(crate) fn from_markdown(
         markdown: &str,
         sources: &BTreeMap<String, Source>,
@@ -346,6 +383,24 @@ const STYLES: &str = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wor
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn reopening_preserves_reference_order_and_rejects_unmatched_text_or_links() {
+        let sources = BTreeMap::from([
+            ("a".into(), Source {title:"A".into(),url:"https://example.org/a".into(),sha256:"private-a".into()}),
+            ("b".into(), Source {title:"B".into(),url:"https://example.org/b".into(),sha256:"private-b".into()}),
+        ]);
+        let report = Report::from_markdown("# Brief\nDecision [b].\n## Evidence\n- Compare [a] & [b].",&sources).unwrap();
+        let bytes = report.to_docx().unwrap();
+        let mut receipt = serde_json::to_value(&report).unwrap();
+        let visible = Report::readback(&bytes,&receipt).unwrap();
+        assert_eq!(visible, "# Brief\nDecision [1].\n## Evidence\n- Compare [2] & [1].\n\nSources\n[1] B https://example.org/b\n[2] A https://example.org/a\n");
+        receipt["sources"][0]["url"] = serde_json::json!("https://example.org/other");
+        assert!(Report::readback(&bytes,&receipt).is_err());
+        receipt["sources"][0]["url"] = serde_json::json!("https://example.org/b");
+        receipt["blocks"][0]["text"] = serde_json::json!("Different [1].");
+        assert!(Report::readback(&bytes,&receipt).is_err());
+    }
 
     #[test]
     fn builds_editable_word_package_and_rejects_ungrounded_citations() {

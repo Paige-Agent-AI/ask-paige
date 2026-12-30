@@ -163,6 +163,21 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   const actual=gradeLarge(long);
   assert.equal(actual.saved_project.matched,true,JSON.stringify(actual));
   assert.equal(actual.build.inspection,"contiguous");
+  for(const [id,limit] of [["p",17],["b",32]]) {
+    const extra=structuredClone(long);
+    const log=extra.chats[0].execution;
+    const start=log.findIndex(e=>e.turn_id===id && e.tool==="model_round");
+    const insert=()=>{
+      const copies=structuredClone(log.slice(start,start+3));
+      copies[1].details=JSON.stringify({call_id:"list-"+log.length});
+      log.splice(start,0,...copies);
+      log.forEach((e,i)=>e.timestamp=i+1);
+    };
+    while(log.filter(e=>e.turn_id===id && e.tool==="model_round").length<limit)insert();
+    assert.equal(gradeLarge(extra).saved_project.matched,true);
+    insert();
+    assert.equal(gradeLarge(extra).read_trace_match,false);
+  }
   const inconsistent=structuredClone(long);
   const hit=inconsistent.chats[0].execution.find(e=>e.turn_id==="b"&&e.kind==="tool"&&e.tool==="search_files");
   hit.details=hit.details.replace('"size":70000','"size":1');

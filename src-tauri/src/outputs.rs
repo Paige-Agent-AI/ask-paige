@@ -37,7 +37,7 @@ pub(crate) struct Output {
     // Transient validated-receipt metadata only. Never include workbook
     // data in the Outputs list or treat it as a cached read grant.
     #[serde(skip)]
-    workbook: Option<Value>,
+    document: Option<Value>,
     decision: Decision,
     can_reveal: bool,
     // List-level status on each verified row keeps the existing array contract.
@@ -116,7 +116,11 @@ fn candidate(chat: &Chat, event: &ExecutionEvent, turn: &str, completed: bool) -
                 "html" | "htm" => Preview::Html,
                 _ => Preview::Text,
             },
-            word_report::CREATE if ext == "docx" && details["report"].is_object() => Preview::None,
+            word_report::CREATE if ext == "docx" && details["report"].is_object() => {
+                if details["report"]["blocks"].is_array() && details["report"]["sources"].is_array() {
+                    Preview::Text
+                } else { Preview::None }
+            }
             spreadsheet::CREATE if ext == "xlsx" && details["workbook"].is_object() => {
                 if details["workbook"]["sheets"].is_array() { Preview::Text } else { Preview::None }
             }
@@ -134,7 +138,11 @@ fn candidate(chat: &Chat, event: &ExecutionEvent, turn: &str, completed: bool) -
     let id = hex::encode(Sha256::digest(key));
     Some(Output {
         decision: decision(chat, turn, &path, &hash, Some(&id)),
-        workbook: (tool==spreadsheet::CREATE).then(||details["workbook"].clone()),
+        document: match tool {
+            spreadsheet::CREATE => Some(details["workbook"].clone()),
+            word_report::CREATE => Some(details["report"].clone()),
+            _ => None,
+        },
         id, turn_id: turn.into(), path, sha256: hash, bytes, timestamp: event.timestamp,
         tool: tool.into(), preview, can_reveal: tool != chat_images::RECEIPT && cfg!(windows),
         partial: false,
@@ -197,7 +205,7 @@ fn load(app: &AppHandle, chat: &Chat, row: &Output) -> Result<Vec<u8>, String> {
     } else {
         let root = chat.project_roots.first().ok_or(STALE)?;
         let rel = relative(root, &row.path).ok_or(STALE)?;
-        if row.preview == Preview::None || row.tool == spreadsheet::CREATE {
+        if row.preview == Preview::None || row.document.is_some() {
             broker::workflow_read_verified_bytes(state, root, rel, &row.path, &row.sha256)?
         } else {
             let file = broker::read_workflow_file(state, root, rel, false)?;
@@ -243,10 +251,13 @@ pub(crate) async fn workflow_outputs(app: AppHandle, chat_id: String) -> Result<
 }
 
 fn preview_bytes(row:&Output, bytes:Vec<u8>) -> Result<Vec<u8>,String> {
-    if row.tool!=spreadsheet::CREATE {return Ok(bytes);}
+    let Some(receipt) = row.document.as_ref() else { return Ok(bytes); };
     verified(row,&bytes)?;
-    let book=spreadsheet::Workbook::reopen_native(&bytes,row.workbook.as_ref().ok_or(STALE)?)?;
-    Ok(book.readback().into_bytes())
+    match row.tool.as_str() {
+        spreadsheet::CREATE => Ok(spreadsheet::Workbook::reopen_native(&bytes,receipt)?.readback().into_bytes()),
+        word_report::CREATE => Ok(word_report::Report::readback(&bytes,receipt)?.into_bytes()),
+        _ => Err(STALE.into()),
+    }
 }
 
 #[tauri::command]
@@ -443,7 +454,7 @@ mod tests {
         let row=selected(&c,&id).unwrap();
         let wire=serde_json::to_value(&row).unwrap();
         assert_eq!(wire["preview"],"text");
-        assert!(wire.get("workbook").is_none());
+        assert!(wire.get("workbook").is_none() && wire.get("document").is_none());
         let result=String::from_utf8(preview_bytes(&row,bytes.clone()).unwrap()).unwrap();
         assert!(result.contains("B2 —   C2 0") && result.contains("A3 FALSE   B3 TRUE"));
         assert!(result.contains("A2 \"=literal\""));
@@ -452,6 +463,33 @@ mod tests {
         assert!(preview_bytes(&row,changed).is_err());
         c.no_project=true;
         assert!(selected(&c,&id).is_err());
+    }
+
+    #[test]
+    fn word_readback_requires_its_own_workflow_and_current_file() {
+        let mut c=chat();
+        let root=c.project_roots[0].clone();
+        let sources=std::collections::BTreeMap::from([("src".into(),crate::workbench_plan::Source {
+            title:"Reference".into(), url:"https://example.org/source".into(),sha256:"reference-digest".into()
+        })]);
+        let report=word_report::Report::from_markdown("# My report\nResult [src].",&sources).unwrap();
+        let bytes=report.to_docx().unwrap();
+        let event=&mut c.execution[0];
+        event.tool=word_report::CREATE.into();
+        event.details=json!({"outcome":event.outcome,"readback_verified":true,
+            "path":Path::new(&root).join("research.docx"),"after_sha256":hex::encode(Sha256::digest(&bytes)),
+            "report":report}).to_string();
+        assert!(candidates(&c).is_empty());
+        c.workflow_runs.push(serde_json::from_value(json!({"turn_id":"turn","requested_at":1,
+            "template":"research_v1","word_report":true,"workspace_root":root})).unwrap());
+        let row=candidates(&c).remove(0);
+        assert_eq!(row.preview,Preview::Text);
+        assert!(!serde_json::to_string(&row).unwrap().contains("Result"));
+        let content=String::from_utf8(preview_bytes(&row,bytes.clone()).unwrap()).unwrap();
+        assert!(content.contains("Result [1].") && content.contains("[1] Reference https://example.org/source"));
+        assert!(preview_bytes(&row,bytes[1..].to_vec()).is_err());
+        c.project_roots.clear();
+        assert!(selected(&c,&row.id).is_err());
     }
 
     #[test]
