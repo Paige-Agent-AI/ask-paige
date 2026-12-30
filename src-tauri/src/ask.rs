@@ -2714,6 +2714,10 @@ pub(crate) fn source_lookup(
                 receipt["dependency_review"]=review;
                 if receipt.to_string().len()>MAX_MESSAGE_CHARS {
                     receipt.as_object_mut().unwrap().remove("dependency_review");
+                    // Round-6 M-2: withheld evidence is DISCLOSED evidence. The same
+                    // never-silent standard the lane applies to truncation applies to
+                    // size-budget removal of an auxiliary key.
+                    receipt["dependency_review_withheld"] = serde_json::json!(true);
                 }
             }
             Ok(receipt)
@@ -10975,10 +10979,9 @@ mod go48 {
         // Names straight out of the production predicates' own source text - the single
         // authority for what CAN be advertised. A name added here without a dispatcher arm
         // fails below even if no tool definition exists for it yet.
-        let quoted_names = |fn_head: &str| -> Vec<String> {
-            let body = tslice(ASK_SOURCE, fn_head);
+        let extract = |text: &str| -> Vec<String> {
             let mut out: Vec<String> = Vec::new();
-            let mut rest: &str = &body;
+            let mut rest = text;
             while let Some(q) = rest.find('\"') {
                 rest = &rest[q + 1..];
                 if let Some(q2) = rest.find('\"') {
@@ -10992,9 +10995,24 @@ mod go48 {
             }
             out
         };
+        let quoted_names = |fn_head: &str| -> Vec<String> { extract(&tslice(ASK_SOURCE, fn_head)) };
         let mut predicate_names = quoted_names("fn sovereign_read_surface_allows(");
         for n in quoted_names("fn awareness_tool(") {
             if !predicate_names.iter().any(|p| p == &n) { predicate_names.push(n); }
+        }
+        // L-1 (round-6): read_exchange's recall allow-list in continuation.rs is a
+        // hand-maintained copy - the exact list-rot pattern round 5 punished. Drift fails
+        // closed (new reads simply lose recall), but it must not silently DISAGREE with the
+        // live predicates: every recall-allowed name must still pass a surface predicate.
+        const CONT_SOURCE: &str = include_str!("continuation.rs");
+        let cstart = CONT_SOURCE.find("\"list_files\" | \"search_files\" | \"read_file\"")
+            .expect("read_exchange recall allow-list vanished from continuation.rs - relocate this pin");
+        let rend = cstart + CONT_SOURCE[cstart..].find(") =>").unwrap_or(300);
+        let recall = extract(&CONT_SOURCE[cstart..rend]);
+        assert!(!recall.is_empty(), "recall allow-list extraction found nothing - scan is blind");
+        for n in &recall {
+            assert!(predicate_names.iter().any(|p| p == n),
+                "read_exchange grants recall to {n}, which no surface predicate admits anymore");
         }
         assert!(predicate_names.len() >= 13,
             "predicate extraction found only {} names - the scan is blind if the predicates move format", predicate_names.len());
