@@ -1,5 +1,9 @@
 //! Workbench Outputs. The renderer can select a receipt, never a filesystem path.
 
+// Exercise the receiving adapter locally until the shared dispatcher is integrated.
+#[cfg(test)]
+pub(crate) mod authoring;
+
 use crate::broker::{self, BrokerState};
 use crate::chats::{Chat, ChatsStore, ExecutionEvent};
 use crate::{chat_images, pdf_report, spreadsheet, visual_qa, word_report};
