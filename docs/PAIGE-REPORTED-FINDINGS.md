@@ -92,3 +92,6 @@ same-exe relaunch restores+focuses the existing window via EnumWindows/OpenProce
 and exits; different exe paths (Z1 zones) stay independent by construction; fail-open when the
 guard cannot enumerate (never invisible-boot); fixture/QA runs exempt; 3 unit tests, 411/411+2.
 Not in RC22c (scope frozen before this was reported) - lives in the next artifact.
+
+## F-07 (2026-12-30, OWNER-reported screenshot) - 'private connection couldn't be restored' in every new chat  [SEVERITY: HIGH - intelligence unavailable]
+Lane verification: TRUE outage with a verified four-link cause chain (orphan-holding port -> blocked -Enroll -> relay cannot boot without anchor -> silent death loop, no log). Repaired at 16:55:37 ET via sanctioned -Enroll + scheduled task; supervisor ancestry verified; promote.ps1 hardened (tree-kill, port-release wait, proof-based tolerance, dual-proof 'synced'). Owner UX note: banner + draft-retention + 'nothing was sent' wording were CORRECT product behavior under outage - keep. Open decision for owner: whether FounderRelay should auto-enroll a missing anchor when all pins verify (security-spine change; not done).
