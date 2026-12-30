@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { liveRows, savedRows, notificationWindow, legacyRows } from "../src/ask/activityProjection.ts";
+import { interruptedWithoutReply, liveRows, savedRows, notificationWindow, legacyRows } from "../src/ask/activityProjection.ts";
 
 test("legacy fallbacks do not render arbitrary summaries or unknown tool names",()=>{
  const rows=legacyRows([{tool:"PRIVATE",ok:false,summary:"PRIVATE"}]);
@@ -14,6 +14,28 @@ const event=(kind,tool,outcome,details={})=>({
   timestamp:1, gateway:"private", model:"test", summary:"PRIVATE"
 });
 const receipt=(...args)=>({receipt:event(...args)});
+
+test("native interruptions remain visible even if no assistant reply was saved",()=>{
+ for(const [tool,outcome,state] of [["task_paused","paused","Paused"],["turn_ended","failed","Failed"],["turn_ended","cancelled","Cancelled"]]){
+   const events=[event("tool","read_file","ok"),event("model_turn",tool,outcome)];
+   assert.equal(interruptedWithoutReply(events,new Set(["T2"]),"T1"),true);
+   assert.equal(interruptedWithoutReply(events,new Set(["T1"]),"T1"),false);
+   assert.equal(interruptedWithoutReply(events,new Set(),"T1","T1"),false);
+   assert.equal(interruptedWithoutReply(events,new Set(),"T2"),false);
+   const rows=savedRows(events,"T1");
+   assert.deepEqual(rows.at(-1),{index:1,title:"Work",state,attention:true});
+   assert.equal(JSON.stringify(rows).includes("PRIVATE"),false);
+ }
+});
+
+test("retry is a request, never a success or permission to resume",()=>{
+ const retry=event("model_turn","model_recovery","retrying");
+ const events=[retry,retry,event("model_turn","turn_ended","ok"),
+   event("model_turn","model_round","failed"),event("model_turn","task_paused","cancelled")];
+ assert.equal(interruptedWithoutReply(events,new Set(),"T1"),false);
+ assert.deepEqual(savedRows(events,"T1").map(x=>x.state),["Retry requested","Retry requested"]);
+ assert.deepEqual(liveRows(events.map(receipt=>({receipt})),"T1"),savedRows(events,"T1"));
+});
 function feed(){
   const window=notificationWindow(), events=[];
   const accept=(report)=>{if(report) events.push({report});};
@@ -76,7 +98,7 @@ test("verified saved history has no stale approvals, unsupported successes or le
 });
 test("after restart preserve repeated effects and distinguish target check from a new write",()=>{
  const e=event("tool","create_excel_workbook","target_verified",verified);
- const trace=[event("workflow","task_paused","paused"),e,e,{...e,turn_id:"T2"}];
+ const trace=[event("model_turn","task_paused","paused"),e,e,{...e,turn_id:"T2"}];
  assert.deepEqual(savedRows(JSON.parse(JSON.stringify(trace)),"T1").map(r=>r.state),["Paused","Target verified","Target verified"]);
  assert.deepEqual(savedRows(trace,""),[]);
 });

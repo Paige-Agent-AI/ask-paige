@@ -80,7 +80,27 @@ function contradicts(data:Record<string, unknown>, outcome:string) {
     (data.status !== undefined && data.status !== outcome && data.status !== "ok");
 }
 
+// Native interruption receipts may precede a final reply by an entire restart.
+// Never infer a pause, cancellation or recovery from generated prose.
+function interrupted(e:ExecutionEvent) {
+  return e.kind === "model_turn" && (
+    (e.tool === "task_paused" && e.outcome === "paused") ||
+    (e.tool === "turn_ended" && (e.outcome === "cancelled" || e.outcome === "failed")));
+}
+
+export function interruptedWithoutReply(events:readonly ExecutionEvent[], replies:ReadonlySet<string>,
+  turn:string, liveTurn?:string|null) {
+  return id(turn) && turn !== liveTurn && !replies.has(turn) &&
+    events.some(e => e.turn_id === turn && interrupted(e));
+}
+
 function fromReceipt(e:ExecutionEvent, index:number): ActivityRow | undefined {
+  if (e.kind === "model_turn") {
+    if (interrupted(e)) return row(index,e.tool,states.get(e.outcome)!);
+    if (e.tool === "model_recovery" && e.outcome === "retrying")
+      return {index,title:"Reply",state:"Retry requested",attention:false};
+    return;
+  }
   if (e.kind === "workflow" && e.tool === "final_answer" && ["complete","answered"].includes(e.outcome)) return;
   if (!["tool_start","tool","plan","approval","handoff","recovery"].includes(e.kind) &&
       !(e.kind === "workflow" && ["task_paused","turn_ended","final_answer","visual_proposal"].includes(e.tool))) return;

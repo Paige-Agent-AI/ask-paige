@@ -1,5 +1,5 @@
 import { finishReviewWrites, reviewWriteOpen } from "../ask/useReviewDraft";
-import { liveRows, savedRows, legacyRows } from "../ask/activityProjection";
+import { interruptedWithoutReply, liveRows, savedRows, legacyRows } from "../ask/activityProjection";
 import { TurnActivity } from "../ask/TurnActivity";
 import { useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { rememberReading, restoreReading } from "../ask/desktopReading";
@@ -826,6 +826,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     || (activeChatId !== null && getHostedChatMode(activeChatId) === "temporary")
     || (activeChatId === null && temporaryDraft));
   const messages = activeChat?.messages;
+  const replyTurns = useMemo(() => new Set((messages ?? []).flatMap(m =>
+    m.role === "assistant" && m.turn_id ? [m.turn_id] : [])), [messages]);
   useEffect(() => {
     const sent = submittedVoice.current;
     if (!sent || ask.settledTurn !== sent.turn || sent.chat !== activeChatId) return;
@@ -2015,8 +2017,18 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     || (savedTask && (pinnedWorkspace || !waitingForWorkspace)) || (pinnedWorkspace && workflowDraft)
     || staged.pending || staged.entries.length || attachments.length
     || contextRefs.length || broker.status?.pending_proposals);
+  // All callers hold withChatAction. Keep the editor read-only while waiting
+  // for its last acknowledged write, before changing its key or authorization.
+  const allowReviewTransition = async () => {
+    if (hosted || !activeChatId || await finishReviewWrites(activeChatId)) return true;
+    setChatError("The latest edit is still open. Check Versions before continuing.");
+    navigation?.navigate({screen:"ask",chat:activeChatId,panel:"Versions"},true);
+    return false;
+  };
+
   const detachProject = () => void withChatAction(async () => {
     if (hosted || !activeChatId || !pinnedWorkspace || projectChangeBlocked) return;
+    if (!(await allowReviewTransition())) return;
     const chat = await invoke<Chat>("chat_pin_workspace", {
       id: activeChatId, root: pinnedWorkspace, detach: true,
     });
@@ -2043,6 +2055,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     const root = fromHome ? await invoke<string | null>("project_pick_folder", { startInHome: true })
       : folder ?? await invoke<string | null>("project_pick_folder");
     if (!root || (!folder && saveHome(root))) return;
+    if (!(await allowReviewTransition())) return;
     if (!authorizeOnly && activeChatId) {
       const chat = await invoke<Chat>("chat_pin_workspace", { id: activeChatId, root, openFolder: true });
       if (chat.id !== activeChatId || chat.project_roots.length !== 1 || chat.no_project) {
@@ -2090,11 +2103,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   };
 
   const openSelectedChat = useEffectEvent((id: string) => void withChatAction(async () => {
-    if (!hosted && activeChatId !== id && !(await finishReviewWrites(activeChatId))) {
-      setChatError("The latest edit is still open. Check Versions before leaving this chat.");
-      navigation?.navigate({screen:"ask",chat:activeChatId,panel:"Versions"},true);
-      return;
-    }
+    if (activeChatId !== id && !(await allowReviewTransition())) return;
     if (activeChatId === id) {
       if (compactHistory) setLeftOpen(false);
       if (compact) setRightOpen(false);
@@ -2282,6 +2291,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
   const setArchived = (id: string | null, archived: boolean) => void withChatAction(async () => {
     if (!id) return;
+    if (id === activeChatId && !(await allowReviewTransition())) return;
     await invoke("chat_archive", { id, archived });
     setOpenOptionsId(null);
     if (id === activeChatId) setShowArchived(archived);
@@ -2292,6 +2302,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const deleteChat = (id: string) => void withChatAction(async () => {
     if (!id) return;
     if (!confirm("Delete this chat and its history? This cannot be undone.")) return;
+    if (id === activeChatId && !(await allowReviewTransition())) return;
     await invoke("chat_delete", { id });
     drafts.current.delete(id);
     setChatModels((previous) => Object.fromEntries(Object.entries(previous).filter(([chatId]) => chatId !== id)));
@@ -2789,7 +2800,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               const skillSearch = connectorReceipt?.gateway === "skills-discovery" && connectorReceipt.outcome === "ok"
                 ? readReceipt(connectorReceipt).discovery as SkillSearch | undefined : undefined;
               const evidence = evidenceOf(m);
-              const records = !hosted && m.role === "assistant" && m.turn_id ? savedRows(evidence,m.turn_id) : [];
+              const interrupted = !hosted && m.role === "user" && !!m.turn_id &&
+                interruptedWithoutReply(evidence,replyTurns,m.turn_id,showLiveReply ? ask.activeTurnId : null);
+              const records = !hosted && (m.role === "assistant" || interrupted) && m.turn_id ? savedRows(evidence,m.turn_id) : [];
               const turnEvidence = m.role === "user" ? evidence : [];
               const tools = m.role === "assistant" ? toolNamesOf(evidence) : [];
               const windowed = m.role === "assistant" && evidence.some(event => {
@@ -2848,9 +2861,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   </div>
                 )}
                 {windowed && <div className="ask-download-status">Used recent messages for this reply. Your full chat is saved.</div>}
-                {!hosted && m.role === "assistant" && m.turn_id && activeChat?.recorded_turn_ids.includes(m.turn_id) &&
+                {!hosted && m.turn_id && activeChat && (interrupted || (m.role === "assistant" && activeChat.recorded_turn_ids.includes(m.turn_id))) &&
                   <TurnActivity key={JSON.stringify(["activity",activeChat.id,m.turn_id])} rows={records.length ? records : legacyRows(m.tool_events ?? [])}
-                    inspect={records.length ? button=>showEvidence(m.turn_id ?? null,"Activity",button) : undefined} />}
+                    inspect={!interrupted && records.length ? button=>showEvidence(m.turn_id ?? null,"Activity",button) : undefined} />}
                 {hosted && tools.length > 0 && (
                   <div className="ask-msg-evidence-inline" title={tools.join(", ")}>Confirmed tools: {tools.join(", ")}</div>
                 )}
@@ -2894,7 +2907,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                     {hasCommands && <button className="ask-whatpdid-toggle" onClick={() => showEvidence(m.turn_id ?? null, "Terminal")}>View command output</button>}
                   </div>
                 )}
-                {m.role === "user" && m.turn_id?.split("-").length === 4 && !runVisible && savedTask?.turn_id !== m.turn_id &&
+                {!interrupted && m.role === "user" && m.turn_id?.split("-").length === 4 && !runVisible && savedTask?.turn_id !== m.turn_id &&
                   !activeChat?.recorded_turn_ids.includes(m.turn_id) && (
                   <div className="ask-msg-model">Turn interrupted. Check the recorded activity before retrying.</div>
                 )}

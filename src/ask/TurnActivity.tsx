@@ -18,7 +18,8 @@ export function TurnActivity({rows,live=false,inspect}: Props) {
   const conflict=rows.some(r=>r.conflict);
   const attention=rows.filter(r=>r.attention||r.conflict).length;
   const headline=conflict?"Different results need review":live?latest.title+" · "+latest.state
-    : rows.length===1 ? latest.title+" · "+latest.state : rows.length+" activity records";
+    : rows.length===1 ? latest.title+" · "+latest.state
+    : (latest.title==="Work" && latest.attention ? latest.state+" · " : "")+rows.length+" activity records";
   const history=live?rows.slice(0,-3):rows;
   const renderRow=(r:ActivityRow)=><li key={r.index} className="ask-activity-row">
     <span className="pta-title">{r.title}</span>
