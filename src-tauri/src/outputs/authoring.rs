@@ -1049,6 +1049,66 @@ fn recover(
     Ok(Some((inputs, hash)))
 }
 
+/// Reconcile a Word companion with the exact workbook selected on this turn.
+/// The caller separately checks the live grant and bytes before each write.
+/// Recovery can only compare a reconstructed package with an approved target.
+fn workbook_version(chat: &Chat, t: &Target, messages: &[Value]) -> Result<String, String> {
+    let (inputs, fingerprint) = recover(chat, t, messages)?.ok_or(UNAVAILABLE)?;
+    let rows = select(chat, t, &inputs)?;
+    let [Selected::Document(row)] = rows.as_slice() else {
+        return Err("Select only the verified workbook for this companion report.".into());
+    };
+    if row.tool != spreadsheet::CREATE {
+        return Err(UNAVAILABLE.into());
+    }
+    let expected = json!([{"kind":row.tool, "id":row.id, "turn":row.turn_id, "sha256":row.sha256}]);
+    let mut returned = false;
+    for event in chat.execution.iter().filter(|e|
+        e.turn_id.as_deref() == Some(t.turn) && e.tool == "model_round") {
+        let data: Value = serde_json::from_str(&event.details).map_err(|_| UNAVAILABLE)?;
+        let receipt = &data["selected_inputs"];
+        if receipt["references"] != expected || receipt["source_sha256"] != fingerprint
+            || !["messages_sha256","source_sha256"].iter().all(|key|
+                receipt[*key].as_str().is_some_and(|s| s.len() == 64 &&
+                    s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))) {
+            return Err(UNAVAILABLE.into());
+        }
+        returned = event.outcome == "tools_returned" && data["returned_tool_calls"] == 1;
+    }
+    if !returned {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(row.sha256.clone())
+}
+
+/// The durable checkpoint stores the pre-dispatch system text. Derive the
+/// same two-message head for dispatch and for verification after restart.
+/// Never edit the saved messages or infer authorization from their content.
+pub(crate) fn document_header(context: &str, limit: u64) -> String {
+    format!("{context}\nUse at most {limit} tool calls per response. Split larger batches across separate rounds.\n")
+}
+
+fn checkpoint_head(messages: &[Value], limit: u64) -> Result<Vec<Value>, String> {
+    let mut head = messages.get(..2).ok_or(UNAVAILABLE)?.to_vec();
+    if head[0]["role"] != "system" || head[1]["role"] != "user" {
+        return Err(UNAVAILABLE.into());
+    }
+    head[0]["content"] = Value::String(document_header(
+        head[0]["content"].as_str().ok_or(UNAVAILABLE)?, limit,
+    ));
+    Ok(head)
+}
+
+pub(crate) fn workbook_report(
+    chat_id: &str, saved: &crate::continuation::Checkpoint, markdown: &str, limit: u64,
+) -> Result<word_report::Report, String> {
+    let target = Target::new(chat_id, &saved.turn_id, saved.root.as_deref().ok_or(UNAVAILABLE)?,
+        &saved.model.gateway, &saved.model.id);
+    let head = checkpoint_head(&saved.messages, limit)?;
+    let sha = ChatsStore::read_outputs(chat_id, |chat| workbook_version(chat, &target, &head))?;
+    word_report::Report::from_workbook(markdown, &sha)
+}
+
 fn file_id(t: &Target, turn: &str, path: &str, hash: &str) -> Result<String, String> {
     Ok(hex::encode(Sha256::digest(
         serde_json::to_vec(&(t.chat, t.root, turn, path, hash)).map_err(|_| UNAVAILABLE)?,
@@ -1456,6 +1516,78 @@ mod journeys {
                 )
             };
             let p = reopen(&c, &bytes).unwrap();
+            if tool == spreadsheet::CREATE {
+                let target = Target::new("chat", "now", &r, "test-harness", "fixture");
+                let mut bound = c.clone();
+                let mut round = bound.execution[1].clone();
+                round.turn_id = Some("now".into());
+                round.timestamp = bound.execution.last().unwrap().timestamp + 1;
+                let mut detail: Value = serde_json::from_str(&round.details).unwrap();
+                detail["selected_inputs"] = p.receipt.clone();
+                round.details = detail.to_string();
+                bound.execution.push(round);
+                let version = |chat: &Chat| workbook_version(chat, &target, &prompt());
+                assert!(version(&c).is_err());
+                let reopened: Chat = serde_json::from_slice(&serde_json::to_vec(&bound).unwrap()).unwrap();
+                scope(&reopened, &target).expect("current document scope");
+                assert_eq!(p.receipt["request_sha256"], request_digest(&target, &prompt()).unwrap());
+                assert!(target.matches(reopened.execution.last().unwrap()));
+                assert_eq!(p.receipt["source_sha256"].as_str().unwrap().len(), 64);
+                assert_eq!(suggest(&reopened, &target).unwrap(), proposed);
+                let (refs, _) = recover(&reopened, &target, &prompt()).expect("source recovery").unwrap();
+                assert_eq!(refs, input);
+                assert_eq!(version(&reopened).unwrap(), row.sha256);
+                let report = word_report::Report::from_workbook("# Inventory\nCounts [workbook].", &version(&reopened).unwrap()).unwrap();
+                let package = report.to_docx().unwrap();
+                assert!(word_report::Report::readback(&package, &json!(report)).unwrap().contains(&row.sha256));
+                // Use the real pre-dispatch checkpoint shape. Header expansion
+                // happens after saving, for both the first turn and restart.
+                let raw = prompt();
+                let original = raw.clone();
+                let mut sent = raw.clone();
+                sent[0]["content"] = json!(document_header("stable", 8));
+                let system = sent[0]["content"].as_str().unwrap();
+                let forward = Target::new("chat","now",&r,"test-harness","fixture")
+                    .with_native_system(system);
+                let selected = assemble(&c, &forward, &input, &sent, |_| panic!(),
+                    |_| Ok(bytes.clone())).unwrap();
+                let mut prior = reopened.clone();
+                let event = prior.execution.last_mut().unwrap();
+                let mut d: Value = serde_json::from_str(&event.details).unwrap();
+                d["selected_inputs"] = selected.receipt;
+                event.details = d.to_string();
+                assert!(workbook_version(&prior, &target, &raw).is_err());
+                let mut durable = raw.clone();
+                durable.push(json!({"role":"assistant","tool_calls":[]}));
+                for saved in [raw.clone(), serde_json::from_slice(&serde_json::to_vec(&durable).unwrap()).unwrap()] {
+                    let head = checkpoint_head(&saved, 8).unwrap();
+                    assert_eq!(head, sent);
+                    assert_eq!(workbook_version(&prior, &target, &head).unwrap(), row.sha256);
+                    assert!(workbook_version(&prior, &target, &checkpoint_head(&saved, 7).unwrap()).is_err());
+                    let mut different = head.clone();
+                    different[1]["content"] = json!("Other task");
+                    assert!(workbook_version(&prior, &target, &different).is_err());
+                    assert!(workbook_version(&prior, &target, &checkpoint_head(&head, 8).unwrap()).is_err());
+                }
+                assert_eq!(raw, original);
+                for key in ["id","kind","turn","sha256"] {
+                    let mut changed = reopened.clone();
+                    let last = changed.execution.last_mut().unwrap();
+                    let mut d: Value = serde_json::from_str(&last.details).unwrap();
+                    d["selected_inputs"]["references"][0][key] = json!("not-authorized");
+                    last.details = d.to_string();
+                    assert!(version(&changed).is_err(), "{key}");
+                }
+                let mut changed = reopened.clone();
+                changed.execution.last_mut().unwrap().details = json!({
+                    "reported_model":"fixture","http_status":200,"finish_reason":"tool_calls",
+                    "returned_tool_calls":1,"selected_inputs":p.receipt
+                }).to_string();
+                assert!(version(&changed).is_err(), "missing provider must not imply matching route");
+                let mut changed = reopened;
+                changed.execution.last_mut().unwrap().model = "other".into();
+                assert!(version(&changed).is_err());
+            }
             // A fresh inspection of the correction must not displace the
             // earlier approved version from the same Work.
             let (fix, _, _) = tests::example();

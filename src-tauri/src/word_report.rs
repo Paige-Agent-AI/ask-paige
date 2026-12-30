@@ -12,7 +12,7 @@ pub(crate) const CREATE: &str = "create_word_report";
 pub(crate) fn definition() -> serde_json::Value {
     serde_json::json!({"type":"function","function":{
         "name":CREATE,
-        "description":"Prepare an editable Word report and open owner review. Use a new .docx filename and cite read_official_source results using [source_id].",
+        "description":"Prepare an editable Word report and open owner review. Use a new .docx filename and cite read_official_source results using [source_id]. For a local report based only on one selected workbook, cite [workbook] in a paragraph instead.",
         "parameters":{"type":"object","required":["path","content"],"additionalProperties":false,"properties":{
             "path":{"type":"string","description":"New .docx filename relative to the pinned project"},
             "content":{"type":"string","description":"Report Markdown with one # title, ## sections, one plain paragraph per line and optional - bullets. Use [source_id] to cite. Omit inline formatting, links and a separate references section."}
@@ -34,6 +34,29 @@ struct Block {
 }
 
 impl Report {
+    /// Called only for a verified workbook selected for this turn. The model
+    /// supplies prose and a citation marker, never a digest, filename or URL.
+    pub(crate) fn from_workbook(markdown: &str, sha: &str) -> Result<Self, String> {
+        Self::local_report(markdown, sha, "workbook")
+    }
+
+    fn local_report(markdown: &str, sha: &str, marker: &str) -> Result<Self, String> {
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
+            return Err("Reopen the verified workbook before citing it.".into());
+        }
+        let source = Source {
+            title: format!("Selected workbook · version {}", &sha[..12]),
+            url: String::new(),
+            sha256: sha.to_string(),
+        };
+        let report = Self::parse(markdown, &BTreeMap::from([(marker.to_owned(), source)]))?;
+        if report.title.contains(['[', ']']) ||
+            !report.blocks.iter().any(|b| b.style == "paragraph" && b.text.contains("[1]")) {
+            return Err("Cite the selected workbook in the report text using [workbook].".into());
+        }
+        Ok(report)
+    }
+
     /// Return only the text and reference links reproduced in this exact
     /// generated package. Never open a link or surface unrelated source data.
     pub(crate) fn readback(bytes: &[u8], receipt: &serde_json::Value) -> Result<String, String> {
@@ -60,13 +83,18 @@ impl Report {
             };
             let _ = writeln!(text, "{prefix}{}", block["text"].as_str().ok_or(BAD)?);
         }
-        let report = Self::from_markdown(&text, &cited).map_err(|_| BAD)?;
+        let report = if let Some(local) = cited.get("1").filter(|s| s.url.is_empty()) {
+            Self::local_report(&text, &local.sha256, "1")
+        } else {
+            Self::from_markdown(&text, &cited)
+        }.map_err(|_| BAD)?;
         if serde_json::to_value(&report).map_err(|_| BAD)? != *receipt || report.to_docx()? != bytes {
             return Err(BAD.into());
         }
         text.push_str("\nSources\n");
         for (i, source) in report.sources.iter().enumerate() {
-            let _ = writeln!(text, "[{}] {} {}", i + 1, source.title, source.url);
+            let reference = if source.url.is_empty() { &source.sha256 } else { &source.url };
+            let _ = writeln!(text, "[{}] {} {}", i + 1, source.title, reference);
         }
         Ok(text)
     }
@@ -75,6 +103,13 @@ impl Report {
         markdown: &str,
         sources: &BTreeMap<String, Source>,
     ) -> Result<Self, String> {
+        if sources.values().any(|s| s.url.is_empty()) {
+            return Err("Select a verified source for this report.".into());
+        }
+        Self::parse(markdown, sources)
+    }
+
+    fn parse(markdown: &str, sources: &BTreeMap<String, Source>) -> Result<Self, String> {
         if markdown.len() > 12_000
             || markdown.chars().any(|ch| {
                 (ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
@@ -119,7 +154,7 @@ impl Report {
                     .ok_or("Close each [source_id] citation.")?;
                 let source = sources
                     .get(id)
-                    .ok_or("Use a source ID returned by read_official_source.")?;
+                    .ok_or("Use a verified source ID or [workbook] for a selected workbook.")?;
                 let index = match used.iter().position(|used| *used == id) {
                     Some(index) => index,
                     None => {
@@ -141,7 +176,7 @@ impl Report {
             || !blocks.iter().any(|block| block.style == "paragraph")
             || cited.is_empty()
         {
-            return Err("Provide report paragraphs and cite at least one successfully read official source.".into());
+            return Err("Provide report paragraphs and cite an available verified source.".into());
         }
         Ok(Self {
             title: title.into(),
@@ -163,6 +198,11 @@ impl Report {
         let mut relations = String::from(STYLES_RELATIONSHIP);
         for (index, source) in self.sources.iter().enumerate() {
             let id = index + 1;
+            if source.url.is_empty() {
+                body.push_str(&paragraph("Source", &format!("[{id}] {}", source.title)));
+                body.push_str(&paragraph("Source", &format!("SHA-256 {}", source.sha256)));
+                continue;
+            }
             body.push_str(&format!(
                 r#"<w:p><w:pPr><w:pStyle w:val="Source"/></w:pPr><w:hyperlink r:id="source{id}"><w:r><w:rPr><w:color w:val="254E79"/><w:u w:val="single"/></w:rPr><w:t>{}</w:t></w:r></w:hyperlink></w:p>"#,
                 xml(&format!("[{id}] {}", source.title)),
@@ -383,6 +423,43 @@ const STYLES: &str = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wor
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn workbook_version_is_inert_and_survives_reopen_without_public_sources() {
+        let sha = "0123456789abcdef".repeat(4);
+        let text = "# Field inventory\nThe count was corrected [workbook].\n## Next\n- Verify the count [workbook].";
+        assert!(Report::from_markdown(text, &BTreeMap::new()).is_err());
+        let report = Report::from_workbook(text, &sha).unwrap();
+        let receipt = serde_json::to_value(&report).unwrap();
+        assert_eq!(receipt["sources"], serde_json::json!([{
+            "title":"Selected workbook · version 0123456789ab", "url":"", "sha256":sha
+        }]));
+        let bytes = report.to_docx().unwrap();
+        let text = Report::readback(&bytes, &receipt).unwrap();
+        assert!(text.contains("corrected [1]."));
+        assert!(text.contains(&sha));
+        let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut rel = String::new();
+        zip.by_name("word/_rels/document.xml.rels").unwrap().read_to_string(&mut rel).unwrap();
+        assert!(!rel.contains("External"));
+        let mut xml = String::new();
+        zip.by_name("word/document.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert!(!xml.contains("w:hyperlink"));
+        assert!(xml.contains(&sha));
+        for (field, value) in [("url","file:///workbook.xlsx"),("title","Unknown"),
+                               ("sha256",&format!("{}{}", &sha[..12], "0".repeat(52)))] {
+            let mut changed = receipt.clone();
+            changed["sources"][0][field] = value.into();
+            assert!(Report::readback(&bytes,&changed).is_err());
+        }
+        for bad in ["# A\nStatus", "# A\nStatus [1]", "# A\n## [workbook]\nStatus",
+                    "# A\nStatus [workbook] [other]", "# A\nStatus [workbook] [1]"] {
+            assert!(Report::from_workbook(bad, &sha).is_err());
+        }
+        for bad in ["", "fake", &"A".repeat(64), &"x".repeat(64)] {
+            assert!(Report::from_workbook("# A\nStatus [workbook]", bad).is_err());
+        }
+    }
 
     #[test]
     fn reopening_preserves_reference_order_and_rejects_unmatched_text_or_links() {

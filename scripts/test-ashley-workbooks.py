@@ -3,6 +3,8 @@ import hashlib
 import io
 import json
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,6 +99,104 @@ class Tests(unittest.TestCase):
         self.assertEqual(result["owner_acceptance"], "unconfirmed")
         self.assertFalse(result["release_authorized"])
 
+
+    def test_inconsistent_companion(self):
+        self.receipt.update(workbooks_matched=True, companion=None, companion_problems=[],
+                            companion_status="not requested", companion_inspection="not requested")
+        self.assertFalse(self.check()["word_verified"])
+        for field, forged in (("companion_status", "receipts matched"),
+                              ("companion_inspection", "required separately"),
+                              ("companion_problems", ["missing"]), ("workbooks_matched", False)):
+            previous = self.receipt[field]
+            self.receipt[field] = forged
+            with self.assertRaises(ValueError):
+                self.check()
+            self.receipt[field] = previous
+        del self.receipt["companion"]
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_cli_redacts_csv(self):
+        bookings = self.paths[3] / "bookings.csv"
+        data = bookings.read_bytes().replace(b"2028-03-10", b"SENSITIVE-DATE")
+        bookings.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        self.key["sources"][0].update(bytes=len(data), sha256=digest)
+        self.receipt["reads"][0]["sha256"] = digest
+        with self.assertRaises(ValueError):
+            self.check()
+        run = subprocess.run([sys.executable, "-I", "-B", Path(__file__).with_name("verify-ashley-workbooks.py"),
+                              *self.paths], capture_output=True, text=True, timeout=20)
+        self.assertEqual(run.returncode, 1)
+        self.assertFalse(json.loads(run.stdout)["verified"])
+        self.assertNotIn("SENSITIVE-DATE", run.stdout + run.stderr)
+        self.assertNotIn(str(self.parent), run.stdout + run.stderr)
+
+    def test_local_companion(self):
+        # Reuse the native format's inert scaffolding; the verifier pins it independently.
+        import re
+        rust = (Path(__file__).resolve().parents[1] / "src-tauri/src/word_report.rs").read_text(encoding="utf-8")
+        def constant(name):
+            return re.search('const ' + name + r': &str = r#"(.*?)"#;', rust, re.S)[1]
+        word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        package = "http://schemas.openxmlformats.org/package/2006/relationships"
+        def relations(body):
+            return f'<Relationships xmlns="{package}">{body}</Relationships>'
+        def paragraph(style, text):
+            return (f'<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr>'
+                    f'<w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>')
+        digest = self.receipt["revision"]["sha256"]
+        body = "".join(paragraph(style, text) for style, text in [
+            ("Title", "Cinema &amp; inventory"), ("Heading1", "Révision"),
+            ("Normal", "A corrected count [1]."), ("Bullet", "•  Check next week."),
+            ("Heading1", "Sources"), ("Source", "[1] Selected workbook · version " + digest[:12]),
+            ("Source", "SHA-256 " + digest)])
+        document = (f'<w:document xmlns:w="{word}" xmlns:r="{rel}"><w:body>{body}'
+                    '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1080" w:right="1260" '
+                    'w:bottom="1080" w:left="1260" w:header="720" w:footer="720" w:gutter="0"/>'
+                    '</w:sectPr></w:body></w:document>')
+        root = f'<Relationship Id="document" Type="{rel}/officeDocument" Target="word/document.xml"/>'
+        preview = ["Cinema & inventory", [["heading", "Révision"], ["paragraph", "A corrected count [1]."],
+                                          ["bullet", "Check next week."]], digest]
+        checksum = hashlib.sha256(json.dumps(preview, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        report = self.paths[3] / "Review.docx"
+        self.receipt.update(workbooks_matched=True, companion_status="receipts matched", companion_problems=[],
+                            companion_inspection="required separately")
+        def write(xml, external=False):
+            with ZipFile(report, "w") as output:
+                output.writestr("word/document.xml", xml)
+                output.writestr("word/styles.xml", constant("STYLES"))
+                output.writestr("[Content_Types].xml", constant("CONTENT_TYPES"))
+                output.writestr("_rels/.rels", relations(root))
+                links = constant("STYLES_RELATIONSHIP")
+                if external:
+                    links += '<Relationship TargetMode="External" Target="https://example.invalid"/>'
+                output.writestr("word/_rels/document.xml.rels", relations(links))
+            data = report.read_bytes()
+            self.receipt["companion"] = dict(path=str(report), bytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
+                turn="report", saved_at=5, block_count=3, text_sha256=checksum, cited_workbook_sha256=digest)
+        write(document)
+        with self.assertRaises(ValueError):
+            self.check()  # the caller cannot silently omit the companion
+        self.paths.append(report)
+        self.assertTrue(self.check()["word_verified"])
+        for old, new in [("corrected", "outdated"), (digest, self.receipt["original"]["sha256"]),
+                         ("[1].", "[2]."), ("<w:r>", "<w:r><w:rPr><w:vanish/></w:rPr>"),
+                         ("<w:body>", "<w:body><w:altChunk/>")]:
+            with self.subTest(change=new):
+                write(document.replace(old, new))
+                with self.assertRaises(ValueError):
+                    self.check()
+        write(document, external=True)
+        with self.assertRaises(ValueError):
+            self.check()
+        for key, value in [("saved_at", 3), ("turn", "revision"), ("cited_workbook_sha256", "0"*64),
+                           ("text_sha256", "f"*64), ("block_count", 2)]:
+            write(document)
+            self.receipt["companion"][key] = value
+            with self.assertRaises(ValueError):
+                self.check()
 
     def test_typed_financial_and_package_failures(self):
         sheet = "xl/worksheets/sheet1.xml"
