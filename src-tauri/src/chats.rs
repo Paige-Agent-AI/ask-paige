@@ -1071,7 +1071,8 @@ impl Chat {
 
     fn latest_project_memory(&self, root: &str) -> Option<ProjectMemoryEntry> {
         let from_research = |e: &ExecutionEvent| matches!(e.tool.as_str(),
-            crate::workbench_plan::RESEARCH | crate::web_search::READ_TOOL | "web_search");
+            crate::workbench_plan::RESEARCH | crate::web_search::READ_TOOL
+                | crate::web_search::SEARCH_TOOL | "web_search");
         // A title may have been generated from the first prompt even when a
         // later, unrelated command is the most recent verified step.
         let hide_title = self.execution.iter().any(from_research);
@@ -1640,6 +1641,10 @@ mod tests {
         let later=mixed.latest_project_memory(root).unwrap();
         assert_eq!(later.verified_steps,["Command exited successfully"]);
         assert!(!serde_json::to_string(&later).unwrap().contains("PRIVATE_TITLE"));
+        mixed.execution[0].tool=crate::web_search::SEARCH_TOOL.into();
+        let searched=mixed.latest_project_memory(root).unwrap();
+        assert_eq!(searched.verified_steps,["Command exited successfully"]);
+        assert!(!serde_json::to_string(&searched).unwrap().contains("PRIVATE_TITLE"));
         assert!(reopened.recent_project_memory(&destination.id, r"C:\Desktop-other").is_empty());
         // A legacy chat can provide exact worktree evidence from a native
         // command receipt, but a legacy prose-only turn cannot prove scope.
