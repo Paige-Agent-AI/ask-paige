@@ -149,3 +149,27 @@ df50651 consumed 8adde0f, and merge-tree 8adde0f + df50651 is CLEAN. One integra
   (removal-on-budget must not flip a partial window to appearing whole).
 - matched-mode grader: confirm it runs against REAL receipts on the promoted artifact during
   the idle window (L3 extension), not only synthetic fixtures.
+
+## 8. Solution-Oriented Intelligence + Capacity Performance (owner adoption, Dec 29 late ET)
+
+The owner adopted two further records - **Solution-Oriented Intelligence Standard** and
+**PAIGE Capacity Performance Framework** - and reframed qualification away from "tools exist"
+toward six customer-visible outcomes. Linear bodies are unreadable from this seat (API limit)
+and the local reference copy predates the adoption, so this section reconciles the OWNER
+MESSAGE text directly and flags byte-level canonical mapping as pending the owner's synced
+reference file (same procedure that resolved the v1.0 reference).
+
+| Required demonstration | Where this program already provides it | What must be ADDED |
+|---|---|---|
+| Understands the customer objective | Matched Plan/Build traces (grader in RC17 lineage) | J-174 brief already forbids pre-named files - comprehension IS the test |
+| Discovers and uses qualified, authorized resources | Registry + grants + advertise==dispatch; scoped discovery/search | J-176 four-way investigation on the live profile (0/0/0) |
+| Displays meaningful, truthful execution progress | Codex terminal/runProgress work (output_complete, cancelled, withheld states) | L3 assertion: progress lines must match receipt stream, incl. refusal receipts |
+| Recovers from recoverable operational failures | Restart/resume + checkpoint invalidation (07e029a), relay auto-re-enroll | J-175 step 3 (recovery continuity) + interrupted-command live probe |
+| Identifies feasible alternatives / proposes missing capabilities | Refused-receipt named outcomes; awareness honesty text | New scenario J-177: deny a capability route, she must propose the remedy, not fake the act |
+| Completes, verifies, preserves the resulting Work | Work/continuity machinery; commit-verified flows | J-174 final phase: Work retained + reopened post-restart, byte-verified |
+
+Capacity performance: measurable enterprise capacity maps to the existing nine-tier maturity +
+twenty-domain portfolio; the six outcomes above become the acceptance SHAPE of each domain
+demonstration, not new denominators. Authorization, security, and independent assurance are
+explicitly preserved: every row above still runs under native approvals, non-author review,
+and owner-executed promotion.
