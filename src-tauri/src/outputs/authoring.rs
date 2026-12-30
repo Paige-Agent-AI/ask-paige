@@ -5,6 +5,8 @@
 use super::*;
 use crate::{broker::discovery, workbench_plan};
 
+#[path = "public_read.rs"]
+mod public_read;
 #[path = "recovery.rs"]
 pub(crate) mod recovery;
 
@@ -16,6 +18,7 @@ const MAX_INPUT_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
+    Public(public_read::Page),
     File {
         turn: String,
         path: String,
@@ -586,6 +589,7 @@ fn verify_read(
 }
 
 enum Selected<'a> {
+    Public(&'a public_read::Page, Value),
     File(&'a str, &'a str, &'a str),
     Document(Output),
     Recheck(&'a str, &'a str, &'a str),
@@ -600,6 +604,13 @@ fn select<'a>(chat: &Chat, t: &Target, inputs: &'a [Input]) -> Result<Vec<Select
     let mut set = Vec::new();
     for input in inputs {
         match input {
+            Input::Public(page) => {
+                let data = page.verify(chat, pos)?;
+                if !seen.insert(("public", data["url"].as_str().ok_or(UNAVAILABLE)?.to_owned())) {
+                    return Err(UNAVAILABLE.into());
+                }
+                set.push(Selected::Public(page, data));
+            }
             Input::File { turn, path, sha256 } => {
                 verify_read(chat, t, turn, path, sha256, pos)?;
                 if !seen.insert(("file", path.to_lowercase())) {
@@ -672,6 +683,7 @@ fn select<'a>(chat: &Chat, t: &Target, inputs: &'a [Input]) -> Result<Vec<Select
     let mut turns = HashSet::from([t.turn]);
     for item in &set {
         turns.insert(match item {
+            Selected::Public(page, _) => page.turn.as_str(),
             Selected::File(id, ..) | Selected::Recheck(id, ..) => *id,
             Selected::Document(row) => row.turn_id.as_str(),
         });
@@ -803,6 +815,7 @@ fn assemble(
     let mut remaining = MAX_INPUT_BYTES;
     for source in set {
         let (reference, item) = match source {
+            Selected::Public(page, data) => (page.reference(), data),
             Selected::File(turn, path, hash) => {
                 let f = read(path)?;
                 if relative(t.root, &f.path).ok_or(CHANGED)?.replace('\\', "/") != path
@@ -905,6 +918,22 @@ fn suggest(chat: &Chat, t: &Target) -> Result<Vec<(Input, String)>, String> {
             || chat.messages[pos - 2].turn_id.as_ref() != Some(turn)
         {
             break;
+        }
+        // A direct public read has connector_turn receipts, not a prior model
+        // response. Never use the model-turn validator or treat it as a catalog
+        // citation. Only this native suggestion path can select its exact bytes.
+        if chat.messages[pos - 1].gateway.as_deref() == Some(crate::web_search::READ_ROUTE) {
+            let Ok((page, label, data)) = public_read::resolve(chat, turn, pos) else {
+                // A failed or legacy read does not license a jump to an older copy.
+                break;
+            };
+            let key = format!("public:{}",data["url"].as_str().ok_or(UNAVAILABLE)?);
+            if offered.insert(key) {
+                all.push((Input::Public(page), label));
+                if all.len() > 32 { return Err(SIZE.into()); }
+            }
+            pos -= 2;
+            continue;
         }
         let mut offers = Vec::new();
         let mut seen = HashSet::new();
@@ -1071,6 +1100,7 @@ fn recover(
         let mut found = None;
         for (input, _) in &choices {
             let matches = match input {
+                Input::Public(page) => page.reference() == *r,
                 Input::Document { id } => r["id"] == *id,
                 Input::Official {
                     turn,
@@ -1266,7 +1296,7 @@ impl<'a> Binding<'a> {
                         }
                         load(app, chat, &row)?;
                     }
-                    Selected::Recheck(..) => {}
+                    Selected::Public(..) | Selected::Recheck(..) => {}
                 }
             }
             Ok(())
