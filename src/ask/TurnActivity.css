@@ -20,7 +20,7 @@
   border: 0;
   padding: var(--pd-space-1);
   border-radius: var(--pd-radius-sm);
-  color: var(--pd-action);
+  color: var(--pd-accent);
   font: inherit;
   font-weight: 600;
   text-align: start;

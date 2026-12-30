@@ -1,4 +1,6 @@
 import { finishReviewWrites, reviewWriteOpen } from "../ask/useReviewDraft";
+import { interruptedWithoutReply, liveRows, savedRows, legacyRows } from "../ask/activityProjection";
+import { TurnActivity } from "../ask/TurnActivity";
 import { useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { rememberReading, restoreReading } from "../ask/desktopReading";
 import { HostAdapterError, invoke } from "../adapter/core";
@@ -824,6 +826,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     || (activeChatId !== null && getHostedChatMode(activeChatId) === "temporary")
     || (activeChatId === null && temporaryDraft));
   const messages = activeChat?.messages;
+  const replyTurns = useMemo(() => new Set((messages ?? []).flatMap(m =>
+    m.role === "assistant" && m.turn_id ? [m.turn_id] : [])), [messages]);
   useEffect(() => {
     const sent = submittedVoice.current;
     if (!sent || ask.settledTurn !== sent.turn || sent.chat !== activeChatId) return;
@@ -905,7 +909,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     && ["awaiting_review", "awaiting_confirmation"].includes(lastActivity.outcome) ? lastActivity : null;
   const requestId = pendingApproval ? readReceipt(pendingApproval).review_id : undefined;
   const lastTool = ask.toolEvents[ask.toolEvents.length - 1];
-  const currentTool = lastTool?.summary === "Started" ? lastTool.tool
+  const currentTool = lastTool?.stage === "start" ? lastTool.tool
     : !lastTool && lastActivity?.kind === "tool_start" && lastActivity.turn_id === ask.activeTurnId ? lastActivity.tool : undefined;
   const liveMessage = liveRunLabel(lastActivity, currentTool, startingReply);
   // One status at the answer, until there is text to read. Never show a
@@ -1648,7 +1652,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     .map((event) => ({ event, step: runStep(event) })).reverse() : undefined;
   const latestResult = progressResults?.find(({ step }) => step && step.tab !== "Activity");
   const lastVerified = progressResults?.find(({ step }) => step?.tone === "success");
-  const liveTools = showLiveReply && ask.activeTurnId
+  const liveTools = hosted && showLiveReply && ask.activeTurnId
     ? ask.toolEvents.length ? streamedTools(ask.toolEvents)
       : recentTools(ask.liveActivity, ask.activeTurnId).map(event => ({tool: event.tool, status: activityText(event)}))
     : [];
@@ -2013,8 +2017,18 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     || (savedTask && (pinnedWorkspace || !waitingForWorkspace)) || (pinnedWorkspace && workflowDraft)
     || staged.pending || staged.entries.length || attachments.length
     || contextRefs.length || broker.status?.pending_proposals);
+  // All callers hold withChatAction. Keep the editor read-only while waiting
+  // for its last acknowledged write, before changing its key or authorization.
+  const allowReviewTransition = async () => {
+    if (hosted || !activeChatId || await finishReviewWrites(activeChatId)) return true;
+    setChatError("The latest edit is still open. Check Versions before continuing.");
+    navigation?.navigate({screen:"ask",chat:activeChatId,panel:"Versions"},true);
+    return false;
+  };
+
   const detachProject = () => void withChatAction(async () => {
     if (hosted || !activeChatId || !pinnedWorkspace || projectChangeBlocked) return;
+    if (!(await allowReviewTransition())) return;
     const chat = await invoke<Chat>("chat_pin_workspace", {
       id: activeChatId, root: pinnedWorkspace, detach: true,
     });
@@ -2041,6 +2055,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     const root = fromHome ? await invoke<string | null>("project_pick_folder", { startInHome: true })
       : folder ?? await invoke<string | null>("project_pick_folder");
     if (!root || (!folder && saveHome(root))) return;
+    if (!(await allowReviewTransition())) return;
     if (!authorizeOnly && activeChatId) {
       const chat = await invoke<Chat>("chat_pin_workspace", { id: activeChatId, root, openFolder: true });
       if (chat.id !== activeChatId || chat.project_roots.length !== 1 || chat.no_project) {
@@ -2088,11 +2103,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   };
 
   const openSelectedChat = useEffectEvent((id: string) => void withChatAction(async () => {
-    if (!hosted && activeChatId !== id && !(await finishReviewWrites(activeChatId))) {
-      setChatError("The latest edit is still open. Check Versions before leaving this chat.");
-      navigation?.navigate({screen:"ask",chat:activeChatId,panel:"Versions"},true);
-      return;
-    }
+    if (activeChatId !== id && !(await allowReviewTransition())) return;
     if (activeChatId === id) {
       if (compactHistory) setLeftOpen(false);
       if (compact) setRightOpen(false);
@@ -2189,7 +2200,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     }
   }, [activeChatId, askRoute, historyLoaded, navigation, requestedChat, visible]);
 
-  const [outputTarget, setOutputTarget] = useState<{ chat: string; turn: string; path: string; sha: string }>();
+  const reviewRequest = useRef(0);
+  const [outputTarget, setOutputTarget] = useState<{ request: number; chat: string; turn: string; path: string; sha: string }>();
   // Only retain an opaque choice in memory. Re-verify on every return to Outputs.
   const outputScope = JSON.stringify([activeChatId, pinnedWorkspace, grantedWorkspace]);
   const outputChoice = useRef<{ scope: string; id: string } | null>(null);
@@ -2205,7 +2217,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     if (origin) workbenchOrigin.current = origin;
     outputChoice.current = null;
     chooseWorkbench("Outputs");
-    setOutputTarget({ ...file, chat: activeChat.id });
+    setOutputTarget({ ...file, chat: activeChat.id, request: ++reviewRequest.current });
     requestAnimationFrame(() => document.getElementById("workbench-tab-Outputs")?.focus());
   }
   const panel = askRoute?.panel;
@@ -2279,6 +2291,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
   const setArchived = (id: string | null, archived: boolean) => void withChatAction(async () => {
     if (!id) return;
+    if (id === activeChatId && !(await allowReviewTransition())) return;
     await invoke("chat_archive", { id, archived });
     setOpenOptionsId(null);
     if (id === activeChatId) setShowArchived(archived);
@@ -2289,6 +2302,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const deleteChat = (id: string) => void withChatAction(async () => {
     if (!id) return;
     if (!confirm("Delete this chat and its history? This cannot be undone.")) return;
+    if (id === activeChatId && !(await allowReviewTransition())) return;
     await invoke("chat_delete", { id });
     drafts.current.delete(id);
     setChatModels((previous) => Object.fromEntries(Object.entries(previous).filter(([chatId]) => chatId !== id)));
@@ -2364,7 +2378,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const worktreeGate = !hosted && !!pinnedWorkspace && !ask.busy
     && (sendError ?? "").includes("linked Git worktree");
   const provisionWorktree = () => void withChatAction(async () => {
-    if (!pinnedWorkspace) return;
+    if (!pinnedWorkspace || !(await allowReviewTransition())) return;
     setProvisioning(true);
     try {
       const base = (activeChat?.title ?? "engineering").toLowerCase()
@@ -2786,6 +2800,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               const skillSearch = connectorReceipt?.gateway === "skills-discovery" && connectorReceipt.outcome === "ok"
                 ? readReceipt(connectorReceipt).discovery as SkillSearch | undefined : undefined;
               const evidence = evidenceOf(m);
+              const interrupted = !hosted && m.role === "user" && !!m.turn_id &&
+                interruptedWithoutReply(evidence,replyTurns,m.turn_id,showLiveReply ? ask.activeTurnId : null);
+              const records = !hosted && (m.role === "assistant" || interrupted) && m.turn_id ? savedRows(evidence,m.turn_id) : [];
               const turnEvidence = m.role === "user" ? evidence : [];
               const tools = m.role === "assistant" ? toolNamesOf(evidence) : [];
               const windowed = m.role === "assistant" && evidence.some(event => {
@@ -2844,10 +2861,13 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   </div>
                 )}
                 {windowed && <div className="ask-download-status">Used recent messages for this reply. Your full chat is saved.</div>}
-                {tools.length > 0 && (
+                {!hosted && m.turn_id && activeChat && (interrupted || (m.role === "assistant" && activeChat.recorded_turn_ids.includes(m.turn_id))) &&
+                  <TurnActivity key={JSON.stringify(["activity",activeChat.id,m.turn_id])} interrupted={interrupted} rows={records.length ? records : legacyRows(m.tool_events ?? [])}
+                    inspect={!interrupted && records.length ? button=>showEvidence(m.turn_id ?? null,"Activity",button) : undefined} />}
+                {hosted && tools.length > 0 && (
                   <div className="ask-msg-evidence-inline" title={tools.join(", ")}>Confirmed tools: {tools.join(", ")}</div>
                 )}
-                {m.tool_events && m.tool_events.length > 0 && (
+                {hosted && m.tool_events && m.tool_events.length > 0 && (
                   <div className="ask-msg-tools">
                     {m.tool_events.map((t, j) => (
                       <div key={j} className={`ask-tool ${t.ok ? "ok" : "err"}`}>
@@ -2857,7 +2877,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                     ))}
                   </div>
                 )}
-                {commandResults.length > 0 && (
+                {hosted && commandResults.length > 0 && (
                   <div className="ask-inline-command-output" role="group" aria-label="Command results">
                     {commandResults.map((event, index) => (
                       <div key={index} className="ask-activity-row">
@@ -2868,7 +2888,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   </div>
                 )}
                 {!hosted && m.role === "assistant" && m.turn_id && activeChat &&
-                  <InlineDiffReceipts key={JSON.stringify([activeChat.id, m.turn_id])} events={evidence} />}
+                  <InlineDiffReceipts key={JSON.stringify(["diff",activeChat.id, m.turn_id])} events={evidence} />}
                 {!!m.turn_id && turnEvidence.length > 0 && (
                   <div className="ask-turn-links">
                     <button className="ask-whatpdid-toggle" onClick={() => showEvidence(m.turn_id ?? null)}>
@@ -2887,7 +2907,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                     {hasCommands && <button className="ask-whatpdid-toggle" onClick={() => showEvidence(m.turn_id ?? null, "Terminal")}>View command output</button>}
                   </div>
                 )}
-                {m.role === "user" && m.turn_id?.split("-").length === 4 && !runVisible && savedTask?.turn_id !== m.turn_id &&
+                {!interrupted && m.role === "user" && m.turn_id?.split("-").length === 4 && !runVisible && savedTask?.turn_id !== m.turn_id &&
                   !activeChat?.recorded_turn_ids.includes(m.turn_id) && (
                   <div className="ask-msg-model">Turn interrupted. Check the recorded activity before retrying.</div>
                 )}
@@ -2906,7 +2926,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   // It now appears only when the turn produced or committed one, or when a real saved
                   // artifact exists - the same authority the "Review <file>" link already uses
                   // (Owner direction 2026-12-28).
-                  <DocumentCopy key={JSON.stringify([activeChat.id,m.turn_id])} chatId={activeChat.id} turnId={m.turn_id}
+                  <DocumentCopy key={JSON.stringify(["copy",activeChat.id,m.turn_id])} chatId={activeChat.id} turnId={m.turn_id}
                     text={m.text} disabled={ask.busy || chatPending}
                     onOpen={(button) => {
                       const id = "reply:" + m.turn_id;
@@ -2960,6 +2980,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 ) : null}
                 {livePlan && <button type="button" className="ask-whatpdid-toggle"
                   onClick={(event) => showEvidence(livePlan.turn_id ?? null, "Plan", event.currentTarget)}>View plan</button>}
+                {!hosted && showLiveReply && runVisible && ask.activeTurnId &&
+                  <TurnActivity live key={ask.activeTurnId} rows={liveRows(ask.activity, ask.activeTurnId)} />}
                 {liveTools.length > 0 && (
                   <div className="ask-live-activity" role="status" aria-live="polite" aria-label="Recent tool activity">
                     {liveTools.map((event, index) => (
@@ -3565,17 +3587,17 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               onReviewOutput={hosted || activeChat.archived || activeChat.temporary ? undefined : reviewReport} downloadNote={savedWorkflow && savedWorkflow.chat === activeChat.id && savedWorkflow.turn === inspectTurn ? savedWorkflow.note : undefined} onSaveWord={saveWordCopy} onCompareVisual={compareVisual} onRetryVisualTest={retryVisualTest} />}
             <div className="ask-right-head">Run timeline</div>
             {inspectTurn && <Button variant="secondary" size="sm" onClick={() => setInspectTurn(null)}>All conversation activity</Button>}
-            {runVisible && !inspectTurn && <div className="ask-right-activity">
-              <div className="ask-right-activity-title">Live activity</div>
-              <div className="ask-right-activity-list">
-                {ask.toolEvents.map((t, j) => (
-                  <div className="ask-activity-event" key={j}>
-                    <span className={`ask-activity-tool ask-activity-tool-${t.ok ? "ok" : "err"}`}>{t.tool}</span>
-                    <span className="ask-activity-summary">{t.summary}</span>
-                  </div>
-                ))}
-              </div>
-            </div>}
+            {runVisible && ask.activeTurnId && (!inspectTurn || inspectTurn === ask.activeTurnId) &&
+              <div className="ask-right-activity">
+                <div className="ask-right-activity-title">Live notifications</div>
+                <div className="ask-right-activity-list">
+                  {liveRows(ask.activity.filter(a=>"report" in a),ask.activeTurnId).map(row =>
+                    <div className="ask-activity-event" key={row.index}>
+                      <span className="ask-activity-tool">{row.title}</span>
+                      <span className="ask-activity-summary">{row.conflict?"Review · ":""}{row.state}</span>
+                    </div>)}
+                </div>
+              </div>}
             {timeline.length > 0 && <ol className="ask-run-timeline">
               {timeline.map(({ event, step }, index) => <li key={event.turn_id + ":" + event.timestamp + ":" + index}>
                 <details>

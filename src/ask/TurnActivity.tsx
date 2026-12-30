@@ -5,20 +5,24 @@ import "./TurnActivity.css";
 type Props = {
   rows: readonly ActivityRow[];
   live?: boolean;
+  interrupted?: boolean;
   inspect?: (button: HTMLButtonElement) => void;
 };
 
 // The owner component keys the disclosure by chat and turn. Inspection only
 // opens Workbench. No event, summary or button can reissue a tool call.
-export function TurnActivity({rows,live=false,inspect}: Props) {
+export function TurnActivity({rows,live=false,interrupted=false,inspect}: Props) {
   const [expanded,setExpanded]=useState(false);
   const list=useId();
   const latest=rows[rows.length-1];
   if(!latest) return null;
   const conflict=rows.some(r=>r.conflict);
   const attention=rows.filter(r=>r.attention||r.conflict).length;
+  const historicalStop=!live && !interrupted && latest.title==="Work" && latest.attention;
   const headline=conflict?"Different results need review":live?latest.title+" · "+latest.state
-    : rows.length===1 ? latest.title+" · "+latest.state : rows.length+" activity records";
+    : historicalStop ? (rows.length===1 ? "1 activity record" : rows.length+" activity records")
+    : rows.length===1 ? latest.title+" · "+latest.state
+    : (interrupted && latest.title==="Work" && latest.attention ? latest.state+" · " : "")+rows.length+" activity records";
   const history=live?rows.slice(0,-3):rows;
   const renderRow=(r:ActivityRow)=><li key={r.index} className="ask-activity-row">
     <span className="pta-title">{r.title}</span>

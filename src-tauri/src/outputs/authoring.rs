@@ -63,18 +63,29 @@ impl<'a> Target<'a> {
     }
 }
 
+// The chat may also contain lookups made while this workflow was paused.
+// Never substitute the newest message or include those lookups as sources.
+fn request_position(chat: &Chat, turn: &str) -> Result<usize, String> {
+    let mut entries = chat.messages.iter().enumerate()
+        .filter(|(_, m)| m.turn_id.as_deref() == Some(turn));
+    let (position, message) = entries.next().ok_or(UNAVAILABLE)?;
+    if turn.is_empty() || message.role != "user" || entries.next().is_some()
+        || !chat.bound_at(position) || chat.recorded_turn_ids.iter().any(|id| id == turn)
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(position)
+}
+
 fn scope(chat: &Chat, t: &Target) -> Result<usize, String> {
-    let pos = chat.messages.len().checked_sub(1).ok_or(UNAVAILABLE)?;
-    let last = &chat.messages[pos];
+    let pos = request_position(chat, t.turn)?;
     let mut runs = chat.workflow_runs.iter().filter(|w| w.turn_id == t.turn);
     let run = runs.next().ok_or(UNAVAILABLE)?;
     if chat.archived
         || chat.id != t.chat
         || chat.team.is_some()
-        || !chat.bound_at(pos)
         || chat.project_roots[0] != t.root
         || t.root.is_empty()
-        || t.turn.is_empty()
         || t.chat.is_empty()
         || t.gateway.is_empty()
         || t.model.is_empty()
@@ -82,12 +93,6 @@ fn scope(chat: &Chat, t: &Target) -> Result<usize, String> {
             t.model.to_ascii_lowercase().as_str(),
             "auto/best-free" | "openrouter/auto" | "openrouter/free" | "auto"
         )
-        || last.role != "user"
-        || last.turn_id.as_deref() != Some(t.turn)
-        || chat.messages[..pos]
-            .iter()
-            .any(|m| m.turn_id.as_deref() == Some(t.turn))
-        || chat.recorded_turn_ids.iter().any(|id| id == t.turn)
         || runs.next().is_some()
         || !run.request.word_report()
         || run.request.workspace_root != t.root
@@ -179,16 +184,10 @@ fn validate_attempt(
             && g.root.as_deref() == Some(root)
             && !g.session_id.is_empty()
     };
-    // The saved workflow may have permitted side turns. They cannot become
-    // part of this request. Only the original, unfinished user entry binds it.
-    let mut entries = chat.messages.iter().enumerate()
-        .filter(|(_, m)| m.turn_id.as_deref() == Some(turn));
-    let (position, message) = entries.next().ok_or(UNAVAILABLE)?;
-    if root.is_empty() || turn.is_empty() || !valid(original) || !valid(current)
+    request_position(chat, turn)?;
+    if root.is_empty() || !valid(original) || !valid(current)
         || original.session_id != current.session_id || chat.archived
-        || !chat.bound_at(position) || chat.project_roots[0] != root
-        || message.role != "user" || entries.next().is_some()
-        || chat.recorded_turn_ids.iter().any(|id| id == turn)
+        || chat.project_roots[0] != root
     {
         return Err(UNAVAILABLE.into());
     }
@@ -249,7 +248,7 @@ fn previous<'a>(
     turn: &str,
     pos: usize,
 ) -> Result<Vec<&'a ExecutionEvent>, String> {
-    let mut messages = chat.messages[..pos]
+    let mut messages = chat.messages
         .iter()
         .enumerate()
         .filter(|(_, m)| m.turn_id.as_deref() == Some(turn));
@@ -261,6 +260,7 @@ fn previous<'a>(
         || user.role != "user"
         || reply.role != "assistant"
         || messages.next().is_some()
+        || end >= pos
         || end != start + 1
         || reply.gateway.as_deref().is_some_and(|g| g != t.gateway)
         || reply.model.as_deref().is_some_and(|m| m != t.model)
@@ -716,7 +716,7 @@ fn assemble(
 ) -> Result<Prepared, String> {
     let set = select(chat, t, inputs)?;
     let index = 1;
-    let text = &chat.messages.last().ok_or(UNAVAILABLE)?.text;
+    let text = &chat.messages[request_position(chat, t.turn)?].text;
     if text.trim().is_empty()
         || t.system.is_empty()
         || messages.len() < 2
@@ -1423,6 +1423,69 @@ mod journeys {
             .is_err()
         );
         assert_eq!(before, serde_json::to_vec(&c).unwrap());
+    }
+
+    #[test]
+    fn resume_selected_document_after_a_side_lookup() {
+        let (mut c, root, x) = tests::example();
+        let t = Target::new("chat", "now", &root, "test-harness", "fixture")
+            .with_native_system("stable");
+        let data = "item,qty\nCafé,2\n";
+        let p = send(&c, &root, std::slice::from_ref(&x), data).unwrap();
+        let mut round = c.execution[1].clone();
+        round.turn_id = Some("now".into());
+        round.timestamp = c.execution.last().unwrap().timestamp + 1;
+        // Interrupted before a tool call. A tools_returned receipt without
+        // the matching results must still prevent another outbound request.
+        let mut unpaired = round.clone();
+        round.outcome = "incomplete".into();
+        let mut d: Value = serde_json::from_str(&round.details).unwrap();
+        d["selected_inputs"] = p.receipt.clone();
+        unpaired.details = d.to_string();
+        d["finish_reason"] = json!("length");
+        d["returned_tool_calls"] = json!(0);
+        round.details = d.to_string();
+        c.execution.push(round);
+
+        let original = c.messages.last().unwrap().clone();
+        for role in ["user", "assistant"] {
+            let mut side = original.clone();
+            side.role = role.into();
+            side.turn_id = Some("lookup".into());
+            side.text = format!("EXCLUDED lookup {role}");
+            c.messages.push(side);
+        }
+        c.recorded_turn_ids.push("lookup".into());
+        let restored: Chat = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        let (inputs, fingerprint) = recover(&restored, &t, &prompt()).unwrap().unwrap();
+        assert_eq!(inputs, vec![x]);
+        assert_eq!(fingerprint, p.receipt["source_sha256"]);
+        let resumed = send(&restored, &root, &inputs, data).unwrap();
+        assert_eq!(resumed.messages, p.messages);
+        assert_eq!(resumed.receipt, p.receipt);
+        assert!(!json!(resumed.messages).to_string().contains("EXCLUDED"));
+        assert!(send(&restored, &root, &inputs, "changed").is_err());
+        let mut missing_results = restored.clone();
+        *missing_results.execution.last_mut().unwrap() = unpaired;
+        assert!(send(&missing_results, &root, &inputs, data).is_err());
+
+        let mut switched = prompt();
+        switched[1]["content"] = json!("MODE: BUILD.\nEXCLUDED lookup user");
+        assert!(recover(&restored, &t, &switched).is_err());
+        assert!(assemble(&restored, &t, &inputs, &switched, |_| panic!(), |_| panic!()).is_err());
+        let mut invalid = restored.clone();
+        invalid.messages.push(original);
+        assert!(recover(&invalid, &t, &prompt()).is_err());
+        let mut ambiguous = restored.clone();
+        ambiguous.messages.push(restored.messages[0].clone());
+        assert!(send(&ambiguous, &root, &inputs, data).is_err());
+        let mut completed = restored.clone();
+        completed.recorded_turn_ids.push("now".into());
+        assert!(recover(&completed, &t, &prompt()).is_err());
+        let mut snapshot = json!(restored);
+        snapshot["project_bound_from"] = json!(restored.messages.len() - 2);
+        let rebound: Chat = serde_json::from_value(snapshot).unwrap();
+        assert!(recover(&rebound, &t, &prompt()).is_err());
     }
 
     #[test]

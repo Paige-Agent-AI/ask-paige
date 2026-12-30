@@ -1,7 +1,5 @@
 //! Workbench Outputs. The renderer can select a receipt, never a filesystem path.
 
-// Exercise the receiving adapter locally until the shared dispatcher is integrated.
-#[cfg(test)]
 pub(crate) mod authoring;
 
 use crate::broker::{self, BrokerState};
@@ -264,14 +262,31 @@ fn preview_bytes(row:&Output, bytes:Vec<u8>) -> Result<Vec<u8>,String> {
     }
 }
 
+// Optional typed view of the same verified Office output. Never accept a
+// renderer path, trust edited cells, or put workbook data in the output list.
+fn preview_table(row:&Output, bytes:&[u8]) -> Result<Vec<u8>,String> {
+    if row.preview != Preview::Text || row.tool != spreadsheet::CREATE {return Err(STALE.into());}
+    verified(row, bytes)?;
+    let book=spreadsheet::Workbook::reopen_native(bytes,row.document.as_ref().ok_or(STALE)?)?;
+    serde_json::to_vec(&json!({
+        "format":"paige-cells-1","outputId":row.id,"sha256":row.sha256,
+        "sheets":book.sheets,"readback":book.readback()
+    })).map_err(|_|STALE.into())
+}
+
 #[tauri::command]
 pub(crate) async fn workflow_read_output(
-    app: AppHandle, chat_id: String, output_id: String,
+    app: AppHandle, chat_id: String, output_id: String, table: Option<bool>,
 ) -> Result<tauri::ipc::Response, String> {
     tauri::async_runtime::spawn_blocking(move || ChatsStore::read_outputs(&chat_id, |chat| {
         let row = selected(chat, &output_id)?;
         if row.preview == Preview::None { return Err("This document has no inline preview.".into()); }
-        preview_bytes(&row,load(&app,chat,&row)?).map(tauri::ipc::Response::new)
+        let bytes=load(&app,chat,&row)?;
+        if table==Some(true) {
+            preview_table(&row,&bytes).map(tauri::ipc::Response::new)
+        } else {
+            preview_bytes(&row,bytes).map(tauri::ipc::Response::new)
+        }
     })).await.map_err(|_| "The output preview was interrupted.".to_string())?
 }
 
@@ -469,6 +484,34 @@ mod tests {
         assert!(selected(&c,&id).is_err());
     }
 
+    #[test]
+    fn table_preview_preserves_numeric_identity_and_rejects_other_versions() {
+        let mut c=chat();
+        let root=c.project_roots[0].clone();
+        let (book,sheets)=spreadsheet::Workbook::from_request(json!({
+            "title":"Field study", "sheets":[{"name":"Costs","rows":[["Service","Estimate","Booked"],
+                ["Printing",49.95,false],["Shipping",20,true],["Materials",0,""],["=<img src=x>","12.34",""]]}]
+        })).unwrap();
+        let (bytes,count)=book.checked_xlsx().unwrap();
+        let event=&mut c.execution[0];
+        event.tool=spreadsheet::CREATE.into();
+        event.details=json!({"outcome":event.outcome,"readback_verified":true,
+            "path":Path::new(&root).join("study.xlsx"),"after_sha256":hex::encode(Sha256::digest(&bytes)),
+            "workbook":{"title":book.title,"sheets":sheets,"checked_cells":count,"check":"serialized_positions_types_values"}}).to_string();
+        c.workflow_runs.push(serde_json::from_value(json!({"turn_id":"turn","requested_at":1,
+            "template":"research_v1","word_report":true,"workspace_root":root})).unwrap());
+        let row=selected(&c,&candidates(&c)[0].id).unwrap();
+        let reply=preview_table(&row,&bytes).unwrap();
+        let view:Value=serde_json::from_slice(&reply).unwrap();
+
+        assert_eq!(view["sheets"],json!(book.sheets));
+        assert_eq!(view["outputId"],row.id);
+        assert_eq!(view["sha256"],row.sha256);
+        assert!(!view.to_string().contains("study.xlsx"));
+        let mut other=bytes;
+        other[0]^=1;
+        assert!(preview_table(&row,&other).is_err());
+    }
     #[test]
     fn word_readback_requires_its_own_workflow_and_current_file() {
         let mut c=chat();

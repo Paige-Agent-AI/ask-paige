@@ -1,3 +1,7 @@
+import { useReviewDraft, restoreReview, type ReviewCopy } from "../ask/useReviewDraft";
+import { DraftRevision } from "../ask/DraftRevision";
+import { addLocalRevision } from "../ask/localRevision";
+import { hostAdapter } from "../adapter";
 import { useLayoutEffect, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import { Button } from "../components/Button";
@@ -54,7 +58,25 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
   const input = useRef<HTMLInputElement>(null);
   const readRequest = useRef(0);
   const id = useId();
-  const displayedId = selectedDocument ?? selectedId;
+  const recoverable = !!chatId && chatId === conversationKey && hostAdapter.isNative;
+  const recovery = useReviewDraft(recoverable ? chatId : undefined);
+  const [restored,setRestored] = useState<ReviewCopy>();
+  const [removal,setRemoval] = useState<string>();
+  const confirmClear = !!removal && removal===recovery.snapshot?.revision;
+  const [privateReview,setPrivateReview] = useState(false);
+  const liveReplies = useRef(replies);
+  useLayoutEffect(()=>{liveReplies.current=replies;},[replies]);
+  useLayoutEffect(()=>{
+    if (privateReview && recovery.failed && !recovery.snapshot) {
+      setVersions([]);setSelectedId("");setEditing(null);setPrivateReview(false);
+      setComparisonId("");setComparing(false);setRestored(undefined);
+    }
+  },[privateReview,recovery.failed,recovery.snapshot]);
+  const [editingId, setEditing] = useState<string | null>(null);
+  const editing = editingId !== null;
+  useLayoutEffect(()=>{if (!editing) setRestored(undefined);},[editing]);
+  const retained = recovery.snapshot?.retained!=null;
+  const displayedId = editingId ?? selectedDocument ?? selectedId;
   const documents = useMemo(() => [...versions, ...Array.from(replies?.values() ?? [], (reply, i) => ({
     id: "reply:" + reply.turnId, turnId: reply.turnId, body: reply.text, format: "markdown" as const,
     name: "Reply " + (i + 1) + " · " + reply.text.trim().split("\n")[0].replace(/^#+\s*/, "").replace(/\*\*/g, "").slice(0, 65)
@@ -67,39 +89,140 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
     (picker.closest(".draft-review-picker") ?? picker).scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});
     onFocused?.();
   }, [focusRequest, selected?.id, onFocused]);
+  useLayoutEffect(()=>{
+    if (editingId && !selected) {setEditing(null);setRestored(undefined);}
+  }, [editingId,selected]);
   const alternatives = documents.filter((version) => version.id !== displayedId);
-  const comparison = alternatives.find((version) => version.id === comparisonId) ?? alternatives[alternatives.length - 1];
+  const comparison = alternatives.find((version) => version.id === comparisonId) ?? (privateReview && comparisonId ? undefined : alternatives[alternatives.length - 1]);
 
   useEffect(() => () => { readRequest.current += 1; }, []);
 
+  const scopeRef = useRef(0);
+  const newRevision = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    scopeRef.current++;
+    readRequest.current++;
+    setReading(false);
+    if (newRevision.current === selected?.id) {
+      newRevision.current = null;
+      if (!versionPicker.current?.closest("[hidden]")) versionPicker.current?.focus();
+    }
+    return () => { scopeRef.current++; readRequest.current++; };
+  }, [conversationKey, selected?.id, selected?.body, disabled]);
+
+  async function resumeReview() {
+    if (!recoverable || !conversationKey || editing || reading || saving || disabled) return;
+    const request=++readRequest.current, scope=scopeRef.current;
+    const current=()=>request===readRequest.current && scope===scopeRef.current;
+    if (versions.some(v=>v.format==="website")) {
+      setError("Clear the website preview to reopen this draft. Your saved copy is safe.");
+      return;
+    }
+    setReading(true);
+    setError("");
+    setMessage("");
+    try {
+      setRemoval(undefined);
+      const snapshot=await recovery.run("read");
+      if (!current() || !snapshot?.draft) return;
+      const copy=snapshot.draft;
+      const next=await restoreReview(copy,versions,replies);
+      if (!current()) return;
+      if(copy.sourceId.startsWith("reply:") && liveReplies.current?.get(copy.sourceId.slice(6))?.text!==copy.original)
+        throw new Error("Original reply changed");
+      setPrivateReview(true);
+      setVersions(next.history);
+      setComparisonId(copy.sourceId);
+      setComparing(copy.completed);
+      setSelectedId(next.id);
+      if (!copy.completed) {setRestored(copy); setEditing(copy.sourceId);}
+      onSelectDocument?.(next.id);
+      setMessage(copy.completed?"Saved version reopened.":"Draft restored. Continue editing.");
+    } catch {
+      if(current()) setError("Couldn’t restore this draft. Reopen its original conversation and check the review files.");
+    } finally {if(current()) setReading(false);}
+  }
+
+  async function addVersion(source: {id: string; body: string; format: string}, body:string, keep:boolean) {
+    if (source !== selected || !hostAdapter.isNative || !conversationKey || reading || saving || disabled) return false;
+    const request=++readRequest.current, scope=scopeRef.current;
+    const current=()=>request===readRequest.current && scope===scopeRef.current;
+    setReading(true);
+    setError("");
+    setSaveStatus("");
+    try {
+      const next=await addLocalRevision(source,body,versions);
+      if (!current()) return false;
+      const added=next[next.length-1];
+      if (keep) {
+        const saved=await recovery.run("save",{sourceId:source.id,original:source.body,body,completed:true});
+        if (!current() && !saved) return false;
+        if (saved && !current()) {
+          // The write was acknowledged while the view was changing.
+          // Resume via a fresh protected read, never submit another save.
+          setMessage("Version saved. Reopen the saved version to compare.");
+          setEditing(null);setRestored(undefined);
+          return true;
+        }
+        if (!saved) {setError("The version couldn’t be saved. Your edit is still open.");return false;}
+      }
+      if (keep) setPrivateReview(true);
+      else if (privateReview) {
+        // Preserve later local work, never cache protected originals.
+        const prior=versionsCache?.get(conversationKey) ?? [];
+        versionsCache?.set(conversationKey,[...prior,added]);
+      }
+      else versionsCache?.set(conversationKey,next);
+      setVersions(next);
+      newRevision.current=added.id;
+      setComparisonId(source.id);
+      setComparing(true);
+      setEditing(null);
+      setSelectedId(added.id);
+      onSelectDocument?.(added.id);
+      setMessage(keep ? "Version saved on this device." : "Copy added to this review. Download it to keep it after reload.");
+      return true;
+    } catch (error) {
+      if (current()) setError(error instanceof Error ? error.message : "The copy could not be added.");
+      return false;
+    } finally { if (current()) setReading(false); }
+  }
+
   async function openVersions(files: readonly File[]) {
-    if (!files.length) return;
+    if (reading || editing || saving || !files.length) return;
+    const scope = scopeRef.current;
     const request = ++readRequest.current;
     setReading(true);
     setError("");
     try {
       const history = await readDraftVersions(files, versions);
-      if (readRequest.current !== request) return;
+      if (scopeRef.current !== scope || readRequest.current !== request) return;
       const added = history.length - versions.length;
       if (added) {
         setVersions(history);
-        if (conversationKey) versionsCache?.set(conversationKey, history);
+        if (conversationKey) {
+          const prior=versionsCache?.get(conversationKey) ?? [];
+          versionsCache?.set(conversationKey, privateReview ? [...prior,...history.slice(versions.length)] : history);
+        }
         const id = history[history.length - 1].id;
         setSelectedId(id);
         onSelectDocument?.(id);
       }
       setMessage(added ? `${history.length} ${history.length === 1 ? "version" : "versions"} open` : "These versions are already open.");
     } catch (failure) {
-      if (readRequest.current === request) {
+      if (scopeRef.current === scope && readRequest.current === request) {
         setError(failure instanceof Error ? failure.message : "The selected drafts could not be opened.");
       }
     } finally {
-      if (readRequest.current === request) setReading(false);
+      if (scopeRef.current === scope && readRequest.current === request) setReading(false);
     }
   }
 
   function clearVersions() {
+    if (editing || reading || saving) return;
+    readRequest.current++;
     setVersions([]);
+    setPrivateReview(false);
     if (conversationKey) versionsCache?.delete(conversationKey);
     onSelectDocument?.();
     setSelectedId("");
@@ -143,7 +266,36 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
   return (
     <section className="draft-review" aria-label="Draft versions">
       <p className="draft-review-status" role="status">{reading ? "Opening drafts…" : saveStatus || message}</p>
+      {recoverable && recovery.failed && !recovery.pending && <p role="alert" className="draft-review-error">
+        Draft recovery unavailable. Check the conversation and its access.{" "}
+        {!editing && <Button type="button" size="sm" onClick={()=>void recovery.run("status")}>Check again</Button>}
+      </p>}
+      {retained && !editing && <div className="draft-review-actions">
+        <Button type="button" size="sm" disabled={reading || saving || disabled || recovery.pending}
+          onClick={resumeReview}>{recovery.snapshot?.retained?"Reopen saved version":"Resume draft"}</Button>
+        <Button type="button" size="sm" variant="ghost" disabled={reading || saving || disabled || recovery.pending}
+          onClick={async()=>{
+            if (!confirmClear) {setRemoval(recovery.snapshot?.revision);return;}
+            const scope=scopeRef.current;
+            setReading(true);
+            const gone=await recovery.run("forget",undefined,removal);
+            if(scope!==scopeRef.current) return;
+            setReading(false);
+            if (gone) {
+              setMessage("Recovery copy removed.");setRemoval(undefined);
+              if(privateReview) {
+                const kept=versionsCache?.get(conversationKey ?? "") ?? [];
+                const picked=kept[kept.length-1]?.id;
+                setVersions(kept);
+                setPrivateReview(false);setComparing(false);setSelectedId(picked ?? "");onSelectDocument?.(picked);
+              }
+            }
+          }}>{confirmClear?"Confirm removal":"Remove recovery copy"}</Button>
+        {confirmClear && <Button type="button" size="sm" disabled={recovery.pending} onClick={()=>setRemoval(undefined)}>Cancel</Button>}
+      </div>}
       {error && <p className="draft-review-error" role="alert">{error}</p>}
+      {editing && selectedDocument && selectedDocument !== editingId &&
+        <p role="status">Add or discard your edits before opening another version.</p>}
       {selectedDocument && !selected && <p role="status">{selectedDocument.startsWith("reply:") ? "This reply isn’t available in this chat." : "Reopen the original file to restore this preview."}</p>}
       {documents.length > 0 && !selected && <div className="draft-review-picker">
         <label htmlFor={id + "-version"}>Preview version</label>
@@ -158,7 +310,7 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
       {selected && <>
         <div className="draft-review-picker">
           <label htmlFor={id + "-version"}>{"turnId" in selected ? "Saved in this chat" : "Preview version"}</label>
-          <select ref={versionPicker} id={id + "-version"} value={displayedId} onChange={(event) => {
+          <select ref={versionPicker} disabled={editing || reading || saving} id={id + "-version"} value={displayedId} onChange={(event) => {
             setSelectedId(event.currentTarget.value);
             onSelectDocument?.(event.currentTarget.value);
           }}>
@@ -167,12 +319,14 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
         </div>
         <div className="draft-review-actions">
           {"turnId" in selected ? chatId && <>
-            <Button type="button" variant="primary" size="sm" disabled={!onRevise} aria-describedby={revisionBlock ? id+"-revision" : undefined}
+            <Button type="button" variant="primary" size="sm" disabled={!onRevise || editing || reading || saving} aria-describedby={revisionBlock ? id+"-revision" : undefined}
               onClick={() => onRevise?.(selected.turnId)}>Revise with PAIGE</Button>
-            <DocumentCopy key={selected.id} chatId={chatId} turnId={selected.turnId} text={selected.body} disabled={!!disabled} />
-          </> : <Button type="button" variant="secondary" size="sm" disabled={saving} onClick={() => downloadVersion(selected)}>
+            <DocumentCopy key={selected.id} chatId={chatId} turnId={selected.turnId} text={selected.body} disabled={!!disabled || editing} />
+          </> : <Button type="button" variant="secondary" size="sm" disabled={editing || saving || reading} onClick={() => downloadVersion(selected)}>
             Download selected version
           </Button>}
+          {hostAdapter.isNative && conversationKey && !versions.some(version=>version.format==="website") &&
+            <DraftRevision key={selected.id} source={selected} recovery={recoverable ? recovery : undefined} restored={restored} disabled={!!disabled || reading || saving} onCreate={addVersion} onEditing={setEditing} />}
           {comparison && <Button type="button" variant="ghost" size="sm" aria-pressed={comparing}
             onClick={() => setComparing((open) => !open)}>Compare versions</Button>}
         </div>
@@ -199,18 +353,18 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
       </>}
       <div className="draft-review-import">
       <div className="draft-review-actions">
-        <input ref={input} type="file" multiple accept=".md,.markdown,.txt,.html,.htm" hidden
+        <input ref={input} disabled={editing || reading || saving} type="file" multiple accept=".md,.markdown,.txt,.html,.htm" hidden
           aria-label="Draft version files" onChange={(event) => {
             const files = Array.from(event.currentTarget.files ?? []);
             event.currentTarget.value = "";
             void openVersions(files);
           }} />
-        <Button type="button" variant={documents.length ? "ghost" : "primary"} size="sm" disabled={reading}
+        <Button type="button" variant={documents.length ? "ghost" : "primary"} size="sm" disabled={editing || reading || saving}
           onClick={() => input.current?.click()}>{replies?.size ? "Import drafts" : versions.length ? "Add versions" : "Open versions"}</Button>
-        {versions.length > 0 && <Button type="button" variant="ghost" size="sm" disabled={reading}
-          onClick={clearVersions}>Clear imported files</Button>}
+        {versions.length > 0 && <Button type="button" variant="ghost" size="sm" disabled={editing || reading || saving}
+          onClick={clearVersions}>Clear local versions</Button>}
       </div>
-        <p className="draft-review-help">Imported Markdown, text and HTML previews close on reload or sign-out.</p>
+        <p className="draft-review-help">Only a draft you choose to keep is saved here. Download other copies before leaving.</p>
       </div>
     </section>
   );
