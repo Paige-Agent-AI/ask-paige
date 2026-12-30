@@ -105,7 +105,8 @@ impl WorkflowTemplate {
 Self::EngineeringV1 => matches!(name, "read_file" | "list_files" | "search_files" | "write_file" | "run_command"
     | "git_status" | "git_log" | "git_diff" | "git_branches" | "git_worktrees"
     | "git_create_branch" | "git_create_worktree" | "git_commit"
-    | "terminal_run" | "terminal_status"),
+    | "terminal_run" | "terminal_status"
+    | "read_public_url" | "search_public_web"),
             Self::ResearchV1 => matches!(name, "read_file" | "list_files" | "search_files" | "write_file"),
             Self::VisualQaV1 => matches!(name, "read_file" | "write_file" | "run_command"),
         }
