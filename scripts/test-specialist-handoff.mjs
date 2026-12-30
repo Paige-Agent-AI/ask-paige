@@ -112,10 +112,17 @@ test("only distinct, populated context receipts are consistent with specialist d
     assert.equal(check(skill,["skill",{...record,selection:"automatic"}],memory),true);
     assert.equal(check(["skill",{...record,source:null}]),false);
   }
-  const installed={...skill[1],skill_id:"github-"+hash("example/repo/notes/SKILL.md").slice(0,24),
+  const installed={...skill[1],name:"code-review",skill_id:"github-"+hash("example/repo/notes/SKILL.md").slice(0,24),
     source:"https://github.com/Example/Repo/blob/"+"1".repeat(40)+"/notes/SKILL.md"};
   assert.equal(check(["skill",installed]),true);
-  for(const patch of [{skill_id:"unknown"},{source:"example"},{source:installed.source.replace("notes","other")},
+  for(const [owner,folder] of [["bad.owner","notes"],["a".repeat(40),"notes"],
+      ...["NUL","COM0.md","lpt9","conout$",".git",".paige-install.json","notes.","notes~1","x".repeat(121)].map(s=>["example",s])]){
+    const record={...installed,source:installed.source.replace("Example",owner).replace("notes",folder),
+      skill_id:"github-"+hash(owner+"/repo/"+folder+"/SKILL.md").slice(0,24)};
+    assert.equal(check(["skill",record]),false);
+  }
+  for(const patch of [{name:"Code review"},{name:"two--parts"},{name:"x".repeat(65)},
+    {skill_id:"unknown"},{source:"example"},{source:installed.source.replace("notes","other")},
     {source:installed.source.replace("1".repeat(40),"main")},{selection:"automatic"}])
     assert.equal(check(["skill",{...installed,...patch}]),false);
   for(const entries of [[skill,skill],[memory,memory],[memory,skill],[skill,second],

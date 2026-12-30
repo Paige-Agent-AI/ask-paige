@@ -18,13 +18,17 @@ const catalogue = JSON.parse(readFileSync(new URL("../src/skills.json", import.m
 
 // github_skills.rs binds an installed skill to owner/repo plus its
 // case-sensitive manifest path. No lookup or proof of installation here.
-function consistentOrigin({skill_id,source}) {
-  if (!/^github-[a-f0-9]{24}$/.test(skill_id) || !text(source)) return false;
-  const parts=/^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/blob\/[a-f0-9]{40}\/([^?#]+)$/.exec(source);
-  if (!parts || /%2f|%5c/i.test(parts[2])) return false;
+function consistentOrigin({skill_id,source,name}) {
+  if (!/^github-[a-f0-9]{24}$/.test(skill_id) || !text(source) || name.length>64 ||
+      !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) return false;
+  const parts=/^https:\/\/github\.com\/([A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100})\/blob\/[a-fA-F0-9]{40}\/([^?#]+)$/.exec(source);
+  if (!parts || parts[1].endsWith(".") || /%2f|%5c/i.test(parts[2])) return false;
   const manifest=decodeURIComponent(parts[2]);
   const segments=manifest.split("/");
-  return segments.at(-1)==="SKILL.md" && segments.every(s=>s && s!=="." && s!==".." && !/[\\\x00-\x1f]/.test(s)) &&
+  const allowed=part=>/^[\x20-\x7e]{1,120}$/.test(part) && !/[\\:<>|"?*~]|[. ]$/.test(part) &&
+    ![".git",".paige-install.json"].includes(part.toLowerCase()) &&
+    !/^(?:con|prn|aux|nul|conin\$|conout\$|com\d|lpt\d)$/i.test(part.split(".")[0].trimEnd());
+  return manifest.length<=220 && segments.at(-1)==="SKILL.md" && segments.every(allowed) &&
     skill_id==="github-"+hash(parts[1].toLowerCase()+"/"+manifest).slice(0,24);
 }
 const actor = member => "@" + member.slug;
