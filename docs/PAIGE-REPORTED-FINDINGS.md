@@ -79,3 +79,16 @@ CAPABILITY-EXECUTABILITY.md): CONFIGURED (allowlist/registry entry exists) != AV
 credential + tool appears in THIS session's surface) != EXECUTED (a receipt proves it ran with
 outcome) != CUSTOMER FUNCTION (the installed product delivers the end-to-end experience, verified
 post-install). A claim must name its rung; no rung upgrades another by implication.
+
+## F-06 (2026-12-30, OWNER-reported, screenshot) - repeated taskbar clicks stack five app windows  [SEVERITY: HIGH for a desktop product]
+Observed: five Ask PAIGE thumbnails in the taskbar; each launch click spawned a full extra
+instance (five processes sharing one store). OpenCode/Codex focus-and-return; PAIGE did not.
+Root cause: no single-instance guard existed anywhere (verified: zero plugin refs in Cargo.toml).
+Disposition: stock tauri-plugin-single-instance REJECTED after source-level verification - its
+mutex is identifier-keyed ({identifier}-sim in platform_impl/windows.rs) and every zone build
+shares com.paige.desktop, so it would veto PAIGE's parallel zone testing of release candidates.
+Fix shipped on the RC23 line instead: path-keyed guard in lib.rs (claim_instance_or_focus_existing) -
+same-exe relaunch restores+focuses the existing window via EnumWindows/OpenProcess/QueryFullProcessImageNameW
+and exits; different exe paths (Z1 zones) stay independent by construction; fail-open when the
+guard cannot enumerate (never invisible-boot); fixture/QA runs exempt; 3 unit tests, 411/411+2.
+Not in RC22c (scope frozen before this was reported) - lives in the next artifact.
