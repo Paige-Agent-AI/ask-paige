@@ -7800,12 +7800,15 @@ fn run_turn(
         tools.retain(|t| !matches!(t["function"]["name"].as_str(), Some("list_files" | "search_files" | "git_worktrees")));
     }
     let record_handoff = |member: &crate::team::Member, parent: &str, outcome: &str, answer: Option<&str>,
-                          saved: Option<&Checkpoint>, message: Option<ChatMessage>| {
+                          saved: Option<&Checkpoint>, message: Option<ChatMessage>,
+                          read:Option<&crate::team::SupportingReadLink>| {
         publish_with_checkpoint(app, chat_id, AskReceipt {
             timestamp: now_ms(), turn_id: turn_id.into(), kind: "handoff".into(),
             tool: DESKTOP_DELEGATE.into(), gateway: model.gateway.clone(), model: model.id.clone(),
             summary: match outcome {
                 "assigned" => format!("{parent} assigned work to {}.", member.name),
+                _ if answer.is_some_and(|text|text.len()>4000) =>
+                    format!("{} replied. This receipt contains a shortened answer.",member.name),
                 "replied" => format!("{} replied in this chat.", member.name),
                 _ => format!("{} returned their result to {parent}.", member.name),
             },
@@ -7813,13 +7816,17 @@ fn run_turn(
             details: json!({
                 "name": member.name, "slug": member.slug, "parent": parent,
                 "assignment": member.description, "answer": answer.map(|text| truncate(text, 4000)),
+                "answer_bytes":answer.map(str::len),
+                "answer_truncated":answer.is_some_and(|text|text.len()>4000),
+                "answer_sha256":answer.map(|s|hex::encode(sha2::Sha256::digest(s.as_bytes()))),
+                "required_read_evidence":read, "independent_review":false,
                 "workspace": request.pinned_workspace, "model_route": {"model": model.id, "gateway": model.gateway},
             }).to_string(),
             actor: format!("@{}", member.slug),
         }, message, saved)
     };
     if starting_specialist && let Some(run) = &specialist {
-        record_handoff(&run.lead, "PAIGE", "assigned", None, checkpoint.as_ref(), None)?;
+        record_handoff(&run.lead, "PAIGE", "assigned", None, checkpoint.as_ref(), None, None)?;
     }
     if let Some(workflow) = &request.workflow {
         tools.retain(|tool| tool["function"]["name"].as_str()
@@ -7964,7 +7971,7 @@ fn run_turn(
         && ChatsStore::team(id)?.is_none()
         && let Some(lead) = crate::team::outcome_lead(&ChatsStore::specialists(id)?, &request.message)?
     {
-        record_handoff(&lead, "PAIGE", "assigned", None, None, None)?;
+        record_handoff(&lead, "PAIGE", "assigned", None, None, None, None)?;
         specialist = Some(crate::team::DesktopHandoff::new(lead, false));
         selected_lead = true;
     }
@@ -8495,6 +8502,8 @@ fn run_turn(
                 let handoff = json!({
                     "supporting_specialist": child.slug,
                     "required_read_verified": run.read_verified(),
+                    "required_read_evidence":run.read_link(&child),
+                    "result_truncated":outcome.text.len()>4000,
                     "independent_review": false,
                     "result": truncate(&outcome.text, 4000),
                 });
@@ -8504,7 +8513,7 @@ fn run_turn(
                     saved.messages.push(context);
                     saved.specialist = Some(run.clone());
                 }
-                record_handoff(&child, &run.lead.name, "completed", Some(&outcome.text), checkpoint.as_ref(), None)?;
+                record_handoff(&child, &run.lead.name, "completed", Some(&outcome.text), checkpoint.as_ref(), None, run.read_link(&child))?;
                 continue;
             }
             if let Some(window) = review_window.as_ref() {
@@ -8538,7 +8547,7 @@ fn run_turn(
             };
             if let Some(run) = &specialist {
                 let handoff_outcome = if run.assistant_used { "completed" } else { "replied" };
-                record_handoff(&run.lead, "PAIGE", handoff_outcome, Some(&outcome.text), None, Some(message))?;
+                record_handoff(&run.lead, "PAIGE", handoff_outcome, Some(&outcome.text), None, Some(message), None)?;
             } else {
                 publish_receipt(app, chat_id, receipt, Some(message))?;
             }
@@ -8653,7 +8662,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 }
                 match result {
                     Ok(child) => {
-                        record_handoff(&child, &run.lead.name, "assigned", None, checkpoint.as_ref(), None)?;
+                        record_handoff(&child, &run.lead.name, "assigned", None, checkpoint.as_ref(), None, None)?;
                         progress.observe(DESKTOP_DELEGATE, &output);
                     }
                     Err(error) => publish_with_checkpoint(app, chat_id, AskReceipt {
@@ -9023,11 +9032,11 @@ above are being answered now; re-issue {name} if it is still needed.")));
             if result.as_ref().is_err_and(|error| error == crate::chats::REVIEW_CHANGED) {
                 return Err(crate::chats::REVIEW_CHANGED.into());
             }
-            let mut supporting_complete = false;
+            let mut supporting_link = None;
             if tc.name == "read_file" && provider.is_none()
                 && let (Some(root), Ok(value)) = (workspace.as_deref(), result.as_mut()) {
                 if let Some(run) = specialist.as_mut() {
-                    supporting_complete = run.record_coverage(root,value);
+                    supporting_link = run.record_coverage(root,value,&tc.id);
                 } else {
                     crate::broker::discovery::record_coverage(&mut read_progress,root,value);
                 }
@@ -9134,7 +9143,9 @@ above are being answered now; re-issue {name} if it is still needed.")));
             }
             if ok && !uncertain && tc.name == "read_file"
                 && let Some(run) = specialist.as_mut() {
-                if supporting_complete {run.confirm_supporting_read();}
+                if let Some(link)=supporting_link {
+                    run.confirm_supporting_read(link);
+                }
                 if let Some(saved) = checkpoint.as_mut() {
                     saved.specialist = Some(run.clone());
                 }
