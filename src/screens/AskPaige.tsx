@@ -1,3 +1,4 @@
+import { finishReviewWrites, reviewWriteOpen } from "../ask/useReviewDraft";
 import { useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { rememberReading, restoreReading } from "../ask/desktopReading";
 import { HostAdapterError, invoke } from "../adapter/core";
@@ -1878,6 +1879,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
   const newChat = (initialText = "", websiteEntry: WebsiteDraft | null = null, fromHistory = false, temporary = false) => {
     if (!historyLoaded || websiteDraftRecovery !== null || chatAction.current || ask.busy) return false;
+    if (!hosted && reviewWriteOpen(activeChatId)) {
+      setChatError("Finish saving your draft in Versions before leaving this chat.");
+      return false;
+    }
     if (!hosted) ask.clearError();
     setTemporaryDraft(hosted && temporary);
     if (!activeChatId && !initialText && !websiteEntry) {
@@ -2083,6 +2088,11 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   };
 
   const openSelectedChat = useEffectEvent((id: string) => void withChatAction(async () => {
+    if (!hosted && activeChatId !== id && !(await finishReviewWrites(activeChatId))) {
+      setChatError("The latest edit is still open. Check Versions before leaving this chat.");
+      navigation?.navigate({screen:"ask",chat:activeChatId,panel:"Versions"},true);
+      return;
+    }
     if (activeChatId === id) {
       if (compactHistory) setLeftOpen(false);
       if (compact) setRightOpen(false);
@@ -3454,9 +3464,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
             </div>
             <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Versions"
               aria-labelledby="workbench-tab-Versions" hidden={workbenchTab !== "Versions"}>
-              <WorkbenchVersions key={versionsKey} versionsCache={versionCache.current} conversationKey={versionsKey}
+              <WorkbenchVersions key={JSON.stringify([versionsKey, activeChat?.created_at,activeChat?.archived,pinnedWorkspace,grantedWorkspace,noProject,owner?.ownerAccount])} versionsCache={versionCache.current} conversationKey={versionsKey}
                 selectedDocument={workbenchTab === "Versions" ? askRoute?.document : undefined}
-                replies={savedReplies} chatId={activeChat?.id} revisionBlock={revisionBlock}
+                replies={savedReplies} chatId={activeChat?.temporary || activeChat?.archived ? undefined : activeChat?.id} revisionBlock={revisionBlock}
                 focusRequest={documentFocus} onFocused={() => setDocumentFocus(undefined)} disabled={ask.busy || chatPending}
                 onRevise={canReviseReply ? (turn) => {
                   const reply = savedReplies.get(turn);
