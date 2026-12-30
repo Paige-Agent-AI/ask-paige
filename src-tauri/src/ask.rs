@@ -2325,14 +2325,18 @@ fn prepare_pdf_document(
 
 /// Per-tool completion text (Word/Excel/PDF share the review pipeline).
 fn finish_artifact(
-    app: &AppHandle, chat_id: Option<&str>, turn_id: &str, model: &ModelCandidate, tool: &str,
+    app: &AppHandle, chat_id: Option<&str>, turn_id: &str, model: &ModelCandidate, tool: &str, resumed: bool,
 ) -> Result<serde_json::Value, String> {
     let name = match tool {
         CREATE_XLSX => "Excel workbook",
         CREATE_PDF => "PDF document",
         _ => "Word report",
     };
-    let text = format!("I created the {name} and verified the saved file. Open Outputs in Workbench to review, reveal or accept it.");
+    let text = if resumed {
+        format!("I verified the saved {name} after resuming. Open Outputs in Workbench to review it.")
+    } else {
+        format!("I created the {name} and verified the saved file. Open Outputs in Workbench to review, reveal or accept it.")
+    };
     publish_receipt(app, chat_id, AskReceipt {
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "workflow".into(),
         tool: "final_answer".into(), gateway: model.gateway.clone(), model: model.id.clone(),
@@ -4861,7 +4865,13 @@ fn settle_run(
                 // A settled private edit is never reissued. Preserve the
                 // checkpoint when an effect is ambiguous or still in flight.
                 Ok(Some(Some(saved))) if route.0==GatewayId::Sovereign.key() && saved.turn_id==turn_id &&
-                    !engineering_checkpoint(&saved) && saved.in_flight.is_none() && saved.blocked.is_none() => false,
+                    !engineering_checkpoint(&saved) && saved.in_flight.is_none() && saved.blocked.is_none() => {
+                        // A failed recheck must leave this document resumable. Unknown
+                        // workflow evidence cannot justify clearing a settled checkpoint.
+                        !saved.verified_edits.is_empty() && chat_id.is_some_and(|id|
+                            ChatsStore::workflow_request(id, turn_id)
+                                .map(|flow| flow.is_some_and(|f| f.word_report())).unwrap_or(true))
+                    },
                 Ok(saved) => saved.flatten().is_some_and(|saved| saved.turn_id == turn_id),
                 Err(read_error) => {
                     drop(guard);
@@ -4978,8 +4988,7 @@ fn reconcile_checkpoint(
                         serde_json::json!({ "workbook": { "title": book.title, "sheets": summaries } })
                     }
                     CREATE_PDF => {
-                        let (bytes, summary) = pdf_report::build(args["content"].as_str()?).ok()?;
-                        if hex::encode(sha2::Sha256::digest(&bytes)) != hash { return None; }
+                        let summary = pdf_report::recover_summary(args["content"].as_str()?, &hash)?;
                         serde_json::json!({ "pdf": summary })
                     }
                     _ => {
@@ -7812,12 +7821,8 @@ fn run_turn(
         providers.retain(|name, route| saved.provider_registrations.get(*name).is_some_and(|id| id == route.registration()));
         reconcile_checkpoint(app, id, saved, request.workflow.as_ref())?;
         if word_flow.is_some() && !saved.verified_edits.is_empty() {
-            let tool = saved.messages.iter().rev()
-                .filter_map(|message| message["tool_calls"].as_array()).flatten()
-                .filter_map(|call| call["function"]["name"].as_str())
-                .find(|name| matches!(*name, CREATE_WORD | CREATE_XLSX | CREATE_PDF))
-                .unwrap_or(CREATE_WORD).to_string();
-            return finish_artifact(app, chat_id, turn_id, &model, &tool);
+            let tool = crate::outputs::authoring::recovery::recheck_saved_document(app, id, saved)?;
+            return finish_artifact(app, chat_id, turn_id, &model, &tool, true);
         }
         if visual_flow.is_some() {
             let (_, events) = ChatsStore::visual_run(id, turn_id)?;
@@ -9312,7 +9317,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
             }
             if matches!(tc.name.as_str(), CREATE_WORD | CREATE_XLSX | CREATE_PDF)
                 && write_outcome == Some("committed_verified") {
-                return finish_artifact(app, chat_id, turn_id, &model, &tc.name);
+                return finish_artifact(app, chat_id, turn_id, &model, &tc.name, false);
             }
             if outside_workspace {
                 let root = workspace.as_deref().unwrap_or_default();

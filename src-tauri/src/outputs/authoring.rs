@@ -5,6 +5,9 @@
 use super::*;
 use crate::{broker::discovery, workbench_plan};
 
+#[path = "recovery.rs"]
+pub(crate) mod recovery;
+
 const UNAVAILABLE: &str = "Those sources are no longer available for this request. Reopen the original project and check the selected versions.";
 const CHANGED: &str =
     "A selected file has changed. Read its current version before revising the document.";
