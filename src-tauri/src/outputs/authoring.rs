@@ -162,6 +162,53 @@ pub(crate) fn document_surface(tools: &[Value]) -> bool {
         })
 }
 
+// A model attempt can follow selection, a permission dialog or a recovered
+// round. A cached grant is display-only if Windows cannot revalidate it.
+fn validate_attempt(
+    chat: &Chat,
+    turn: &str,
+    root: &str,
+    original: &broker::BrokerStatus,
+    current: &broker::BrokerStatus,
+) -> Result<(), String> {
+    let valid = |g: &broker::BrokerStatus| {
+        g.granted
+            && g.read
+            && g.write
+            && !g.scope_unverifiable
+            && g.root.as_deref() == Some(root)
+            && !g.session_id.is_empty()
+    };
+    // The saved workflow may have permitted side turns. They cannot become
+    // part of this request. Only the original, unfinished user entry binds it.
+    let mut entries = chat.messages.iter().enumerate()
+        .filter(|(_, m)| m.turn_id.as_deref() == Some(turn));
+    let (position, message) = entries.next().ok_or(UNAVAILABLE)?;
+    if root.is_empty() || turn.is_empty() || !valid(original) || !valid(current)
+        || original.session_id != current.session_id || chat.archived
+        || !chat.bound_at(position) || chat.project_roots[0] != root
+        || message.role != "user" || entries.next().is_some()
+        || chat.recorded_turn_ids.iter().any(|id| id == turn)
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    let mut runs = chat.workflow_runs.iter().filter(|run| run.turn_id == turn);
+    let flow = &runs.next().ok_or(UNAVAILABLE)?.request;
+    if runs.next().is_some() || !flow.word_report() || flow.workspace_root != root {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_attempt(
+    chat_id: &str, turn: &str, root: &str, original: &broker::BrokerStatus,
+    current: impl FnOnce() -> broker::BrokerStatus,
+) -> Result<(), String> {
+    // Acquire the active-chat read first. Recheck the broker after any
+    // wait for it. The session ID alone is not a grant generation.
+    ChatsStore::read_outputs(chat_id, |chat| validate_attempt(chat, turn, root, original, &current()))
+}
+
 pub(crate) fn verify_body(body: &Value, receipt: &Value, capacity: u64) -> Result<(), String> {
     if !body["messages"].is_array()
         || receipt["messages_sha256"]
@@ -1236,6 +1283,58 @@ mod tests;
 #[cfg(test)]
 mod journeys {
     use super::*;
+    #[test]
+    fn document_attempt_rejects_changed_scope_before_dispatch() {
+        let (mut c, root, _) = tests::example();
+        let original = broker::BrokerStatus {
+            granted: true,
+            root: Some(root.clone()),
+            read: true,
+            write: true,
+            pending_proposals: 0,
+            session_id: "original".into(),
+            allowed_roots: vec![],
+            remembered_roots: vec![],
+            terminal_available: false,
+            scope_unverifiable: false,
+        };
+        let allowed = |chat: &Chat, grant: &broker::BrokerStatus| {
+            validate_attempt(chat, "now", &root, &original, grant).is_ok()
+        };
+        assert!(allowed(&c, &original));
+        let entry = c.messages.last().unwrap().clone();
+        let mut side = entry.clone();
+        side.turn_id = Some("side".into());
+        c.messages.push(side);
+        assert!(allowed(&c, &original));
+        c.messages.push(entry);
+        assert!(!allowed(&c, &original));
+        c.messages.pop();
+        c.recorded_turn_ids.push("now".into());
+        assert!(!allowed(&c, &original));
+        c.recorded_turn_ids.pop();
+        let mut next = original.clone();
+        next.scope_unverifiable = true;
+        assert!(!allowed(&c, &next));
+        next = original.clone();
+        next.session_id.push('x');
+        assert!(!allowed(&c, &next));
+        next = original.clone();
+        next.read = false;
+        assert!(!allowed(&c, &next));
+        next = original.clone();
+        next.write = false;
+        assert!(!allowed(&c, &next));
+        next = original.clone();
+        next.root = Some("other".into());
+        assert!(!allowed(&c, &next));
+        assert!(validate_attempt(&c, "other", &root, &original, &original).is_err());
+        c.no_project = true;
+        assert!(!allowed(&c, &original));
+        c.no_project = false;
+        c.project_roots[0].push('x');
+        assert!(!allowed(&c, &original));
+    }
     fn prompt() -> Vec<Value> {
         vec![
             json!({"role":"system","content":"stable"}),
