@@ -75,3 +75,7 @@ Adjacent unreceived WDI: 75e9411 resource-workflow eval (scripts/ant196-resource
 
 ### Codex Receiving 88 (conversation/drafts/continuity) — RECEIVED
 Patch blob sha256 AC0B682A00993C887C95C5F87A4806FF34E515EB807B3AE1913E103A2A6F7772 (verified); 6 files (TurnActivity, activityProjection, useAsk, AskPaige screen/css). Applied clean on 1d7619f-tree; tsc 0; node 24/24 (activity-projection, composer-draft, chat-intent). Committed f7b1881 (RC24 line). Awaiting installed qualification.
+
+
+### RC23 independent verification (detached rev-rc23) — SAFE TO PROMOTE
+Fidelity byte-level PASS; 438/438+2 green; break-experiments (a) TurnLock and (b) F-06 casing both ARMED (fail on break, restored byte-exact); (c) terminal_status dispatch scoping unpinned -> RC24 test item; F-06 warning cleanup -> RC24. No unexplained drift.
