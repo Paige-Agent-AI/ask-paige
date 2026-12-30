@@ -185,7 +185,18 @@ These are the reviewer's item-7 integration cases — the unit tier cannot reach
     actually runs (layer 1); then event propagation/render/persistence incl. reopen preservation
     and model/mode changes (layer 2); state vocabulary from receipt statuses; no synthetic
     activity; neutral preparing-status for conversation-only turns.
-13. J-176 five-dimension 0/0/0 investigation and J-177 recovery sequence (see
+13. J-176 five-dimension 0/0/0 investigation and J-177 recovery sequence
+
+RC16 credit rules (independent disposition, binding on ALL scenarios above while RC16 is the
+live mainline): (C2) 'complete read'/'inspected' may be credited ONLY from a contiguous
+offset-0-to-total_bytes receipt union under one consistent sha256; a single offset>0 window,
+any gap, or flag-only evidence records that journey element PARTIAL (tail-registered), never
+PASS - this governs scenarios 3, 7, 8, 10 and any ANT-194-closure attempt on RC16. (C3) plan
+receipts and PAIGE's customer-visible narrative must not assert full-file inspection where a
+non-zero-offset window satisfied registration; the native approval dialog's live-before diff
+remains the owner's decision authority. (C5) after RC17 go-live, re-exercise one live 70KB
+from-zero chain end-to-end; only then retire C2. No RC16-era demonstration may be recorded as
+'continuous coverage' - the capability is not in that artifact. (see
     paige-live/LIVE-JOURNEYS-174-175.md - owner dispositions quoted there verbatim).
 
 ## Deliberately NOT proposed (conflicts with fixed constraints)
