@@ -34,6 +34,10 @@ pub(crate) struct Output {
     timestamp: u64,
     tool: String,
     preview: Preview,
+    // Transient validated-receipt metadata only. Never include workbook
+    // data in the Outputs list or treat it as a cached read grant.
+    #[serde(skip)]
+    workbook: Option<Value>,
     decision: Decision,
     can_reveal: bool,
     // List-level status on each verified row keeps the existing array contract.
@@ -113,7 +117,9 @@ fn candidate(chat: &Chat, event: &ExecutionEvent, turn: &str, completed: bool) -
                 _ => Preview::Text,
             },
             word_report::CREATE if ext == "docx" && details["report"].is_object() => Preview::None,
-            spreadsheet::CREATE if ext == "xlsx" && details["workbook"].is_object() => Preview::None,
+            spreadsheet::CREATE if ext == "xlsx" && details["workbook"].is_object() => {
+                if details["workbook"]["sheets"].is_array() { Preview::Text } else { Preview::None }
+            }
             pdf_report::CREATE if ext == "pdf" && details["pdf"].is_object() => Preview::None,
             _ => return None,
         };
@@ -128,6 +134,7 @@ fn candidate(chat: &Chat, event: &ExecutionEvent, turn: &str, completed: bool) -
     let id = hex::encode(Sha256::digest(key));
     Some(Output {
         decision: decision(chat, turn, &path, &hash, Some(&id)),
+        workbook: (tool==spreadsheet::CREATE).then(||details["workbook"].clone()),
         id, turn_id: turn.into(), path, sha256: hash, bytes, timestamp: event.timestamp,
         tool: tool.into(), preview, can_reveal: tool != chat_images::RECEIPT && cfg!(windows),
         partial: false,
@@ -190,7 +197,7 @@ fn load(app: &AppHandle, chat: &Chat, row: &Output) -> Result<Vec<u8>, String> {
     } else {
         let root = chat.project_roots.first().ok_or(STALE)?;
         let rel = relative(root, &row.path).ok_or(STALE)?;
-        if row.preview == Preview::None {
+        if row.preview == Preview::None || row.tool == spreadsheet::CREATE {
             broker::workflow_read_verified_bytes(state, root, rel, &row.path, &row.sha256)?
         } else {
             let file = broker::read_workflow_file(state, root, rel, false)?;
@@ -235,6 +242,13 @@ pub(crate) async fn workflow_outputs(app: AppHandle, chat_id: String) -> Result<
     }).await.map_err(|_| "The output list was interrupted.".to_string())?
 }
 
+fn preview_bytes(row:&Output, bytes:Vec<u8>) -> Result<Vec<u8>,String> {
+    if row.tool!=spreadsheet::CREATE {return Ok(bytes);}
+    verified(row,&bytes)?;
+    let book=spreadsheet::Workbook::reopen_native(&bytes,row.workbook.as_ref().ok_or(STALE)?)?;
+    Ok(book.readback().into_bytes())
+}
+
 #[tauri::command]
 pub(crate) async fn workflow_read_output(
     app: AppHandle, chat_id: String, output_id: String,
@@ -242,7 +256,7 @@ pub(crate) async fn workflow_read_output(
     tauri::async_runtime::spawn_blocking(move || ChatsStore::read_outputs(&chat_id, |chat| {
         let row = selected(chat, &output_id)?;
         if row.preview == Preview::None { return Err("This document has no inline preview.".into()); }
-        load(&app, chat, &row).map(tauri::ipc::Response::new)
+        preview_bytes(&row,load(&app,chat,&row)?).map(tauri::ipc::Response::new)
     })).await.map_err(|_| "The output preview was interrupted.".to_string())?
 }
 
@@ -408,6 +422,36 @@ mod tests {
         assert_ne!(row.id, candidates(&other)[0].id);
         assert!(verified(&row, b"changed").is_err());
         assert!(verified(&row, b"hello").is_ok());
+    }
+
+    #[test]
+    fn workbook_readback_uses_exact_version_and_never_returns_binary_as_text() {
+        let mut c=chat();
+        let root=c.project_roots[0].clone();
+        let (book,sheets)=spreadsheet::Workbook::from_request(json!({
+            "title":"Inventory", "sheets":[{"name":"Count","rows":[["Label","Old","New"],["=literal","",0],[false,true]]}]
+        })).unwrap();
+        let bytes=book.to_xlsx().unwrap();
+        let event=&mut c.execution[0];
+        event.tool=spreadsheet::CREATE.into();
+        event.details=json!({"outcome":event.outcome,"readback_verified":true,
+            "path":Path::new(&root).join("stock.xlsx"),"after_sha256":hex::encode(Sha256::digest(&bytes)),
+            "workbook":{"title":book.title,"sheets":sheets}}).to_string();
+        c.workflow_runs.push(serde_json::from_value(json!({"turn_id":"turn","requested_at":1,
+            "template":"research_v1","word_report":true,"workspace_root":root})).unwrap());
+        let id=candidates(&c)[0].id.clone();
+        let row=selected(&c,&id).unwrap();
+        let wire=serde_json::to_value(&row).unwrap();
+        assert_eq!(wire["preview"],"text");
+        assert!(wire.get("workbook").is_none());
+        let result=String::from_utf8(preview_bytes(&row,bytes.clone()).unwrap()).unwrap();
+        assert!(result.contains("B2 —   C2 0") && result.contains("A3 FALSE   B3 TRUE"));
+        assert!(result.contains("A2 \"=literal\""));
+        let mut changed=bytes;
+        changed[0]^=1;
+        assert!(preview_bytes(&row,changed).is_err());
+        c.no_project=true;
+        assert!(selected(&c,&id).is_err());
     }
 
     #[test]
