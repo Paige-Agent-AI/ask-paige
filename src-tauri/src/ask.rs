@@ -3082,23 +3082,21 @@ fn dispatch_tool(
                 .map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_string).collect())
                 .unwrap_or_default();
             let tstate = app.state::<Mutex<crate::terminal::TerminalState>>();
-            match crate::terminal::terminal_execute(app.clone(), tstate,
+            crate::terminal::execute_in_chat(app.clone(), tstate.inner(),
                 crate::terminal::TerminalExecuteRequest {
                     command, args: argv, cwd: Some(root.to_string()),
                     env: Default::default(),
-                })? {
-                crate::terminal::TerminalExecuteResponse::Session(session) => Ok(serde_json::json!(session)),
-                crate::terminal::TerminalExecuteResponse::ApprovalRequired { reason, command_line, .. } =>
-                    // Token deliberately withheld from the model: only the owner's panel holds it.
-                    Err(format!("The owner must approve this command in the terminal panel first: {command_line} ({reason})")),
-            }
+                }, chat_id)
         }
         "terminal_status" => {
             if mode != "build" {
                 return Err("PLAN mode does not inspect terminals".to_string());
             }
             let tstate = app.state::<Mutex<crate::terminal::TerminalState>>();
-            Ok(serde_json::json!({ "sessions": crate::terminal::terminal_list(tstate) }))
+            let id = chat_id.ok_or("Select the conversation that started this command.")?;
+            let root = workspace.ok_or("Reopen the authorized worktree to inspect its commands.")?;
+            let sessions = crate::terminal::chat_sessions(tstate.inner(), id, root)?;
+            Ok(serde_json::json!({ "sessions": sessions, "scope":"this conversation and active worktree in this app session" }))
         }
         "git_push" => {
             if mode != "build" {
@@ -6255,7 +6253,7 @@ fn tool_definitions() -> Vec<serde_json::Value> {
             "type": "function",
             "function": {
                 "name": "terminal_status",
-                "description": "List managed terminal sessions with status, exit and output-completeness. Read-only. BUILD mode only.",
+                "description": "Check commands started in this conversation and worktree during this app session. Running and draining are unfinished. Verify exit_code and output_complete separately. Missing history does not prove completion or authorize a retry. BUILD mode only.",
                 "parameters": { "type": "object", "properties": {}, "additionalProperties": false }
             }
         }),

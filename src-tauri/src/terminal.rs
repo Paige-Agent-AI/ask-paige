@@ -133,6 +133,7 @@ pub struct TerminalOutputRequest {
 
 #[derive(Clone, Serialize)]
 pub struct TerminalReceipt {
+    pub output_complete: bool,
     pub session_id: String,
     pub command_line: String,
     pub cwd: String,
@@ -154,6 +155,7 @@ pub struct TerminalOutputEvent {
 
 #[derive(Clone, Serialize)]
 pub struct TerminalExitEvent {
+    pub output_complete: bool,
     pub session_id: String,
     pub exit_code: i32,
     pub finished_at: u64,
@@ -371,6 +373,7 @@ enum ControlMsg {
 }
 
 enum SessionStatus {
+    Draining,
     Running,
     Exited(i32),
     Killed,
@@ -378,6 +381,7 @@ enum SessionStatus {
 }
 
 struct ManagedSession {
+    chat: Option<String>,
     pid: u32,
     command_line: String,
     cwd: PathBuf,
@@ -390,13 +394,13 @@ struct ManagedSession {
 }
 
 pub struct TerminalState {
-    next_id: u64,
     sessions: HashMap<String, ManagedSession>,
     receipts: Vec<TerminalReceipt>,
     pending: HashMap<String, PendingExecution>,
 }
 
 struct PendingExecution {
+    chat: Option<String>,
     request: TerminalExecuteRequest,
     resolved_exe: PathBuf,
     risk: TerminalRisk,
@@ -407,7 +411,6 @@ struct PendingExecution {
 impl TerminalState {
     pub fn new() -> Self {
         Self {
-            next_id: 1,
             sessions: HashMap::new(),
             receipts: Vec::new(),
             pending: HashMap::new(),
@@ -445,6 +448,56 @@ fn sweep_expired_pending(state: &Mutex<TerminalState>) {
         .retain(|_, p| now.saturating_sub(p.created_at) <= APPROVAL_TTL_SECS);
 }
 
+fn readers_done(rx: &mpsc::Receiver<bool>, limit: Duration) -> bool {
+    let started = std::time::Instant::now();
+    let mut complete = true;
+    for _ in 0..2 {
+        match rx.recv_timeout(limit.saturating_sub(started.elapsed())) {
+            Ok(ok) => complete &= ok,
+            Err(_) => return false,
+        }
+    }
+    complete
+}
+
+fn record_stream(app: &AppHandle, id: &str, stream: &str, pipe: impl std::io::Read) -> bool {
+    let mut complete = true;
+    for result in BufReader::new(pipe).lines() {
+        let line = match result {
+            Ok(line) => line,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                complete = false;
+                continue;
+            }
+            Err(_) => return false,
+        };
+        let event = TerminalOutputEvent {
+            session_id: id.to_owned(), stream: stream.to_owned(), line, timestamp: now_secs(),
+        };
+        if let Some(ts) = app.try_state::<Mutex<TerminalState>>() {
+            let mut state = ts.lock().unwrap();
+            if let Some(session) = state.sessions.get_mut(id) {
+                if session.output.len() < 10_000 {
+                    session.output.push(event.clone());
+                } else {
+                    complete = false;
+                }
+                if stream == "stdout" {
+                    session.stdout_lines += 1;
+                } else {
+                    session.stderr_lines += 1;
+                }
+            } else {
+                complete = false;
+            }
+        } else {
+            complete = false;
+        }
+        let _ = app.emit("terminal-output", &event);
+    }
+    complete
+}
+
 fn spawn_and_manage(
     app: AppHandle,
     state: &Mutex<TerminalState>,
@@ -452,9 +505,14 @@ fn spawn_and_manage(
     resolved_exe: PathBuf,
     command_line: String,
     _risk: TerminalRisk,
+    chat: Option<String>,
 ) -> Result<TerminalSession, String> {
     let cwd = resolve_cwd(request.cwd.as_deref())?;
 
+    // Never alias a prior process after an application restart. Fail before spawn.
+    let mut nonce = [0u8; 16];
+    os_random_bytes(&mut nonce)?;
+    let session_id = format!("term-{}", hex::encode(nonce));
     let mut cmd = Command::new(&resolved_exe);
     cmd.args(&request.args)
         .current_dir(&cwd)
@@ -472,71 +530,12 @@ fn spawn_and_manage(
     let stderr = child.stderr.take().ok_or("failed to capture stderr")?;
     let stdin = child.stdin.take().ok_or("failed to capture stdin")?;
 
-    let session_id = {
-        let mut s = state.lock().unwrap();
-        let id = format!("term-{}", s.next_id);
-        s.next_id += 1;
-        id
-    };
-
     let started_at = now_secs();
     let sid_out = session_id.clone();
     let sid_err = session_id.clone();
     let sid_exit = session_id.clone();
     let command_line_out = command_line.clone();
     let cwd_out = cwd.clone();
-
-    // stdout reader
-    let app_stdout = app.clone();
-    thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            if let Ok(line) = line {
-                let event = TerminalOutputEvent {
-                    session_id: sid_out.clone(),
-                    stream: "stdout".to_string(),
-                    line,
-                    timestamp: now_secs(),
-                };
-                let _ = app_stdout.emit("terminal-output", &event);
-                if let Some(ts) = app_stdout.try_state::<Mutex<TerminalState>>() {
-                    let mut s = ts.lock().unwrap();
-                    if let Some(sess) = s.sessions.get_mut(&sid_out) {
-                        if sess.output.len() < 10_000 {
-                            sess.output.push(event);
-                        }
-                        sess.stdout_lines += 1;
-                    }
-                }
-            }
-        }
-    });
-
-    // stderr reader
-    let app_stderr = app.clone();
-    thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines() {
-            if let Ok(line) = line {
-                let event = TerminalOutputEvent {
-                    session_id: sid_err.clone(),
-                    stream: "stderr".to_string(),
-                    line,
-                    timestamp: now_secs(),
-                };
-                let _ = app_stderr.emit("terminal-output", &event);
-                if let Some(ts) = app_stderr.try_state::<Mutex<TerminalState>>() {
-                    let mut s = ts.lock().unwrap();
-                    if let Some(sess) = s.sessions.get_mut(&sid_err) {
-                        if sess.output.len() < 10_000 {
-                            sess.output.push(event);
-                        }
-                        sess.stderr_lines += 1;
-                    }
-                }
-            }
-        }
-    });
 
     // process manager / waiter / input / kill
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMsg>();
@@ -545,6 +544,7 @@ fn spawn_and_manage(
         s.sessions.insert(
             session_id.clone(),
             ManagedSession {
+                chat,
                 pid,
                 command_line: command_line.clone(),
                 cwd: cwd.clone(),
@@ -558,8 +558,21 @@ fn spawn_and_manage(
         );
     }
 
+    // The session must exist before either reader can publish its first line.
+    let (done, drained) = mpsc::channel();
+    let out_done = done.clone();
+    let out_app = app.clone();
+    thread::spawn(move || {
+        let complete = record_stream(&out_app, &sid_out, "stdout", stdout);
+        let _ = out_done.send(complete);
+    });
+    let err_app = app.clone();
+    thread::spawn(move || {
+        let complete = record_stream(&err_app, &sid_err, "stderr", stderr);
+        let _ = done.send(complete);
+    });
+
     let app_manager = app.clone();
-    let _state_manager = state;
     thread::spawn(move || {
         let mut stdin = stdin;
         let mut kill_error: Option<String> = None;
@@ -605,15 +618,14 @@ fn spawn_and_manage(
             "killed".to_string()
         };
 
-        let _ = app_manager.emit(
-            "terminal-exit",
-            &TerminalExitEvent {
-                session_id: sid_exit.clone(),
-                exit_code,
-                finished_at,
-                status: status_str.clone(),
-            },
-        );
+        // Do not hold the terminal mutex across IO. The process no longer accepts
+        // input or cancellation, but inherited pipes can outlive it.
+        if let Some(ts) = app_manager.try_state::<Mutex<TerminalState>>() {
+            if let Some(sess) = ts.lock().unwrap().sessions.get_mut(&sid_exit) {
+                sess.status = SessionStatus::Draining;
+            }
+        }
+        let output_complete = readers_done(&drained, Duration::from_secs(2));
 
         // Update state and store receipt.
         if let Some(ts) = app_manager.try_state::<Mutex<TerminalState>>() {
@@ -634,6 +646,7 @@ fn spawn_and_manage(
                 stderr_count = sess.stderr_lines;
             }
             s.receipts.push(TerminalReceipt {
+                output_complete,
                 session_id: sid_exit.clone(),
                 command_line: command_line_out.clone(),
                 cwd: display_path(&cwd_out),
@@ -642,9 +655,20 @@ fn spawn_and_manage(
                 finished_at,
                 stdout_lines: stdout_count,
                 stderr_lines: stderr_count,
-                status: status_str,
+                status: status_str.clone(),
             });
         }
+        // An exit listener can immediately fetch the settled receipt.
+        let _ = app_manager.emit(
+            "terminal-exit",
+            &TerminalExitEvent {
+                session_id: sid_exit.clone(),
+                output_complete,
+                exit_code,
+                finished_at,
+                status: status_str.clone(),
+            },
+        );
     });
 
     Ok(TerminalSession {
@@ -917,8 +941,45 @@ pub fn terminal_execute(
     state: tauri::State<Mutex<TerminalState>>,
     request: TerminalExecuteRequest,
 ) -> Result<TerminalExecuteResponse, String> {
+    execute_bound(app, state.inner(), request, None)
+}
+
+// Only trusted native dispatch supplies the conversation identity. It is
+// deliberately absent from renderer and model request schemas.
+pub(crate) fn execute_in_chat(
+    app: AppHandle,
+    state: &Mutex<TerminalState>,
+    request: TerminalExecuteRequest,
+    chat: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let chat = chat.filter(|id| !id.trim().is_empty())
+        .ok_or("Save this conversation so PAIGE can track the command. Nothing ran.")?;
+    if request.cwd.as_deref().is_none_or(|root| root.trim().is_empty()) {
+        return Err("Reopen the authorized worktree. Nothing ran.".into());
+    }
+    match execute_bound(app, state, request, Some(chat))? {
+        TerminalExecuteResponse::Session(session) => Ok(serde_json::json!({
+            "session_id":session.session_id, "status":session.status,
+            "started_at":session.started_at, "output_complete":false, "exit_code":null
+        })),
+        TerminalExecuteResponse::ApprovalRequired { token, .. } => {
+            // The owner panel only receives tokens from its own invocations.
+            // Never advertise a pending review that the owner cannot see.
+            state.lock().unwrap().pending.remove(&token);
+            Err("This command requires owner approval. No prompt was delivered and nothing ran. The owner can review and run it directly in Terminal.".into())
+        }
+    }
+}
+
+fn execute_bound(
+    app: AppHandle,
+    state: &Mutex<TerminalState>,
+    request: TerminalExecuteRequest,
+    chat: Option<&str>,
+) -> Result<TerminalExecuteResponse, String> {
+    let chat = chat.filter(|id| !id.trim().is_empty()).map(str::to_owned);
     // Garbage-collect expired approval tokens from previous requests.
-    sweep_expired_pending(state.inner());
+    sweep_expired_pending(state);
 
     let command = request.command.trim().to_string();
     let risk = classify_command(&command, &request.args);
@@ -936,6 +997,7 @@ pub fn terminal_execute(
             s.pending.insert(
                 token.clone(),
                 PendingExecution {
+                    chat,
                     request,
                     resolved_exe,
                     risk,
@@ -951,7 +1013,7 @@ pub fn terminal_execute(
         });
     }
 
-    let session = spawn_and_manage(app, state.inner(), request, resolved_exe, command_line, risk)?;
+    let session = spawn_and_manage(app, state, request, resolved_exe, command_line, risk, chat)?;
     Ok(TerminalExecuteResponse::Session(session))
 }
 
@@ -977,6 +1039,7 @@ pub fn terminal_execute_approved(
         pending.resolved_exe,
         pending.command_line,
         pending.risk,
+        pending.chat,
     )?;
     Ok(TerminalExecuteResponse::Session(session))
 }
@@ -1035,6 +1098,54 @@ pub(crate) fn kill_sessions_outside(state: &Mutex<TerminalState>, keep: &[PathBu
     stopped
 }
 
+// Reuse the manager and receipts. The owner's terminal list, raw argv, output
+// and process identifiers are never a model-facing status query.
+pub(crate) fn chat_sessions(
+    state: &Mutex<TerminalState>,
+    chat: &str,
+    workspace: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    if chat.trim().is_empty() {
+        return Err("Select the conversation that started this command.".into());
+    }
+    let root = resolve_cwd(Some(workspace))?;
+    let guard = state.lock().unwrap();
+    Ok(session_results(&guard, chat, &root))
+}
+
+fn session_results(s: &TerminalState, chat: &str, root: &Path) -> Vec<serde_json::Value> {
+    let receipts: HashMap<_, _> = s.receipts.iter().map(|r| (r.session_id.as_str(), r)).collect();
+    let mut rows = Vec::new();
+    for (id, sess) in &s.sessions {
+        if sess.chat.as_deref() != Some(chat) || sess.cwd != root {
+            continue;
+        }
+        let (state, exit) = match sess.status {
+            SessionStatus::Running => ("running", None),
+            SessionStatus::Draining => ("draining", None),
+            SessionStatus::Exited(code) => ("exited", Some(code)),
+            SessionStatus::Killed => ("killed", None),
+            SessionStatus::KillFailed => ("kill_failed", None),
+        };
+        let mut row = serde_json::json!({
+            "session_id": id, "status": state, "exit_code": exit,
+            "started_at": sess.started_at, "output_complete": false,
+        });
+        if let Some(r) = receipts.get(id.as_str()) {
+            row["finished_at"] = r.finished_at.into();
+            row["stdout_lines"] = r.stdout_lines.into();
+            row["stderr_lines"] = r.stderr_lines.into();
+            row["output_complete"] = r.output_complete.into();
+        }
+        rows.push(row);
+    }
+    rows.sort_by(|a, b| {
+        a["started_at"].as_u64().cmp(&b["started_at"].as_u64())
+            .then_with(|| a["session_id"].as_str().cmp(&b["session_id"].as_str()))
+    });
+    rows
+}
+
 #[tauri::command]
 pub fn terminal_list(state: tauri::State<Mutex<TerminalState>>) -> Vec<TerminalSession> {
     let s = state.lock().unwrap();
@@ -1046,6 +1157,7 @@ pub fn terminal_list(state: tauri::State<Mutex<TerminalState>>) -> Vec<TerminalS
             command_line: sess.command_line.clone(),
             cwd: display_path(&sess.cwd),
             status: match sess.status {
+                SessionStatus::Draining => "draining".to_string(),
                 SessionStatus::Running => "running".to_string(),
                 SessionStatus::Exited(c) => format!("exited:{c}"),
                 SessionStatus::Killed => "killed".to_string(),
@@ -1079,6 +1191,60 @@ pub fn terminal_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_requires_both_readers_and_no_loss() {
+        for (signals, complete) in [
+            (vec![], false),
+            (vec![true], false),
+            (vec![false, true], false),
+            (vec![true, false], false),
+            (vec![true, true], true),
+        ] {
+            let (send, recv) = mpsc::channel();
+            for ok in signals {
+                send.send(ok).unwrap();
+            }
+            assert_eq!(readers_done(&recv, Duration::ZERO), complete);
+        }
+        let (send, recv) = mpsc::channel();
+        drop(send);
+        assert!(!readers_done(&recv, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn status_excludes_other_conversations_and_does_not_reveal_arguments() {
+        let mut state = TerminalState::new();
+        let root = Path::new("workspace");
+        for (id, chat, cwd) in [
+            ("owned", Some("a"), "workspace"),
+            ("elsewhere", Some("a"), "another"),
+            ("other", Some("b"), "workspace"),
+            ("panel", None, "workspace"),
+        ] {
+            let (input_tx, _) = mpsc::channel();
+            state.sessions.insert(id.into(), ManagedSession {
+                chat: chat.map(str::to_string), pid: 42, command_line: "private arguments".into(),
+                cwd: cwd.into(), started_at: 1, status: SessionStatus::Running, input_tx,
+                output: vec![], stdout_lines: 0, stderr_lines: 0,
+            });
+        }
+        for (status, expected) in [
+            (SessionStatus::Running, "running"),
+            (SessionStatus::Draining, "draining"),
+            (SessionStatus::Killed, "killed"),
+            (SessionStatus::KillFailed, "kill_failed"),
+        ] {
+            state.sessions.get_mut("owned").unwrap().status = status;
+            let rows = session_results(&state, "a", root);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0], serde_json::json!({
+                "session_id":"owned","status":expected,"started_at":1,
+                "exit_code":null,"output_complete":false
+            }));
+        }
+        assert!(session_results(&state, "missing", root).is_empty());
+    }
 
     #[test]
     fn command_capture_drains_without_losing_late_errors() {
@@ -1269,7 +1435,6 @@ mod tests {
     #[test]
     fn sweep_removes_expired_pending_tokens() {
         let mut s = TerminalState {
-            next_id: 1,
             sessions: HashMap::new(),
             receipts: Vec::new(),
             pending: HashMap::new(),
@@ -1285,6 +1450,7 @@ mod tests {
         s.pending.insert(
             "expired".to_string(),
             PendingExecution {
+                chat: None,
                 request: old_req,
                 resolved_exe: old_resolved,
                 risk: TerminalRisk::Privileged,
@@ -1295,6 +1461,7 @@ mod tests {
         s.pending.insert(
             "fresh".to_string(),
             PendingExecution {
+                chat: None,
                 request: TerminalExecuteRequest {
                     command: "cmd".to_string(),
                     args: vec![],
