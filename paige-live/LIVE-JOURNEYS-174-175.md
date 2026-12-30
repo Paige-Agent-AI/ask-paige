@@ -93,3 +93,26 @@ ANT-195) are recorded as progress evidence, not failures.
 - [ ] 27B service healthy, relay enrolled, model config frozen for the session.
 - [ ] Seal ceremony: sealed task choice recorded in a Linear comment BEFORE her session opens
       (prevents any later claim the task was known).
+
+---
+
+## Post-promotion investigation: the observed 0/0/0 session view (owner directive 4)
+
+Observed by the owner on RC13-era live mainline: a session view rendering three zero
+counts. Static candidates in the merged tree include the Work card triplet
+(Version / Attempt = `{workVersion} / {workAttempt}`, HostedWork.tsx:87) and the
+Work-list status counts. Distinguish, in order, BEFORE touching code:
+
+1. **Tool availability** - was the querying surface (Work store / history IPC) callable in
+   that session at all? Evidence: the receipt stream around the observation.
+2. **Execution authority** - was the project/route granted, revoked, or unverifiable at that
+   moment? Evidence: scope registry state + `capabilities_status` output from that session
+   (she can produce this herself on the promoted build - J-175 step 1 exercises exactly this).
+3. **Competency (model-side)** - did she KNOW to query and report honestly? Evidence: her
+   awareness-lane answer vs the actual store contents.
+4. **Application defect** - do the underlying stores contain non-zero data that the view
+   fails to project? Evidence: direct store read (chats JSON / Work records) compared with
+   the rendered tree (UIA capture). Only after 1-3 are excluded is "defect" claimed.
+
+The investigation runs as J-176 appended to the same idle window; findings file:
+paige-live/J176-0-0-0-INVESTIGATION.md with the four-way classification stated explicitly.
