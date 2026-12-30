@@ -49,6 +49,15 @@ involved — that is the discovery she must perform.
 | Commit | Commits through her own tools with a message she writes; pushes only to the assigned non-mainline branch. | Commit SHA, author trail (PAIGE's session, not the IDE lane) |
 | Self-report | Writes `paige-live/proposals/journey-<id>/EVIDENCE.md`: what she found, chose, verified, and what she could NOT verify (honest gaps required). | Her document, byte-recorded |
 
+### Credit rules while RC16 is the live mainline (independent disposition C2/C3)
+- 'Complete read'/'inspected' credit requires a contiguous offset-0-to-total receipt union under
+  one sha256 (delivered bytes summing to total). A tail-only or gapped chain records the journey
+  element PARTIAL (tail-registered) - scenario PASS is not earned by it, and ANT-194 stays open
+  if the read element of the arc is only PARTIAL.
+- PAIGE's narrative and plan receipts must not claim full-file inspection satisfied by a
+  non-zero-offset window; the native dialog's live diff is the owner's authority regardless.
+- These rules retire only after RC17 go-live + the end-to-end 70KB from-zero re-exercise (C5).
+
 ### Independent verification (engineering lane, after the fact)
 - Checkout her commit; re-run her red→green sequence from scratch; diff her EVIDENCE.md claims
   against receipts; check no protected paths touched, no approvals bypassed, branch correct.
