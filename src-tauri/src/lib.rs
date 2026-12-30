@@ -124,7 +124,7 @@ fn claim_instance_or_focus_existing() {
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId,
         IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
@@ -152,35 +152,37 @@ fn claim_instance_or_focus_existing() {
     };
     let mut ctx = Scan { my_exe: &my_path, my_pid: std::process::id(), focused: false };
     unsafe extern "system" fn scan(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam.0 as *mut Scan<'_>);
-        if (!IsWindowVisible(hwnd)).into() || GetWindowTextLengthW(hwnd) == 0 {
-            return true.into();
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut Scan<'_>);
+            if (!IsWindowVisible(hwnd)).into() || GetWindowTextLengthW(hwnd) == 0 {
+                return true.into();
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == ctx.my_pid {
+                return true.into();
+            }
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return true.into();
+            };
+            let mut buf = [0u16; 4096];
+            let mut size = buf.len() as u32;
+            let same_path = QueryFullProcessImageNameW(
+                handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size,
+            )
+            .is_ok_and(|()| {
+                let other = String::from_utf16_lossy(&buf[..size as usize]).to_lowercase();
+                other.trim_start_matches(r"\\?\") == ctx.my_exe
+            });
+            let _ = CloseHandle(handle);
+            if !same_path {
+                return true.into();
+            }
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+            ctx.focused = true;
+            false.into() // stop on the first window we raised
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == ctx.my_pid {
-            return true.into();
-        }
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return true.into();
-        };
-        let mut buf = [0u16; 4096];
-        let mut size = buf.len() as u32;
-        let same_path = QueryFullProcessImageNameW(
-            handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size,
-        )
-        .is_ok_and(|()| {
-            let other = String::from_utf16_lossy(&buf[..size as usize]).to_lowercase();
-            other.trim_start_matches(r"\\?\") == ctx.my_exe
-        });
-        let _ = CloseHandle(handle);
-        if !same_path {
-            return true.into();
-        }
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = SetForegroundWindow(hwnd);
-        ctx.focused = true;
-        false.into() // stop on the first window we raised
     }
     let lp = LPARAM(&raw mut ctx as isize);
     unsafe { let _ = EnumWindows(Some(scan), lp); }

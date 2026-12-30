@@ -55,7 +55,7 @@ const actions = new Map(Object.entries({
   git_status:"Git status", git_log:"Git history", git_worktrees:"Git worktrees",
   git_branches:"Git branches", git_commit:"Git commit", git_push:"Git push", git_pull:"Git pull", git_fetch:"Git fetch",
   run_command:"Project command", write_file:"File edit", replace_in_file:"File edit",
-  read_official_source:"Reference", read_public_url:"Web page", web_search:"Web search",
+  read_official_source:"Reference", read_public_url:"Web page", web_search:"Web search", search_public_web:"Web search",
   submit_workbench_plan:"Workbench plan", create_excel_workbook:"Excel workbook",
   create_word_report:"Word report", create_pdf_document:"PDF document", skills_search:"Skill search",
   task_paused:"Work", turn_ended:"Work", final_answer:"Final check", visual_proposal:"Visual change",
