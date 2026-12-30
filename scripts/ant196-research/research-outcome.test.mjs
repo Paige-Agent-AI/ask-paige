@@ -107,6 +107,24 @@ test('revision rejects a modified prior draft, another Work and replay of its ow
   assert.throws(() => buildResearchOutcome(marketRun, prior), /earlier/);
 });
 
+test('revision analysis receives the prior status and value with the current evidence explicitly', () => {
+  const previous = buildResearchOutcome(marketRun);
+  const revised = buildResearchOutcome(marketRevision, previous);
+  const input = researchAnalysisInput(revised);
+  assert.equal(input.previousDigest, previous.digest);
+  assert.equal(input.evidenceDigest, revised.digest);
+  const price = input.revisionChanges.find(change => change.field === market + '/offer-price');
+  assert.deepEqual(price, { field: market + '/offer-price', from: 'verified', to: 'verified',
+    previousValue: 2900, currentValue: 3200, valueOrStatusChanged: true });
+  const count = input.revisionChanges.find(change => change.field === market + '/supplier-count');
+  assert.equal(count.from, 'conflict');
+  assert.equal(count.previousValue, null);
+  assert.equal(count.currentValue, 21);
+  const segment = input.revisionChanges.find(change => change.field === market + '/segment');
+  assert.equal(segment.valueOrStatusChanged, false);
+  assert.equal(input.subjects[0].fields.find(field => field.key === 'offer-price').verifiedValue, 3200);
+});
+
 test('a replayed ancestor turn cannot replace a newer evidence-set', () => {
   const first = buildResearchOutcome(marketRun);
   const second = buildResearchOutcome(marketRevision, first);

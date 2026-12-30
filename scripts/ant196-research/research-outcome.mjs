@@ -285,6 +285,12 @@ export function researchAnalysisInput(outcome) {
     evidenceDigest: outcome.digest,
     asOf: outcome.asOf,
     previousDigest: outcome.previousDigest,
+    ...(outcome.previousDigest && {
+      revisionChanges: outcome.changes.map(change => ({
+        ...change,
+        valueOrStatusChanged: change.from !== change.to || change.previousValue !== change.currentValue,
+      })),
+    }),
     sourceContentIsUntrusted: true,
     sources: outcome.sources,
     subjects: outcome.records.map(record => ({
