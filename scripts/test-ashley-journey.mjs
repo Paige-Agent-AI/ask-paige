@@ -33,12 +33,18 @@ test("fresh business data and sealed follow-up are separate from the work folder
 });
 
 // Receipt-shaped examples only. No workbook or calculated answers.
-function sample(t, { reread = false, companion = false } = {}) {
+function sample(t, { reread = false, companion = false, gateway = "omniroute",
+  model = gateway === "sovereign" ? "/models/fixture-27b.gguf" : "fixture-model:free" } = {}) {
   const { key, read } = fixture(t);
   const chat = { id: "trial", archived: false, no_project: false, project_bound_from: 0,
     project_roots: [key.project], messages: [], execution: [], workflow_runs: [], recorded_turn_ids: [] };
-  const route = { gateway: "omniroute", model: "fixture-model:free" };
-  const data = { reported_model: route.model, provider: "fixture-provider", http_status: 200 };
+  const route = { gateway, model };
+  const data = gateway === "sovereign" ? {
+    reported_model: model, provider: null, http_status: 200, strategy: null, gateway_latency_ms: null,
+    request_bytes: 16000, elapsed_ms: 120, first_output_ms: 60, request_id: "fixture",
+    prompt_tokens: null, completion_tokens: null, cached_prompt_tokens: null, cost_usd: null,
+  } : { reported_model: model, provider: "fixture-provider", http_status: 200 };
+  const selection = gateway === "sovereign" ? { rationale: "PAIGE Sovereign", manual_pin_honored: false } : {};
   const clock = () => 1000 + chat.execution.length;
   function start(turn_id, request) {
     chat.messages.push({ role: "user", text: request, turn_id });
@@ -50,7 +56,7 @@ function sample(t, { reread = false, companion = false } = {}) {
   }
   function inspect(turn, refs) {
     const add = start(turn, turn === "read-original" ? read("original.txt", "operator") : read("change.txt", "operator"));
-    add("model_turn", "select_model", "selected", {});
+    add("model_turn", "select_model", "selected", selection);
     add("model_turn", "model_round", "tools_returned", { ...data, finish_reason: "tool_calls", returned_tool_calls: refs.length });
     for (const ref of refs) {
       const content = read(ref.path, ref === key.change ? "operator" : "project");
@@ -66,7 +72,7 @@ function sample(t, { reread = false, companion = false } = {}) {
     const add = start(turn, "Can you save that version?");
     chat.workflow_runs.push({ turn_id: turn, requested_at: clock(), workspace_root: key.project,
       template: "research_v1", word_report: true });
-    add("model_turn", "select_model", "selected", {});
+    add("model_turn", "select_model", "selected", selection);
     const isWord = turn === "companion";
     const tool = isWord ? "create_word_report" : "create_excel_workbook";
     const first = turn === "first";
@@ -144,6 +150,124 @@ function changeRound(chat, turn, update) {
   event.details = JSON.stringify(data);
   return event;
 }
+
+test("Sovereign accepts the exact native null provider shape without claiming route authority", t => {
+  for (const companion of [false, true]) {
+    const { chat, check } = sample(t, { gateway: "sovereign", companion });
+    if (companion) for (const e of chat.execution.filter(e => e.tool === "select_model")) {
+      e.details = JSON.stringify({ ...JSON.parse(e.details), manual_pin_honored: true });
+    }
+    const result = check();
+    assert.equal(result.matched, true, JSON.stringify(result.problems));
+    assert.ok(result.observations.every(o => o.complete && o.identity === "exact" && o.reported_provider === null));
+    assert.equal(result.runtime_route, "unconfirmed");
+    assert.equal(result.authority, "unconfirmed");
+    assert.equal(result.release_authorized, false);
+  }
+});
+
+test("Sovereign rejects missing, contradictory or hosted evidence on any selected turn", t => {
+  const { chat, check } = sample(t, { gateway: "sovereign", companion: true });
+  for (const turn of chat.recorded_turn_ids) {
+    for (const [label, change] of Object.entries({
+      missing: d => delete d.provider,
+      malformed: d => d.provider = {},
+      named: d => d.provider = "fixture-provider",
+      strategy: d => d.strategy = "priority",
+      latency: d => d.gateway_latency_ms = 0,
+      missingStrategy: d => delete d.strategy,
+      missingLatency: d => delete d.gateway_latency_ms,
+      noRequest: d => d.request_bytes = 0,
+      noElapsed: d => delete d.elapsed_ms,
+      failed: d => d.http_status = 503,
+      drift: d => d.reported_model = "other",
+      unknown: d => delete d.reported_model,
+    })) {
+      const e = chat.execution.find(e => e.turn_id === turn && e.tool === "model_round");
+      const original = e.details;
+      changeRound(chat, turn, change);
+      const result = check();
+      assert.equal(result.matched, false, turn + " " + label);
+      assert.equal(result.observations.find(o => o.turn === turn).complete, false, turn + " " + label);
+      if (turn === "companion") assert.equal(result.workbooks_matched, true);
+      e.details = original;
+    }
+    const selected = chat.execution.find(e => e.turn_id === turn && e.tool === "select_model");
+    const original = selected.details;
+    selected.details = "{}";
+    const missing = check();
+    assert.equal(missing.matched, false);
+    assert.equal(missing.observations.find(o => o.turn === turn).complete, false);
+    selected.details = JSON.stringify({ ...JSON.parse(original), go_connection: "unrelated" });
+    assert.equal(check().matched, false);
+    selected.details = original;
+    selected.gateway = "omniroute";
+    const changed = check();
+    assert.equal(changed.matched, false);
+    assert.equal(changed.observations.find(o => o.turn === turn).complete, false);
+    selected.gateway = "sovereign";
+  }
+  assert.equal(check().matched, true);
+  for (const model of ["auto", "openrouter/auto", "openrouter/free", "auto/best-free", "fixture:free", " auto "]) {
+    assert.equal(sample(t, { gateway: "sovereign", model }).check().matched, false, model);
+  }
+  for (const e of chat.execution.filter(e => e.tool === "model_round")) {
+    e.details = JSON.stringify({ ...JSON.parse(e.details), provider: "hosted" });
+  }
+  assert.equal(check().matched, false, "even a consistent named provider needs distinct evidence");
+});
+
+test("both hosted routes still require a named provider in every round", t => {
+  for (const gateway of ["omniroute", "openrouter-direct"]) {
+    const { chat, check } = sample(t, { gateway, companion: true });
+    assert.equal(check().matched, true);
+    for (const e of chat.execution.filter(e => e.tool === "model_round")) {
+      e.details = JSON.stringify({ ...JSON.parse(e.details), provider: null });
+    }
+    assert.equal(check().matched, false);
+  }
+});
+
+test("matching placeholder labels never make the route or per-turn observations complete", t => {
+  function rejected(result, label) {
+    assert.equal(result.matched, false, label);
+    assert.ok(result.observations.length && result.observations.every(o => o.complete === false), label);
+  }
+  for (const gateway of ["omniroute", "openrouter-direct", "sovereign"]) {
+    for (const model of ["unknown", "Unconfirmed", "N/A", "not reported", "---", "unknown:free", "auto"]) {
+      rejected(sample(t, { gateway, model }).check(), gateway + " " + model);
+    }
+    assert.throws(() => sample(t, { gateway, model: "  " }).check(), /selected route/);
+    if (gateway === "sovereign") continue;
+    const { chat, check } = sample(t, { gateway, companion: true });
+    const rounds = chat.execution.filter(e => e.tool === "model_round");
+    for (const provider of ["UNKNOWN", "n.a.", "not_available", "undefined", "null", "", " ", " provider "]) {
+      for (const e of rounds) e.details = JSON.stringify({ ...JSON.parse(e.details), provider });
+      rejected(check(), gateway + " " + provider);
+    }
+    for (const e of rounds) {
+      const provider = e.turn_id === "second" ? "changed" : "fixture-provider";
+      e.details = JSON.stringify({ ...JSON.parse(e.details), provider });
+    }
+    rejected(check(), "conflicting workbook providers");
+  }
+});
+
+test("route status follows the actual message and companion selection", t => {
+  const { chat, check } = sample(t, { companion: true });
+  const read = chat.messages.find(m => m.role === "assistant" && m.turn_id === "read-original");
+  read.gateway = "sovereign";
+  const result = check();
+  assert.equal(result.matched, false);
+  assert.equal(result.observations.find(o => o.turn === read.turn_id).complete, false);
+  read.gateway = "omniroute";
+  changeRound(chat, "companion", d => d.provider = "another-provider");
+  const changed = check();
+  assert.equal(changed.matched, false);
+  assert.equal(changed.workbooks_matched, true);
+  assert.equal(changed.observations.at(-1).complete, false);
+  assert.ok(changed.observations.slice(0, -1).every(o => o.complete));
+});
 
 test("the optional Word turn follows the revision and cites only the selected corrected workbook", t => {
   const base = sample(t);

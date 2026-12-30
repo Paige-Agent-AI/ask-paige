@@ -259,6 +259,25 @@ function inspectionEvents(events) {
         (e.kind === "tool_start" || (e.kind === "tool" && e.outcome === "ok"))));
 }
 
+// RoundEvidence serializes absent Options as explicit nulls. A named stream
+// provider needs separate binding evidence before this checker can accept it
+// on Sovereign. Missing fields and OmniRoute headers are not equivalent to null.
+// This is an offline consistency check, never proof of a private endpoint.
+function sovereignRound(d) {
+  return d.provider === null && d.strategy === null && d.gateway_latency_ms === null &&
+    Number.isSafeInteger(d.request_bytes) && d.request_bytes > 0 &&
+    Number.isSafeInteger(d.elapsed_ms) && d.elapsed_ms >= 0;
+}
+
+function routeLabel(value) {
+  if (!text(value) || value !== value.trim()) return false;
+  const name = value.replace(/:free$/i, "").replace(/[ ._/-]/g, "").toLowerCase();
+  return /[a-z0-9]/.test(name) && ![
+    "unknown", "unconfirmed", "unverified", "unspecified", "unavailable", "undefined", "unreported",
+    "missing", "pending", "tbd", "none", "null", "na", "notavailable", "notapplicable", "notreported", "auto"
+  ].includes(name);
+}
+
 // Compare a dedicated saved chat to the private manifest. An earlier inspection
 // does not prove that a source was selected for the workbook request.
 export function assessAshley(key, document, firstTurn, revisionTurn, gateway, model, companionTurn) {
@@ -284,9 +303,11 @@ export function assessAshley(key, document, firstTurn, revisionTurn, gateway, mo
   for (const problem of saved.problems) problems.add(problem);
   // Observational check against this candidate's Research route contract.
   // This never enables a provider, decides eligibility or confirms access.
-  require(["omniroute","openrouter-direct"].includes(gateway) &&
-    !["auto/best-free", "openrouter/auto", "openrouter/free", "auto"].includes(model.toLowerCase()),
-    "unreconciled Research route");
+  const sovereign = gateway === "sovereign";
+  const validRoute = (sovereign || ["omniroute","openrouter-direct"].includes(gateway)) &&
+    routeLabel(model) && !(sovereign && /:free$/i.test(model)) &&
+    !["auto/best-free", "openrouter/auto", "openrouter/free"].includes(model.toLowerCase());
+  require(validRoute, "unreconciled Research route");
   const log = chat.execution;
   const groups = new Map();
   const routed = e => e?.gateway === gateway && e.model === model;
@@ -317,6 +338,13 @@ export function assessAshley(key, document, firstTurn, revisionTurn, gateway, mo
   for (const [index, id] of ids.entries()) {
     const isCompanion = hasCompanion && id === companionTurn;
     const require = checker(isCompanion ? companionProblems : problems);
+    // The generic observer checks tool order and model identity. It cannot
+    // establish this journey's selection, provider or saved-message binding.
+    let complete = validRoute;
+    const checkRoute = (condition, label) => {
+      if (!condition) complete = false;
+      require(condition, label);
+    };
     const artifactTool = isCompanion ? word : excel;
     const [question, answer] = chat.messages.slice(index * 2, index * 2 + 2);
     require(question?.role === "user" && text(question.text) && question.turn_id === id &&
@@ -327,7 +355,7 @@ export function assessAshley(key, document, firstTurn, revisionTurn, gateway, mo
     require(events.every(e => e.actor === (e.kind === "approval" ? "unknown" : "agent")), "receipt actor");
     if (flow?.selected_from_chat === true) {
       const selection = events[0];
-      require(is(selection, "workflow", "workflow_selected", "selected") &&
+      checkRoute(is(selection, "workflow", "workflow_selected", "selected") &&
         selection.gateway === "" && selection.model === "" &&
         isDeepStrictEqual(details(selection), { template: "research_v1", source: "chat_request" }),
         "workflow selection");
@@ -335,16 +363,26 @@ export function assessAshley(key, document, firstTurn, revisionTurn, gateway, mo
     }
     const observed = observedRoute(events, gateway, model, { artifact, artifactTool });
     const rounds = events.filter(e => e.kind === "model_turn" && e.tool === "model_round");
-    require(rounds.every(e => {
+    checkRoute(is(events[0], "model_turn", "select_model", "selected") &&
+      !events.slice(1).some(e => ["select_model", "route_transition", "route_fallback"].includes(e.tool)),
+      "single model selection");
+    if (sovereign) {
+      const selection = details(events[0]);
+      const { rationale, manual_pin_honored } = selection;
+      checkRoute(text(rationale) && typeof manual_pin_honored === "boolean" &&
+        isDeepStrictEqual(selection, { rationale, manual_pin_honored }), "native Sovereign selection");
+    }
+    checkRoute(rounds.every(e => {
       const d = details(e);
-      return d.http_status === 200 && text(d.provider) && d.provider === d.provider.trim();
+      return d.http_status === 200 && (sovereign ? sovereignRound(d) : routeLabel(d.provider));
     }), "native model round");
     require(events.every(e => (artifact && rounds.includes(e)) || !Object.hasOwn(details(e), "selected_inputs")),
       "misplaced source selection");
-    if (isCompanion) require(providers.has(observed.reported_provider), "companion provider");
+    if (isCompanion) checkRoute(providers.has(observed.reported_provider), "companion provider");
     else providers.add(observed.reported_provider);
-    observations.push({ turn: id, ...observed });
-    require(events.every(routed) && observed.complete, "model and tool receipts");
+    checkRoute(events.every(routed) && observed.complete, "model and tool receipts");
+    checkRoute(artifact ? answer?.model == null && answer?.gateway == null : routed(answer), "saved answer route");
+    observations.push({ turn: id, ...observed, complete });
     const trace = [...events];
     // Context belongs to the initial preparation. An injected event inside
     // the approval sequence cannot be silently filtered out.
@@ -420,7 +458,10 @@ export function assessAshley(key, document, firstTurn, revisionTurn, gateway, mo
   }
   const original = versions.get(firstTurn) ?? null;
   const revision = versions.get(revisionTurn) ?? null;
-  require(providers.size === 1, "provider consistency");
+  if (providers.size !== 1) {
+    require(false, "provider consistency");
+    for (const observation of observations) observation.complete = false;
+  }
   require(original && revision && original.saved_at < revision.saved_at &&
     normalized(original.path) !== normalized(revision.path) && original.sha256 !== revision.sha256 &&
     original.proposal_id !== revision.proposal_id && original.review_id !== revision.review_id,
