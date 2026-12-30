@@ -96,6 +96,17 @@ export function nativeReadCoverage(events) {
     if (!chain) chain = { identity, offset: 0, line: 1, digest: createHash("sha256") };
     const n = Buffer.byteLength(d.content), end = chain.offset + n;
     const eof = end === d.total_bytes;
+    const notice = "TRUNCATED: bytes " + chain.offset + ".." + end + " of " + d.total_bytes +
+      " delivered. The file is NOT fully read - call read_file again for this path with offset_bytes=" +
+      end + ' and expected_sha256="' + d.sha256 + '" (this also proves the file did not change between reads). ' +
+      "Do not summarize or propose against this file until complete=true is received.";
+    // The native minimum requested window is four bytes. It may end
+    // earlier only if the next whole code point would cross the boundary.
+    if (chain.short && (!n || chain.short + Buffer.byteLength(String.fromCodePoint(d.content.codePointAt(0))) <= 4))
+      return partial;
+    chain.short = n < 4 ? n : 0;
+    if (Buffer.byteLength(JSON.stringify(d)) > 24000 ||
+        (eof ? Object.hasOwn(d,"notice") : d.notice !== notice)) return partial;
     if (identity.some((v,i)=>v !== chain.identity[i]) || !identity.slice(0,4).every(text) ||
         (n === 0 && d.total_bytes !== 0) || n > 12000 || end > d.total_bytes ||
         d.offset_bytes !== chain.offset || d.start_line !== chain.line ||

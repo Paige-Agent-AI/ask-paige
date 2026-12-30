@@ -86,23 +86,7 @@ function verifyPages(pages, key, link) {
   const first = pages[0].read;
   requireMatch(slashes(first.path) === slashes(key.path) && first.sha256 === key.sha256 &&
     first.total_bytes === key.bytes, "requested file identity");
-  for (const [index, {read}] of pages.entries()) {
-    const {offset_bytes: offset, delivered_bytes: bytes, complete: eof} = read;
-    const end = offset + bytes;
-    const notice = "TRUNCATED: bytes " + offset + ".." + end + " of " + key.bytes +
-      " delivered. The file is NOT fully read - call read_file again for this path with offset_bytes=" +
-      end + ' and expected_sha256="' + key.sha256 + '" (this also proves the file did not change between reads). ' +
-      "Do not summarize or propose against this file until complete=true is received.";
-    // Native max_bytes is at least four. A shorter non-final page can only
-    // occur when including the next UTF-8 scalar would cross that boundary.
-    if (!eof && bytes < 4) {
-      const next = pages[index + 1].read.content.codePointAt(0);
-      requireMatch(bytes + Buffer.byteLength(String.fromCodePoint(next)) > 4,
-        "impossible short read window");
-    }
-    requireMatch(Buffer.byteLength(JSON.stringify(read)) <= 24000 &&
-      (eof ? !Object.hasOwn(read, "notice") : read.notice === notice), "native window size or notice");
-  }
+  // Native page limits and the exact continuation notice are checked centrally.
   requireMatch(link?.actor === actor(key.child) && link.sha256 === key.sha256 && link.total_bytes === key.bytes &&
     link.call_id_sha256 === hash(pages.at(-1).id), "missing or conflicting child read link");
 }
@@ -151,8 +135,28 @@ function inspect(key, document, turn, gateway, model, report) {
   const selection = take("model_turn", "select_model", "selected", "agent");
   requireMatch(selection.manual_pin_honored === true &&
     selection.rationale === "Manual override honored: " + model + " on " + gateway + ".", "explicit model selection");
-  while (["skill", "project_memory"].includes(events[index]?.tool))
-    take("context", events[index].tool, "applied", "agent");
+  // These are observations, never new permission or proof of content.
+  const skills = new Set();
+  let memory = false;
+  while (["skill", "project_memory"].includes(events[index]?.tool)) {
+    const tool = events[index].tool;
+    const context = take("context", tool, "applied", "agent");
+    if (tool === "skill") {
+      requireMatch(text(context.skill_id) && !skills.has(context.skill_id) && text(context.name) &&
+        ["manual","automatic"].includes(context.selection) &&
+        (context.source === null || text(context.source)) &&
+        (context.standard === null || context.standard === "ANT-147"), "skill context");
+      skills.add(context.skill_id);
+    } else {
+      const sources = context.source_chats;
+      requireMatch(!memory && Array.isArray(sources) && sources.length >= 1 && sources.length <= 3 &&
+        sources.every(s=>text(s?.chat_id) && s.chat_id !== chat.id && text(s.turn_id) &&
+          s.turn_id !== turn && typeof s.title === "string") &&
+        new Set(sources.map(s=>s.chat_id)).size === sources.length &&
+        new Set(sources.map(s=>s.turn_id)).size === sources.length, "project memory context");
+      memory = true;
+    }
+  }
   handoff(lead, "PAIGE", "assigned");
   // ask.rs records delegation via the assigned child, without a tool_start.
   const dispatch = take("model_turn", "model_round", "tools_returned", actor(lead));

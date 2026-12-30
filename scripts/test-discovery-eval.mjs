@@ -66,7 +66,7 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   const execution = [
     event("select_model","selected"),event("model_round","tools_returned"),
     event("search_files","started",{call_id:"one"},"tool_start"),
-    event("search_files","ok",{files:[{rel_path:target,sha256,lines:[2]}]},"tool"),
+    event("search_files","ok",{files:[{rel_path:target,size:Buffer.byteLength(content),sha256,lines:[2]}]},"tool"),
     event("model_round","tools_returned"),
     event("read_file","started",{call_id:"two"},"tool_start"),
     event("read_file","ok",{path:target,content,sha256,complete:true,offset_bytes:0},"tool"),
@@ -138,7 +138,7 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
     const log=largeChat.execution;
     const pos=log.findIndex(e=>e.turn_id===id && e.kind==="tool" && e.tool==="read_file");
     log[pos-6].details=JSON.stringify({files:[{rel_path:big.target,size:raw.length}]});
-    log[pos-3].details=JSON.stringify({files:[{rel_path:big.target,sha256:big.sha256,lines:[2]}]});
+    log[pos-3].details=JSON.stringify({files:[{rel_path:big.target,size:raw.length,sha256:big.sha256,lines:[2]}]});
     const parts=[];
     let line=1;
     for(let at=0;at<raw.length;){
@@ -148,7 +148,10 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
       const complete=end===raw.length;
       const window={path:big.target,sha256:big.sha256,size:raw.length,total_bytes:raw.length,
         offset_bytes:at,start_line:line,delivered_bytes:end-at,content,complete,next_offset_bytes:complete?null:end};
-      if(!complete)window.notice="TRUNCATED: bytes "+at+".."+end+" of "+raw.length+" delivered.";
+      if(!complete)window.notice="TRUNCATED: bytes "+at+".."+end+" of "+raw.length+
+        ' delivered. The file is NOT fully read - call read_file again for this path with offset_bytes='+
+        end+' and expected_sha256="'+big.sha256+'" (this also proves the file did not change between reads). '+
+        'Do not summarize or propose against this file until complete=true is received.';
       parts.push({...log[pos-2]}, {...log[pos-1],details:JSON.stringify({call_id:"page"+at})},
         {...log[pos],details:JSON.stringify(window)});
       at=end;line+=content.split("\n").length-1;
@@ -160,6 +163,10 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
   const actual=gradeLarge(long);
   assert.equal(actual.saved_project.matched,true,JSON.stringify(actual));
   assert.equal(actual.build.inspection,"contiguous");
+  const inconsistent=structuredClone(long);
+  const hit=inconsistent.chats[0].execution.find(e=>e.turn_id==="b"&&e.kind==="tool"&&e.tool==="search_files");
+  hit.details=hit.details.replace('"size":70000','"size":1');
+  assert.equal(gradeLarge(inconsistent).read_trace_match,false);
   for(const change of [
     (log,i)=>log.splice(i-2,15), // EOF alone, with all valid final-page fields
     (log,i)=>log.splice(i+1,3), // one missing middle page
@@ -167,7 +174,7 @@ test("discovery grader rejects missing, unrelated and incomplete evidence (synth
     (log,i)=>log[i+3].model="wrong",
     ...[d=>d.content="Z"+d.content.slice(1),d=>d.offset_bytes++,d=>d.start_line++,
       d=>d.total_bytes++,d=>d.path=target,d=>d.sha256=sha256,d=>d.complete=true,
-      d=>d.next_offset_bytes=0,d=>d.delivered_bytes--].map(mutate=>(log,i)=>{
+      d=>d.next_offset_bytes=0,d=>d.notice="Wrong page",d=>d.delivered_bytes--].map(mutate=>(log,i)=>{
         const d=JSON.parse(log[i+3].details);mutate(d);log[i+3].details=JSON.stringify(d);
       })
   ]) {

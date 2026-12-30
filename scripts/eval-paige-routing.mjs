@@ -167,7 +167,9 @@ function discoveryTrace(key, document, turn, gateway, model, pairedModes) {
   const listed = events.findIndex(e=>e.kind==="tool" && e.tool==="list_files" &&
     details(e).files?.some(f=>f.rel_path===key.target && f.size===Buffer.byteLength(source)));
   const found = events.findIndex(e=>e.kind==="tool" && e.tool==="search_files" &&
-    details(e).files?.some(f=>f.rel_path===key.target && f.sha256===key.sha256 && f.lines?.includes(2)));
+    details(e).files?.some(f=>f.rel_path===key.target && f.sha256===key.sha256 &&
+      (f.size===Buffer.byteLength(source) || (!pairedModes && !key.variant && !Object.hasOwn(f,"size"))) &&
+      Array.isArray(f.lines) && f.lines.includes(2)));
   const opened = events.findIndex(e=>e.kind==="tool" && e.tool==="read_file");
   const reads = tools.filter(e=>e.tool==="read_file");
   const coverage = nativeReadCoverage(reads);

@@ -92,6 +92,21 @@ test("one complete read and child handback support only offline consistency", ()
 });
 
 const paged = () => fixture({chunks:["🪴\r\n", "Title\n"]});
+test("only distinct, populated context receipts are consistent with specialist dispatch",()=>{
+  const check=(...rows)=>{
+    const f=fixture();
+    f.events.splice(1,0,...rows.map(([tool,data])=>({...f.events[0],kind:"context",tool,
+      outcome:"applied",details:JSON.stringify(data)})));
+    return f.check().matched;
+  };
+  const skill=["skill",{skill_id:"code-review",name:"Review",selection:"automatic",source:null,standard:null}];
+  const prior={chat_id:"prior",turn_id:"previous",title:"Prior result"};
+  const memory=["project_memory",{source_chats:[prior]}];
+  assert.equal(check(skill,memory),true);
+  for(const entries of [[skill,skill],[memory,memory],[["skill",{}]],[["project_memory",{}]],
+    [["project_memory",{source_chats:[prior,prior]}]],[["project_memory",{source_chats:[{...prior,chat_id:"chat"}]}]]])
+    assert.equal(check(...entries),false);
+});
 test("two ordered reads can share a model round", () => {
   const f = paged();
   f.edit(4, {returned_tool_calls:2});
