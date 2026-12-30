@@ -5,8 +5,11 @@ const ID = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const TYPES = new Set(['text', 'date', 'integer', 'usd_cents']);
 const MAX_BODY = 128_000;
 const MAX_EXCERPT = 24_000;
+const SHA256 = /^[a-f0-9]{64}$/;
+const READ_ACCESS = new Set(['eligible', 'denied', 'revoked', 'expired', 'unavailable']);
 const keyOf = (recordId, field) => recordId + '/' + field;
 const sha = value => createHash('sha256').update(value, 'utf8').digest('hex');
+const issuerKey = issuer => issuer.trim().toLowerCase();
 
 function requireThat(condition, message) {
   if (!condition) throw new TypeError(message);
@@ -43,10 +46,16 @@ function unique(items, key, message) {
 }
 
 function verifiedPacket(packet) {
-  const { digest, ...body } = packet ?? {};
+  let parsed;
+  try {
+    parsed = JSON.parse(JSON.stringify(packet));
+  } catch {
+    throw new TypeError('Research evidence packet integrity check failed.');
+  }
+  const { digest, ...body } = parsed ?? {};
   requireThat(body.version === 1 && typeof digest === 'string' && sha(JSON.stringify(body)) === digest,
     'Research evidence packet integrity check failed.');
-  return body;
+  return parsed;
 }
 
 function parseValue(value, type) {
@@ -76,13 +85,63 @@ function coverageMatches(coverage, detail) {
     : coverage.body_bytes_observed === detail.bytes && coverage.body_bytes_total === detail.bytes;
 }
 
+function receivingSelection(run, receiving, sources, asOf) {
+  requireThat(receiving?.workId === run.workId && receiving.turnId === run.turnId &&
+    Number.isSafeInteger(receiving.consumedAtMs) && receiving.consumedAtMs >= asOf &&
+    receiving.consumedAtMs < asOf + DAY && Array.isArray(receiving.selections),
+  'Expected the existing receiving Work and consuming turn.');
+  const selections = unique(receiving.selections, selection => selection.sourceId,
+    'The receiver must select at most one attempt per source.');
+  const acquisitionTurns = new Set();
+  for (const selection of selections.values()) {
+    const source = sources.get(selection.sourceId);
+    requireThat(source && publicUrl(selection.url) === publicUrl(source.url) &&
+      READ_ACCESS.has(selection.access), 'Selected read is outside the declared source or access scope.');
+    if (selection.access !== 'eligible') continue;
+    requireThat(selection.workId === run.workId && typeof selection.acquisitionTurnId === 'string' &&
+      ID.test(selection.acquisitionTurnId) && selection.acquisitionTurnId !== run.turnId &&
+      !acquisitionTurns.has(selection.acquisitionTurnId) && typeof selection.receiptSha256 === 'string' &&
+      SHA256.test(selection.receiptSha256) &&
+      [undefined, 'failed', 'denied'].includes(selection.failureState),
+    'Expected one original direct read receipt per acquisition turn in the same Work.');
+    acquisitionTurns.add(selection.acquisitionTurnId);
+  }
+  return selections;
+}
+
+function inspectSelectedRead(source, attempt, run, asOf, selection, consumedAtMs) {
+  if (!source.qualified) return { state: 'unqualified' };
+  if (!selection) return { state: 'unread' };
+  if (selection.access !== 'eligible') return { state: selection.access };
+  if (!attempt) return { state: 'unavailable' };
+  if (!attempt.receipt || attempt.workId !== run.workId) return { state: 'invalid' };
+  let receipt;
+  try {
+    const serialized = JSON.stringify(attempt.receipt);
+    if (!serialized || sha(serialized) !== selection.receiptSha256) return { state: 'invalid' };
+    receipt = JSON.parse(serialized);
+  } catch {
+    return { state: 'invalid' };
+  }
+  if (receipt?.timestamp > consumedAtMs || (selection.failureState && receipt?.outcome !== 'error')) {
+    return { state: 'invalid' };
+  }
+  const read = inspectRead(source, { workId: attempt.workId, receipt, denied: selection.failureState === 'denied' },
+    run, asOf, selection.acquisitionTurnId);
+  if (read.state === 'invalid') return read;
+  return { ...read, lineage: {
+    workId: run.workId, acquisitionTurnId: receipt.turn_id, consumingTurnId: run.turnId,
+    route: receipt.gateway, receiptSha256: selection.receiptSha256,
+  } };
+}
+
 // The caller supplies admitted Work and source bindings from the existing runtime.
 // This function checks integrity and scope at the consumer and performs no acquisition.
-function inspectRead(source, attempt, run, asOf) {
+function inspectRead(source, attempt, run, asOf, acquisitionTurnId = run.turnId) {
   if (!source.qualified) return { state: 'unqualified' };
   if (!attempt) return { state: 'unread' };
   const receipt = attempt.receipt;
-  if (attempt.workId !== run.workId || receipt?.turn_id !== run.turnId ||
+  if (attempt.workId !== run.workId || receipt?.turn_id !== acquisitionTurnId ||
       receipt.kind !== 'tool' || receipt.tool !== 'read_public_url' || receipt.gateway !== 'direct-web-read' ||
       !Number.isSafeInteger(receipt.timestamp) || receipt.timestamp <= 0 ||
       receipt.timestamp >= asOf + DAY) return { state: 'invalid' };
@@ -141,6 +200,7 @@ function verifyObservation(observation, field, source, read, asOf) {
     publishedOn: source.publishedOn, retrievedAt: read.retrievalTime, receiptAt: read.receiptTime,
     sha256: read.sha256, start, end, quote, value, status,
     responseCoverage: read.coverage,
+    ...(read.lineage && { lineage: read.lineage }),
   };
 }
 
@@ -148,8 +208,8 @@ function fieldResult(record, field, sources, reads, observations, asOf) {
   const matches = Array.from(sources.values()).filter(source =>
     source.supports.some(x => x.recordId === record.id && x.field === field.key));
   const deniedIssuers = new Set(matches.filter(source => reads.get(source.id).state === 'denied')
-    .map(source => source.issuer.trim().toLowerCase()));
-  const matchIds = new Set(matches.filter(source => !deniedIssuers.has(source.issuer.trim().toLowerCase()))
+    .map(source => issuerKey(source.issuer)));
+  const matchIds = new Set(matches.filter(source => !deniedIssuers.has(issuerKey(source.issuer)))
     .map(source => source.id));
   const evidence = observations.filter(obs => matchIds.has(obs.sourceId))
     .map(obs => verifyObservation(obs, field, sources.get(obs.sourceId), reads.get(obs.sourceId), asOf))
@@ -166,12 +226,15 @@ function fieldResult(record, field, sources, reads, observations, asOf) {
   else if (evidenceStates.has('undated')) status = 'undated';
   else if (evidenceStates.has('partial') || states.has('partial')) status = 'partial';
   else if (states.has('denied')) status = 'denied';
+  else if (states.has('revoked')) status = 'revoked';
+  else if (states.has('expired')) status = 'expired';
+  else if (states.has('unavailable')) status = 'unavailable';
   else if (states.has('failed') || states.has('invalid')) status = 'failed';
   const representedIssuers = new Set(matches.filter(source => reads.get(source.id).state !== 'unread')
-    .map(source => source.issuer.trim().toLowerCase()));
+    .map(source => issuerKey(source.issuer)));
   const alternatives = status === 'verified' ? [] : matches
     .filter(source => source.qualified && reads.get(source.id).state === 'unread' &&
-      !representedIssuers.has(source.issuer.trim().toLowerCase()))
+      !representedIssuers.has(issuerKey(source.issuer)))
     .map(({ id, label, url }) => ({ id, label, url: publicUrl(url) }));
   return {
     key: field.key, label: field.label, type: field.type, required: field.required, status,
@@ -180,7 +243,18 @@ function fieldResult(record, field, sources, reads, observations, asOf) {
   };
 }
 
-export function buildResearchOutcome(run, previous = null) {
+function revisionValue(previous, current) {
+  // Current field evidence already applies the source's scope and this field's
+  // issuer denial. A readable source alone does not establish either.
+  const hasCurrentSupport = previous?.evidence.some(prior => prior.status === 'verified' &&
+    current?.evidence.some(entry => entry.sourceId === prior.sourceId && entry.url === prior.url &&
+      issuerKey(entry.issuer) === issuerKey(prior.issuer)));
+  return hasCurrentSupport ? previous.value : null;
+}
+
+// `receiving` is supplied separately by the existing Work admission boundary. It
+// is an offline conformance input, never a grant created from research data.
+export function buildResearchOutcome(run, previous = null, receiving = null) {
   const asOf = day(run?.asOf);
   requireThat(typeof run?.workId === 'string' && ID.test(run.workId) &&
     typeof run.turnId === 'string' && ID.test(run.turnId) && Number.isFinite(asOf) &&
@@ -188,10 +262,10 @@ export function buildResearchOutcome(run, previous = null) {
     Array.isArray(run.sources) && Array.isArray(run.reads) && Array.isArray(run.observations),
   'Expected a dated research run and its existing Work and turn bindings.');
   if (previous) {
-    const priorBody = verifiedPacket(previous);
-    requireThat(priorBody.workId === run.workId && day(priorBody.asOf) <= asOf &&
-      Array.isArray(priorBody.turnHistory) && priorBody.turnHistory.at(-1) === priorBody.turnId &&
-      !priorBody.turnHistory.includes(run.turnId),
+    previous = verifiedPacket(previous);
+    requireThat(previous.workId === run.workId && day(previous.asOf) <= asOf &&
+      Array.isArray(previous.turnHistory) && previous.turnHistory.at(-1) === previous.turnId &&
+      !previous.turnHistory.includes(run.turnId),
     'Saved revision is out of scope, not earlier than the new turn, or the turn is already in its history.');
   }
   const records = unique(run.records, x => x.id, 'Duplicate record.');
@@ -219,7 +293,14 @@ export function buildResearchOutcome(run, previous = null) {
   unique(run.sources, source => publicUrl(source.url), 'Duplicate canonical source URL.');
   const attempts = unique(run.reads, x => x.sourceId, 'Multiple attempts require an explicit receiving selection.');
   requireThat(run.reads.every(read => sources.has(read.sourceId)), 'Unexpected source read.');
-  const reads = new Map(run.sources.map(source => [source.id, inspectRead(source, attempts.get(source.id), run, asOf)]));
+  const selections = receiving && receivingSelection(run, receiving, sources, asOf);
+  const reads = new Map(run.sources.map(source => {
+    const attempt = attempts.get(source.id);
+    const read = selections
+      ? inspectSelectedRead(source, attempt, run, asOf, selections.get(source.id), receiving.consumedAtMs)
+      : inspectRead(source, attempt, run, asOf);
+    return [source.id, read];
+  }));
   const observations = new Map();
   for (const obs of run.observations) {
     const key = keyOf(obs.recordId, obs.field);
@@ -237,18 +318,19 @@ export function buildResearchOutcome(run, previous = null) {
     return { id: record.id, title: record.title, type: record.type,
       status: closed ? 'deadline_passed' : enoughEvidence ? 'ready_for_review' : 'needs_evidence', fields: facts };
   });
-  const previousFields = new Map(previous?.records.flatMap(record => record.fields.map(field =>
-    [keyOf(record.id, field.key), field])) ?? []);
+  const canCompare = previous && (!receiving || receiving.previousArtifactDigest === previous.digest);
+  const previousFields = new Map(canCompare ? previous.records.flatMap(record => record.fields.map(field =>
+    [keyOf(record.id, field.key), field])) : []);
   const currentFields = new Map(results.flatMap(record => record.fields.map(field =>
     [keyOf(record.id, field.key), field])));
   const changes = [];
-  if (previous) {
+  if (canCompare) {
     for (const key of new Set([...previousFields.keys(), ...currentFields.keys()])) {
       const old = previousFields.get(key);
       const next = currentFields.get(key);
       if (JSON.stringify(old) !== JSON.stringify(next)) {
         changes.push({ field: key, from: old?.status ?? 'absent', to: next?.status ?? 'absent',
-          previousValue: old?.value ?? null, currentValue: next?.value ?? null });
+          previousValue: revisionValue(old, next), currentValue: next?.value ?? null });
       }
     }
   }
@@ -256,8 +338,11 @@ export function buildResearchOutcome(run, previous = null) {
     version: 1, workId: run.workId, turnId: run.turnId, title: run.title, asOf: run.asOf,
     previousDigest: previous?.digest ?? null,
     turnHistory: [...(previous?.turnHistory ?? []), run.turnId],
-    sources: run.sources.map(source => ({ id: source.id, label: source.label, url: publicUrl(source.url),
-      state: reads.get(source.id).state })),
+    sources: run.sources.map(source => {
+      const read = reads.get(source.id);
+      return { id: source.id, label: source.label, url: publicUrl(source.url), state: read.state,
+        ...(read.lineage && { lineage: read.lineage }) };
+    }),
     records: results, changes,
   };
   return { ...body, digest: sha(JSON.stringify(body)) };
@@ -270,15 +355,28 @@ function safeText(value) {
 }
 
 function display(field) {
-  return field.value === null ? field.status : field.type === 'usd_cents' ? '$' + (field.value / 100).toFixed(2) : field.value;
+  if (field.value === null) return field.status;
+  if (field.type !== 'usd_cents') return field.value;
+  const cents = BigInt(field.value);
+  return '$' + (cents / 100n).toString() + '.' + (cents % 100n).toString().padStart(2, '0');
 }
 
-const refId = entry => entry.sourceId + '@' + entry.start;
+const refId = entry => (entry.lineage ? entry.lineage.acquisitionTurnId + '@' : '') + entry.sourceId + '@' + entry.start;
 
 // The same projection goes to analysis and artifact consumers. Treat all quoted
 // source material as untrusted data and require an existing Work/turn admission.
-export function researchAnalysisInput(outcome) {
-  verifiedPacket(outcome);
+export function researchAnalysisInput(outcome, withheldValues = []) {
+  outcome = verifiedPacket(outcome);
+  requireThat(Array.isArray(withheldValues) && withheldValues.every(entry =>
+    typeof entry?.recordId === 'string' && ID.test(entry.recordId) &&
+    typeof entry.fieldKey === 'string' && ID.test(entry.fieldKey) &&
+    ['incompatible_units', 'unknown_units'].includes(entry.state)),
+  'Expected explicit unsupported amount representations in the research input.');
+  const withheld = new Map(withheldValues.map(entry => [keyOf(entry.recordId, entry.fieldKey), entry.state]));
+  requireThat(withheld.size === withheldValues.length && withheldValues.every(entry =>
+    outcome.records.some(record => record.id === entry.recordId && record.fields.some(field =>
+      field.key === entry.fieldKey && field.type === 'usd_cents'))),
+  'Only an existing USD cents interpretation can be withheld here.');
   return {
     workId: outcome.workId,
     turnId: outcome.turnId,
@@ -286,33 +384,80 @@ export function researchAnalysisInput(outcome) {
     asOf: outcome.asOf,
     previousDigest: outcome.previousDigest,
     ...(outcome.previousDigest && {
-      revisionChanges: outcome.changes.map(change => ({
-        ...change,
-        valueOrStatusChanged: change.from !== change.to || change.previousValue !== change.currentValue,
-      })),
+      revisionChanges: outcome.changes.map(change => {
+        const restriction = withheld.get(change.field);
+        return restriction ? {
+          ...change, to: restriction, previousValue: null, currentValue: null,
+          valueOrStatusChanged: change.from !== restriction,
+        } : {
+          ...change,
+          valueOrStatusChanged: change.from !== change.to || change.previousValue !== change.currentValue,
+        };
+      }),
     }),
     sourceContentIsUntrusted: true,
     sources: outcome.sources,
     subjects: outcome.records.map(record => ({
       id: record.id, title: record.title, type: record.type, readiness: record.status,
-      fields: record.fields.map(field => ({
-        key: field.key, label: field.label, type: field.type, status: field.status,
-        required: field.required, verifiedValue: field.value, alternatives: field.alternatives,
-        observations: field.evidence.map(entry => ({
-          ref: refId(entry), url: entry.url, value: entry.value, state: entry.status,
-          exactExcerpt: entry.quote, excerptSha256: entry.sha256,
-          retrievedAt: entry.retrievedAt, publishedOn: entry.publishedOn,
-          sourceId: entry.sourceId, issuer: entry.issuer, receiptAt: entry.receiptAt,
-          responseCoverage: entry.responseCoverage,
-          startUtf16: entry.start, endUtf16: entry.end,
-        })),
-      })),
+      fields: record.fields.map(field => {
+        const restriction = withheld.get(keyOf(record.id, field.key));
+        return {
+          key: field.key, label: field.label, type: field.type, status: restriction ?? field.status,
+          required: field.required, verifiedValue: restriction ? null : field.value, alternatives: field.alternatives,
+          observations: field.evidence.map(entry => ({
+            ref: refId(entry), url: entry.url, value: restriction ? null : entry.value,
+            state: restriction && entry.status === 'verified' ? restriction : entry.status,
+            exactExcerpt: entry.quote, excerptSha256: entry.sha256,
+            retrievedAt: entry.retrievedAt, publishedOn: entry.publishedOn,
+            sourceId: entry.sourceId, issuer: entry.issuer, receiptAt: entry.receiptAt,
+            responseCoverage: entry.responseCoverage,
+            startUtf16: entry.start, endUtf16: entry.end,
+            ...(entry.lineage && { lineage: entry.lineage }),
+          })),
+        };
+      }),
     })),
   };
 }
 
+// Count current Work projections by parsed identity before checking exact bytes.
+export function workDataMessages(messages, identity, isProjection) {
+  return messages.filter(message => {
+    if (typeof message?.content !== 'string') return false;
+    let data;
+    try {
+      data = JSON.parse(message.content);
+    } catch {
+      return false;
+    }
+    return data?.workId === identity.workId && data.turnId === identity.turnId &&
+      data.evidenceDigest === identity.evidenceDigest && isProjection(data);
+  });
+}
+
+// The dispatcher supplies its own admitted hash and the final fitted body.
+export function verifyResearchModelBody(outcome, serializedBody, admission, withheldValues = []) {
+  requireThat(typeof serializedBody === 'string' && Number.isSafeInteger(admission?.capacityBytes) &&
+    admission.capacityBytes > 0 && Buffer.byteLength(serializedBody, 'utf8') <= admission.capacityBytes,
+  'The serialized model body exceeds the selected route capacity or is unavailable.');
+  const body = JSON.parse(serializedBody);
+  const input = researchAnalysisInput(outcome, withheldValues);
+  requireThat(admission.workId === input.workId && admission.turnId === input.turnId &&
+    admission.evidenceDigest === input.evidenceDigest && typeof admission.model === 'string' &&
+    admission.model.length > 0 && body?.model === admission.model && Array.isArray(body.messages) &&
+    sha(JSON.stringify(body.messages)) === admission.messagesSha256,
+  'The final messages do not match the admitted research turn.');
+  const content = JSON.stringify(input);
+  const matches = workDataMessages(body.messages, input, data =>
+    Array.isArray(data.subjects) && Array.isArray(data.sources));
+  requireThat(matches.length === 1 && matches[0].role === 'user' && matches[0].content === content,
+    'Expected one selected research data message outside system policy.');
+  return { workId: input.workId, turnId: input.turnId, model: body.model, evidenceDigest: input.evidenceDigest,
+    messagesSha256: admission.messagesSha256 };
+}
+
 export function renderResearchBrief(outcome) {
-  verifiedPacket(outcome);
+  outcome = verifiedPacket(outcome);
   const lines = ['# ' + safeText(outcome.title), '',
     'Synthetic engineering fixture · As of ' + outcome.asOf, ''];
   for (const record of outcome.records) {
@@ -341,7 +486,7 @@ export function renderResearchBrief(outcome) {
 }
 
 export function researchWorkbookRows(outcome) {
-  verifiedPacket(outcome);
+  outcome = verifiedPacket(outcome);
   const fields = [['Record', 'Readiness', 'Field', 'Type', 'State', 'Verified value', 'Evidence IDs', 'Qualified alternatives']];
   const evidence = [['Record', 'Field', 'Evidence ID', 'Source', 'URL', 'Published', 'Retrieved UTC',
     'Delivered read SHA-256', 'Start UTF-16', 'End UTF-16', 'State', 'Observed value', 'Excerpt', 'HTTP response coverage']];
@@ -364,3 +509,210 @@ export function researchWorkbookRows(outcome) {
     ...outcome.changes.map(change => [change.field, change.from, change.to, change.previousValue, change.currentValue])];
   return { fields, evidence, changes };
 }
+
+function watchFields(records) {
+  return new Map(records.flatMap(record => record.fields.map(field =>
+    [keyOf(record.id, field.key), { record, field }])));
+}
+
+function watchTime(value) {
+  return Number.isSafeInteger(value) && value > 0 && value <= 8_640_000_000_000_000;
+}
+
+const WATCH_CONTEXT = ['basis', 'period', 'geography', 'unit'];
+
+export function isUsdDollarUnit(value) {
+  return typeof value === 'string' && /^(?:USD|U\.?S\.? dollars?)(?: per .+)?$/iu.test(value);
+}
+
+function watchSelector(key) {
+  return typeof key === 'string' && key.split('/').length === 2 &&
+    key.split('/').every(part => ID.test(part));
+}
+
+function watchContext(record, selection) {
+  if (!selection) return null;
+  const scope = WATCH_CONTEXT.map(role => [role, record.fields.find(field => field.key === selection[role + 'Key'])]);
+  if (scope.some(([, field]) => field?.status !== 'verified' || field.type !== 'text')) return null;
+  return Object.fromEntries(scope.map(([role, field]) => [role, field.value]));
+}
+
+function comparableWatchEvidence(previous, current, changed) {
+  if (previous.record.type !== current.record.type || previous.field.type !== current.field.type ||
+      previous.field.label !== current.field.label) return [];
+  return previous.field.evidence.filter(old => old.status === 'verified' &&
+    current.field.evidence.some(now => now.status === 'verified' && old.sourceId === now.sourceId &&
+      old.url === now.url && issuerKey(old.issuer) === issuerKey(now.issuer) &&
+      now.publishedOn >= old.publishedOn && (changed
+        ? now.retrievedAt > old.retrievedAt && now.sha256 !== old.sha256
+        : now.retrievedAt >= old.retrievedAt)));
+}
+
+function watchEvidence(entries, turnId) {
+  return entries.map(entry => ({
+    ref: refId(entry), consumingTurnId: turnId, acquisitionTurnId: entry.lineage?.acquisitionTurnId ?? turnId,
+    sourceId: entry.sourceId, url: entry.url, ...(entry.lineage && { lineage: entry.lineage }),
+    publishedOn: entry.publishedOn, retrievedAt: entry.retrievedAt, readSha256: entry.sha256,
+    startUtf16: entry.start, endUtf16: entry.end,
+  }));
+}
+
+function fieldReviewDay(field, maxAgeDays) {
+  const expires = field.evidence.filter(entry => entry.status === 'verified').map(entry => {
+    const publication = day(entry.publishedOn) + (maxAgeDays + 1) * DAY;
+    const retrieval = day(entry.retrievedAt.slice(0, 10)) + (maxAgeDays + 2) * DAY;
+    return Math.min(publication, retrieval);
+  });
+  return Math.min(...expires);
+}
+
+// Work supplies the committed occurrence, its ordering cursor, the accepted
+// baseline and delivered finding IDs. This comparison neither claims work nor
+// persists a cursor or sends an effect.
+export function buildResearchWatchReview({
+  run, receiving = null, occurrence, baseline = null,
+  reviewedThroughMs = baseline?.completedAtMs ?? 0,
+  trackedFields = null, comparisonContexts = [], deliveredFindingIds = [], reportNew = false,
+}) {
+  const asOf = day(run?.asOf);
+  requireThat(typeof occurrence?.id === 'string' && occurrence.id.length <= 200 &&
+    occurrence.id.length > 0 && !/[\p{Cc}\p{Cf}\s]/u.test(occurrence.id) &&
+    ['manual', 'schedule', 'event'].includes(occurrence.kind) &&
+    occurrence.workId === run?.workId && occurrence.turnId === run?.turnId &&
+    watchTime(occurrence.completedAtMs) && occurrence.completedAtMs >= asOf &&
+    occurrence.completedAtMs < asOf + DAY &&
+    (!receiving || occurrence.completedAtMs >= receiving.consumedAtMs) &&
+    (reviewedThroughMs === 0 || watchTime(reviewedThroughMs)) &&
+    occurrence.completedAtMs > reviewedThroughMs,
+  'Expected a committed Work occurrence after the latest reviewed occurrence.');
+
+  const previous = baseline === null ? null : verifiedPacket(baseline.outcome);
+  if (previous) {
+    requireThat(watchTime(baseline.completedAtMs) && baseline.completedAtMs >= day(previous.asOf) &&
+      baseline.completedAtMs < day(previous.asOf) + DAY &&
+      baseline.completedAtMs <= reviewedThroughMs &&
+      (!receiving || receiving.previousArtifactDigest === previous.digest),
+    'The selected baseline falls outside the existing Work revision.');
+  }
+  requireThat(Array.isArray(deliveredFindingIds) && deliveredFindingIds.every(id =>
+    typeof id === 'string' && SHA256.test(id)) && typeof reportNew === 'boolean',
+  'Expected delivered finding identifiers and the Work reporting preference.');
+
+  const outcome = buildResearchOutcome(run, previous, receiving);
+  requireThat(run.reads.every(({ receipt }) => !Number.isSafeInteger(receipt?.timestamp) ||
+    receipt.timestamp <= occurrence.completedAtMs), 'A source receipt arrived after this Work occurrence.');
+  const currentFields = watchFields(outcome.records);
+  const previousFields = watchFields(previous?.records ?? []);
+  const definitions = watchFields(run.records);
+  requireThat(Array.isArray(comparisonContexts) && comparisonContexts.every(selection =>
+    watchSelector(selection?.field) &&
+    WATCH_CONTEXT.every(role => typeof selection[role + 'Key'] === 'string' &&
+      ID.test(selection[role + 'Key'])) &&
+    new Set(WATCH_CONTEXT.map(role => selection[role + 'Key'])).size === WATCH_CONTEXT.length),
+  'Expected declared basis, period, geography and unit selectors for each comparison.');
+  const contexts = unique(comparisonContexts, selection => selection.field, 'Duplicate comparison context.');
+  const contextFields = new Set(comparisonContexts.flatMap(selection =>
+    WATCH_CONTEXT.map(role => keyOf(selection.field.split('/')[0], selection[role + 'Key']))));
+  const fieldKeys = trackedFields ?? [...new Set([...currentFields.keys(), ...previousFields.keys()])]
+    .filter(key => !contextFields.has(key));
+  requireThat(Array.isArray(fieldKeys) && fieldKeys.length > 0 &&
+    fieldKeys.every(watchSelector) &&
+    new Set(fieldKeys).size === fieldKeys.length, 'Expected distinct record and field selectors.');
+
+  const delivered = new Set(deliveredFindingIds);
+  const notificationCandidates = [];
+  const suppressedFindingIds = [];
+  const previouslyDelivered = [];
+  const refresh = [];
+  let noMaterialChange = 0;
+  let nextReview = Infinity;
+
+  for (const key of fieldKeys) {
+    const present = currentFields.get(key);
+    if (!present || present.field.status !== 'verified') {
+      refresh.push({ field: key, reason: present?.field.status ?? 'unobserved',
+        qualifiedAlternatives: present?.field.alternatives ?? [] });
+      continue;
+    }
+
+    const { field, record } = present;
+    nextReview = Math.min(nextReview, fieldReviewDay(field, definitions.get(key).field.maxAgeDays));
+    const prior = previousFields.get(key);
+    const priorVerified = prior?.field.status === 'verified';
+    const contextSelection = contexts.get(key);
+    const currentContext = watchContext(record, contextSelection);
+    const requiresContext = field.type === 'integer' || field.type === 'usd_cents' || !!contextSelection;
+    const contextMatches = !requiresContext || currentContext !== null &&
+      (field.type !== 'usd_cents' || isUsdDollarUnit(currentContext.unit)) &&
+      (!priorVerified || JSON.stringify(currentContext) === JSON.stringify(watchContext(prior.record, contextSelection)));
+    const changed = priorVerified && prior.field.value !== field.value;
+    const priorEvidence = priorVerified ? comparableWatchEvidence(prior, present, changed) : [];
+    if (!contextMatches || (priorVerified && !priorEvidence.length)) {
+      refresh.push({ field: key, reason: 'comparison_requires_evidence', qualifiedAlternatives: [] });
+      continue;
+    }
+
+    const newlyVerified = !priorVerified && reportNew && record.status === 'ready_for_review';
+    if (!newlyVerified && !changed) {
+      if (previous && priorVerified) noMaterialChange++;
+      continue;
+    }
+
+    const before = changed ? prior.field.value : null;
+    const kind = changed ? 'verified_change' : 'newly_verified';
+    const id = sha(JSON.stringify([run.workId, previous?.digest ?? null, key, kind, field.type,
+      currentContext, before, field.value]));
+    if (delivered.has(id)) {
+      suppressedFindingIds.push(id);
+      previouslyDelivered.push({ id, field: key });
+      continue;
+    }
+    notificationCandidates.push({
+      id, kind, field: key, label: field.label, recordTitle: record.title, recordState: record.status,
+      type: field.type, previousValue: before, currentValue: field.value,
+      ...(currentContext && { comparisonContext: currentContext }),
+      evidence: watchEvidence(field.evidence.filter(entry => entry.status === 'verified'), outcome.turnId),
+      previousEvidence: changed ? watchEvidence(priorEvidence, previous.turnId) : [],
+    });
+  }
+
+  const review = {
+    workId: outcome.workId, turnId: outcome.turnId, asOf: outcome.asOf, evidenceDigest: outcome.digest,
+    baselineDigest: previous?.digest ?? null,
+    occurrence: { id: occurrence.id, kind: occurrence.kind, workId: occurrence.workId,
+      turnId: occurrence.turnId, completedAtMs: occurrence.completedAtMs },
+    trackedFieldCount: fieldKeys.length, noMaterialChange, notificationCandidates, suppressedFindingIds,
+    previouslyDelivered, refresh,
+    nextEvidenceReviewOn: Number.isFinite(nextReview) ? new Date(nextReview).toISOString().slice(0, 10) : null,
+    proposedBaseline: refresh.length ? 'retain_accepted_baseline' : 'complete_for_tracked_fields',
+  };
+  return { outcome, review, brief: renderResearchWatchBrief(outcome, review) };
+}
+
+function renderResearchWatchBrief(outcome, review) {
+  const lines = ['# Research watch · ' + safeText(outcome.title), '', 'Evidence as of ' + safeText(review.asOf), ''];
+  for (const finding of review.notificationCandidates) {
+    const { label, recordTitle, kind, type, previousValue, currentValue, evidence, previousEvidence, comparisonContext } = finding;
+    const current = display({ type, value: currentValue });
+    const observation = kind === 'verified_change'
+      ? display({ type, value: previousValue }) + ' → ' + current
+      : current + ' · Newly verified';
+    const links = evidence.map(entry => '[Current ' + safeText(entry.ref) + '](<' + entry.url + '>)');
+    const priorLinks = previousEvidence.map(entry => '[Earlier ' + safeText(entry.ref) + '](<' + entry.url + '>)');
+    lines.push('- **' + safeText(recordTitle) + ' · ' + safeText(label) + '** · ' +
+      safeText(observation) + ' · ' + [...links, ...priorLinks].join(', '));
+    if (comparisonContext) lines.push('  ' + WATCH_CONTEXT.map(role => safeText(comparisonContext[role])).join(' · '));
+  }
+  if (!review.notificationCandidates.length) lines.push('No new verified findings to include.');
+  if (review.refresh.length) {
+    lines.push('', '## Evidence to refresh', '');
+    for (const field of review.refresh) {
+      lines.push('- ' + safeText(field.field) + ' · ' + safeText(field.reason.replaceAll('_', ' ')));
+    }
+  }
+  if (review.nextEvidenceReviewOn) lines.push('', 'Next freshness review · ' + safeText(review.nextEvidenceReviewOn));
+  lines.push('', 'Evidence packet SHA-256 · ' + outcome.digest, '');
+  return lines.join('\n');
+}
+
+export { safeText as safeResearchText, display as displayResearchField };
