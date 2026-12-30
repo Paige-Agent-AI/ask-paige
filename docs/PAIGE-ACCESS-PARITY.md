@@ -73,3 +73,23 @@ consent flows, scoped tokens)
 - "Everything I have" literally = my raw shell/credentials/host access. That parity is neither
   requested nor safe: agents' power in this program is bounded by design; the table above is the
   honest translation, and the permanent boundary list is stated explicitly so nobody has to guess.
+
+
+## Execution log (mandate sweep, Dec 30 ~20:4xZ) - status per gap
+
+| # | OpenCode capability | PAIGE before | After RC22b (building now, fae3023) | Residual |
+|---|---|---|---|---|
+| 1 | arbitrary shell | none (3 fixed test cmds) | **terminal_run/terminal_status** - platform risk-classified, privileged = owner native approval (token never reaches model), argv-only, worktree-bound | per-command UI approval is exactly his stated approval-authority; no capability gap |
+| 2 | file create/edit anywhere granted | text edits only | write_file (targeted) + create_word/xlsx/pdf + drafts persisting (RC21 mounts) | binary file copy/move = via terminal_run now |
+| 3 | full git lifecycle | reads on plan; commit on NO lane | commit, branch/worktree create/select on Build; push armed (flag on, paige/** only) | PR/merge = P2 (RC24); production = owner, permanent |
+| 4 | web read/search | read_public_url live | live | WDI-2 provenance enriching |
+| 5 | business integrations | reads only | 18 write-tool allowlist entries PERSISTED LIVE (Linear/Notion/GitHub), visible in Build sessions, per-call native confirm | verified persisted against running app |
+| 6 | register/records | digest only ("empty" confusion root cause) | digest accurate; paged content reads = RC23 lane item | her Task A overlap avoided |
+| 7 | images/voice/window | generate_chat_image, voice, capture | live product features | - |
+| 8 | subagents | none offered | specialist team routing live (RC17) + team_task selection | agent CREATION = mandate roadmap (P3+ tiers) |
+| 9 | scheduling/automation | none | gap | RC24+ design item (owner's timer question pending) |
+| 10 | system admin/elevation | none (I run unelevated too) | excluded at platform layer (relay script literally refuses elevation) | parity already true - I don't have it either |
+
+**Process incident (second of day, root-caused):** the round-12 reviewer's byte-exact restore collided with uncommitted lane edits in the SHARED worktree and nearly destroyed the terminal patch. Policy fixed immediately: **all future review sessions get dedicated detached worktrees (`git worktree add --detach`) - never the live lane tree**; reviewer prompts updated going forward. The extended tripwire then caught my own mid-patch omission (PREDICATE-ONLY terminal_run) - the automation working where the humans missed.
+
+**RC22 (a5b1726/8BD33E5E) promotion status:** WITHDRAWN per its own release-record correction pending - round-12 proved its build-lane unlock dead (workflow template gate). RC22b supersedes it as the promotion candidate; artifact + lineage will be re-staged on build completion, record rewritten, then the owner gets the one-line promote command.
