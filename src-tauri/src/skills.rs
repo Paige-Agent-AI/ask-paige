@@ -52,15 +52,27 @@ pub(crate) fn assurance_for_work(
         .filter(|part| !part.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
     let text = format!(" {} ", words.join(" "));
     let has = |phrases: &[&str]| phrases.iter().any(|p| text.contains(&format!(" {p} ")));
+    // "Fix my workbook" calls for calculation and version checks. Keep software
+    // assurance when the defect is in the software handling the output.
+    let output = has(&["workbook", "spreadsheet", "financial model", "budget", "invoices",
+        "invoice", "pdf", "word document", "document", "presentation", "slides", "report",
+            "check the totals", "check totals", "verify totals", "verify the totals"])
+        && has(&["create", "make", "prepare", "produce", "draft", "write", "export",
+            "reopen", "revise", "correct", "update", "fix", "audit", "verify", "edit", "restore", "check", "reconcile"])
+        && !has(&["renderer", "parser", "exporter", "generator", "compiler", "source code",
+            "test failure", "stack trace", "regression", "crash", "debug", "bug", "codebase",
+            "unit test", "code review", "pull request", "api endpoint"]);
     let change = engineering || matches!(workflow,Some(EngineeringV1 | VisualQaV1))
-        || has(&["debug", "reproduce", "regression", "fails", "crash", "fix", "refactor",
+        || (!output && has(&["fix"]))
+        || has(&["debug", "reproduce", "regression", "fails", "crash", "refactor",
             "implement", "run tests", "test failure", "broken", "build a website"]);
-    let review = change || has(&["code review", "review the diff", "review this patch",
-        "audit", "security", "permissions", "independent review", "access control", "privacy",
+    let review = change || (!output && has(&["audit"])) || has(&["code review", "review the diff", "review this patch",
+        "security", "permissions", "independent review", "access control", "privacy",
         "dependency review", "check dependencies", "inspect dependencies", "package lock json"]);
-    let research = workflow == Some(ResearchV1) || has(&["research", "benchmark",
-        "cite", "verify sources", "primary sources", "compare", "fact check", "verify the source"]);
-    [(change, "regression-testing"), (review, "code-review"), (research, "source-verification")]
+    let research = output || workflow == Some(ResearchV1) || has(&["research", "benchmark",
+        "cite", "find evidence", "verify sources", "verify citations", "verify the citations", "primary sources", "compare", "fact check", "verify the source"]);
+    [(change, "regression-testing"), (review, "code-review"), (research, "source-verification"),
+        (output, "artifact-verification")]
         .into_iter().filter(|(apply,id)| *apply && selected != Some(*id))
         .map(|(_,id)| composer_skill(id)).collect()
 }
@@ -121,6 +133,28 @@ mod tests {
             assert!(ids(message,None,false,None).is_empty());
         }
         assert!(skills_for_turn(None,"Fix a test failure",false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn verifies_business_outputs_without_misclassifying_corrections_as_code_review() {
+        let ids = |request: &str, selected| assurance_for_work(request,None,false,selected)
+            .unwrap().into_iter().map(|s|s.id).collect::<Vec<_>>();
+        for request in ["Fix the totals in my workbook", "Audit the supplier invoices",
+            "Revise my financial model", "Reopen the PDF and verify the amounts",
+            "Update my slides", "Create a Word document", "Have the team check the workbook formulas",
+            "Ask my team to check the totals", "Have the team reconcile invoices"] {
+            assert_eq!(ids(request,None),["source-verification","artifact-verification"],"{request}");
+        }
+        assert_eq!(ids("Ask my team to find evidence",None),["source-verification"]);
+        assert_eq!(ids("Fix the PDF renderer regression",None),["regression-testing","code-review"]);
+        assert_eq!(ids("Fix the bug in the spreadsheet",None),["regression-testing","code-review"]);
+        assert_eq!(ids("Run tests and create a PDF",None),
+            ["regression-testing","code-review","source-verification","artifact-verification"]);
+        assert_eq!(ids("Create a workbook",Some("artifact-verification")),["source-verification"]);
+        assert_eq!(ids("Reopen the report",Some("source-verification")),["artifact-verification"]);
+        for request in ["What is a PDF?", "Compare my options later please", "/web fix the workbook"] {
+            assert!(!ids(request,None).iter().any(|id| id == "artifact-verification"));
+        }
     }
 
     #[test]

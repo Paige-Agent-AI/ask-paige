@@ -3,7 +3,9 @@
  font:inherit;font-variant-numeric:tabular-nums;
 }
 .wb-scenario h4 {font-size:inherit;margin:0;}
-.wb-scenario .wb-fields label {display:grid;min-block-size:0;gap:4px;padding:0;cursor:auto;}
+.wb-price {overflow-wrap:anywhere;display:grid;justify-items:start;gap:var(--pd-space-1);}
+.wb-scenario .wb-fields label:has(:focus-visible) {outline:none;}
+.wb-scenario .wb-fields label {display:grid;grid-template-columns:minmax(0,1fr);min-block-size:0;gap:4px;padding:0;cursor:auto;}
 .wb-fields,.wb-row-pair {display:grid;grid-template-columns:minmax(0,1fr);gap:8px;}
 .wb-row-pair {grid-template-columns:repeat(2,minmax(0,1fr));}
 .wb-scenario :is(input,select) {
@@ -12,7 +14,9 @@
   padding:6px;min-height:34px;box-sizing:border-box;
 }
 .wb-scenario :focus-visible {outline:2px solid var(--pd-accent);outline-offset:1px;}
-.wb-rows {max-block-size:31vh;overflow:auto;}
+.wb-rows {container-type:inline-size;min-inline-size:0;}
+.wb-rows.wb-scroll {max-block-size:max(12em,31vh);overflow:auto;scroll-padding-block:6px;}
+.wb-inline-key {display:none;}
 .wb-rows table {width:100%;border-collapse:collapse;table-layout:fixed;}
 .wb-rows caption {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;}
 .wb-rows :is(th,td) {font-size:inherit;text-align:right;overflow-wrap:anywhere;padding:5px 4px;border-bottom:1px solid var(--pd-border);}
@@ -22,9 +26,56 @@
 .wb-rows small {display:block;color:var(--pd-text-muted);}
 .wb-rows input {text-align:right;font-variant-numeric:tabular-nums;}
 .wb-total {display:grid;grid-template-columns:6em minmax(24px,1fr) minmax(5em,auto);gap:8px;align-items:center;padding-block:3px;}
-.wb-total strong {text-align:right;max-width:10em;}
+.wb-total strong {text-align:right;max-width:10em;overflow-wrap:anywhere;}
 .wb-total svg {width:100%;height:16px;fill:var(--pd-text-muted);}
 .wb-total + .wb-total svg {fill:var(--pd-accent);}
 .wb-scenario [role=status]:empty {display:none;}
 .wb-total + p {border-top:1px solid var(--pd-border);padding-block:6px;display:flex;justify-content:space-between;}
 .wb-total + p strong {color:var(--pd-text);}
+.wb-scenario .wb-restore,.wb-skip {
+  font:inherit;font-weight:600;color:var(--pd-accent);background:none;
+  border:0;min-height:28px;cursor:pointer;padding:2px 4px;
+  text-underline-offset:3px;overflow-wrap:anywhere;
+}
+.wb-scenario .wb-restore:hover,.wb-skip:hover {text-decoration:underline;}
+.wb-rows .wb-restore {display:block;margin-inline-start:auto;}
+.wb-rows .wb-error td {color:var(--pd-warning);text-align:start;padding-block:6px;}
+.wb-rows .wb-error .wb-restore {display:inline-block;}
+.wb-rows input[aria-invalid=true] {border-color:var(--pd-warning);}
+.wb-rows input:focus-visible {outline-offset:-2px;}
+.wb-rows .wb-restore:focus-visible {outline-offset:-2px;}
+.wb-summary {outline-offset:-2px;min-width:0;overflow-wrap:anywhere;}
+.wb-scenario .pd-button[aria-disabled=true] {cursor:progress;opacity:.65;}
+.wb-original {display:flex;justify-content:space-between;gap:8px;}
+.wb-skip {justify-self:start;}
+.wb-scenario :is(input,button,a,.wb-summary) {scroll-margin-block:6px;}
+/* Keep the same table and focused input when the full amount needs a line. */
+.wb-wide {--wb-long-amount: yes;}
+@container (max-width: 22em) or style(--wb-long-amount: yes) {
+  .wb-rows thead {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;}
+  .wb-rows tbody tr:not(.wb-error) {display:grid;grid-template-columns:minmax(0,1fr);}
+  .wb-rows tbody :is(td,th) {display:block;min-width:0;border:0;text-align:start;}
+  .wb-rows tbody tr:not(.wb-error) {border-bottom:1px solid var(--pd-border);}
+  .wb-rows tbody th {font-weight:600;padding-bottom:0;}
+  .wb-rows small {display:inline;}
+  .wb-rows .wb-inline-key {display:inline-block;color:var(--pd-text-muted);margin-inline-end:6px;}
+  .wb-rows .wb-restore {display:inline-block;margin-inline-start:6px;}
+  .wb-rows input {display:block;}
+}
+.wb-summary {container-type:inline-size;}
+@container (max-width: 22em) {
+  .wb-total {grid-template-columns:auto minmax(0,1fr);}
+  .wb-total strong {grid-column:1/-1;max-width:none;}
+  .wb-summary :is(.wb-total + p,.wb-original) {flex-wrap:wrap;}
+}
+
+.wb-region {overflow-wrap:anywhere;}
+.wb-region p,.wb-region dl,.wb-region dd {margin:0;}
+.wb-region dl>div {display:flex;justify-content:space-between;align-items:baseline;gap:4px 12px;flex-wrap:wrap;padding-block:6px;}
+.wb-region dl>div:last-child {font-weight:600;border-block-start:1px solid var(--pd-border);}
+.wb-region dd {margin-inline-start:auto;}
+.wb-region button {justify-self:start;}
+.wb-region details {min-width:0;}
+.wb-region summary {cursor:pointer;padding-block:6px;}
+.wb-region details p {margin-block:6px;}
+.wb-region code {white-space:normal;overflow-wrap:anywhere;}

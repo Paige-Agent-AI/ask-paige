@@ -262,12 +262,16 @@ pub(crate) fn outcome_lead(members: &[Member], message: &str) -> Result<Option<M
         .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "));
     let task = words(&task);
     let has = |s: &str, terms: &[&str]| terms.iter().any(|t| s.contains(&format!(" {t} ")));
-    if has(&task,&["not","never","don t","without","no","avoid","instead","independent","approve"]) {
+    if has(&task,&["not","never","don t","without","no","avoid","instead","independent","independently","approve","approval","sign off","signoff","authorize","authorise"]) {
         return Ok(None);
     }
     let disciplines: &[(&[&str], &[&str])] = &[
         (&["crashes","crash","broken","fails","why it failed","debug","error"], &["debug","debugging","diagnostics","troubleshooting"]),
-        (&["compare sources","compare the sources","verify sources","fact check","research","find evidence"], &["research","researcher","source verification","fact checking"]),
+        (&["compare sources","compare the sources","verify sources","fact check","research","find evidence",
+            "verify citations","verify the citations","compare supplier quotes","compare the supplier quotes"], &["research","researcher","source verification","fact checking"]),
+        (&["check totals","check the totals","verify totals","verify the totals",
+            "check the workbook formulas","verify the workbook formulas","reconcile invoices"],
+            &["financial analysis","financial analyst","accounting","spreadsheet review"]),
         (&["mobile","keyboard","screen reader","accessibility","clipped","layout"], &["accessibility","visual qa","ux","wcag"]),
         (&["dependencies","permissions","security","privacy","exposed"], &["security","privacy","dependency review"]),
         (&["review the diff","review this patch","review the code"], &["code review","code reviewer"]),
@@ -279,7 +283,9 @@ pub(crate) fn outcome_lead(members: &[Member], message: &str) -> Result<Option<M
     let mut candidates = members.iter().filter(|m| {
         let profile = format!("{} {}", m.name, m.description.as_deref().unwrap_or_default()).to_lowercase();
         let words = words(&profile);
-        !has(&words,&["no","not","never","unqualified","without","avoid"]) && has(&words,roles)
+        !has(&words,&["no","not","never","unqualified","without","avoid","don t","doesn t",
+            "won t","cannot","can t","isn t","aren t","doesnt","dont","cant","except","excluding"])
+            && has(&words,roles)
     });
     let lead = candidates.next();
     if candidates.next().is_some() { return Err(ambiguous.into()); }
@@ -750,6 +756,34 @@ mod tests {
         assert!(!announces_delegate("I delegated the file check and got the result."));
         assert!(!announces_delegate("I’ll explain how to delegate the file check."));
         assert!(!announces_delegate("I’ll bring in the latest test results."));
+    }
+
+    #[test]
+    fn matches_requested_evidence_or_business_review_to_one_saved_specialist() {
+        let roster = ["Source verification", "Financial analysis"].map(|role|
+            Member { name: role.into(), slug: "local".into(), description: Some(role.into()) });
+        let pick = |request| outcome_lead(&roster,request).unwrap().map(|m| m.name);
+        assert_eq!(pick("Please ask my team to compare the supplier quotes.").as_deref(), Some("Source verification"));
+        assert_eq!(pick("Have the team check the workbook formulas.").as_deref(), Some("Financial analysis"));
+        assert!(outcome_lead(&roster,"Ask my team to check the totals and verify citations").is_err());
+        for text in ["Compare supplier quotes", "Ask my team to approve the totals",
+            "Ask my team to check the totals without delegation", "Have the team @joe check totals",
+            "Please ask my team to sign off on and check the totals",
+            "Have the team independently verify totals",
+            "Have the team check totals and give final signoff",
+            "Ask my team to check the totals and give final approval"] {
+            assert!(pick(text).is_none(), "{text}");
+        }
+        let request = "Have the team check the totals";
+        assert!(outcome_lead(&roster[..1],request).unwrap().is_none());
+        for description in ["I don’t do accounting", "Can't perform financial analysis",
+            "Not a financial analyst", "Research except accounting"] {
+            let unrelated = Member {name:"June".into(), slug:"june".into(),
+                description:Some(description.into())};
+            assert!(outcome_lead(std::slice::from_ref(&unrelated),request).unwrap().is_none());
+            let mixed = [unrelated, roster[1].clone()];
+            assert_eq!(outcome_lead(&mixed,request).unwrap().unwrap().name,"Financial analysis");
+        }
     }
 
     #[test]
