@@ -6224,31 +6224,7 @@ fn tool_definitions() -> Vec<serde_json::Value> {
                 }
             }
         }),
-                serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": "terminal_run",
-                "description": "Run a managed terminal command inside the authorized worktree (argv form, no shell operators). The platform classifies risk; privileged commands require the owner's native approval in the terminal panel before anything runs. BUILD mode only.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "One executable" },
-                        "args": { "type": "array", "items": { "type": "string" }, "description": "Argument vector" },
-                        "cwd": { "type": "string", "description": "Must equal the authorized worktree root" }
-                    },
-                    "required": ["command"],
-                    "additionalProperties": false
-                }
-            }
-        }),
-        serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": "terminal_status",
-                "description": "List managed terminal sessions with status, exit and output-completeness. Read-only. BUILD mode only.",
-                "parameters": { "type": "object", "properties": {}, "additionalProperties": false }
-            }
-        }),
+        
         serde_json::json!({
             "type": "function",
             "function": {
@@ -11290,6 +11266,21 @@ assert!(!sovereign_lane_allows(SovereignLane::ReadSurface, "write_file", false))
         // may silently widen to remote publication; push exists ONLY as dispatch+flag+ref-rules.
         assert!(!wt.local_tool("git_push"), "publication never enters the workflow template implicitly");
         assert!(!sovereign_read_surface_allows("git_push", true));
+    }
+
+    #[test]
+    fn tool_definitions_names_are_unique() {
+        // Verifier-caught defect (RC22b recovery): a non-idempotent patch had inserted the
+        // terminal tool definitions TWICE - duplicate function names are a hard 400-class
+        // failure on several providers and sloppy everywhere. One vector, one name.
+        let defs = tool_definitions();
+        let mut seen: Vec<&str> = Vec::new();
+        for d in &defs {
+            let n = d["function"]["name"].as_str().unwrap_or_default();
+            assert!(!seen.contains(&n), "duplicate tool definition: {n}");
+            seen.push(n);
+        }
+        assert!(seen.len() >= 20, "defs shrank unexpectedly: {}", seen.len());
     }
 
     #[test]
