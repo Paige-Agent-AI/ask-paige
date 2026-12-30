@@ -1,0 +1,318 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { assessCapacity } from "./capacity-observation.mjs";
+
+const attempt = n => ({
+  attempt: n, receipt_ref: "receipt-" + n, status: "completed",
+  time: { kind: "actual", confidence: "high", supervision: 5, approval: 10, review: 15, rework: 0 },
+  costs: { kind: "actual", inference: 5, tools: 2, labor: 8, supervision: 3, rework: 0 },
+  human: { avoidable_interventions: 0, required_approvals: 1, useful_escalations: 0, wasted_seconds: 0 },
+  trust: { claims: [4, 4], effects: [1, 1], scope: [1, 1], recoveries: [0, 0], duplicate_effects: 0, incidents: [] },
+});
+
+function example() {
+  return { customer: "tenant-1", period: "2026-12", workload: "engineering", mode: "build",
+    route: "route-1", baseline: "comparison-1", consent_ref: "consent-1", currency: "USD",
+    outcomes: [{ work_id: "work-1", outcome_id: "out-1", attempts: [attempt(1)],
+      author: "writer-1", evidence_tier: "tier-1", journey: { matched: true, ref: "trace-1", receipt_ref: "receipt-1" },
+      review: { reviewer: "reader-1", ref: "review-1", receipt_ref: "receipt-1", status: "verified" },
+      acceptance: { ref: "decision-1", criteria_ref: "criteria-1", receipt_ref: "receipt-1",
+        status: "accepted", substantive_rework: false },
+      baseline_time: { seconds: 50, kind: "actual", confidence: "high" },
+      value: { type: "avoided_cost", kind: "realized", amount: 28, excludes_time: true, assumptions_ref: "case-1" },
+      objectives: [{ id: "goal-1", eligible: true, identified: true, resolved: true, in_scope: true,
+        avoidable_interventions: 0, verification_ref: "objective-proof" }],
+      independence: { eligible: true, unnecessary_help: false, avoidable_handoffs: false, hidden_syntax: false,
+        repeated_setup: false, remaining_decisions: 1, inspect: true, redirect: true, revoke: true, recover: true,
+        ref: "observation-1" },
+    }] };
+}
+
+test("all four workload segments preserve six reported measures without creating acceptance", () => {
+  for (const workload of ["engineering", "research", "specialist", "ashley"]) {
+    const result = assessCapacity({ ...example(), workload });
+    assert.equal(result.accepted_outcomes.reported, 1);
+    assert.equal(result.accepted_outcomes.first_pass.rate, 1);
+    assert.equal(result.human_time_returned.actual.total, 20);
+    assert.equal(result.economic_capacity.realized.total, 10);
+    assert.equal(result.autonomous_execution.rate, 1);
+    assert.equal(result.human_independence.rate, 1);
+    assert.equal(result.operational_trust.claims.denominator, 4);
+    assert.equal(result.operational_trust.recoveries.rate, null);
+    assert.equal(result.independently_authenticated, false);
+    assert.equal(result.release_authorized, false);
+  }
+});
+
+test("duplicates do not inflate credit and failed attempts retain costs, time, incidents and negative returns", () => {
+  const input = example();
+  const row = input.outcomes[0];
+  const failed = attempt(1);
+  failed.status = "failed";
+  failed.receipt_ref = "failed-1";
+  failed.time.rework = 8;
+  failed.human.wasted_seconds = 10;
+  failed.human.useful_escalations = 1;
+  failed.trust = { claims: [1, 2], effects: [0, 1], scope: [0, 1], recoveries: [0, 1],
+    duplicate_effects: 1, incidents: [{ severity: "P2" }] };
+  row.attempts[0].attempt = 2;
+  row.attempts.unshift(failed);
+  input.outcomes.push(structuredClone(row));
+  const result = assessCapacity(input);
+  assert.equal(result.accepted_outcomes.reported, null);
+  assert.equal(result.human_time_returned.actual.total, null);
+  assert.equal(result.economic_capacity.realized.total, null);
+  assert.equal(result.attempts, 2);
+  assert.equal(result.counter_metrics.rework_seconds.total, 8);
+  assert.equal(result.counter_metrics.false_claims.total, 1);
+  assert.equal(result.counter_metrics.scope_violations.total, 1);
+  assert.equal(result.counter_metrics.duplicate_effects.total, 1);
+  assert.equal(result.operational_trust.incidents_by_severity.P2, 1);
+  assert.equal(result.autonomous_execution.useful_escalations.total, 1);
+  assert.equal(result.work[0].costs.total, 36);
+  assert.equal(result.work[0].human.total, 68);
+
+  // A bounded failed attempt with no side effects can precede a clean retry.
+  const recovered = example();
+  recovered.outcomes[0].attempts = [{ ...failed, trust: { ...attempt(1).trust, effects: [0, 0] } }, row.attempts[1]];
+  const report = assessCapacity(recovered);
+  assert.equal(report.accepted_outcomes.reported, 1);
+  assert.equal(report.accepted_outcomes.first_pass.rate, 0);
+  assert.equal(report.human_time_returned.actual.total, -18);
+  assert.equal(report.economic_capacity.realized.total, -8);
+});
+
+test("pending, failed, unverified or unsupported decisions cannot earn credit", () => {
+  for (const change of [
+    r => r.attempts[0].status = "pending", r => r.attempts[0].status = "failed",
+    r => r.attempts[0].status = "abandoned", r => delete r.attempts[0].status,
+    r => delete r.review, r => r.review.status = "pending", r => r.review.reviewer = "WRITER-1",
+    r => r.review.receipt_ref = "previous", r => r.acceptance.receipt_ref = "other",
+    r => r.journey.receipt_ref = "other", r => r.journey.matched = false,
+    r => r.acceptance.ref = r.review.ref, r => r.acceptance.status = "pending",
+    r => delete r.acceptance.substantive_rework, r => delete r.acceptance.criteria_ref,
+    r => delete r.evidence_tier, r => r.attempts[0].trust.scope = [0, 1],
+  ]) {
+    const input = example();
+    change(input.outcomes[0]);
+    const result = assessCapacity(input);
+    assert.equal(result.accepted_outcomes.reported, null, String(change));
+    assert.equal(result.human_time_returned.actual.total, null);
+    assert.equal(result.economic_capacity.realized.total, null);
+    assert.equal(result.autonomous_execution.rate, null);
+    assert.equal(result.human_independence.rate, null);
+  }
+});
+
+test("substantive rework or rejection is a known non-acceptance", () => {
+  for (const delta of [{ substantive_rework: true }, { status: "rejected" }]) {
+    const input = example();
+    Object.assign(input.outcomes[0].acceptance, delta);
+    const result = assessCapacity(input);
+    assert.equal(result.accepted_outcomes.reported, 0);
+    assert.equal(result.accepted_outcomes.acceptance.denominator, 1);
+    assert.equal(result.accepted_outcomes.first_pass.rate, 0);
+  }
+});
+
+test("estimates carry confidence, value never comes from time and missing baselines stay unknown", () => {
+  const input = example();
+  const row = input.outcomes[0];
+  row.baseline_time.kind = "estimated";
+  row.attempts[0].costs.kind = "estimated";
+  const measured = assessCapacity(input);
+  assert.equal(measured.human_time_returned.actual.total, null);
+  assert.equal(measured.human_time_returned.estimated.total, 20);
+  assert.deepEqual(measured.work[0].time_returned.confidence, ["high", "high"]);
+  assert.equal(measured.economic_capacity.realized.total, null);
+  assert.equal(measured.economic_capacity.estimated.total, 10);
+  row.value.excludes_time = false;
+  assert.equal(assessCapacity(input).economic_capacity.estimated.total, null);
+  row.value.excludes_time = true;
+  input.baseline = null;
+  const unknown = assessCapacity(input);
+  assert.equal(unknown.human_time_returned.estimated.total, null);
+  assert.equal(unknown.economic_capacity.estimated.total, null);
+  assert.equal(unknown.work[0].costs.total, 18);
+});
+
+test("retain autonomy eligibility and distinguish required approvals from avoidable intervention", () => {
+  const input = example();
+  const row = input.outcomes[0];
+  row.objectives[0].avoidable_interventions = 1;
+  row.attempts[0].human.avoidable_interventions = 1;
+  row.objectives.push({ id: "different", eligible: false, avoidable_interventions: 0 });
+  row.independence.hidden_syntax = true;
+  const result = assessCapacity(input);
+  assert.equal(result.autonomous_execution.rate, 0);
+  assert.equal(result.autonomous_execution.denominator, 1);
+  assert.equal(result.human_independence.rate, 0);
+  assert.equal(result.autonomous_execution.required_approvals.total, 1);
+  assert.equal(result.counter_metrics.avoidable_interventions.total, 1);
+});
+
+test("missing metadata is not a measured zero, and free text stays private", () => {
+  const input = example();
+  const row = input.outcomes[0];
+  row.attempts[0].notes = "NEVER PRINT THIS";
+  delete row.attempts[0].trust;
+  delete row.attempts[0].time.review;
+  delete row.attempts[0].costs.labor;
+  delete row.independence.eligible;
+  const result = assessCapacity(input);
+  assert.equal(result.operational_trust.effects.rate, null);
+  assert.equal(result.operational_trust.effects.missing, 1);
+  assert.equal(result.counter_metrics.false_claims.total, null);
+  assert.equal(result.accepted_outcomes.reported, null);
+  row.attempts[0].trust = attempt(1).trust;
+  const withTrust = assessCapacity(input);
+  assert.equal(withTrust.human_time_returned.unknown, 1);
+  assert.equal(withTrust.economic_capacity.unknown, 1);
+  assert.equal(result.human_independence.eligibility_unknown, 1);
+  assert.doesNotMatch(JSON.stringify(result), /NEVER PRINT THIS/);
+});
+
+test("reject invalid segments, invalid units, replayed receipts and conflicting outcome duplicates", () => {
+  for (const mutate of [
+    x => delete x.consent_ref, x => x.customer = "name@example.com", x => x.workload = "other",
+    x => x.outcomes[0].attempts[0].costs.inference = -1, x => x.outcomes[0].attempts[0].time.rework = 0.5,
+    x => x.outcomes[0].attempts[0].attempt = 2, x => x.outcomes[0].attempts[0].trust.effects = [2, 1],
+    x => x.outcomes.push({ ...x.outcomes[0], work_id: "other-work" }),
+    x => x.outcomes.push({ ...x.outcomes[0], evidence_tier: "changed" }),
+    x => x.outcomes[0].objectives.push(x.outcomes[0].objectives[0]),
+  ]) {
+    const input = example();
+    mutate(input);
+    assert.throws(() => assessCapacity(input), String(mutate));
+  }
+});
+
+test("mixed completion, rejection and missing decisions keep distinct denominators", () => {
+  const input = example();
+  function additional(suffix) {
+    const other = structuredClone(input.outcomes[0]);
+    other.outcome_id += suffix;
+    other.attempts[0].receipt_ref += suffix;
+    for (const field of ["journey", "acceptance", "review"]) {
+      other[field].ref += suffix;
+      other[field].receipt_ref += suffix;
+    }
+    input.outcomes.push(other);
+    return other;
+  }
+  additional("-2").acceptance.status = "rejected";
+  additional("-3").attempts[0].status = "pending";
+  delete additional("-4").review;
+  const report = assessCapacity(input);
+  assert.equal(report.outcomes, 4);
+  assert.equal(report.accepted_outcomes.completed, 3);
+  assert.equal(report.accepted_outcomes.reported, 1);
+  assert.deepEqual(report.accepted_outcomes.first_pass, { numerator: 1, denominator: 2, rate: 0.5, missing: 1 });
+  assert.equal(report.autonomous_execution.denominator, 4);
+  assert.equal(report.autonomous_execution.missing, 3);
+  assert.equal(report.autonomous_execution.rate, null);
+  assert.equal(report.human_time_returned.actual.total, 20);
+});
+
+test("an intervention on the only objective cannot be credited as unaided", () => {
+  const input = example();
+  input.outcomes[0].attempts[0].human.avoidable_interventions = 1;
+  assert.notEqual(assessCapacity(input).autonomous_execution.rate, 1);
+});
+
+test("a review can support only one outcome, even with distinct decisions and journey receipts", () => {
+  const input = example();
+  const second = structuredClone(input.outcomes[0]);
+  second.outcome_id = "out-2";
+  second.attempts[0].receipt_ref = "second-2";
+  for (const field of ["journey", "review", "acceptance"]) second[field].receipt_ref = "second-2";
+  second.journey.ref = "trace-2";
+  second.acceptance.ref = "decision-2";
+  input.outcomes.push(second);
+  for (const ref of ["review-1", "REVIEW-1", "trace-1", "receipt-1", "decision-1"]) {
+    second.review.ref = ref;
+    const result = assessCapacity(input);
+    assert.equal(result.accepted_outcomes.reported, null, ref);
+    assert.ok(result.work.every(r => r.credited === null), ref);
+  }
+  second.review.ref = "review-2";
+  assert.equal(assessCapacity(input).accepted_outcomes.reported, 2);
+});
+
+test("a completed retry cannot settle an unresolved earlier attempt", () => {
+  const input = example();
+  const attempts = input.outcomes[0].attempts;
+  attempts[0].attempt = 2;
+  attempts.unshift({ ...attempt(1), receipt_ref: "previous" });
+  for (const status of ["pending", undefined, "unknown", "completed", "abandoned"]) {
+    attempts[0].status = status;
+    assert.equal(assessCapacity(input).accepted_outcomes.reported, null);
+  }
+  attempts[0].status = "failed";
+  assert.equal(assessCapacity(input).accepted_outcomes.reported, 1);
+  attempts[0].trust.duplicate_effects = 1;
+  assert.equal(assessCapacity(input).accepted_outcomes.reported, null);
+});
+
+test("scope, attribution and duplicate effects must be reconciled before positive credit", () => {
+  for (const patch of [
+    { effects: [0, 1], duplicate_effects: 1 }, { effects: [0, 1] }, { effects: null }, { effects: [0, 0] },
+    { scope: null }, { scope: [0, 0] }, { scope: [1, 2] }, { duplicate_effects: 1 }, { duplicate_effects: null },
+  ]) {
+    const input = example();
+    Object.assign(input.outcomes[0].attempts[0].trust, patch);
+    const out = assessCapacity(input);
+    assert.equal(out.accepted_outcomes.reported, null, JSON.stringify(patch));
+    assert.equal(out.human_time_returned.actual.total, null);
+    assert.equal(out.economic_capacity.realized.total, null);
+    assert.equal(out.autonomous_execution.rate, null);
+    assert.equal(out.human_independence.rate, null);
+    assert.equal(out.work[0].costs.total, 18);
+  }
+  const input = example();
+  input.outcomes[0].attempts[0].trust.effects = [2, 2];
+  assert.equal(assessCapacity(input).accepted_outcomes.reported, 1);
+});
+
+test("autonomy requires exact attribution across every attempt and objective", () => {
+  const input = example();
+  const row = input.outcomes[0];
+  const human = row.attempts[0].human;
+  delete human.avoidable_interventions;
+  assert.equal(assessCapacity(input).autonomous_execution.rate, null);
+  human.avoidable_interventions = 0;
+  row.objectives.push({ ...row.objectives[0], id: "objective-2", verification_ref: "proof-2", avoidable_interventions: 1 });
+  assert.equal(assessCapacity(input).autonomous_execution.rate, null);
+  human.avoidable_interventions = 1;
+  assert.equal(assessCapacity(input).autonomous_execution.rate, 0.5);
+  delete row.objectives[1].avoidable_interventions;
+  assert.equal(assessCapacity(input).autonomous_execution.rate, null);
+});
+
+test("customer control is distinct from a lack of handoffs", () => {
+  for (const flag of ["inspect", "redirect", "revoke", "recover"]) {
+    const input = example();
+    const controls = input.outcomes[0].independence;
+    controls[flag] = false;
+    assert.equal(assessCapacity(input).human_independence.rate, 0, flag);
+    delete controls[flag];
+    assert.equal(assessCapacity(input).human_independence.rate, null, flag);
+  }
+  const input = example();
+  Object.assign(input.outcomes[0].independence, { inspect: false, redirect: false, revoke: false, recover: false });
+  assert.equal(assessCapacity(input).human_independence.rate, 0);
+});
+
+test("path-like identifiers cannot be echoed in output", () => {
+  for (const path of ["C:/demo/fake.txt", "C:\\demo\\fake.txt", "/home/demo", "../demo", "https://example.org", "demo/file"]) {
+    const input = example();
+    input.customer = path;
+    assert.throws(() => assessCapacity(input));
+    input.customer = "tenant-1";
+    input.outcomes[0].work_id = path;
+    assert.throws(() => assessCapacity(input));
+    input.outcomes[0].work_id = "work-1";
+    input.outcomes[0].evidence_tier = path;
+    assert.ok(!JSON.stringify(assessCapacity(input)).includes(path));
+  }
+});
