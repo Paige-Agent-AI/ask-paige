@@ -279,3 +279,10 @@ Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Ado
 - 3-way merge of refs/codex/conv96 (5b2dfcce: workspace90 folder-selection/Workspace binding + project_connections + title/Workbench corrections) onto ddc5bcc (resolved 6 conflicts; 50 files +8358/-810; governance r6 docs kept ours; both feature sets preserved; project_connections intact).
 - Verified in branch tree: cargo 483 passed / 0 failed / 2 ignored; tsc 0; node (ant196 research+browser 10 files) 94/94.
 - Independent verifier dispatched (rev-verify-compose @ c1ce450): full suite + 4 break-experiments + static review of conflict resolutions/risks.
+
+
+## Independent verification of composed candidate c1ce450: SAFE TO BUILD/STAGE (Dec 31 ~11:3x ET)
+- Detached rev-verify-compose @ c1ce450: fresh compile, cargo 483 passed / 0 failed / 2 ignored; tsc 0; node ant196 battery 94/94 (+ Codex extras 18/18, 4/4). No conflict markers; both feature sets + project_connections + title sync present; conflict resolutions confirmed.
+- Break experiments 4/4 armed with byte-exact restores: (a) sovereign web allowlist removal -> governance_mandate_cases FAILED; (b) non-Git relaxation revert -> authorized_non_git_... FAILED; (c) project binding switch refusal -> Codex upgrade_legacy_chat_and_reopen_with_two_projects FAILED; (d) binding-refresh call neuter -> commit_binding_refresh_is_wired... FAILED.
+- Notes: attach_project active-workflow refusal + Build-only write guard lack direct test (low risk, follow-up); chat_pin_workspace_for_turn dead-code shim; scripts/ant195-release/test-continuity.mjs stale host pin (5906dc97 vs live 76254593) non-blocking follow-up; test-security-config 43/44 (no built exe); 10 pre-existing warnings.
+- RC26 dual-lane build launched 11:39 ET on rev 799787a (code identical to c1ce450; docs commit after). Watch armed.
