@@ -1,3 +1,9 @@
+> **Governance reconciliation 1 (Owner, 2026-12-30):** historical snapshot. The standing
+> "permanent owner-only" / "production = owner-reserved until explicitly delegated (qualified + specifically authorized)" phrasings below are superseded: those
+> are current owner-reserved operations, delegable by explicit Owner decision through a qualified,
+> specifically authorized path - never a permanent identity exclusion. Active baseline:
+> `docs/governance/AGENTS-2026-12-30-r1.md`.
+
 # PAIGE Access Parity — Agent-vs-Agent Matrix + Replica Workflow Benchmark
 
 Lead-lane record, 2026-12-30, per owner directive ("give her complete read, write, create, and
@@ -23,7 +29,7 @@ instruction-only methodology. No proprietary assets copied; requirements derived
 | Voice / documents / canvas | n/a | n/a | n/a | YES (existing product surface) | YES |
 | Acceptance register | writes it | reads cited paths | reads | **digest only** (sections+sha; no paged content read) | digest (paged read = her own sealed Task A backlog!) |
 | Credentials | own env | own env | own env | **NONE - by design, all secret stores DPAPI/owner-scoped** | unchanged |
-| Promotion/production/finance | NO (owner) | NO | NO | NO | NO - **permanent owner-only** |
+| Promotion/production/finance | owner-reserved | reserved | reserved | reserved | owner-reserved until explicitly delegated + qualified (not a permanent identity exclusion) |
 
 ## 2. Replica workflow benchmark (gap → evidence → change → risk)
 
@@ -81,7 +87,7 @@ consent flows, scoped tokens)
 |---|---|---|---|---|
 | 1 | arbitrary shell | none (3 fixed test cmds) | **terminal_run/terminal_status** - platform risk-classified, privileged = owner native approval (token never reaches model), argv-only, worktree-bound | per-command UI approval is exactly his stated approval-authority; no capability gap |
 | 2 | file create/edit anywhere granted | text edits only | write_file (targeted) + create_word/xlsx/pdf + drafts persisting (RC21 mounts) | binary file copy/move = via terminal_run now |
-| 3 | full git lifecycle | reads on plan; commit on NO lane | commit, branch/worktree create/select on Build; push armed (flag on, paige/** only) | PR/merge = P2 (RC24); production = owner, permanent |
+| 3 | full git lifecycle | reads on plan; commit on NO lane | commit, branch/worktree create/select on Build; push armed (flag on, paige/** only) | PR/merge = P2 (RC24); production = owner-reserved until explicitly delegated (qualified + specifically authorized) |
 | 4 | web read/search | read_public_url live | live | WDI-2 provenance enriching |
 | 5 | business integrations | reads only | 18 write-tool allowlist entries PERSISTED LIVE (Linear/Notion/GitHub), visible in Build sessions, per-call native confirm | verified persisted against running app |
 | 6 | register/records | digest only ("empty" confusion root cause) | digest accurate; paged content reads = RC23 lane item | her Task A overlap avoided |

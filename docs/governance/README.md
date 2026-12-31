@@ -1,0 +1,34 @@
+# Governing instructions source of truth (AskPAIGE)
+
+**Current Owner-approved governing revision: 2026-12-30 / governance reconciliation 1**
+- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2026-12-30-r1.md`
+- SHA-256: `4386FF6FE6F336686EBA312008947A7829E25135FB1CB9A0CC677AC5F93551E1`
+- Origin on this workstation: `C:\Users\tonig\OneDrive\Documents\ChatGPT\AskPAIGE\AGENTS.md`
+- Controlling record: "Ask PAIGE Product Engineering Instructions and Authority v11"
+  (linear.app/paigeagentai/document/ask-paige-product-engineering-instructions-and-authority-v11-ccc8f1cf87cc)
+
+## Precedence
+This baseline supersedes conflicting historical local operating guidance for the AskPAIGE internal
+development program; it does not replace actual security controls, grants, or Owner promotion
+authority. Only the Owner may amend or reinterpret the governing mandate. Superseded statements in
+older records are marked as such; they must never be restored as active requirements.
+
+## The governing mandate (owner, standing)
+PAIGE HAS FULL RANGE OF EVERYTHING. NO AGENT SHALL LIMIT PAIGE IN HER CAPABILITIES. NO AGENT SHALL
+AMEND OR REINTERPRET THIS MANDATE WITHOUT THE OWNER'S EXPLICIT AUTHORIZATION.
+PAIGE's capabilities belong to PAIGE, not to a project, conversation, worktree, workflow or
+intelligence model. Operations are governed by actual actor/resource/operation authorization,
+technical prerequisites and security controls - not artificial restrictions.
+
+## Propagation (reconciliation state, 2026-12-30 / 31)
+- Integrated in repo `AGENTS.md` (root) - governing revision + precedence.
+- Corrected in repo docs: `PUBLISHING-LADDER.md`, `PAIGE-ACCESS-PARITY.md` (superseded statements
+  marked/revised); `MODEL-OPS-HANDOVER-ANT197.md` unaffected.
+- Corrected in PAIGE's operating area: `paige-live/INSTRUCTIONS.md`,
+  `paige-live/CAPABILITY-STATUS.md` (install-state accurate: RC23 live).
+- Workstation agent instructions: `C:\Users\tonig\.config\opencode\AGENTS.md`,
+  `C:\Users\tonig\paige\work\desktop-recovery\AGENTS.md` (governing preamble).
+- Mandatory pre-install regression: `ops/INSTALLATION-GUARD.md` + `ops/promote.ps1` now REQUIRE
+  instruction-reconciliation fields bound to this governing revision before any promotion.
+- Application-code reconciliation (runtime guidance, workflow templates, readiness reporting,
+  fixed-root/mandatory-worktree ceilings): tracked in `docs/GOVERNANCE-CODE-RECONCILIATION.md`.
