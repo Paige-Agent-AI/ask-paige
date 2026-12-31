@@ -96,6 +96,19 @@ export function interruptedWithoutReply(events:readonly ExecutionEvent[], replie
     events.some(e => e.turn_id === turn && interrupted(e));
 }
 
+const specialistStages = new Map(Object.entries({
+  requested: "Prepared", dispatching: "Send started", assigned: "Assigned",
+  replied: "Reply received", completed: "Result returned", unavailable: "Unavailable",
+  unverified: "Delivery unverified", not_sent: "Not sent", failed: "Failed",
+  awaiting_review: "Review requested", awaiting_confirmation: "Confirmation requested",
+  review_closed: "Review closed", confirmed: "Confirmation received",
+  declined: "Declined", cancelled: "Cancelled",
+}));
+
+export function specialistStage(e: ExecutionEvent) {
+  return specialistStages.get(e.outcome) ?? "Status unconfirmed";
+}
+
 function fromReceipt(e:ExecutionEvent, index:number): ActivityRow | undefined {
   if (e.kind === "model_turn") {
     if (interrupted(e)) return row(index,e.tool,states.get(e.outcome)!);
@@ -143,11 +156,8 @@ function fromReceipt(e:ExecutionEvent, index:number): ActivityRow | undefined {
   const record = row(index,e.tool,state);
   if (e.kind === "handoff") {
     record.title = "Specialist handoff";
-    const stage = new Map([["assigned", "Assigned"], ["replied", "Reply received"], ["completed", "Handoff complete"]]).get(e.outcome);
-    if (stage) {
-      record.state = stage;
-      record.attention = false;
-    }
+    record.state = specialistStage(e);
+    record.attention = !["requested","assigned","dispatching","completed","replied"].includes(e.outcome);
   }
   if (e.kind === "approval") record.title = "Approval";
   return record;

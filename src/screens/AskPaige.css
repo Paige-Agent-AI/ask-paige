@@ -2079,3 +2079,29 @@
   .ask:not(.ask-hosted) .ask-main { padding-bottom: 8px; }
   .ask:not(.ask-hosted) .ap-ctxline { padding-block: 5px; }
 }
+
+/* A second draft has no transcript or tools until it becomes the active chat. */
+.ask-reading[data-new-draft] .ask-reading-draft {
+  margin-block-start: auto;
+  padding: 12px;
+  background: var(--pd-bg-elevated);
+  border: 1px solid var(--pd-border);
+  border-radius: 16px;
+  line-height: 1.5;
+}
+.ask-reading[data-new-draft] textarea {
+  color: var(--pd-text);
+  line-height: 1.5;
+  max-height: min(48dvh, 28rem);
+}
+.ask-reading .ask-return-run:focus-visible,
+.ask-reading textarea:focus-visible { outline: 2px solid var(--pd-focus); outline-offset: 2px; }
+@media (max-width: 680px) {
+  .ask-reading .ask-return-run { flex-wrap: wrap; row-gap: 4px; text-align: start; }
+  .ask-reading .ask-return-run strong { max-width: 100%; margin-inline-start: 0; }
+}
+
+.ask-team-activity > summary { cursor: pointer; font-size: var(--pd-text-sm); padding-block: 6px; overflow-wrap: anywhere; }
+.ask-team-activity > summary:focus-visible { outline: 2px solid var(--pd-focus); outline-offset: 2px; }
+.ask-team-activity .ask-team-event div span { text-transform: none; }
+.ask-team-event small { display:block; margin-block-start: 4px; }

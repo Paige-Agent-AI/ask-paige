@@ -547,7 +547,8 @@ pub(crate) fn run(
     // runtime since the team was saved.
     let current = roster(app, &team.connection_id, &team.registration)?;
     let mut outcomes = Vec::new();
-    for member in targets {
+    let mut remaining = targets.into_iter();
+    while let Some(member) = remaining.next() {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
@@ -716,6 +717,23 @@ pub(crate) fn run(
             )?;
             outcomes.push(format!("@{} {outcome}", member.slug));
             if !failed {
+                // The current dispatch is uncertain. Only the untouched
+                // suffix is known not to have been sent by this turn.
+                for untouched in remaining.by_ref() {
+                    record(
+                        "handoff",
+                        "not_sent",
+                        "The handoff was not sent because an earlier handoff could not be verified.",
+                        json!({
+                            "slug": untouched.slug, "name": untouched.name,
+                            "connection_id": team.connection_id,
+                            "requested_model_route": requested_route,
+                            "reason": "prior_handoff_unverified",
+                        }),
+                        "agent",
+                    )?;
+                    outcomes.push(format!("@{} not sent", untouched.slug));
+                }
                 break;
             }
         }

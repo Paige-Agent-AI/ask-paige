@@ -1,5 +1,5 @@
 import { finishReviewWrites, reviewWriteOpen } from "../ask/useReviewDraft";
-import { interruptedWithoutReply, liveRows, savedRows, legacyRows } from "../ask/activityProjection";
+import { interruptedWithoutReply, liveRows, savedRows, legacyRows, specialistStage } from "../ask/activityProjection";
 import { TurnActivity } from "../ask/TurnActivity";
 import { useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { rememberReading, restoreReading } from "../ask/desktopReading";
@@ -491,27 +491,34 @@ function ReplyActions({ text, onActivity, playbackOwner }: {
 }
 
 function TeamActivity({ events, running }: { events: ExecutionEvent[]; running: boolean }) {
+  if (!events.length) return null;
+  const latest = events[events.length - 1];
+  const issue = events.some(e => ["failed","unverified","not_sent","declined","unavailable","review_closed","cancelled"].includes(e.outcome));
   return (
-    <div className="ask-team-activity" aria-live="polite">
-      {events.filter((event) => event.outcome !== "dispatching").map((event, index) => {
-        let data: { name?: string; slug?: string; parent?: string; assignment?: string; answer?: string; model_route?: { model: string; gateway: string } } = {};
-        try { data = JSON.parse(event.details); } catch { /* Older receipts may be plain text. */ }
-        const status = event.kind === "approval" && event.outcome === "awaiting_confirmation"
-          ? running && index === events.length - 1 ? "Awaiting owner approval" : "Approval requested"
-          : event.outcome.replace(/_/g, " ");
+    <details className="ask-team-activity">
+      <summary>Specialist activity · {issue ? "Check handoffs" : specialistStage(latest)} ({events.length})</summary>
+      {events.map((event, index) => {
+        const data = readReceipt(event);
+        const name = typeof data.name === "string" ? data.name : typeof data.slug === "string" ? data.slug : "Specialist";
+        const returned = event.kind === "handoff" && ["completed","replied"].includes(event.outcome);
+        const route = returned && data.model_route && typeof data.model_route === "object"
+          ? data.model_route as {model?: unknown; gateway?: unknown} : null;
+        const status = running && index === events.length - 1 && event.kind === "approval"
+          && event.outcome === "awaiting_confirmation" ? "Waiting for Windows confirmation" : specialistStage(event);
         return (
           <article className="ask-team-event" key={index}>
-            <div><strong>{data.name ?? data.slug ?? "PAIGE"}</strong><span>{status}</span></div>
-            <p>{event.summary}</p>
-            {data.assignment && event.outcome === "assigned" && <small>{data.assignment}</small>}
-            {data.answer && data.parent !== "PAIGE" && <p>{data.answer}</p>}
-            {data.model_route && (
-              <small className="ask-team-route">{data.model_route.model} · {data.model_route.gateway}</small>
-            )}
+            <div><strong>{name}</strong><span>{status}</span></div>
+            {event.kind === "handoff" && <p>{event.summary}</p>}
+            {event.outcome === "assigned" && typeof data.assignment === "string" && <small>{data.assignment}</small>}
+            {returned && data.parent !== "PAIGE" && typeof data.answer === "string" && <p>{data.answer}</p>}
+            {returned && data.answer_truncated === true && <small>Shortened reply</small>}
+            {returned && data.independent_review === false && <small>Independent review not recorded</small>}
+            {route && typeof route.model === "string" && typeof route.gateway === "string" &&
+              <small className="ask-team-route">{route.model} · {route.gateway}</small>}
           </article>
         );
       })}
-    </div>
+    </details>
   );
 }
 
@@ -880,8 +887,12 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   // running transcript mounted and its turn, approval and composer together.
   const [readingId, setReadingId] = useState<string | null>(null);
   const running = !hosted && (ask.busy || runningChatId !== null);
-  const reading = !hosted && readingId && readingId !== activeChatId
-    ? chats.find(chat => chat.id === readingId) : undefined;
+  // The existing draft map uses "" for the unsent composer. This is a view only.
+  // No chat, project grant, pending send, or second execution owner is created.
+  const readingNew = !hosted && readingId === "";
+  const reading = readingNew ? { id: "", title: "New chat", archived: false, messages: [] }
+    : !hosted && readingId && readingId !== activeChatId
+      ? chats.find(chat => chat.id === readingId) : undefined;
   const readingPane = useRef<HTMLDivElement>(null);
   const readingInput = useRef<HTMLTextAreaElement>(null);
   const activatingChat = !!reading && !running;
@@ -889,6 +900,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const readingOffsets = useRef(new Map<string, number>());
   useLayoutEffect(() => {
     const pane = readingPane.current;
+    if (readingId === "") {
+      readingInput.current?.focus({preventScroll:true});
+      return;
+    }
     if (!pane || !readingId) return;
     pane.scrollTop = readingOffsets.current.get(readingId) ?? pane.scrollHeight;
     pane.focus({ preventScroll: true });
@@ -1640,8 +1655,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   };
 
   const teamActivityOf = (message: ChatMessage): ExecutionEvent[] => {
+    if (!message.turn_id) return [];
     const live = runVisible ? ask.liveActivity.filter((event) => event.turn_id === message.turn_id) : [];
-    return mergeWorkflowEvidence(evidenceOf(message), live).filter((event) => event.kind === "handoff");
+    return mergeWorkflowEvidence(evidenceOf(message), live).filter((event) =>
+      event.kind === "handoff" || (!hosted && event.kind === "approval" && event.tool === "delegate_to_subagent"));
   };
 
   const inspectedWorkflow = activeChat?.workflow_runs?.find((run) => run.turn_id === inspectTurn);
@@ -1941,10 +1958,22 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     if (hosted) newChat("", null, false, true);
   };
   const canOpenDraft = !running && !reading && historyLoaded && websiteDraftRecovery === null && !chatPending && !ask.busy && !teamPicker;
+  const canDraftAlongside = running && !!activeChatId && historyLoaded && !chatPending
+    && !teamPicker && !projectPicker && !voiceOpen && !openingApproval && !websiteDraftRecovery;
+  const beginConversation = () => {
+    if (!canDraftAlongside) return newChat();
+    sharedSpeech.stop();
+    setOpenOptionsId(null);
+    if (compactHistory) setLeftOpen(false);
+    setRightOpen(false);
+    setReadingId("");
+    if (readingNew) readingInput.current?.focus({ preventScroll: true });
+    return true;
+  };
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const commandBlocked = !!reading || !visible || teamPicker || projectPicker || voiceOpen || !!pendingApproval || !!openingApproval
     || !!editingChatId || !!renamingProjectRoot || !!openOptionsId || !!projectOptionsRoot;
-  const newBlocked = staged.pending || staged.entries.length ? "Finish attaching files first"
+  const newBlocked = canDraftAlongside ? "" : staged.pending || staged.entries.length ? "Finish attaching files first"
     : !canOpenDraft || runningChatId ? "Wait for the current action" : "";
   const gitBlocked = hosted || !activeChat || activeChat.archived || !pinnedWorkspace
     ? "Open a saved project chat to use Git."
@@ -1961,7 +1990,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
       handleInputChange(`/git ${command}`);
       requestAnimationFrame(() => inputRef.current?.focus());
     } else if (command === "new") {
-      if (newChat() && compact) setRightOpen(false);
+      if (beginConversation() && compact) setRightOpen(false);
     } else if (command === "search") {
       setFocusMode(false);
       if (compactHistory) setRightOpen(false);
@@ -1979,13 +2008,15 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
   const handleShortcut = useEffectEvent((event: KeyboardEvent) => {
     const action = chatShortcut(event, hosted);
-    if (!action || commandBlocked || commandPaletteOpen || composerMenu || slashOpen || atOpen || attachOpen) return;
+    const draftShortcut = action === "new" && canDraftAlongside && visible && !editingChatId && !renamingProjectRoot && !openOptionsId && !projectOptionsRoot;
+    if (!action || (commandBlocked && !draftShortcut) || commandPaletteOpen || composerMenu || slashOpen || atOpen || attachOpen) return;
     if (document.querySelector('dialog[open], [aria-modal="true"]:not([hidden]), .ask-model-panel, .ask-palette')) return;
-    if (event.target instanceof Element && event.target !== inputRef.current && event.target !== searchRef.current &&
+    if (event.target instanceof Element && event.target !== inputRef.current && event.target !== searchRef.current && !(draftShortcut && event.target === readingInput.current) &&
         event.target.closest("input, textarea, select, [contenteditable], .terminal, [role=dialog]")) return;
     event.preventDefault();
     if (event.repeat) return;
-    if (action === "palette") setCommandPaletteOpen(true);
+    if (draftShortcut) beginConversation();
+    else if (action === "palette") setCommandPaletteOpen(true);
     else chooseCommand(action);
   });
   useEffect(() => {
@@ -2173,7 +2204,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   // Only after settlement and refresh may the ordinary selection path change
   // the active project. Remain in the conversation the reader selected.
   useEffect(() => {
-    if (!readingId || running || chatPending || !visible) return;
+    if (readingId === null || running || chatPending || !visible) return;
     if (!reading || hosted || chatError || ask.error || ask.cancelNotice) {
       // If a send was refused, return to its untouched draft and error. Do
       // not let normal selection clear the failure while it is off-screen.
@@ -2182,6 +2213,17 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         if (requestedChat !== activeChatId) navigation?.navigate({ screen: "ask", chat: activeChatId }, true);
         requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
       }
+      return;
+    }
+    if (readingId === "") {
+      // A clean settlement opens the normal composer. Never submit on behalf of
+      // a reader. Failure above returns to the owning turn and retains the draft.
+      const editor = readingInput.current;
+      const caret = editor && document.activeElement === editor
+        ? [editor.selectionStart, editor.selectionEnd] as const : null;
+      setReadingId(null);
+      if (openRequestedDraft() && caret) requestAnimationFrame(() =>
+        inputRef.current?.setSelectionRange(...caret));
       return;
     }
     if (requestedChat !== readingId) {
@@ -2586,7 +2628,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               <span className="ask-left-brand-name">Ask <b>PAIGE</b></span>
             </div>}
             <div className="ask-left-head">
-              <button type="button" className="ask-new-chat" onClick={() => newChat()} disabled={!canOpenDraft}
+              <button type="button" className="ask-new-chat" onClick={beginConversation} disabled={!canOpenDraft && !canDraftAlongside}
                 aria-keyshortcuts={hosted ? undefined : "Control+N Meta+N"}>
                 <NewChatIcon width={16} height={16} aria-hidden />
                 {hosted ? "New conversation" : "New chat"}
@@ -2729,7 +2771,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         )}
 
         {/* CENTER — Ask PAIGE */}
-        {reading && <section className="ask-main ask-reading" key={reading.id}
+        {reading && <section className="ask-main ask-reading" data-new-draft={readingNew || undefined} key={reading.id}
           aria-label="Conversation" inert={!focusMode && compactHistory && leftOpen}>
           <button type="button" className="ask-return-run" disabled={activatingChat} onClick={() => {
             setReadingId(null);
@@ -2739,7 +2781,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
             <strong role="status">{activatingChat ? "Opening conversation…" : pendingApproval ? "Needs approval"
               : ask.liveText && !ask.stopping && !phase && !activeStep && !refreshingReply ? "Replying…" : inlineStatus}</strong>
           </button>
-          <div className="ask-transcript-shell">
+          {!readingNew && <div className="ask-transcript-shell">
             <div className="ask-transcript" ref={readingPane} tabIndex={-1}
               onScroll={event => readingOffsets.current.set(reading.id,event.currentTarget.scrollTop)}>
               <h2 className="ask-transcript-heading">Conversation messages</h2>
@@ -2753,19 +2795,22 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 </div>
               </div>)}
             </div>
-          </div>
+          </div>}
           {!reading.archived && <label className="ask-reading-draft">
-            <textarea ref={readingInput} aria-label="Draft a reply" placeholder="Draft a reply…" rows={2}
+            <textarea ref={readingInput} aria-label={readingNew ? "Draft a new message" : "Draft a reply"}
+              placeholder={readingNew ? "What would you like to work on?" : "Draft a reply…"}
+              rows={readingNew ? 6 : 2}
               readOnly={reviewReadingDraft}
-              defaultValue={drafts.current.get(reading.id)?.input ?? readComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), reading.id))}
+              defaultValue={drafts.current.get(reading.id)?.input ?? readComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), reading.id || null))}
               onChange={event => {
                 const text = event.currentTarget.value;
                 const draft = drafts.current.get(reading.id);
                 if (needsDraftReview(draft)) return;
                 drafts.current.set(reading.id, plainReadingDraft(text, draft));
-                writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), reading.id), text);
+                writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), reading.id || null), text);
               }} />
             {reviewReadingDraft ? "Review this draft’s files or actions in the full composer when the current request finishes."
+              : readingNew ? "Draft only. Choose a project or send when the current request finishes."
               : "You can send this draft when the current request finishes."}
           </label>}
         </section>}
@@ -2959,8 +3004,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               )}
               {connectorReceipt?.gateway === "omniroute-web" && <SearchResults event={connectorReceipt} />}
               {skillSearch && <SkillDiscovery initial={skillSearch} onInstalled={onInstalled} onUse={onUseInstalled} />}
-              {specialists.length > 0 && m.role === "user" && <TeamActivity events={teamActivityOf(m)}
-                running={runVisible && !activeChat?.recorded_turn_ids.includes(m.turn_id ?? "")} />}
+              {(!hosted || specialists.length > 0) && m.role === "user" && <TeamActivity events={teamActivityOf(m)}
+                running={runVisible && ask.busy && ask.activeTurnId === m.turn_id} />}
               </div>
               );
             })}
