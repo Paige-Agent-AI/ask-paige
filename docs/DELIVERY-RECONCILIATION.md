@@ -209,3 +209,5 @@ Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Ado
 - WDI 5b1888b received (object); rebase needed (ask.rs conflict; depends on workspace90 line). ANT-197 four-patch stack requested (not yet in custody).
 
 ## FINAL: fresh combined suite at 6ef3d0d (code=d2bdd6c + docs): 456 passed / 0 failed / 2 ignored. OpenCode governance reconciliation assignment disposition: COMPLETE (independent verification SAFE, guard armed, register recovered, r5 propagated, RC25* held). Custody remains Codex until formal handback.
+
+## Pipeline reconciliation Dec 31 ~02:5xZ: RC25d staged (b60edd16..., frozen 1a91f8dd; Codex custody, no hold); RC25/25b/25c held; WDI stack received (5b1888b, 3ee2c4b, e75fc73) - rebase-prep in rev-wdi-int; ANT-197 stack requested; PAIGE per baseline: capabilities_status ~5-7s / register ~0.14-1.44s during oversized-register period; register now 402KB (direct read ~0.6 ms); post-recovery PAIGE re-measure pending.
