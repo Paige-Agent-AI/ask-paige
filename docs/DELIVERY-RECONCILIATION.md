@@ -234,3 +234,36 @@ Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Ado
 - Non-Git ordinary folders: authorized business (non-Git) project root now gets Engineering file tools (read/list/search/write_file/run_command) through existing exact-replacement + native approval + broker grant + root pin + protected-path gates; Git effects (git_* tools, provision_worktree, branch plans) remain Git-only and refused on non-Git; Visual QA stays linked-only. New project::workflow_project_identity; capabilities report ordinary_folder_ready.
 - G-6 governance_snapshot extended with manual API contexts: openrouter_direct_manual, opencode_go_manual, omniroute_manual (prompt/tool digests + route flags; Go reasoning levels + untrusted_chat_only). 9 contexts now.
 - Tests: new authorized_non_git_folder_allows_file_edits_but_not_git_effects; updated primary_checkout/capabilities/context tests; break experiment proved. Combined cargo 460 passed / 0 failed / 2 ignored; tsc 0. Code only - not installed; Codex custody unchanged.
+
+
+## OWNER DIRECTIVE Dec 31 - DELIVERY CATCH-UP + CUSTODY HANDOVER: six-stage backlog reconciliation (checkpoint)
+- Governance r6 (48A7222F...4FED) adopted: OpenCode sole coordinated installer; Codex-install-before-return superseded. Handback request posted ANT-195 b0bef08c (items: 5b2dfcce tip + refs, verification records, native findings, migration evidence, baseline, post-handback commitment).
+- Integrated line: 40a226b (RC25+ = governance G-1..G-6, primary publishing/binding refresh, non-Git file exec, G-6 API contexts 9, WDI stacks incl ce96be8, ANT-197 provider-resilience + Go overlay). Combined 460 passed/0 failed/2 ignored; tsc 0; node green.
+
+### 1 INSTALLED + EXERCISED (RC23 860CDF42... mainline; PAIGE receipts chat-129/139/140)
+- Build-lane ladder on bound project: write_file, git lifecycle, terminal_run/status, commit; git_push armed paige/** only; read/search/list; capabilities_status; read_acceptance_register (digest; recovered 406KB).
+- Receiving 84-87 (document recovery, research-document continuity, PDF edition rework, terminal completion honesty/scoped status); F-1 turn-lock reentrancy; F-06 single-instance guard; sovereign route repaired+supervised.
+- Limits: connectors = Notion only (Linear/GitHub not OAuth-signed-in); register digest only; project selection bound-chat chip lacks alternatives (defect); no web-search model tool; no non-Git writes; primary checkout read-only.
+
+### 2 INTEGRATED INTO RC25+ LINE (40a226b) - NOT INSTALLED
+- Receiving 88+89 (conversation drafts/navigation/specialist accounting); WDI stacks: 5b1888b, 3ee2c4b, e75fc73, 63e8f5c, 6975f7c, 6ca7d24, 75e9411, 92a7dff, ce96be8 (model-read lineage + public web history in ask.rs/continuation.rs; decision deck, word report, opportunities, watch, resource workflow, business-package JS);
+- model-callable search_public_web wiring + Sovereign/native web research pathway; terminal dispatch pin; F-06 cleanup; activityProjection labels;
+- G-1..G-5 primary-checkout Engineering lane + truthful capability labels; G-6 instruction-reconciliation harness (9 contexts w/ manual API); primary-checkout publishing (git_push allowed; fetch/pull linked-only); same-turn binding refresh; non-Git ordinary file execution; ANT-197 4-patch provider-resilience + Go overlay (a799b25).
+
+### 3 STANDALONE QUALIFIED MODULES REQUIRING APP WIRING
+- WDI evaluator/decision JS modules: research-decision-deck, research-word-report, research-opportunities (cited below-minimum), resource workflow, research-business-package, research-model-read fixtures - not yet consumed by app flows; wiring to be coordinated with WDI.
+- Model Ops patches are in-app source (integrated); new behaviours need dedicated unit tests (recorded residual).
+
+### 4 QUALIFIED HANDBAKS NOT YET RECEIVED/INTEGRATED
+- Codex rc25d/rc25e line: codex/ant195-conversation-96 tip 5b2dfcce (refs/codex/conv96 fetched; ancestry 1a91f8dd->eea555b->e026445->5b2dfcc) - workspace90 composition + title/Work-migration corrections NOT merged into RC25+ line; awaiting formal handback package (b0bef08c).
+- PAIGE-authored increments: none outstanding.
+
+### 5 OUTSTANDING DEFECTS / PREREQUISITES
+- Codex line not yet composed: folder-selection/workspace remediation, title identity/Workbench fixes, multi-folder project_connections binding (in Codex branch; preserve at merge).
+- Next candidate needs: composed source, combined tests, independent verification, dual-lane build, unified continuity gate JSON + review, governing r6 + instruction snapshot (G-6).
+- Connector OAuth (Linear/GitHub) owner action; provider/API availability overnight unverified by Model Ops.
+
+### 6 NEXT RELEASE + SEQUENCE + EXPECTED OUTCOMES
+- Next candidate: compose 5b2dfcce onto RC25+ (40a226b) preserving both; verify; build; stage; Owner promote. Name on staging (e.g. RC26) by lead.
+- Sequence: (1) this composed release (backlog catch-up); (2) wiring of WDI standalone modules; (3) incremental qualified fixes/connectors/updates.
+- Expected measurable outcomes: folder add/select/switch (incl non-Git) without losing chat; primary/non-Git file writes; web search model tool + sovereign web research; grounded register read latency (402KB vs 3.1GB peak; direct read 0.6ms vs prior ~0.14-1.44s); provider resilience/Go continuation; PAIGE-authored receipts exercise.
