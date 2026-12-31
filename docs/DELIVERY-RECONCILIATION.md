@@ -207,3 +207,5 @@ Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Ado
 - Ignored tests: 2 opt-in public checks (disposition above).
 - RC25/25b/25c held (wrong-folder defect).
 - WDI 5b1888b received (object); rebase needed (ask.rs conflict; depends on workspace90 line). ANT-197 four-patch stack requested (not yet in custody).
+
+## FINAL: fresh combined suite at 6ef3d0d (code=d2bdd6c + docs): 456 passed / 0 failed / 2 ignored. OpenCode governance reconciliation assignment disposition: COMPLETE (independent verification SAFE, guard armed, register recovered, r5 propagated, RC25* held). Custody remains Codex until formal handback.
