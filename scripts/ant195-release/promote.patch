@@ -1,0 +1,272 @@
+--- a/ops/promote.ps1
++++ b/ops/promote.ps1
+@@ -13,29 +13,60 @@
+ $CUSTODY   = 'C:\Users\tonig\paige\custody\ZONES'
+ $Z1ROOT    = 'C:\Users\tonig\AppData\Local\PaigeZones'
+ $LEDGER    = 'C:\Users\tonig\paige\ops\zone-ledger.jsonl'
++$GOVSOURCE = 'C:\Users\tonig\OneDrive\Documents\ChatGPT\AskPAIGE\AGENTS.md'
+ $SHORTCUT  = 'C:\Users\tonig\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Ask PAIGE.lnk'
+
+ function Get-H16($p) { if (Test-Path $p) { (Get-FileHash $p).Hash.Substring(0,16) } else { 'MISSING' } }
++
++# The release custodian deploys both existing packaging helpers and this check
++# alongside the protected script, never under the staged candidate.
++function Assert-TrustedNode {
++    if ($env:NODE_OPTIONS -or $env:NODE_PATH -or $env:NODE_COMPILE_CACHE -or
++        $env:NODE_REDIRECT_WARNINGS -or $env:NODE_V8_COVERAGE -or $env:OPENSSL_CONF) {
++        throw 'REFUSED: use a clean release process.'
++    }
++    $pins = @{
++        'scripts\packaging-evidence.mjs'='023C1F945BEA8AAD4CFB3E3A56CAEB705FD41590EFD458B7B17299D73321369D'
++        'scripts\verify-packaging.mjs'='1A68F80B640FCAD6E28DDA7875E798BC00CCF619F3B68CEE2365EA889CC1416B'
++    }
++    foreach ($file in $pins.Keys) {
++        $helper = Join-Path $PSScriptRoot $file
++        if (-not (Test-Path -LiteralPath $helper -PathType Leaf) -or
++            (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash -ne $pins[$file]) {
++            throw 'REFUSED: protected packaging verifier mismatch.'
++        }
++    }
++}
++
++function Assert-Continuity($action, $label, $image) {
++    Assert-TrustedNode
++    $check = Join-Path $PSScriptRoot 'scripts\ant195-release\continuity.mjs'
++    $expected = '77C9D8D61B6E4A7DAC656AF52B2E87998B0DC8D4528C6AEEE84F51FE5A6021EE'
++    if ((Get-FileHash -LiteralPath $check -Algorithm SHA256).Hash -cne $expected) {
++        throw 'REFUSED: continuity verifier identity.'
++    }
++    $line = & 'C:\Program Files\nodejs\node.exe' $check $action $label $image $MAINLINE $CUSTODY $LEDGER $GOVSOURCE
++    if ($LASTEXITCODE -ne 0 -or $line -isnot [string] -or
++        $line -cnotmatch '^PASS ([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64})$') {
++        throw 'REFUSED: continuity qualification is absent or unconfirmed.'
++    }
++    $proof = [pscustomobject]@{ image=$Matches[1]; outgoing=$Matches[2]; pin=$Matches[3] }
++    if ((Get-FileHash -LiteralPath $image).Hash -ne $proof.image -or
++        (Get-FileHash -LiteralPath $MAINLINE).Hash -ne $proof.outgoing) {
++        throw 'REFUSED: image changed after qualification.'
++    }
++    return $proof
++}
+
+ # Captures authoritative build-kind evidence by asking the repo's own verifier what cargo actually
+ # compiled. Returns $null when no build lane is reachable: callers must treat that as INCONCLUSIVE and
+ # refuse, never as a pass.
+ function Get-PackagingEvidence($exe) {
+-    $script = $null
+-    $dir = Split-Path $exe -Parent
+-    for ($i = 0; $i -lt 10 -and -not $script; $i++) {
+-        $cand = Join-Path $dir 'scripts/verify-packaging.mjs'
+-        if (Test-Path $cand) { $script = $cand }
+-        else {
+-            $parent = Split-Path $dir -Parent
+-            if (-not $parent -or $parent -eq $dir) { break }
+-            $dir = $parent
+-        }
+-    }
+-    if (-not $script) { return $null }
+-    $helper = Join-Path (Split-Path $script -Parent) 'packaging-evidence.mjs'
+-    if (-not (Test-Path $helper)) { return $null }
+-    $json = & node $helper $exe 2>$null | Out-String
++    # Build lanes and staged directories never supply executable verifier code.
++    $helper = Join-Path $PSScriptRoot 'scripts\packaging-evidence.mjs'
++    Assert-TrustedNode
++    $json = & 'C:\Program Files\nodejs\node.exe' $helper $exe 2>$null | Out-String
++    if ($LASTEXITCODE -ne 0) { return $null }
+     try { return ($json | ConvertFrom-Json) } catch { return $null }
+ }
+
+@@ -259,6 +290,14 @@
+     Write-Host ("  rollback images     : {0}" -f (Get-ChildItem $ROLLBACK -Filter *.exe -EA SilentlyContinue | Measure-Object).Count)
+ }
+
++# Serialize custody mutations across processes. No history or approval is stored in this file.
++$writeLease = $null
++try {
++    if ($Verb -in @('stage','promote','rollback')) {
++        try {
++            $writeLease = [IO.File]::Open((Join-Path $PSScriptRoot 'promotion.lock'),'OpenOrCreate','ReadWrite','None')
++        } catch { throw 'REFUSED: release custody unavailable or another release operation is active.' }
++    }
+ switch ($Verb) {
+     'status' { Show-Status; break }
+
+@@ -270,7 +309,8 @@
+         Assert-SafeId $Id
+         Assert-NotTestImage $From
+         $dst = Join-Path $CUSTODY $Id
+-        New-Item -ItemType Directory -Force -Path $dst | Out-Null
++        # Never reuse a custody folder or overwrite a pre-existing file link.
++        New-Item -ItemType Directory -Path $dst | Out-Null
+         Copy-Item $From (Join-Path $dst 'paige-desktop.exe') -Force
+         # Evidence must be captured while the build lane is reachable, and staging is refused without it.
+         $ev = Get-PackagingEvidence $From
+@@ -288,7 +328,8 @@
+         Write-Host "  staged $Id -> Z2 custody ($h). Mainline unchanged: NOT LIVE."
+         if ($WithWorkspace) {
+             $z1 = Join-Path $Z1ROOT $Id
+-            New-Item -ItemType Directory -Force -Path (Join-Path $z1 'data') | Out-Null
++            New-Item -ItemType Directory -Path $z1 | Out-Null
++            New-Item -ItemType Directory -Path (Join-Path $z1 'data') | Out-Null
+             Copy-Item $From (Join-Path $z1 'paige-desktop.exe') -Force
+             Save-Ledger ([pscustomobject]@{ at=(Stamp); action='stage'; id=$Id; hash=(Get-H16 $From); zone='Z1';
+                 source=$z1; mainline_before=(Get-H16 $MAINLINE); approved=$null; note='PAIGE workspace, isolated data dir' })
+@@ -338,7 +379,7 @@
+         if (-not $gate.independent_review -or -not ([string]$gate.independent_review).Trim()) {
+             throw 'REFUSED: continuity gate has no independent review record.'
+         }
+-        Write-Host ("  installation guard: hold=none, gate=PASS bound to {0} (pack {1})" -f $srcDigest.Substring(0,16), $gate.pack.name)
++        Write-Host ("  preliminary summary only, awaiting receipt checks for {0} (pack {1})" -f $srcDigest.Substring(0,16), $gate.pack.name)
+         # --- instruction reconciliation (Owner directive 2026-12-30 section 5): mandatory proof bound to
+         # the current Owner-approved governing revision; source text is not enough - the running app's
+         # actual prompts/tool defs/templates must be verified, plus deliberate reintroduction detection.
+@@ -364,7 +405,9 @@
+         if ($ir.deliberate_reintroduction_detected -ne $true) {
+             throw 'REFUSED: no proof that deliberately reintroduced superseded restrictions would be detected.'
+         }
+-        Write-Host ("  instruction reconciliation: governing {0}..., snapshot {1}... verified" -f $govSha.Substring(0,16), $snap.Substring(0, [Math]::Min(16, $snap.Length)))
++        Write-Host ("  instruction reconciliation: governing {0}..., snapshot {1}... pending evidence verification" -f $govSha.Substring(0,16), $snap.Substring(0, [Math]::Min(16, $snap.Length)))
++        # Check the full custody chain before any paths in the summary are dereferenced.
++        $admission = Assert-Continuity 'promote' $Id $src
+         # --- evidence verification (Owner directive 2, 2026-12-30): a populated field or declared PASS
+         # is not proof. Require: exact candidate identity, provenance, hashes of real evidence files,
+         # the complete mandatory check set, and a verified independent-review report from a non-author.
+@@ -377,6 +420,7 @@
+         foreach ($ev in @($gate.evidence_artifacts)) {
+             $ep = [string]$ev.path; $eh = ([string]$ev.sha256).ToLowerInvariant()
+             if (-not $ep -or $eh -notmatch '^[0-9a-f]{64}$') { throw 'REFUSED: evidence_artifacts entry lacks path or 64-hex sha256.' }
++            if ($ep -cne (Join-Path $buildDir "evidence\$eh.bin")) { throw 'REFUSED: unbound evidence path.' }
+             if (-not (Test-Path -LiteralPath $ep -PathType Leaf)) { throw ("REFUSED: evidence artifact missing: {0}" -f $ep) }
+             if ((Get-FileHash -LiteralPath $ep).Hash.ToLowerInvariant() -ne $eh) { throw ("REFUSED: evidence artifact hash mismatch: {0}" -f $ep) }
+         }
+@@ -393,6 +437,7 @@
+         if (([string]$rev.reviewer).Trim().ToLowerInvariant() -eq ([string]$gate.executor).Trim().ToLowerInvariant()) {
+             throw 'REFUSED: independent review reviewer equals the executor (self-review is not independent).'
+         }
++        if ([string]$rev.report_path -cne (Join-Path $buildDir 'continuity.json')) { throw 'REFUSED: unbound report path.' }
+         if (-not (Test-Path -LiteralPath ([string]$rev.report_path) -PathType Leaf)) { throw 'REFUSED: independent review report file missing.' }
+         if ((Get-FileHash -LiteralPath ([string]$rev.report_path)).Hash.ToLowerInvariant() -ne ([string]$rev.report_sha256).ToLowerInvariant()) {
+             throw 'REFUSED: independent review report hash mismatch.'
+@@ -406,22 +451,60 @@
+         if (@(Get-Process paige-desktop -EA SilentlyContinue).Count -gt 0) {
+             throw 'REFUSED: owner app is running. Coordinate a safe checkpoint before promotion.'
+         }
+-        $before = Get-H16 $MAINLINE
+-        $beforeFull = (Get-FileHash $MAINLINE).Hash
+-        $bk = Join-Path $ROLLBACK "paige-desktop.$before.exe"
+-        Copy-Item $MAINLINE $bk -Force
+-        if ((Get-H16 $bk) -ne $before) { throw 'rollback image verification failed' }
+-        # Authorization is recorded BEFORE the owner's binary changes, so an interrupted promotion is
+-        # still a traceable one rather than an unexplained hash drift.
+-        Save-Ledger ([pscustomobject]@{ at=(Stamp); action='promote-intent'; id=$Id; hash=(Get-H16 $src); zone='Z3';
+-            source=$src; mainline_before=$before; rollback_image=$bk; approved=$GoLive; note='authorized, not yet written' })
+-        # The mainline carries a read-only tripwire so agents cannot overwrite it silently. A recorded
+-        # owner go-live is the only thing permitted to clear it, and the flag goes straight back up.
+-        Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $false
+-        Copy-Item $src $MAINLINE -Force
+-        Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $true
++        # Hold the verified candidate open against modification through the write.
++        $held = [IO.File]::Open($src, 'Open', 'Read', 'Read')
++        $governing = $null
++        $instructions = $null
++        try {
++            try {
++                $governing = [IO.File]::Open($govFile, 'Open', 'Read', 'Read')
++                $instructions = [IO.File]::Open($GOVSOURCE, 'Open', 'Read', 'Read')
++            } catch { throw 'REFUSED: protected governing record or instructions unavailable.' }
++            $proof = Assert-Continuity 'promote' $Id $src
++            if ($admission.pin -ne $proof.pin -or $admission.image -ne $proof.image -or $admission.outgoing -ne $proof.outgoing) {
++                throw 'REFUSED: approval changed during evidence verification.'
++            }
++            $before = Get-H16 $MAINLINE
++            $beforeFull = $proof.outgoing.ToUpperInvariant()
++            $bk = Join-Path $ROLLBACK "paige-desktop.$before.exe"
++            if (Test-Path -LiteralPath $bk) {
++                if (((Get-Item -LiteralPath $bk).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
++                    (Get-FileHash -LiteralPath $bk).Hash -ne $beforeFull) { throw 'REFUSED: conflicting recovery image.' }
++            } else {
++                [IO.File]::Copy($MAINLINE,$bk,$false)
++            }
++            if ((Get-FileHash -LiteralPath $bk).Hash -ne $beforeFull) { throw 'rollback image verification failed' }
++            # Authorization is recorded BEFORE the owner's binary changes, so an interrupted promotion is
++            # still a traceable one rather than an unexplained hash drift.
++            $fresh = Assert-Continuity 'promote' $Id $src
++            if ($proof.pin -ne $fresh.pin -or $proof.image -ne $fresh.image -or $proof.outgoing -ne $fresh.outgoing) {
++                throw 'REFUSED: qualification changed before write.'
++            }
++            Save-Ledger ([pscustomobject]@{ at=(Stamp); action='promote-intent'; id=$Id; hash=(Get-H16 $src); zone='Z3';
++                continuity_pin=$proof.pin; candidate_sha256=$proof.image; source=$src; mainline_before=$before; rollback_image=$bk; approved=$GoLive; note='authorized, not yet written' })
++            # The mainline carries a read-only tripwire so agents cannot overwrite it silently. A recorded
++            # owner go-live is the only thing permitted to clear it, and the flag goes straight back up.
++            if ((Get-FileHash -LiteralPath $MAINLINE).Hash -ne $beforeFull) {
++                throw 'REFUSED: outgoing mainline changed.'
++            }
++            if (Test-Path -LiteralPath $holdPath) { throw 'REFUSED: installation hold arrived during verification.' }
++            if (@(Get-Process paige-desktop -EA SilentlyContinue).Count -gt 0) { throw 'REFUSED: application reopened.' }
++            Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $false
++            try {
++                Copy-Item -LiteralPath $src -Destination $MAINLINE -Force
++                if ((Get-FileHash -LiteralPath $MAINLINE).Hash -ne $proof.image) {
++                    throw 'REFUSED: installed digest mismatch.'
++                }
++            } finally {
++                Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $true
++            }
++        } finally {
++            if ($null -ne $instructions) { $instructions.Dispose() }
++            if ($null -ne $governing) { $governing.Dispose() }
++            $held.Dispose()
++        }
+         $after = Get-H16 $MAINLINE
+-        Save-Ledger ([pscustomobject]@{ at=(Stamp); action='promote'; id=$Id; hash=$after; zone='Z3';
++        Save-Ledger ([pscustomobject]@{ at=(Stamp); action='promote'; continuity_pin=$proof.pin; candidate_sha256=$proof.image; id=$Id; hash=$after; zone='Z3';
+             source=$src; mainline_before=$before; rollback_image=$bk; approved=$GoLive; note='LIVE on owner mainline' })
+         $newFull = (Get-FileHash $MAINLINE).Hash
+         $relay = Sync-FounderRelay $beforeFull $newFull
+@@ -451,12 +534,33 @@
+         if (@(Get-Process paige-desktop -EA SilentlyContinue).Count -gt 0) {
+             throw 'REFUSED: owner app is running.'
+         }
+-        $before = Get-H16 $MAINLINE
+-        $beforeFull = (Get-FileHash $MAINLINE).Hash
+-        Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $false
+-        Copy-Item $img $MAINLINE -Force
+-        Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $true
+-        Save-Ledger ([pscustomobject]@{ at=(Stamp); action='rollback'; id="rollback-to-$To"; hash=$To; zone='Z3';
++        # Hold the verified candidate open against modification through the write.
++        $held = [IO.File]::Open($img, 'Open', 'Read', 'Read')
++        try {
++            $proof = Assert-Continuity 'rollback' $To $img
++            $before = Get-H16 $MAINLINE
++            $beforeFull = $proof.outgoing.ToUpperInvariant()
++            if ((Get-FileHash -LiteralPath $MAINLINE).Hash -ne $beforeFull) {
++                throw 'REFUSED: outgoing mainline changed.'
++            }
++            $fresh = Assert-Continuity 'rollback' $To $img
++            if ($proof.pin -ne $fresh.pin -or $proof.image -ne $fresh.image -or $proof.outgoing -ne $fresh.outgoing) {
++                throw 'REFUSED: qualification changed before write.'
++            }
++            if (@(Get-Process paige-desktop -EA SilentlyContinue).Count -gt 0) { throw 'REFUSED: application reopened.' }
++            Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $false
++            try {
++                Copy-Item -LiteralPath $img -Destination $MAINLINE -Force
++                if ((Get-FileHash -LiteralPath $MAINLINE).Hash -ne $proof.image) {
++                    throw 'REFUSED: installed digest mismatch.'
++                }
++            } finally {
++                Set-ItemProperty -Path $MAINLINE -Name IsReadOnly -Value $true
++            }
++        } finally {
++            $held.Dispose()
++        }
++        Save-Ledger ([pscustomobject]@{ at=(Stamp); action='rollback'; continuity_pin=$proof.pin; candidate_sha256=$proof.image; id="rollback-to-$To"; hash=$To; zone='Z3';
+             source=$img; mainline_before=$before; approved=$GoLive; note='mainline restored' })
+         $newFull = (Get-FileHash $MAINLINE).Hash
+         $relay = Sync-FounderRelay $beforeFull $newFull
+@@ -466,3 +570,6 @@
+         break
+     }
+ }
++} finally {
++    if ($null -ne $writeLease) { $writeLease.Dispose() }
++}

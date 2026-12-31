@@ -112,6 +112,12 @@ pub(crate) fn update(root: &str, identity: Option<FolderIdentity>) -> Result<(),
     if crate::broker::uses_test_confirmation() && !can_remember_test_project(root) {
         return if identity.is_none() { Ok(()) } else { Err("Test approval is session-only.".into()) };
     }
+    if identity.is_some() {
+        let canonical = fs::canonicalize(root).map_err(|e|e.to_string())?;
+        if crate::scope::session_only_root(&canonical) {
+            return Err("This folder is available only until PAIGE closes.".into());
+        }
+    }
     update_at(&crate::secrets::config_dir()?, root, identity, None)
 }
 

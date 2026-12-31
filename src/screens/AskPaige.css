@@ -1223,9 +1223,38 @@
 .ask-left-actions [aria-pressed="true"] { border-color: var(--pd-accent); }
 
 .ask-chip-project.granted:disabled { opacity: 1; }
-.ask-project-picker { max-height: min(285px, 33vh); overflow-y: auto; }
+.ask-project-picker {
+  max-height: min(360px, 42vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--pd-bg-panel);
+  color: var(--pd-text);
+  border: 1px solid var(--pd-border);
+  border-radius: var(--pd-radius-md, 10px);
+}
+.ask-project-picker > * { flex-shrink: 0; }
+.ask-project-picker > h3 { margin: 0; font-size: inherit; }
+.ask-project-picker > small, .ask-folder-notice { padding: var(--pd-space-2); overflow-wrap: anywhere; }
+.ask-project-picker .ask-project-choice { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.ask-project-picker .ask-project-choice[aria-current] { opacity: 1; }
+.ask-project-picker .ask-project-picker-actions { flex-wrap: wrap; }
+.ask-project-picker button:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
 .ask-project-choice { align-items: center; }
-.ask-project-choice span { min-width: 0; }
+.ask-project-picker .ask-project-choice span { min-width: 0; color: var(--pd-text); font-size: var(--pd-text-sm); line-height: 1.4; }
+.ask-project-picker .ask-project-choice small { font-size: var(--pd-text-xs); }
+.ask-project-picker .ask-project-choice[aria-current] { background: var(--pd-bg-elevated); }
+.ask-project-picker .ask-project-picker-actions {
+  position: sticky; bottom: calc(-1 * var(--pd-space-2));
+  background: var(--pd-bg-panel); border-top: 1px solid var(--pd-border);
+}
+.ask-project-picker { scroll-padding-bottom: 4rem; }
+@media (max-height: 600px) {
+  .ask-project-picker { max-height: min(285px, 50vh); }
+}
+@media (max-width: 520px) {
+  .ask-project-picker .ask-project-picker-actions { position: static; }
+  .ask-project-picker { scroll-padding-bottom: var(--pd-space-2); }
+}
 .ask-project-choice small { display: block; color: var(--pd-text-muted); overflow-wrap: anywhere; }
 .ask-project-picker-actions { display: flex; gap: var(--pd-space-2); padding: var(--pd-space-2); }
 
@@ -1456,6 +1485,15 @@
 }
 .ask-project-label { padding: 8px 6px 4px; font-size: 12px; color: var(--pd-text-muted); }
 .ask-project-group { min-width: 0; }
+.ask-project-parent {
+  display: block;
+  white-space: normal;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  font-size: var(--pd-text-xs);
+  font-weight: 400;
+  color: var(--pd-text-muted);
+}
 .ask-project-group summary {
   display: flex;
   align-items: center;

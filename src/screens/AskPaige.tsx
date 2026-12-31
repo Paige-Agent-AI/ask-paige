@@ -1,7 +1,8 @@
 import { finishReviewWrites, reviewWriteOpen } from "../ask/useReviewDraft";
 import { interruptedWithoutReply, liveRows, savedRows, legacyRows, specialistStage } from "../ask/activityProjection";
 import { TurnActivity } from "../ask/TurnActivity";
-import { useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { createNativeComposerDrafts } from "../ask/nativeComposerDraft";
 import { rememberReading, restoreReading } from "../ask/desktopReading";
 import { HostAdapterError, invoke } from "../adapter/core";
 import { hostAdapter } from "../adapter";
@@ -18,6 +19,7 @@ import { AttachmentTray, useAttachments } from "../ask/Attachments";
 import { decodeHostedMessages, pendingHostedReply, readHostedChatList, readHostedChatSelection, rememberHostedChatSelection } from "../ask/hostedHistory";
 import { finishWebsiteDraft, isWebsiteDraftEntry, readWebsiteDraft, retainWebsiteDraft, type WebsiteDraft } from "../ask/websiteDraft";
 import { Welcome } from "../ask/Welcome";
+import { FolderAccess, type FolderRequest, missingFolderAccess, requestFolderAccess } from "../components/FolderAccess";
 import { Button } from "../components/Button";
 import { Card } from "../components/Card";
 import { ActivityIcon, ArrowUpIcon, BookIcon, ChevronRightIcon, ClockIcon, ConversationIcon, CopyIcon, CpuIcon, FileTextIcon, FolderIcon, MoonIcon, NewChatIcon, SettingsIcon, SidebarIcon, SignOutIcon, SunIcon, ThumbsDownIcon, ThumbsUpIcon } from "../components/Icons";
@@ -47,7 +49,7 @@ import { TeamPicker } from "./TeamPicker";
 import { ModelPicker, goSelectionBlock, modelLabel, connectionMessage } from "./ModelPicker";
 import { ReasoningPill } from "./ReasoningPill";
 import type { BrokerStatus, FileEntry } from "../types/broker";
-import { folderName, LAB_ROOT, rememberFolder, savedFolders } from "../projectFolders";
+import { folderName, folderKey, folderChoices, forgetFolder, rememberFolder, savedFolders } from "../projectFolders";
 import { isProjectHome } from "./Projects";
 import { liveRunLabel, runStep } from "./runProgress";
 import "./AskPaige.css";
@@ -99,6 +101,7 @@ function isHydratedChat(chat: Chat): boolean {
     && Number.isFinite(chat.created_at) && Number.isFinite(chat.updated_at)
     && typeof chat.archived === "boolean" && isOptionalBoolean(chat.no_project)
     && isHistoryList(chat.project_roots, isString)
+    && (chat.project_connections === undefined || isHistoryList(chat.project_connections, isString))
     && isHistoryList(chat.messages, isHistoryMessage)
     && isHistoryList(chat.execution, isHistoryEvent)
     && isHistoryList(chat.recorded_turn_ids, isString)
@@ -162,6 +165,10 @@ type ChatDraft = {
   skillId: string | null;
   attachments: string[];
   contextRefs: string[];
+  pendingRoot?: string | null;
+  explicitModel?: string | null;
+  fileOrigin?: { chat: string | null; root: string } | null;
+  workflowRoot?: string | null;
   workflowDraft: WorkflowTemplate | null;
   workflowIntentText: string | null;
   workflowChoices: WorkflowTemplate[];
@@ -290,9 +297,9 @@ function Receipt({ event }: { event: ExecutionEvent }) {
   );
 }
 
-interface ProjectEntry { id: string; name: string; root: string; granted_at: number; revoked: boolean; }
+interface ProjectEntry { id: string; name: string; root: string; granted_at: number; revoked: boolean; workflow_only?: boolean; }
 
-const rootKeyOf = (root: string) => root.replace(/\//g, "\\").replace(/[\\]+$/, "").toLowerCase();
+const rootKeyOf = folderKey;
 
 function toolNamesOf(events: ExecutionEvent[]): string[] {
   const names = new Set<string>();
@@ -649,9 +656,11 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const ask = useAsk();
   const canSendOnHost = !hosted || (!!ask.status && hasVerifiedHostedSendScope());
   const broker = useBroker();
-  const [input, setInput] = useState("");
+  const [browserInput, setBrowserInput] = useState("");
+  const [desktopDrafts] = useState(() => createNativeComposerDrafts((chatId, request) =>
+    invoke("chat_composer_draft", { chatId, request })));
+  useSyncExternalStore(desktopDrafts.subscribe, desktopDrafts.snapshot);
   const [websiteDraftRecovery, setWebsiteDraftRecovery] = useState<WebsiteDraftRecovery | null>(null);
-  const canSubmit = websiteDraftRecovery === null && canSendOnHost;
   // A project chosen for a brand-new conversation before any message exists.
   // It is pinned to the conversation record when the first message is sent —
   // never before, so picking a project never creates an empty record.
@@ -716,16 +725,27 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   currentChatRequest.current = requestedChat;
   const historyRead = useRef(0);
   const missingHostedReply = useRef<HostedReply | null>(null);
-  // A pending project belongs only to a not-yet-sent draft: once a real
-  // conversation is active, the draft context is discarded.
+  // Saved conversations use their own binding. Keep the unsent choice in its draft.
   useEffect(() => { if (activeChatId) { setPendingWorkspace(null); setTemporaryDraft(false); } }, [activeChatId]);
   const [chatQuery, setChatQuery] = useState("");
   const [showArchived, setShowArchived] = useState(false);
   const [teamPicker, setTeamPicker] = useState(false);
   const [projectPicker, setProjectPicker] = useState(false);
+  const [accessRequest, setAccessRequest] = useState<FolderRequest | null>(null);
+  const [addedFolder, setAddedFolder] = useState<string | null>(null);
   const [openOptionsId, setOpenOptionsId] = useState<string | null>(null);
   const [closedProjects, setClosedProjects] = useState<Set<string>>(new Set());
+  const [projectHome, setProjectHome] = useState<string | null>(null);
   const [projects, setProjects] = useState<ProjectEntry[]>([]);
+  const [bookmarks, setBookmarks] = useState(savedFolders);
+  const [folderNotice, setFolderNotice] = useState("");
+  const [registryUnavailable, setRegistryUnavailable] = useState(false);
+  const [addingFolder, setAddingFolder] = useState(false);
+  const adding = useRef(false);
+  const saveBookmark = (root: string) => {
+    try { setBookmarks(rememberFolder(root)); return true; }
+    catch { setFolderNotice("The folder couldn’t be saved to the list. Browse to select it again."); return false; }
+  };
   const [projectOptionsRoot, setProjectOptionsRoot] = useState<string | null>(null);
   const [renamingProjectRoot, setRenamingProjectRoot] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
@@ -736,6 +756,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const [skillHandoffError, setSkillHandoffError] = useState<string | null>(null);
   const [runningChatId, setRunningChatId] = useState<string | null>(null);
   const [chatPending, setChatPending] = useState(false);
+  const [selectingNative, setSelectingNative] = useState(false);
+  const [selectionFailed, setSelectionFailed] = useState(false);
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [websiteDraft, setWebsiteDraft] = useState<WebsiteDraft | null>(null);
   useEffect(() => {
@@ -762,7 +784,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     const scope = getHostedConversationScope();
     if (!draft || draft.scope === scope) return true;
     activeWebsiteDraft.current = null;
-    setInput("");
+    setBrowserInput("");
     setWebsiteDraftRecovery({ reason: scope ? 403 : "retry", expiresAt: draft.expiresAt });
     return false;
   };
@@ -782,7 +804,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const [atQuery, setAtQuery] = useState("");
   const [attachOpen, setAttachOpen] = useState(false);
   const [attachQuery, setAttachQuery] = useState("");
-  const [labFiles, setLabFiles] = useState<FileEntry[]>([]);
+  // Relative paths are meaningful only in the folder and conversation that listed them.
+  const [fileOrigin, setFileOrigin] = useState<ChatDraft["fileOrigin"]>(null);
+  const [listing, setListing] = useState<{ chat: string | null; root: string; files: FileEntry[] } | null>(null);
   const [exportMsg, setExportMsg] = useState<{ id: string; text: string } | null>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
@@ -826,6 +850,18 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     () => chats.find((c) => c.id === activeChatId) ?? null,
     [chats, activeChatId],
   );
+  // Read by key at render time. A delayed restore in either composer can
+  // never replace the current conversation or edit its workflow, files or mode.
+  const input = hosted ? browserInput : desktopDrafts.body(activeChatId, activeChat?.temporary);
+  const activeDraftAllowed = !hosted && historyLoaded && (activeChatId === null
+    || (!!activeChat && !activeChat.archived));
+  const draftReady = hosted || (activeDraftAllowed && desktopDrafts.ready(activeChatId, activeChat?.temporary));
+  const canSubmit = !selectionFailed && websiteDraftRecovery === null && canSendOnHost && draftReady;
+  const setInput = (text: string) => {
+    if (!draftReady) return;
+    if (hosted) setBrowserInput(text);
+    else void desktopDrafts.change(activeChatId, text, activeChat?.temporary);
+  };
   // Server-reported Temporary mode wins. The draft flag only covers a new
   // conversation before its first accepted turn; the adapter's per-chat mode
   // covers a just-opened conversation whose summary is still loading.
@@ -874,6 +910,18 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const selectedAccess = !!(!noProject && !accessUncertain && selectedRoot && broker.status?.granted
     && broker.status.read && authorizedWorkspace === selectedRoot);
   const pinnedReady = !pinnedWorkspace || selectedAccess;
+  const hasProjectFiles = attachments.length > 0 || contextRefs.length > 0;
+  const scopedWorkflow = !!workflowDraft && !!(workflowFile.trim() || beforePng.trim());
+  const [workflowRoot, setWorkflowRoot] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (!scopedWorkflow) setWorkflowRoot(null);
+    else if (!workflowRoot && selectedRoot) setWorkflowRoot(selectedRoot);
+  }, [scopedWorkflow, workflowRoot, selectedRoot]);
+  const originMatches = !!fileOrigin && fileOrigin.chat === activeChatId && fileOrigin.root === selectedRoot;
+  const fileMismatch = hasProjectFiles && (!originMatches || !selectedAccess);
+  const fileNotice = "These files need their original folder. Review access or remove the files and select them again.";
+  const listMatches = !!listing && listing.chat === activeChatId && listing.root === selectedRoot && selectedAccess;
+  const labFiles = listMatches ? listing.files : [];
   // A Build turn with no folder is not a safe sandbox, it is an empty workspace: she can
   // still answer, research and draft, but no file exists for her to edit. The control
   // states that instead of letting Build look armed.
@@ -890,13 +938,41 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   // The existing draft map uses "" for the unsent composer. This is a view only.
   // No chat, project grant, pending send, or second execution owner is created.
   const readingNew = !hosted && readingId === "";
-  const reading = readingNew ? { id: "", title: "New chat", archived: false, messages: [] }
+  const reading = readingNew ? { id: "", title: "New chat", archived: false, temporary: false, messages: [] }
     : !hosted && readingId && readingId !== activeChatId
       ? chats.find(chat => chat.id === readingId) : undefined;
   const readingPane = useRef<HTMLDivElement>(null);
   const readingInput = useRef<HTMLTextAreaElement>(null);
   const activatingChat = !!reading && !running;
+  // Windows can expose the destination address before chat_select finishes.
+  // Conceal the old editor, approvals and timeline for that entire transition.
+  const switchingChat = !hosted && !reading && !running && !teamPicker && visible &&
+    (selectingNative || (!chatError && !!requestedChat && requestedChat !== activeChatId &&
+      chats.some(chat => chat.id === requestedChat)));
+  // A specialist draft belongs to the open conversation. Keep Cancel and the
+  // draft available even when the user presses Back during team setup.
+  useLayoutEffect(() => {
+    if (visible && !hosted && teamPicker && requestedChat !== undefined && requestedChat !== activeChatId) {
+      navigation?.navigate({ screen: "ask", chat: activeChatId }, true);
+    }
+  }, [visible, hosted, teamPicker, requestedChat, activeChatId, navigation]);
   const reviewReadingDraft = !!reading && needsDraftReview(drafts.current.get(reading.id));
+  const readingDraftAllowed = !!reading && !reading.archived;
+  const readingReady = readingDraftAllowed && desktopDrafts.ready(readingId || null, reading?.temporary);
+  const pendingDraft = !hosted && desktopDrafts.pending(reading ? reading.id || null : activeChatId);
+  const [savingDraft, setSavingDraft] = useState(false);
+  useEffect(() => {
+    if (!pendingDraft) { setSavingDraft(false); return; }
+    // Avoid flashing a status line for every keystroke.
+    const timer = window.setTimeout(() => setSavingDraft(true), 600);
+    return () => window.clearTimeout(timer);
+  }, [pendingDraft, activeChatId, readingId]);
+  useEffect(() => {
+    if (activeDraftAllowed) void desktopDrafts.open(activeChatId, activeChat?.temporary);
+  }, [desktopDrafts, activeDraftAllowed, activeChatId, activeChat?.temporary]);
+  useEffect(() => {
+    if (readingDraftAllowed) void desktopDrafts.open(readingId || null, reading?.temporary);
+  }, [desktopDrafts, readingDraftAllowed, readingId, reading?.temporary]);
   const readingOffsets = useRef(new Map<string, number>());
   useLayoutEffect(() => {
     const pane = readingPane.current;
@@ -996,23 +1072,14 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
       if (!group.root) continue;
       groups.set(rootKeyOf(group.root), { root: group.root, chats: group.chats });
     }
-    for (const project of projects) {
-      const key = rootKeyOf(project.root);
-      const existing = groups.get(key);
-      if (existing) existing.name = project.name;
-      else groups.set(key, { root: project.root, chats: [], name: project.name });
+    for (const item of folderChoices(projects.map(p => p.root), bookmarks, broker.status?.remembered_roots ?? [], [authorizedWorkspace])) {
+      if (hosted || isProjectHome(item, projectHome)) continue;
+      const key = rootKeyOf(item);
+      const group = groups.get(key) ?? {root:item, chats:[]};
+      groups.set(key, {...group, name: projects.find(p => rootKeyOf(p.root) === key)?.name});
     }
-    const merged: Array<[string, ProjectGroup]> = [];
-    for (const project of projects) {
-      const key = rootKeyOf(project.root);
-      const group = groups.get(key);
-      if (group) merged.push([key, group]);
-    }
-    for (const [key, group] of groups) {
-      if (!projects.some((project) => rootKeyOf(project.root) === key)) merged.push([key, group]);
-    }
-    return merged;
-  }, [projectChats, projects]);
+    return [...groups.entries()];
+  }, [projectChats, projects, bookmarks, broker.status, authorizedWorkspace, hosted, projectHome]);
 
   useEffect(() => {
     let mounted = true;
@@ -1074,24 +1141,31 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     if (hosted && activeChatId) rememberHostedChatSelection(activeChatId);
   }, [hosted, activeChatId]);
 
-  // The tab title follows the open conversation so history stays distinguishable.
-  useEffect(() => {
+  // Use the visible conversation for accessibility and browser history. While
+  // switching, never pair the new address with the outgoing project or Rename.
+  // A destination title is presentation only. Grants still follow native selection.
+  const openingTitle = switchingChat && requestedChat
+    ? chats.find(chat => chat.id === requestedChat)?.title?.trim() : undefined;
+  const headerTitle = switchingChat ? (openingTitle || "Opening conversation…") : reading?.title;
+  const pageTitle = (headerTitle ?? activeChat?.title)?.trim();
+  useLayoutEffect(() => {
+    if (visible) document.title = pageTitle ? pageTitle + " · Ask PAIGE" : "New conversation · Ask PAIGE";
+  }, [visible, pageTitle]);
+  useLayoutEffect(() => {
     if (!visible) return;
-    const title = activeChat?.title?.trim();
-    document.title = title ? `${title} · Ask PAIGE` : "New conversation · Ask PAIGE";
     return () => { document.title = "Ask PAIGE"; };
-  }, [visible, activeChat?.title]);
+  }, [visible]);
 
   // Reopen the draft left in this tab after a reload, once per conversation.
   const restoredDraftFor = useRef<string | null | undefined>(undefined);
   useEffect(() => {
-    if (!visible || !(historyLoaded || (hosted && chatError))) return;
+    if (!hosted || !visible || !(historyLoaded || chatError)) return;
     const current = String(activeChatId);
     if (restoredDraftFor.current === current) return;
     restoredDraftFor.current = current;
     if (input) return;
     const saved = readComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), activeChatId));
-    if (saved) setInput(saved);
+    if (saved) setBrowserInput(saved);
     if (activeChatId === null) {
       setTemporaryDraft(readTemporaryDraft(sessionStorage, temporaryDraftKey(getHostedConversationScope(), null)));
     }
@@ -1140,19 +1214,19 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   }, [ask.settledTurn, ask.hostedReply, hosted]);
 
   useEffect(() => {
-    setLabFiles([]);
+    setListing(null);
     if (!(atOpen || attachOpen) || !selectedAccess || !selectedRoot) return;
     let mounted = true;
     (async () => {
       try {
         const files = await invoke<FileEntry[]>("broker_list_files", { expectedRoot: selectedRoot });
-        if (mounted) setLabFiles(files);
+        if (mounted) setListing({ chat: activeChatId, root: selectedRoot, files });
       } catch { /* not granted — pickers show the grant hint */ }
     })();
     broker.refreshStatus();
     return () => { mounted = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [atOpen, attachOpen, selectedRoot, selectedAccess]);
+  }, [atOpen, attachOpen, activeChatId, selectedRoot, selectedAccess]);
 
   useLayoutEffect(() => {
     followLatest.current = true;
@@ -1273,8 +1347,15 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   }, [visible, broker.refreshStatus]);
 
   const [scopeMode, setScopeMode] = useState<"observe" | "selected" | "full" | null>(null);
-  const [projectHome, setProjectHome] = useState<string | null>(null);
+
   const [homeSaved, setHomeSaved] = useState(false);
+  const [scopeRefresh, setScopeRefresh] = useState(0);
+  useEffect(() => {
+    if (hosted || !visible) return;
+    const refresh = () => { setScopeRefresh(value => value + 1); void broker.refreshStatus(); };
+    window.addEventListener("paige-scope-changed", refresh);
+    return () => window.removeEventListener("paige-scope-changed", refresh);
+  }, [hosted, visible, broker.refreshStatus]);
   useEffect(() => {
     if (!visible) return;
     let current = true;
@@ -1293,10 +1374,11 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         setHomeSaved(false);
       });
     return () => { current = false; };
-  }, [visible]);
+  }, [visible, scopeRefresh]);
   const projectWarning = accessUncertain ? "Access unverified"
-    : selectedRoot && !selectedAccess ? "Check project access"
-    : selectedAccess && !broker.status?.write && scopeMode === "full" ? "Read-only project" : null;
+    : !selectedRoot ? "No folder attached"
+    : !selectedAccess ? "Check project access"
+    : !broker.status?.write ? "Read-only project" : null;
   const scopeLabel = scopeMode === "observe" ? "Observe"
     : scopeMode === "full" ? "Full access"
     : scopeMode === "selected" ? "Selected scope"
@@ -1304,9 +1386,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const scopeNote = scopeMode === "observe"
     ? "Read-only. No writes, terminal or effectful tools."
     : scopeMode === "full"
-      ? "Ordinary operations inside your granted roots, within your Windows account's own permissions."
+      ? "Ordinary operations inside approved folders, within your Windows account's own permissions."
       : scopeMode === "selected"
-        ? "Only the roots granted in Settings under Computer Access."
+        ? "Only folders you approve in a chat or in Settings."
         : "Computer Access status could not be read. No effectful operations are authorized.";
 
   const withChatAction = async (action: () => Promise<void>) => {
@@ -1358,20 +1440,64 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   };
 
   const refreshProjects = async () => {
-    try { setProjects(await invoke<ProjectEntry[]>("project_list")); } catch { /* the registry is optional */ }
+    if (hosted) return;
+    setBookmarks(savedFolders());
+    try {
+      const rows = await invoke<ProjectEntry[]>("project_list");
+      setProjects(rows.filter(row => !row.revoked));
+      setRegistryUnavailable(false);
+    } catch { setRegistryUnavailable(true); setProjects([]); }
   };
-  useEffect(() => { if (visible) void refreshProjects(); }, [visible]);
+  useEffect(() => { if (visible) void refreshProjects(); }, [visible, projectPicker]);
+  useEffect(() => {
+    if (!visible || !projectPicker || accessRequest && (accessRequest.chat !== activeChatId || accessRequest.previous !== selectedRoot)) {
+      setAccessRequest(null);
+      if (!visible) setProjectPicker(false);
+    }
+  }, [visible, projectPicker, activeChatId, selectedRoot, accessRequest]);
+  // Return focus in the close commit. A deferred frame can steal it from a
+  // reopened picker or a customer who has already resumed typing.
+  const folderReturn = useRef<HTMLButtonElement | null>(null);
+  const dismissFolderPicker = () => {
+    folderReturn.current = document.getElementById("ask-folder-title")
+      ?.closest(".ask-main")?.querySelector<HTMLButtonElement>(".ap-ctx") ?? null;
+    setProjectPicker(false);
+  };
+  useLayoutEffect(() => {
+    const trigger = folderReturn.current;
+    folderReturn.current = null;
+    if (!visible || switchingChat || reading) return;
+    if (projectPicker) document.getElementById("ask-folder-title")?.focus();
+    else if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+  }, [projectPicker, accessRequest?.root, visible, switchingChat, !!reading]);
 
   const saveHome = (root: string) => {
     if (!projectHome || !isProjectHome(root, projectHome)) return false;
-    rememberFolder(projectHome);
+    if (!saveBookmark(projectHome)) return true;
     setHomeSaved(true);
     return true;
   };
 
-  const addProject = () => void withChatAction(async () => {
-    const root = await invoke<string | null>("project_pick_folder");
-    if (!root || saveHome(root)) return;
+  // Catalog additions never rebind a running turn or its pending approvals.
+  const addProject = async () => {
+    if (adding.current || hosted) return;
+    adding.current = true;
+    setAddingFolder(true);
+    setAddedFolder(null);
+    setFolderNotice("");
+    try {
+      const root = await invoke<string | null>("project_pick_folder");
+      if (!root || saveHome(root)) return;
+      if (saveBookmark(root)) {
+        setAddedFolder(root);
+        setFolderNotice(folderName(root) + " saved. The active folder is unchanged.");
+      }
+    } catch (error) { setFolderNotice(String(error)); }
+    finally { adding.current = false; setAddingFolder(false); }
+  };
+  const registerRepository = (root: string) => void withChatAction(async () => {
+    if (ask.busy || runningChatId) return;
+    if (!window.confirm(`Register this repository for Git operations?\n${root}`)) return;
     await invoke("project_grant", { request: { name: folderName(root), root } });
     await refreshProjects();
   });
@@ -1385,8 +1511,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
   const removeProject = (root: string) => void withChatAction(async () => {
     const project = projects.find((entry) => rootKeyOf(entry.root) === rootKeyOf(root));
-    if (!project) throw new Error("This project is no longer in PAIGE's list.");
-    await invoke("project_remove", { id: project.id });
+    if (project) await invoke("project_remove", { id: project.id });
+    setAddedFolder(null);
+    setFolderNotice("Saved entry removed. Chat history and folders with file access remain visible.");
+    setBookmarks(forgetFolder(root));
     await refreshProjects();
   });
 
@@ -1399,10 +1527,38 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     inputRef.current?.focus();
   };
 
+  const pinDraftProject = async (pendingWorkspace: string) => {
+      if (!selectedAccess || selectedRoot !== pendingWorkspace) {
+        throw new Error("Your draft is here. Review access to its original folder before sending.");
+      }
+      const pinned = await invoke<Chat>("chat_pin_workspace", { id: null, root: pendingWorkspace, expectedRoot: null });
+      if (!pinned?.id || pinned.project_roots.length !== 1 || pinned.project_roots[0] !== pendingWorkspace) {
+        throw new Error("The project changed before connecting. Check your folder and try again.");
+      }
+      // This draft now belongs to the acknowledged chat, even if the next action fails.
+      drafts.current.delete("");
+      const transferred = desktopDrafts.adoptNew(pinned.id);
+      setChats(prev => [pinned, ...prev.filter(c => c.id !== pinned.id)]);
+      if (newChatModel) {
+        setChatModels(prev => ({ ...prev, [pinned.id]: newChatModel }));
+        setNewChatModel(null);
+      }
+      if (hasProjectFiles) setFileOrigin({ chat: pinned.id, root: pendingWorkspace });
+      setActiveChatId(pinned.id);
+      setPendingWorkspace(null);
+      navigation?.navigate({ screen: "ask", chat: pinned.id, panel: askRoute?.panel }, true);
+      if (!(await transferred)) throw Error("Nothing was sent. Check the drafts in New chat and this project before trying again.");
+      return pinned.id;
+  };
+
   const send = (override?: string) => void withChatAction(async () => {
-    if (staged.pending || staged.entries.length) return;
+    if (switchingChat || staged.pending || staged.entries.length) return;
     const text = (override ?? input).trim();
     if (goBlock || !canSubmit || !historyLoaded || !text || projectPicker || ask.busy || runningChatId || activeChat?.archived) return;
+    if (fileMismatch) throw new Error(fileNotice);
+    if (scopedWorkflow && workflowRoot && workflowRoot !== selectedRoot) {
+      throw new Error("This workflow refers to another folder. Check the folder and reselect the workflow files.");
+    }
     if (!recheckActiveWebsiteDraft()) return;
     const expectedHostedScope = activeWebsiteDraft.current?.scope ?? undefined;
     const detectedIntent = !hosted && !/^\/git(?:\s|$)/i.test(text) && !savedTask && !workflowDraft && (!selectedSkill || selectedSkill.design) && skipIntentText !== text
@@ -1485,26 +1641,12 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     // Authorize the first project turn before choosing any model. On a
     // refused send the new chat and its draft remain available for retry.
     let sendId = activeChat?.id ?? null;
+    const keepTypedDraft = override !== undefined && !!input.trim() && input.trim() !== text;
+    const clearTemporary = !hosted && activeChat?.temporary
+      ? desktopDrafts.capture(sendId, true, input) : undefined;
     if (!hosted && !sendId && pendingWorkspace) {
-      const pinned = await invoke<Chat>("chat_pin_workspace", { id: null, root: pendingWorkspace });
-      if (!pinned?.id || pinned.project_roots.length !== 1 || pinned.project_roots[0] !== pendingWorkspace) {
-        throw new Error("The project changed before sending. Check your folder and try again.");
-      }
-      sendId = pinned.id;
-      // This draft now belongs to the acknowledged chat, even if sending fails.
-      if (!hosted) drafts.current.delete("");
-      if (input) writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), pinned.id), input);
-      clearComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), null));
-      setChats(prev => [pinned, ...prev.filter(c => c.id !== pinned.id)]);
-      if (newChatModel) {
-        setChatModels(prev => ({ ...prev, [pinned.id]: newChatModel }));
-        setNewChatModel(null);
-      }
-      setActiveChatId(pinned.id);
-      setPendingWorkspace(null);
-      navigation?.navigate({ screen: "ask", chat: pinned.id, panel: askRoute?.panel }, true);
+      sendId = await pinDraftProject(pendingWorkspace);
     }
-    setRunningChatId(sendId);
     setSlashOpen(false);
     setAtOpen(false);
     setAttachOpen(false);
@@ -1515,16 +1657,23 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     const initiatingVoice = voiceOpen ? voiceSession.current : null;
     interruptedSend.current = false;
     sharedSpeech.stop();
-    const started = await ask.send(text, composer, sendId, expectedHostedScope);
+    const startTurn = (revision?: string) => {
+      setRunningChatId(sendId);
+      return ask.send(text, composer, sendId, expectedHostedScope, selectedRoot, revision);
+    };
+    const started = !hosted && !activeChat?.temporary && input.trim() === text
+      ? await desktopDrafts.submit(sendId, input, startTurn) : await startTurn();
     if (started?.chat_id) {
-      const keepTypedDraft = override !== undefined && !!input.trim() && input.trim() !== text;
-      if (!keepTypedDraft || sendId !== started.chat_id) {
+      if (!hosted) {
+        if (keepTypedDraft && sendId === null) void desktopDrafts.adoptNew(started.chat_id);
+        if (!keepTypedDraft && sendId === started.chat_id) clearTemporary?.();
+      } else if (!keepTypedDraft || sendId !== started.chat_id) {
         clearComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), sendId));
         if (activeChatId === null) {
           writeTemporaryDraft(sessionStorage, temporaryDraftKey(getHostedConversationScope(), null), false);
         }
       }
-      if (keepTypedDraft) writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), started.chat_id), input);
+      if (hosted && keepTypedDraft) writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), started.chat_id), input);
       finishActiveWebsiteDraft();
       const startedId = started.chat_id;
       // Never repopulate New chat from a snapshot taken before this send.
@@ -1557,7 +1706,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         setContextRefs((paths) => paths.filter((path) => !isVisualInput(path)));
       }
       setSkipIntentText(null);
-      if (!keepTypedDraft) setInput("");
+      if (hosted && !keepTypedDraft) setBrowserInput("");
       setSkillId(null);
       setShowArchived(false);
       setChatQuery("");
@@ -1738,7 +1887,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 && readReceipt(approvalPreview).review_id === requestId}
               onReview={() => reviewApproval()} />;
 
+  const workbenchVisible = rightOpen && !switchingChat && !reading && !teamPicker;
   const closeWorkbench = () => {
+    // A hidden panel still belongs to the outgoing chat. Escape must not navigate back to it.
+    if (switchingChat || reading) return;
     setDocumentFocus(undefined);
     setRightOpen(false);
     navigation?.navigate({ screen: "ask", chat: activeChatId });
@@ -1768,8 +1920,13 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         return;
       }
       if (event.key !== "Escape") return;
+      if (projectPicker && !chatPending) {
+        event.preventDefault();
+        dismissFolderPicker();
+        return;
+      }
       if (focusMode && !event.defaultPrevented) {
-        if (rightOpen && !teamPicker && !projectPicker) closeWorkbench();
+        if (workbenchVisible && !projectPicker) closeWorkbench();
         else if (!teamPicker && !projectPicker) {
           setFocusMode(false);
           requestAnimationFrame(() => document.getElementById("ask-focus-toggle")?.focus({ preventScroll: true }));
@@ -1781,7 +1938,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   });
 
   const handleInputChange = (value: string) => {
-    if (!hosted && !historyLoaded) return;
+    if (!draftReady) return;
     if (!recheckActiveWebsiteDraft()) return;
     if (workflowIntentText && workflowIntentText !== value.trim()) {
       setWorkflowDraft(null);
@@ -1802,8 +1959,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
       else finishActiveWebsiteDraft();
     }
     setInput(value);
-    writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), activeChatId), value);
-    if (activeChatId === null) {
+    if (hosted) writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), activeChatId), value);
+    if (hosted && activeChatId === null) {
       writeTemporaryDraft(sessionStorage, temporaryDraftKey(getHostedConversationScope(), null), temporaryChat);
     }
     if (canDraftNext) return; // Plain draft only. No tool or file lookup during a turn.
@@ -1830,14 +1987,25 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     inputRef.current?.focus();
   };
 
+  const selectProjectFile = (path: string) => {
+    if (chatAction.current || chatPending || ask.busy) return false;
+    if (fileMismatch || !listMatches || !listing || !listing.files.some(item => item.rel_path === path)) {
+      setChatError(fileNotice);
+      return false;
+    }
+    setFileOrigin({ chat: listing.chat, root: listing.root });
+    return true;
+  };
   const addContextRef = (path: string) => {
+    if (!selectProjectFile(path)) return;
     if (!contextRefs.includes(path)) setContextRefs((prev) => [...prev, path]);
-    setInput((prev) => prev.replace(/@([\w./-]*)$/, ""));
+    setInput(input.replace(/@([\w./-]*)$/, ""));
     setAtOpen(false);
     inputRef.current?.focus();
   };
 
   const addAttachment = (path: string) => {
+    if (!selectProjectFile(path)) return;
     if (!attachments.includes(path)) setAttachments((prev) => [...prev, path]);
     setAttachOpen(false);
   };
@@ -1851,20 +2019,49 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
   const rememberDraft = () => {
     drafts.current.set(activeChatId ?? "", {
+      pendingRoot: activeChatId === null ? pendingWorkspace : null,
+      explicitModel: activeChatId === null ? newChatModel : null,
+      fileOrigin: hasProjectFiles ? fileOrigin : null,
+      workflowRoot: scopedWorkflow ? workflowRoot : null,
       filesStaged: staged.pending || !!staged.entries.length,
       input, mode, temporary: temporaryDraft, skillId, attachments, contextRefs, workflowDraft, workflowIntentText,
       workflowChoices, skipIntentText, visualProposalOnly, restartBeforeTests, workflowFile, beforePng, captureWindow,
     });
   };
 
+  const resumeDraftFolder = async (root: string) => {
+    // Selecting another saved conversation parks the previous grant in Windows.
+    // Restore only a still-authorized folder, never upgrade access or prompt here.
+    try {
+      await invoke("project_open_folder", { root, reuseOnly: true });
+    } catch {
+      // Expired grants are handled by the existing in-chat Review access action.
+    }
+    const status = await broker.refreshStatus();
+    if (!status || status.scope_unverifiable) {
+      throw new Error("Check access to the original folder before continuing.");
+    }
+    if (!status.granted || !status.read || status.root !== root) {
+      setChatError("Your draft is here. Choose its original folder and review access before sending.");
+    }
+  };
+
   const restoreDraft = (id: string | null) => {
     const draft = drafts.current.get(id ?? "");
-    setInput(draft?.input ?? readComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), id)));
+    if (hosted) setBrowserInput(draft?.input ?? readComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), id)));
     setMode(draft?.mode ?? "plan");
     setTemporaryDraft(draft ? draft.temporary
-      : id === null && readTemporaryDraft(sessionStorage, temporaryDraftKey(getHostedConversationScope(), null)));
+      : hosted && id === null && readTemporaryDraft(sessionStorage, temporaryDraftKey(getHostedConversationScope(), null)));
     setSkillId(draft?.skillId ?? null);
     if (!draft) return;
+    setFileOrigin(draft.fileOrigin ?? null);
+    setWorkflowRoot(draft.workflowRoot ?? null);
+    if (id === null) {
+      // Restore the user's choices only. Current grants, route eligibility and
+      // the native folder check still control what can run on the first send.
+      setPendingWorkspace(draft.pendingRoot ?? null);
+      setNewChatModel(draft.explicitModel ?? null);
+    }
     setAttachments(draft.attachments);
     setContextRefs(draft.contextRefs);
     setWorkflowDraft(draft.workflowDraft);
@@ -1880,7 +2077,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
   const clearComposer = (initialText = "") => {
     setProjectPicker(false);
-    setLabFiles([]);
+    setListing(null);
     setWorkflowDraft(null);
     setVisualProposalOnly(false);
     setRestartBeforeTests(false);
@@ -1895,7 +2092,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     setApprovalPreview(null);
     setOpeningApproval(null);
     setApprovalError(null);
-    setInput(initialText);
+    if (hosted) setBrowserInput(initialText);
+    setFileOrigin(null);
+    setWorkflowRoot(null);
     setAttachments([]);
     setContextRefs([]);
     setAttachOpen(false);
@@ -1941,10 +2140,14 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     setChatQuery("");
     clearComposer(initialText);
     setMode("plan");
-    if (!initialText && !websiteEntry) restoreDraft(null);
+    if (!initialText && !websiteEntry) {
+      restoreDraft(null);
+      const root = drafts.current.get("")?.pendingRoot;
+      if (!hosted && root) void withChatAction(() => resumeDraftFolder(root));
+    }
     // The explicit action wins over a restored draft intent.
     setTemporaryDraft(hosted && temporary);
-    writeTemporaryDraft(sessionStorage, temporaryDraftKey(getHostedConversationScope(), null), hosted && temporary);
+    if (hosted) writeTemporaryDraft(sessionStorage, temporaryDraftKey(getHostedConversationScope(), null), temporary);
     if (!fromHistory) navigation?.navigate({ screen: "ask", chat: null });
     // An independent conversation opens immediately: no project palette, no
     // inherited project, and no persistent record until the first message is
@@ -1971,7 +2174,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     return true;
   };
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const commandBlocked = !!reading || !visible || teamPicker || projectPicker || voiceOpen || !!pendingApproval || !!openingApproval
+  const commandBlocked = switchingChat || !!reading || !visible || teamPicker || projectPicker || voiceOpen || !!pendingApproval || !!openingApproval
     || !!editingChatId || !!renamingProjectRoot || !!openOptionsId || !!projectOptionsRoot;
   const newBlocked = canDraftAlongside ? "" : staged.pending || staged.entries.length ? "Finish attaching files first"
     : !canOpenDraft || runningChatId ? "Wait for the current action" : "";
@@ -2053,7 +2256,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   }, [hosted, visible, canOpenDraft, websiteDraft]);
 
   const projectChangeBlocked = !!(chatPending || ask.busy || runningChatId || activeChat?.archived
-    || (savedTask && (pinnedWorkspace || !waitingForWorkspace)) || (pinnedWorkspace && workflowDraft)
+    || addingFolder || (savedTask && (pinnedWorkspace || !waitingForWorkspace)) || (pinnedWorkspace && workflowDraft) || (pendingWorkspace && scopedWorkflow)
     || staged.pending || staged.entries.length || attachments.length
     || contextRefs.length || broker.status?.pending_proposals);
   // All callers hold withChatAction. Keep the editor read-only while waiting
@@ -2069,7 +2272,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     if (hosted || !activeChatId || !pinnedWorkspace || projectChangeBlocked) return;
     if (!(await allowReviewTransition())) return;
     const chat = await invoke<Chat>("chat_pin_workspace", {
-      id: activeChatId, root: pinnedWorkspace, detach: true,
+      id: activeChatId, root: pinnedWorkspace, expectedRoot: pinnedWorkspace, detach: true,
     });
     if (chat.id !== activeChatId || !chat.no_project || chat.project_roots.length) {
       throw new Error("Reopen this conversation to check its project.");
@@ -2078,13 +2281,16 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     await refreshChats(chat.id);
     setPendingWorkspace(null);
     setProjectPicker(false);
-    setLabFiles([]);
+    setListing(null);
     await broker.refreshStatus();
     requestAnimationFrame(() => inputRef.current?.focus());
   });
 
-  const openProject = (folder?: string, authorizeOnly = false) => void withChatAction(async () => {
-    if (broker.status?.pending_proposals || (!authorizeOnly && activeChatId && projectChangeBlocked)) {
+  const openProject = (folder?: string, authorizeOnly = false, request?: NonNullable<typeof accessRequest>) => void withChatAction(async () => {
+    if (authorizeOnly && (!folder || (folder !== selectedRoot && folder !== savedTask?.root))) {
+      throw new Error("Review access for the folder selected in this chat.");
+    }
+    if (broker.status?.pending_proposals || (!authorizeOnly && projectChangeBlocked)) {
       throw new Error("Finish the current task or clear staged items before connecting a project.");
     }
     if (ask.busy) return;
@@ -2093,52 +2299,122 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     const fromHome = !!folder && !authorizeOnly && isProjectHome(folder, projectHome);
     const root = fromHome ? await invoke<string | null>("project_pick_folder", { startInHome: true })
       : folder ?? await invoke<string | null>("project_pick_folder");
-    if (!root || (!folder && saveHome(root))) return;
+    if (!root || (!authorizeOnly && saveHome(root))) return;
     if (!(await allowReviewTransition())) return;
-    if (!authorizeOnly && activeChatId) {
-      const chat = await invoke<Chat>("chat_pin_workspace", { id: activeChatId, root, openFolder: true });
-      if (chat.id !== activeChatId || chat.project_roots.length !== 1 || chat.no_project) {
-        throw new Error("Reopen the conversation to check its project.");
+    if (request) {
+      if (request !== accessRequest || request.root !== root || request.chat !== activeChatId ||
+          request.previous !== selectedRoot || request.review !== authorizeOnly || !projectPicker ||
+          !visible || hosted || runningChatId || activeChat?.archived) return;
+      try {
+        await requestFolderAccess(request, scopeMode);
+      } catch (error) {
+        const reason = String(error).replace(/^Error: /, "");
+        setAccessRequest({ ...request, error: reason === "The new root was declined."
+          ? "Access declined. Your conversation and draft are unchanged." : reason });
+        return;
       }
-      // The raw pin receipt omits the saved task and answer projection.
-      await refreshChats(chat.id);
+      setAccessRequest(null);
+    }
+    try {
+      if (!authorizeOnly && activeChatId) {
+        const chat = await invoke<Chat>("chat_pin_workspace", { id: activeChatId, root, expectedRoot: pinnedWorkspace ?? null, openFolder: true });
+        if (chat.id !== activeChatId || chat.project_roots.length !== 1 || chat.no_project) {
+          throw new Error("Reopen the conversation to check its project.");
+        }
+        // The raw pin receipt omits the saved task and answer projection.
+        await refreshChats(chat.id);
+        setProjectPicker(false);
+        setListing(null);
+        saveBookmark(chat.project_roots[0]);
+        await broker.refreshStatus();
+        requestAnimationFrame(() => inputRef.current?.focus());
+        return;
+      }
+      const grant = await invoke<BrokerStatus>("project_open_folder", { root });
+      if (!grant.read || !grant.root || (authorizeOnly && grant.root !== root)) {
+        throw Error("PAIGE couldn't verify access to the selected folder. Try choosing it again.");
+      }
+      if (!authorizeOnly && !activeChatId) {
+        // A brand-new conversation keeps its draft: choosing a project holds it
+        // as the pending workspace and pins it when the first message is sent.
+        // No persistent record is created merely by picking a project.
+        saveBookmark(grant.root);
+        setPendingWorkspace(grant.root);
+        setProjectPicker(false);
+        await broker.refreshStatus();
+        requestAnimationFrame(() => inputRef.current?.focus());
+        return;
+      }
       setProjectPicker(false);
-      setLabFiles([]);
-      rememberFolder(chat.project_roots[0]);
       await broker.refreshStatus();
       requestAnimationFrame(() => inputRef.current?.focus());
-      return;
+    } catch (error) {
+      const message = String(error).replace(/^Error: /, "");
+      if (!request && !hosted && message === missingFolderAccess) {
+        setAccessRequest({ root, chat: activeChatId, previous: selectedRoot, review: authorizeOnly,
+          workspace: "personal", name: "", write: false, remember: false });
+        setProjectPicker(true);
+        return;
+      }
+      if (request) {
+        setProjectPicker(false);
+        setChatError("Folder access remains across chats " + (request.remember ? "until removed" : "until PAIGE closes") +
+          ". You can remove it in Settings. " + message);
+        return;
+      }
+      throw error;
     }
-    const grant = await invoke<BrokerStatus>("project_open_folder", { root });
-    if (!grant.read || !grant.root) throw Error("PAIGE couldn't authorize the selected folder.");
-    if (!authorizeOnly && !activeChatId) {
-      // A brand-new conversation keeps its draft: choosing a project holds it
-      // as the pending workspace and pins it when the first message is sent.
-      // No persistent record is created merely by picking a project.
-      if (fromHome) rememberFolder(grant.root);
-      setPendingWorkspace(grant.root);
-      setProjectPicker(false);
-      await broker.refreshStatus();
-      requestAnimationFrame(() => inputRef.current?.focus());
-      return;
-    }
-    await broker.refreshStatus();
-    requestAnimationFrame(() => inputRef.current?.focus());
   });
 
-  const openTeamPicker = () => {
+  const openTeamPicker = () => void withChatAction(async () => {
+    if (selectionFailed) throw new Error("Reconnect this conversation before adding specialists.");
+    if (!hosted && !activeChatId && pendingWorkspace) {
+      if (fileMismatch || (scopedWorkflow && workflowRoot && workflowRoot !== pendingWorkspace)) {
+        throw new Error(fileNotice);
+      }
+      // Keep the draft and its files together when a team needs a saved chat before the first send.
+      await pinDraftProject(pendingWorkspace);
+    }
     setProjectPicker(false);
     setRightOpen(false);
     setTeamPicker(true);
-  };
+  });
 
   const acceptTeam = (chat: Chat) => {
+    if (!hosted && !activeChatId && !chat.temporary && !chat.archived) void desktopDrafts.adoptNew(chat.id);
     setChats((previous) => [chat, ...previous.filter((item) => item.id !== chat.id)]);
     setActiveChatId(chat.id);
     setShowArchived(false);
     setChatQuery("");
     setTeamPicker(false);
     requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
+  // New chat has no id until its first send. chat_select(null) only validates
+  // the current native owner, so it cannot undo an in-flight switch.
+  const recoveryOwner = useRef<string | null>(null);
+  const restoreSelection = async () => {
+    const owner = activeChatId ?? recoveryOwner.current;
+    if (!owner) throw new Error("Open the original conversation before returning to this draft.");
+    await invoke("chat_select", { id: owner });
+    const status = await broker.refreshStatus();
+    if (!status || status.scope_unverifiable) throw new Error("Check folder access before continuing.");
+    if (!activeChatId && pendingWorkspace && selectedRoot === pendingWorkspace &&
+        (!status.granted || status.root !== pendingWorkspace || !status.read)) {
+      // Reuse the existing grant via the same native check as the picker.
+      // Never grant access, request persistence, or pin this draft on Back.
+      if (!selectedAccess && !selectionFailed) {
+        // A disconnected draft remains disconnected until the user reviews access.
+        recoveryOwner.current = null;
+        return;
+      }
+      await resumeDraftFolder(pendingWorkspace);
+    } else if ((status.granted && status.root !== selectedRoot && (activeChatId || pendingWorkspace)) ||
+        (!status.granted && selectedAccess)) {
+      throw new Error("Reopen the original folder before continuing.");
+    }
+    recoveryOwner.current = null;
+    setSelectionFailed(false);
   };
 
   const openSelectedChat = useEffectEvent((id: string) => void withChatAction(async () => {
@@ -2152,8 +2428,32 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     if (hosted && chats.some((chat) => chat.id === id && chat.message_count !== undefined)) {
       const messages = decodeHostedMessages(await invoke("chat_select", { id }), id);
       setChats((previous) => previous.map((chat) => chat.id === id ? { ...chat, messages } : chat));
-    } else {
+    } else if (hosted) {
       await invoke("chat_select", { id });
+    } else {
+      setSelectingNative(true);
+      try {
+        const priorOwner = activeChatId ?? (await readChatList()).active_id;
+        if (currentChatRequest.current !== id) return;
+        await invoke("chat_select", { id });
+        if (currentChatRequest.current !== id) {
+          // The native operation has already selected the now-stale destination.
+          // Restore the displayed owner before making its controls available.
+          try {
+            if (compactHistory) setLeftOpen(false);
+            recoveryOwner.current = priorOwner;
+            await restoreSelection();
+          } catch {
+            setSelectionFailed(true);
+            throw new Error("The conversation changed while opening. Reconnect before sending.");
+          }
+          return;
+        }
+        recoveryOwner.current = null;
+        setSelectionFailed(false);
+      } finally {
+        setSelectingNative(false);
+      }
     }
     if (currentChatRequest.current !== id) return;
     const editor = reading?.id === id ? readingInput.current : null;
@@ -2240,7 +2540,11 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
       if (!chatError) navigation?.navigate({ ...askRoute, screen: "ask", chat: activeChatId }, true);
       return;
     }
-    if (attemptedHistory.current === requestedChat && chatError) return;
+    if (attemptedHistory.current === requestedChat && chatError) {
+      navigation?.navigate({screen:"ask",chat:activeChatId},true);
+      attemptedHistory.current = undefined;
+      return;
+    }
     attemptedHistory.current = requestedChat;
     openSelectedChat(requestedChat);
   }, [activeChatId, askRoute, canOpenDraft, chatError, chats, navigation, requestedChat, visible]);
@@ -2342,6 +2646,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const setArchived = (id: string | null, archived: boolean) => void withChatAction(async () => {
     if (!id) return;
     if (id === activeChatId && !(await allowReviewTransition())) return;
+    if (!hosted && archived && !(await desktopDrafts.settled(id))) {
+      setChatError("This chat wasn’t archived. Check its unsaved draft and try again.");
+      return;
+    }
     await invoke("chat_archive", { id, archived });
     setOpenOptionsId(null);
     if (id === activeChatId) setShowArchived(archived);
@@ -2355,6 +2663,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     if (id === activeChatId && !(await allowReviewTransition())) return;
     await invoke("chat_delete", { id });
     drafts.current.delete(id);
+    if (!hosted) desktopDrafts.forget(id);
     setChatModels((previous) => Object.fromEntries(Object.entries(previous).filter(([chatId]) => chatId !== id)));
     const res = await refreshChats();
     if (id === activeChatId) {
@@ -2363,6 +2672,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
       setShowArchived(next?.archived ?? false);
       clearComposer();
       restoreDraft(next?.id ?? null);
+      const root = drafts.current.get("")?.pendingRoot;
+      if (!hosted && !next && root) await resumeDraftFolder(root);
       setInspectTurn(null);
       if (compact) setRightOpen(false);
       await broker.refreshStatus();
@@ -2428,25 +2739,34 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const worktreeGate = !hosted && !!pinnedWorkspace && !ask.busy
     && (sendError ?? "").includes("linked Git worktree");
   const provisionWorktree = () => void withChatAction(async () => {
-    if (!pinnedWorkspace || !(await allowReviewTransition())) return;
+    if (hasProjectFiles || scopedWorkflow || !pinnedWorkspace || !(await allowReviewTransition())) return;
     setProvisioning(true);
+    let created: string | undefined;
     try {
       const base = (activeChat?.title ?? "engineering").toLowerCase()
         .replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "engineering";
       const branch = `paige/${base}-${Date.now().toString(36)}`;
-      const created = await invoke<string>("project_provision_worktree", {
+      created = await invoke<string>("project_provision_worktree", {
         root: pinnedWorkspace, branch,
       });
-      const chat = await invoke<Chat>("chat_pin_workspace", { id: activeChatId, root: created, openFolder: true });
-      if (chat.id !== activeChatId || chat.project_roots.length !== 1 || chat.no_project) {
-        throw new Error("The worktree was created but the chat didn't switch. Check its project.");
+      const chat = await invoke<Chat>("chat_pin_workspace", { id: activeChatId, root: created, expectedRoot: pinnedWorkspace ?? null, openFolder: true });
+      if (chat.id !== activeChatId || chat.project_roots.length !== 1 || chat.no_project
+        || folderKey(chat.project_roots[0]) !== folderKey(created)) {
+        throw new Error("Check which folder the conversation is using.");
       }
       ask.clearError();
-      await broker.refreshStatus();
     } catch (error) {
-      setChatError(error instanceof Error ? error.message : String(error));
+      const detail = error instanceof Error ? error.message : String(error);
+      setChatError(created ? `Worktree created at ${created}. Check the active folder before continuing. ${detail}` : detail);
     } finally {
       setProvisioning(false);
+      setListing(null);
+      if (created) {
+        saveBookmark(created);
+        await Promise.all([refreshChats(activeChatId), refreshProjects(), broker.refreshStatus()]);
+      } else {
+        await broker.refreshStatus();
+      }
     }
   });
   // Match the mode the existing send path uses, including workflow and paused-task overrides.
@@ -2480,6 +2800,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   }, [activeChat, hosted]);
   const [documentFocus, setDocumentFocus] = useState<{id:string}>();
   const revisionBlock = ask.busy || chatPending || runningChatId ? "Wait for the current request to finish."
+    : !draftReady ? "Open your draft before revising."
     : savedTask ? "Finish the paused task before revising."
     : projectPicker ? "Close the project picker before revising."
     : workflowDraft ? "Finish or close the current workflow before revising."
@@ -2510,11 +2831,11 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
   return (
     <div className={hosted ? "ask ask-hosted" : "ask"} aria-busy={(!historyLoaded && !chatError) || undefined} data-focus={focusMode ? "true" : undefined} onKeyDown={(event) => {
-      if (event.key !== "Escape" || event.defaultPrevented || focusMode) return;
+      if (event.key !== "Escape" || event.defaultPrevented || focusMode || projectPicker) return;
       if (compactHistory && leftOpen) {
         setLeftOpen(false);
         historyToggle.current?.focus();
-      } else if (rightOpen && !teamPicker) closeWorkbench();
+      } else if (workbenchVisible) closeWorkbench();
     }}>
       {!hosted && commandPaletteOpen && !commandBlocked &&
         <ChatCommandPalette onDismiss={() => setCommandPaletteOpen(false)} onChoose={chooseCommand} newBlocked={newBlocked} gitBlocked={gitBlocked} />}
@@ -2538,8 +2859,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
           <SidebarIcon width={18} height={18} aria-hidden />
         </button>}
         <WorkspaceHistoryButtons />
-        <div className="ask-topbar-conversation">
-          {reading ? <h1 className="ask-topbar-title" title={reading.title}>{reading.title}</h1> : <>
+        <div className="ask-topbar-conversation" aria-busy={switchingChat || undefined}>
+          {reading || switchingChat ? <h1 className="ask-topbar-title" title={headerTitle}>{headerTitle}</h1> : <>
           {!hosted && <span className="ask-scope-chip" title={`Computer access setting: ${scopeLabel}. ${workspaceAccess}. ${scopeNote}`}
             data-mode={projectWarning ? "" : scopeMode ?? ""}>{projectWarning ?? scopeLabel}</span>}
           {pinnedWorkspace && <span className="ask-breadcrumb" title={pinnedWorkspace}>
@@ -2568,8 +2889,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               requestAnimationFrame(() => document.getElementById("workbench-tab-" + workbenchTab)?.focus());
             }
           }}
-          disabled={!!reading || teamPicker || projectPicker}
-          title="Workbench" aria-label="Workbench" aria-expanded={rightOpen} aria-controls="ask-right-panel">
+          disabled={switchingChat || !!reading || teamPicker || projectPicker}
+          title="Workbench" aria-label="Workbench" aria-expanded={workbenchVisible} aria-controls="ask-right-panel">
           <ActivityIcon width={16} height={16} aria-hidden /> <span>Workbench</span>
         </button>
         {!hosted && !focusMode && <button type="button" className="ask-theme-toggle" onClick={onToggleTheme} title="Switch theme" aria-label="Switch theme">
@@ -2637,13 +2958,22 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 <ClockIcon width={16} height={16} aria-hidden />
                 New temporary chat
               </button>}
-              {!hosted && <button type="button" className="ask-add-project" onClick={addProject} disabled={!historyLoaded || chatPending || ask.busy || teamPicker}>
+              {!hosted && <button type="button" className="ask-add-project" onClick={addProject} disabled={!historyLoaded || chatPending || addingFolder || teamPicker}>
                 <FolderIcon width={16} height={16} aria-hidden />
                 Add project
               </button>}
+              {!hosted && folderNotice && <small role="status" className="ask-folder-notice">{folderNotice}</small>}
+              {!hosted && addedFolder && folderNotice && !projectPicker && <button type="button" className="ask-add-project"
+                disabled={projectChangeBlocked || teamPicker} title={addedFolder} onClick={() => {
+                  if (compactHistory) setLeftOpen(false);
+                  setAddedFolder(null);
+                  setFolderNotice("");
+                  openProject(addedFolder, !!pinnedWorkspace && addedFolder === pinnedWorkspace);
+                }}>Use {folderName(addedFolder)} in this chat</button>}
               {!hosted && homeSaved && projectHome && (
                 <button type="button" className="ask-add-project" title="Starting folder only. Access requires a separate project selection."
-                  disabled={!historyLoaded || chatPending || ask.busy || teamPicker}
+                  disabled={!historyLoaded || chatPending || ask.busy || teamPicker ||
+                    (!pinnedWorkspace && !savedTask && !activeChat?.archived && projectChangeBlocked)}
                   onClick={() => {
                     if (pinnedWorkspace || savedTask || activeChat?.archived) {
                       if (compactHistory) setLeftOpen(false);
@@ -2695,11 +3025,15 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                     })}>
                     <summary title={group.root}>
                       <FolderIcon width={15} height={15} aria-hidden />
-                      <span>{group.name ?? folderName(group.root)}</span>
-                      {!hosted && <button type="button" className="ask-chat-more ask-project-more" tabIndex={-1}
-                        aria-label={`Options for ${group.name ?? folderName(group.root)}`}
+                      <span>{group.name ?? folderName(group.root)}
+                        {projectGroups.some(([otherKey, other]) => otherKey !== key
+                          && (other.name ?? folderName(other.root)) === (group.name ?? folderName(group.root)))
+                          && <small className="ask-project-parent">{group.root}</small>}
+                      </span>
+                      {!hosted && <button type="button" className="ask-chat-more ask-project-more"
+                        aria-label={`Options for ${group.name ?? folderName(group.root)} · ${group.root}`}
                         aria-expanded={projectOptionsRoot === group.root}
-                        onClick={(event) => { event.preventDefault(); event.stopPropagation(); setProjectOptionsRoot((previous) => previous === group.root ? null : group.root); }}>⋯</button>}
+                        onClick={(event) => { event.preventDefault(); event.stopPropagation(); event.currentTarget.closest("details")?.setAttribute("open", ""); setProjectOptionsRoot((previous) => previous === group.root ? null : group.root); }}>⋯</button>}
                       <ChevronRightIcon width={13} height={13} aria-hidden />
                     </summary>
                     {!hosted && projectOptionsRoot === group.root && (
@@ -2720,13 +3054,19 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                             <Button size="sm" variant="ghost" onClick={() => setRenamingProjectRoot(null)}>Cancel</Button>
                           </form>
                         ) : <>
-                          <Button variant="ghost" size="sm" onClick={() => { setRenamingProjectRoot(group.root); setProjectOptionsRoot(null); }}>Rename project</Button>
-                          <Button variant="ghost" size="sm" onClick={() => {
-                            if (window.confirm(`Remove "${group.name ?? folderName(group.root)}" from PAIGE? The folder stays on your computer and its conversations are kept.`)) {
+                          <Button variant="ghost" size="sm" disabled={projectChangeBlocked}
+                            onClick={() => { setProjectOptionsRoot(null); if (compactHistory) setLeftOpen(false); openProject(group.root, group.root === pinnedWorkspace); }}>
+                            {group.root === pinnedWorkspace ? "Review access" : "Use in this chat"}
+                          </Button>
+                          {projects.some(row => !row.workflow_only && folderKey(row.root) === key)
+                            ? <Button variant="ghost" size="sm" onClick={() => setRenamingProjectRoot(group.root)}>Rename project</Button>
+                            : <Button variant="ghost" size="sm" disabled={!!runningChatId || ask.busy} onClick={() => registerRepository(group.root)}>Register Git repository</Button>}
+                          <Button variant="ghost" size="sm" disabled={ask.busy || !!runningChatId || chatPending} onClick={() => {
+                            if (window.confirm(`Remove "${group.name ?? folderName(group.root)}" from the saved list?\n${group.root}\nThis also removes its Git registration, if present. File access and conversations are kept. Connected folders remain visible.`)) {
                               setProjectOptionsRoot(null);
                               void removeProject(group.root);
                             }
-                          }}>Remove from PAIGE</Button>
+                          }}>Remove from list</Button>
                         </>}
                       </div>
                     )}
@@ -2800,21 +3140,26 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
             <textarea ref={readingInput} aria-label={readingNew ? "Draft a new message" : "Draft a reply"}
               placeholder={readingNew ? "What would you like to work on?" : "Draft a reply…"}
               rows={readingNew ? 6 : 2}
-              readOnly={reviewReadingDraft}
-              defaultValue={drafts.current.get(reading.id)?.input ?? readComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), reading.id || null))}
+              readOnly={reviewReadingDraft || !readingReady || chatPending}
+              value={desktopDrafts.body(reading.id || null, reading.temporary)}
               onChange={event => {
+                if (!readingReady || chatPending) return;
                 const text = event.currentTarget.value;
                 const draft = drafts.current.get(reading.id);
                 if (needsDraftReview(draft)) return;
                 drafts.current.set(reading.id, plainReadingDraft(text, draft));
-                writeComposerDraft(sessionStorage, composerDraftKey(getHostedConversationScope(), reading.id || null), text);
+                void desktopDrafts.change(reading.id || null, text, reading.temporary);
               }} />
-            {reviewReadingDraft ? "Review this draft’s files or actions in the full composer when the current request finishes."
+            {desktopDrafts.error(reading.id || null) ? <span role="alert">{desktopDrafts.error(reading.id || null)}</span>
+              : !readingReady ? "Opening draft…"
+              : pendingDraft && savingDraft ? "Saving draft…"
+              : reviewReadingDraft ? "Review this draft’s files or actions in the full composer when the current request finishes."
               : readingNew ? "Draft only. Choose a project or send when the current request finishes."
               : "You can send this draft when the current request finishes."}
           </label>}
         </section>}
-        <section hidden={!!reading} className="ask-main" aria-label="Conversation" inert={(compact && rightOpen && !teamPicker) || (!focusMode && compactHistory && leftOpen)}>
+        {switchingChat && <div className="ask-main" role="status">Opening conversation…</div>}
+        <section hidden={!!reading || switchingChat} className="ask-main" aria-label="Conversation" inert={switchingChat || (compact && rightOpen && !teamPicker) || (!focusMode && compactHistory && leftOpen)}>
           {skillHandoffError && <div className="ask-error-banner" role="alert">
             {skillHandoffError}
             <Button variant="ghost" size="sm" onClick={() => setSkillHandoffError(null)}>Dismiss</Button>
@@ -2824,7 +3169,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
             <strong>Specialists</strong>
             {specialists.map((member) => <button type="button" key={member.slug} title={`Mention @${member.slug}`}
               className="ask-chip" disabled={ask.busy || !!activeChat?.archived}
-              onClick={() => { setInput((previous) => `${previous.trimEnd()}${previous.trim() ? " " : ""}@${member.slug} `); inputRef.current?.focus(); }}>
+              onClick={() => { setInput(`${input.trimEnd()}${input.trim() ? " " : ""}@${member.slug} `); inputRef.current?.focus(); }}>
               {member.name}
             </button>)}
           </div>}
@@ -3050,12 +3395,18 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
             {hosted && approvalCard}
             {hosted && sendError && <div className="ask-error-banner">{sendError}</div>}
             {ask.cancelNotice && <div className="ask-hosted-status" role="status">{ask.cancelNotice}</div>}
+            {selectionFailed && <Button size="sm" variant="secondary" disabled={chatPending || ask.busy}
+              onClick={() => void withChatAction(async () => {
+                await restoreSelection();
+              })}>Reconnect conversation</Button>}
             {chatError && websiteDraftRecovery === null && (
               <div className="ask-error-banner" role="alert">
                 {!chats.length && (hosted || !historyLoaded) ? "Saved conversations couldn’t be loaded." : chatError}
-                <Button variant="ghost" size="sm" onClick={reloadConversations} disabled={chatPending}>
-                  Reload conversations
-                </Button>
+                {chatError.startsWith("Folder access remains") ?
+                  <Button variant="ghost" size="sm" onClick={() => setChatError(null)}>Dismiss</Button> :
+                  <Button variant="ghost" size="sm" onClick={reloadConversations} disabled={chatPending}>
+                    Reload conversations
+                  </Button>}
               </div>
             )}
           </div>
@@ -3069,13 +3420,19 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
 
           <div className="ask-composer" inert={!hosted && !historyLoaded}>
             {/* Keep desktop failures next to the draft without moving the reader's transcript position. */}
+            {activeDraftAllowed && desktopDrafts.error(activeChatId) &&
+              <div className="ask-error-banner ask-draft-error" role="alert">
+                <span>{desktopDrafts.error(activeChatId)}</span>
+                {desktopDrafts.retryable(activeChatId) && <button type="button" className="ask-edit-unsent"
+                  onClick={() => void desktopDrafts.open(activeChatId, activeChat?.temporary)}>Retry</button>}
+              </div>}
             {!hosted && sendError && <div className="ask-error-banner ask-draft-error" role="alert">
               <span>{connectionMessage(sendError)}</span>
               {!!input.trim() && !chatPending && !ask.busy && !activeChat?.archived && !projectPicker && !websiteDraftRecovery && <button type="button" className="ask-edit-unsent" onClick={() => inputRef.current?.focus()}>Edit draft</button>}
             </div>}
             {worktreeGate && <div className="ask-hosted-status" role="alert">
               <span>Your folder is the main checkout. Engineering needs an isolated linked worktree; PAIGE can create one from the current commit without touching your files.</span>
-              <Button variant="secondary" size="sm" onClick={provisionWorktree} disabled={provisioning || chatPending}>
+              <Button variant="secondary" size="sm" onClick={provisionWorktree} disabled={provisioning || chatPending || hasProjectFiles || scopedWorkflow}>
                 {provisioning ? "Creating worktree..." : "Create isolated worktree"}
               </Button>
             </div>}
@@ -3253,50 +3610,57 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               }} disabled={ask.busy}>{workflowIntentText ? "Keep chatting" : "Remove"}</Button>
             </div>}
             {/* Chips */}
-            {projectPicker && pinnedWorkspace && <Card className="ask-palette ask-project-picker">
-              <div className="ask-palette-title">Project for this chat</div>
-              <div className="ask-project-choice ask-pinned-path">{pinnedWorkspace}</div>
+            {projectPicker && <div className="ask-palette ask-project-picker" role="dialog" aria-labelledby="ask-folder-title">
+              <h3 className="ask-palette-title" id="ask-folder-title" tabIndex={-1}>{accessRequest ? "Connect a folder" : "Folders for this chat"}</h3>
+              {accessRequest ? <FolderAccess accessRequest={accessRequest} setAccessRequest={setAccessRequest}
+                chatPending={chatPending} scopeMode={scopeMode} inChat
+                blocked={ask.busy || !!runningChatId || (!accessRequest.review && projectChangeBlocked)}
+                onReview={() => openProject(accessRequest.root, accessRequest.review, accessRequest)} onBack={() => setAccessRequest(null)} /> : <>
               <small>{projectChangeBlocked
-                ? "Finish the current task or clear staged items before disconnecting."
-                : "Disconnect an unused folder. Your messages and files stay intact."}</small>
-              <div className="ask-project-picker-actions">
-                {!pinnedReady && <Button variant="secondary" size="sm" disabled={chatPending || ask.busy}
-                  onClick={() => openProject(pinnedWorkspace, true)}>Review access</Button>}
-                <Button variant="secondary" size="sm" disabled={projectChangeBlocked} onClick={detachProject}>Disconnect from this chat</Button>
-                <Button variant="ghost" size="sm" disabled={chatPending} onClick={() => setProjectPicker(false)}>Cancel</Button>
-              </div>
-            </Card>}
-            {projectPicker && !pinnedWorkspace && <Card className="ask-palette ask-project-picker">
-              <div className="ask-palette-title">Choose a project for this chat</div>
-              <small>Saved folders aren’t shared with this chat until you connect one.</small>
+                ? hasProjectFiles ? "Remove attached files and references before switching folders."
+                : scopedWorkflow ? "Clear the workflow file paths before switching folders."
+                : "Finish active work and clear staged items before switching. You can still save folders from Add project."
+                : "Choose where PAIGE works next. Previous connections and messages stay in this chat."}</small>
+              {registryUnavailable && <small role="status">Couldn’t load registered repositories. Browse to find a folder.</small>}
               {homeSaved && projectHome && (
                 <button type="button" className="ask-palette-item ask-project-choice"
-                  disabled={chatPending || ask.busy} onClick={() => openProject(projectHome)}>
+                  disabled={projectChangeBlocked} onClick={() => openProject(projectHome)}>
                   <FolderIcon width={16} height={16} aria-hidden />
-                  <span><strong>Browse Home…</strong><small>Choose a specific project inside. Home access is not granted.</small></span>
+                  <span><strong>Browse Home…</strong><small>Choose a specific folder. Home access is not granted.</small></span>
                 </button>
               )}
-              {[...new Set([...(authorizedWorkspace ? [authorizedWorkspace] : []), ...savedFolders(), LAB_ROOT])]
-                .filter((root) => !isProjectHome(root, projectHome)).map((root) => (
-                <button key={root} type="button" className="ask-palette-item ask-project-choice"
-                  disabled={chatPending || ask.busy} onClick={() => openProject(root)}>
-                  <FolderIcon width={16} height={16} aria-hidden />
-                  <span><strong>{folderName(root)}</strong><small>{root}</small></span>
-                </button>
-              ))}
+              {folderChoices([selectedRoot], activeChat?.project_connections ?? [], projects.map(row => row.root),
+                bookmarks, broker.status?.remembered_roots ?? [], [authorizedWorkspace])
+                .filter(root => !isProjectHome(root, projectHome)).map(root => {
+                  const key = folderKey(root);
+                  const current = !!selectedRoot && folderKey(selectedRoot) === key;
+                  const name = projects.find(row => folderKey(row.root) === key)?.name ?? folderName(root);
+                  const connected = activeChat?.project_connections?.some(path => folderKey(path) === key);
+                  return <button key={key} type="button" className="ask-palette-item ask-project-choice"
+                    aria-current={current ? "true" : undefined}
+                    disabled={current ? selectedAccess || ask.busy || chatPending || !!runningChatId : projectChangeBlocked}
+                    onClick={() => openProject(current ? selectedRoot! : root, current)}>
+                    <FolderIcon width={16} height={16} aria-hidden />
+                    <span><strong>{name}</strong>{current ? selectedAccess ? " · Current" : " · Review access"
+                      : connected ? " · In this chat" : ""}<small>{root}</small></span>
+                  </button>;
+                })}
               <div className="ask-project-picker-actions">
-                <Button variant="secondary" size="sm" disabled={chatPending || ask.busy} onClick={() => openProject()}>Browse…</Button>
-                <Button variant="ghost" size="sm" disabled={chatPending} onClick={() => void withChatAction(async () => {
-                  // No project: keep this conversation draft project-less. The
-                  // conversation record is created when the first message is
-                  // sent, never by merely opening one. A previously chosen
-                  // draft project is discarded, not silently kept.
+                <Button variant="secondary" size="sm" disabled={projectChangeBlocked} onClick={() => openProject()}>Browse…</Button>
+                {pinnedWorkspace ? <Button variant="ghost" size="sm" disabled={projectChangeBlocked}
+                  onClick={detachProject}>Disconnect from this chat</Button>
+                : <Button variant="ghost" size="sm" disabled={projectChangeBlocked} onClick={() => {
+                  if (projectChangeBlocked || chatAction.current) return;
                   setPendingWorkspace(null);
                   setProjectPicker(false);
                   requestAnimationFrame(() => inputRef.current?.focus());
-                })}>Continue without a project</Button>
+                }}>Continue without a project</Button>}
+                <Button variant="ghost" size="sm" disabled={chatPending} onClick={() => {
+                  dismissFolderPicker();
+                }}>Cancel</Button>
               </div>
-            </Card>}
+              </>}
+            </div>}
             {!savedTask && <AttachmentTray items={staged.entries}
               hint={staged.dragging ? "Drop to check and stage these files" : staged.notice}
               pending={staged.pending} onRetry={staged.retry} onRemove={(path) => {
@@ -3309,16 +3673,17 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 <button type="button" className="ask-chip-x" aria-label={`Remove ${selectedSkill.name} skill`}
                   disabled={ask.busy} onClick={() => { setSkillId(null); inputRef.current?.focus(); }}>×</button>
               </span>}
+              {!savedTask && fileMismatch && <small role="alert">{fileNotice}</small>}
               {!savedTask && attachments.map((a) => (
                 <span key={a} className="ask-chip ask-chip-attach" title={`Attached: ${a}`}>
                   📎 {a}
-                  <button className="ask-chip-x" onClick={() => setAttachments((p) => p.filter((x) => x !== a))}>×</button>
+                  <button className="ask-chip-x" aria-label={`Remove attachment ${a}`} onClick={() => setAttachments((p) => p.filter((x) => x !== a))}>×</button>
                 </span>
               ))}
               {!savedTask && contextRefs.map((c) => (
                 <span key={c} className="ask-chip ask-chip-ctx" title={`Context: ${c}`}>
                   @ {c}
-                  <button className="ask-chip-x" onClick={() => setContextRefs((p) => p.filter((x) => x !== c))}>×</button>
+                  <button className="ask-chip-x" aria-label={`Remove reference ${c}`} onClick={() => setContextRefs((p) => p.filter((x) => x !== c))}>×</button>
                 </span>
               ))}
             </div>
@@ -3339,7 +3704,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 <div className="ask-palette-title">Mention a specialist</div>
                 {specialists.filter((member) => `${member.slug} ${member.name}`.toLowerCase().includes(atQuery.toLowerCase())).map((member) => (
                   <button type="button" key={member.slug} className="ask-palette-item" onClick={() => {
-                    setInput((previous) => previous.replace(/@[\w-]*$/, `@${member.slug} `));
+                    setInput(input.replace(/@[\w-]*$/, `@${member.slug} `));
                     setAtOpen(false);
                     inputRef.current?.focus();
                   }}>
@@ -3443,6 +3808,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 input={input}
                 inputRef={inputRef}
                 inputPlaceholder={activeChat?.archived ? "Unarchive this chat to send a message"
+                  : !draftReady ? desktopDrafts.error(activeChatId) ? "Draft unavailable" : "Opening draft…"
                   : canDraftNext ? "Draft a follow-up to send when this reply finishes…"
                   : ask.busy ? hosted ? "PAIGE is working..." : "Message Ask PAIGE…"
                   : savedTask ? "Check workspace access or look up a Linear issue while this task is paused"
@@ -3452,13 +3818,13 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 inputAriaDescribedBy={hosted && !canSubmit ? "ask-hosted-status"
                   : temporaryChat ? "ask-temporary-status"
                   : selectedSkill && !savedTask ? "ask-active-skill" : undefined}
-                inputDisabled={(!hosted && !historyLoaded) || websiteDraftRecovery !== null || projectPicker || (ask.busy && !canDraftNext) || chatPending || !!activeChat?.archived}
+                inputDisabled={!draftReady || websiteDraftRecovery !== null || projectPicker || (ask.busy && !canDraftNext) || chatPending || !!activeChat?.archived}
                 onInputChange={handleInputChange}
                 onSend={() => send()}
                 busy={ask.busy}
                 onCancel={() => { if (!ask.stopping) void ask.cancel(); }}
                 cancelLabel={ask.stopping ? "Stopping…" : !preparingTurn && mode === "build" && (hosted || (ask.selection?.selected && ask.selection.selected.gateway !== "sovereign")) ? "Pause" : "Cancel"}
-                sendDisabled={!!goBlock || !canSubmit || !input.trim() || !historyLoaded || preparingTurn || chatPending || !!runningChatId || projectPicker || !!activeChat?.archived || staged.pending || staged.entries.length > 0}
+                sendDisabled={!canSubmit || !input.trim() || !historyLoaded || !!goBlock || preparingTurn || chatPending || !!runningChatId || projectPicker || !!activeChat?.archived || staged.pending || staged.entries.length > 0}
                 mode={displayedMode}
                 onSetMode={switchMode}
                 modeLocked={!!workflowDraft}
@@ -3487,7 +3853,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   disabled={!historyLoaded || ask.busy || chatPending || !!savedTask || !!activeChat?.archived}
                   onClick={() => { setComposerMenu((menu) => menu ? null : "options"); setAttachOpen(false); }}>＋</button>
                   <Button variant="ghost" size="sm" onClick={openTeamPicker} aria-label={specialists.length ? "Manage specialists" : "Add specialists"}
-                    title={specialists.length ? "Manage specialists" : "Add specialists"}
+                    title={specialists.length ? "Manage specialists" : pendingWorkspace ? "Save this chat with its project and choose specialists" : "Add specialists"}
                     disabled={ask.busy || chatPending || !!activeChat?.archived}>Team{specialists.length ? " (" + specialists.length + ")" : ""}</Button></>}
                 modelNode={!hosted && <div className="ask-composer-model"><ModelPicker status={ask.statusFailure ? null : ask.status} choice={modelChoice} onChange={changeModel}
                   onOpen={() => void ask.refreshPicker(false)} onRefresh={ask.refreshPicker}
@@ -3497,6 +3863,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   <ReasoningPill status={ask.statusFailure ? null : ask.status} choice={modelChoice} disabled={ask.busy || !ask.status}
                     onSet={ask.setReasoningLevel} /></div>}
                 routeLine={<>
+                  {pendingDraft && savingDraft && <div className="ap-status-line" role="status">Saving draft…</div>}
                   {temporaryChat && <div className="ap-status-line ask-temporary-status" id="ask-temporary-status" role="status">
                     Temporary conversation · Memory is skipped for this chat.
                   </div>}
@@ -3514,9 +3881,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         </section>
 
         {/* RIGHT — Project tools and receipts */}
-          {!reading && compact && rightOpen && !teamPicker && <button className="ask-workbench-scrim" type="button" tabIndex={-1}
+          {!reading && !switchingChat && compact && rightOpen && !teamPicker && <button className="ask-workbench-scrim" type="button" tabIndex={-1}
             aria-label="Dismiss Workbench" onClick={closeWorkbench} />}
-          <aside className="ask-right" id="ask-right-panel" aria-label="Workbench" hidden={!!reading || !rightOpen || teamPicker} data-workspace-scroll="workbench">
+          <aside className="ask-right" id="ask-right-panel" aria-label="Workbench" hidden={!workbenchVisible} data-workspace-scroll="workbench">
             <div className="ask-workbench-header">
               <h2><ActivityIcon width={16} height={16} aria-hidden /> Workbench</h2>
               <button type="button" aria-label="Close Workbench" onClick={closeWorkbench}>×</button>

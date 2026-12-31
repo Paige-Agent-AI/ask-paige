@@ -182,6 +182,8 @@ pub struct BrokerState {
     // dynamic scope registry (crate::scope) shared with the terminal and the
     // AI tool path.
     grant: Option<Grant>,
+    // Includes revocations of inactive roots while a native confirmation is open.
+    binding_generation: u64,
     session_projects: HashMap<String, Grant>,
     suppressed_projects: HashSet<String>,
     proposals: HashMap<String, Proposal>,
@@ -195,6 +197,7 @@ impl BrokerState {
     pub fn new() -> Self {
         Self {
             grant: None,
+            binding_generation: 0,
             session_projects: HashMap::new(),
             suppressed_projects: HashSet::new(),
             proposals: HashMap::new(),
@@ -564,6 +567,7 @@ fn can_switch(s: &BrokerState) -> Result<(), String> {
 fn activate_root(s: &mut BrokerState, grant: Grant) -> Result<BrokerStatus, String> {
     can_switch(s)?;
     let key = project_key(&grant.root);
+    if s.suppressed_projects.contains(&key) { return Err(ACCESS_CHANGED.into()); }
     s.session_projects.remove(&key);
     if let Some(previous) = s.grant.take() {
         let previous_key = project_key(&previous.root);
@@ -573,6 +577,7 @@ fn activate_root(s: &mut BrokerState, grant: Grant) -> Result<BrokerStatus, Stri
     }
     cancel_queued_writes(s);
     s.revoked = false;
+    s.binding_generation = s.binding_generation.wrapping_add(1);
     s.grant = Some(grant);
     Ok(status_of(s))
 }
@@ -622,6 +627,7 @@ pub(crate) fn select_session_project(
 ) -> Result<bool, String> {
     let mut s = state.lock().unwrap();
     let key = root;
+    if s.suppressed_projects.contains(key) { return Ok(false); }
     let remembered = project_access::load().unwrap_or_default();
     let usable = |grant: &Grant| {
         let (scope_read, scope_write) = crate::scope::effective_access(&grant.root);
@@ -640,9 +646,6 @@ pub(crate) fn select_session_project(
         return Ok(true);
     }
 
-    if s.suppressed_projects.contains(key) {
-        return Ok(false);
-    }
     let Some(identity) = remembered.get(root) else { return Ok(false) };
     let Ok(canonical) = fs::canonicalize(root) else { return Ok(false) };
     if display_path(&canonical) != root {
@@ -688,37 +691,169 @@ pub(crate) fn preflight_chat_binding(state: &Mutex<BrokerState>) -> Result<Optio
 
 // Root, idle check and transition share one lock. Do not park a different
 // grant or cancel reviewed writes. A previously revoked grant is not needed.
-pub(crate) fn park_chat_binding(state:&Mutex<BrokerState>, expected:&str, previous:Option<&PathBuf>) -> Result<(),String> {
+pub(crate) fn park_chat_binding<T>(
+    state:&Mutex<BrokerState>, expected:&str, previous:Option<&PathBuf>,
+    persist: impl FnOnce() -> Result<T,String>,
+) -> Result<T,String> {
     let mut s = state.lock().unwrap();
     idle_chat_binding(&s)?;
     if s.grant.as_ref().map(|g| &g.root)!=previous {
         return Err("The active folder changed. Reopen the conversation before disconnecting.".into());
     }
+    // Only park after a successful chat save, still under the same lock.
+    let result = persist()?;
     // Opening a chat whose original folder no longer exists may have left
     // another idle grant active. It does not belong to this conversation.
-    if previous.is_some_and(|p| display_path(p)!=expected) {return Ok(());}
+    if previous.is_some_and(|p| display_path(p)!=expected) {return Ok(result);}
     if let Some(active)=s.grant.take() {
         s.session_projects.insert(project_key(&active.root),active);
     }
+    Ok(result)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BindingSource { Active, Session, Remembered, Fresh }
+
+#[derive(Eq, PartialEq)]
+pub(crate) struct ChatBinding {
+    previous: Option<PathBuf>,
+    target: PathBuf,
+    generation: u64,
+    identity: FolderIdentity,
+    source: BindingSource,
+    write: bool,
+}
+
+impl ChatBinding {
+    pub(crate) fn needs_access(&self) -> bool { self.source == BindingSource::Fresh }
+    pub(crate) fn active(&self) -> bool { self.source == BindingSource::Active }
+}
+
+const ACCESS_CHANGED: &str = "Project access changed. Review the folder and its permissions again.";
+
+// Inspect without changing the active grant. A cached handle is authority only
+// for that exact directory, with its original rights and a still-valid scope.
+fn inspect_binding(s: &BrokerState, root: &Path, folder: &fs::File) -> Result<ChatBinding,String> {
+    idle_chat_binding(s)?;
+    let key = project_key(root);
+    let (read, mut write) = crate::scope::effective_access(root);
+    if !read || s.suppressed_projects.contains(&key) { return Err(ACCESS_CHANGED.into()); }
+    let identity = FolderIdentity::read(folder)?;
+    if FolderIdentity::read(&hold_project_directory(root)?)? != identity {
+        return Err(ACCESS_CHANGED.into());
+    }
+    let active = s.grant.as_ref().filter(|g| g.root == root);
+    let cached = active.or_else(|| s.session_projects.get(&key));
+    let source = if let Some(grant) = cached {
+        if !grant.read || grant.root != root ||
+            FolderIdentity::read(grant._directory.as_ref().ok_or(ACCESS_CHANGED)?)? != identity {
+            return Err(ACCESS_CHANGED.into());
+        }
+        if let Some(saved) = &grant.remembered {
+            if saved != &identity || project_access::load()?.get(&key) != Some(saved) {
+                return Err(ACCESS_CHANGED.into());
+            }
+        }
+        write &= grant.write;
+        if active.is_some() { BindingSource::Active } else { BindingSource::Session }
+    } else if let Some(saved) = project_access::load()?.get(&key) {
+        if saved != &identity { return Err(ACCESS_CHANGED.into()); }
+        BindingSource::Remembered
+    } else { BindingSource::Fresh };
+    Ok(ChatBinding {
+        previous: s.grant.as_ref().map(|g| g.root.clone()), target: root.to_owned(), generation: s.binding_generation,
+        identity, source, write,
+    })
+}
+
+pub(crate) fn prepare_chat_binding(
+    state: &Mutex<BrokerState>, root: &Path, folder: &fs::File, require_write: bool,
+) -> Result<ChatBinding,String> {
+    let checked = inspect_binding(&state.lock().unwrap(),root,folder)?;
+    if require_write && !checked.write { return Err("This project has read-only access.".into()); }
+    Ok(checked)
+}
+
+// Hold the broker lock across the durable chat write, never across an owner
+// prompt. A failed store write must not redirect the current workspace.
+pub(crate) fn activate_chat_binding(
+    state: &Mutex<BrokerState>, checked: ChatBinding, root: PathBuf, folder: fs::File,
+    remember: Option<bool>, read_only: bool, save: impl FnOnce() -> Result<(),String>,
+) -> Result<(),String> {
+    let mut s = state.lock().unwrap();
+    let _access_lock = (!checked.needs_access())
+        .then(project_access::lock_for_publication).transpose()?;
+    if inspect_binding(&s,&root,&folder)? != checked || checked.needs_access() != remember.is_some()
+        || (read_only && remember == Some(true)) {
+        return Err(ACCESS_CHANGED.into());
+    }
+    let key = project_key(&root);
+    let new_memory = remember == Some(true);
+    if new_memory { project_access::update(&key,Some(checked.identity.clone()))?; }
+    if let Err(error) = save() {
+        if new_memory && project_access::forget_replaced(&key,&checked.identity).is_err() {
+            // A failure in both stores cannot be called a clean rollback.
+            // Do not rediscover this entry as valid in the current session.
+            s.suppressed_projects.insert(key);
+            s.binding_generation = s.binding_generation.wrapping_add(1);
+            return Err("The chat switch failed and folder access may still be saved. Review access in Projects before restarting PAIGE.".into());
+        }
+        return Err(error);
+    }
+    let grant = match checked.source {
+        BindingSource::Active => return Ok(()),
+        BindingSource::Session => {
+            let mut cached = s.session_projects.remove(&key).expect("checked under broker lock");
+            cached.write &= !read_only;
+            cached
+        }
+        BindingSource::Remembered | BindingSource::Fresh => Grant {
+            root, _directory: Some(folder), read: true, write: checked.write && !read_only,
+            remembered: (new_memory || checked.source == BindingSource::Remembered).then_some(checked.identity),
+        },
+    };
+    activate_root(&mut s,grant)?;
     Ok(())
 }
 
-// Recheck under the same lock as publication after the native prompts.
-// Reuse an exact live grant without changing remembered or session access.
-pub(crate) fn activate_chat_binding(
-    state:&Mutex<BrokerState>, previous:Option<PathBuf>, root:PathBuf, folder:fs::File, remember:Option<bool>,
+// Creation authorizes a new folder, not a change of chat or active workspace.
+// The caller holds the Git scope check and has already confirmed the exact
+// destination. A separate confirmed chat binding may later select this grant.
+pub(crate) fn park_created_worktree(
+    state: &Mutex<BrokerState>, source: &ChatBinding, checked: ChatBinding,
+    root: PathBuf, folder: fs::File, remember: bool,
 ) -> Result<(),String> {
-    let mut s=state.lock().unwrap();
-    idle_chat_binding(&s)?;
-    if s.grant.as_ref().map(|g| &g.root)!=previous.as_ref() {
-        return Err("The active folder changed. Review the project again.".into());
+    let mut s = state.lock().unwrap();
+    let _access_lock = (!remember).then(project_access::lock_for_publication).transpose()?;
+    let primary = s.grant.as_ref().and_then(|g| g._directory.as_ref()).ok_or(ACCESS_CHANGED)?;
+    if !source.active() || !source.write || !checked.needs_access() || !checked.write
+        || root.parent() != Some(source.target.join(".paige-worktrees").as_path())
+        || &inspect_binding(&s,&source.target,primary)? != source
+        || inspect_binding(&s,&root,&folder)? != checked {
+        return Err(ACCESS_CHANGED.into());
     }
-    if let Some(remember)=remember {
-        activate_folder_locked(&mut s,root,folder,remember)?;
-    } else if require_grant(&s,false)? != root {
-        return Err("The authorized folder changed.".into());
-    }
+    let key = project_key(&root);
+    if remember { project_access::update(&key,Some(checked.identity.clone()))?; }
+    s.session_projects.insert(key,Grant {
+        root, _directory:Some(folder), remembered:remember.then_some(checked.identity),
+        read:true, write:checked.write,
+    });
+    s.binding_generation = s.binding_generation.wrapping_add(1);
     Ok(())
+}
+
+// Called only on a fresh native folder authorization. A session-only
+// decision must clear any previously failed cleanup before reuse is safe.
+fn confirmed_folder_memory(
+    s: &mut BrokerState, root: &Path, directory: &fs::File, remember: bool,
+) -> Result<Option<FolderIdentity>,String> {
+    let key = project_key(root);
+    let identity = remember.then(|| FolderIdentity::read(directory)).transpose()?;
+    if remember || s.suppressed_projects.contains(&key) {
+        project_access::update(&key,identity.clone())?;
+        s.suppressed_projects.remove(&key);
+    }
+    Ok(identity)
 }
 
 pub(crate) fn activate_project_folder(
@@ -728,33 +863,80 @@ pub(crate) fn activate_project_folder(
     activate_folder_locked(&mut s,root,directory,remember)
 }
 
+const MISSING_PROJECT_SCOPE: &str = "This folder needs access. Choose the folder in your chat to review permissions.";
+const UNVERIFIED_PROJECT_SCOPE: &str = "PAIGE could not verify Computer Access for this folder. Check that the folder is available and try again.";
+
+// A project prompt cannot grant Computer Access. Check the actual registry
+// and directory first, with no lock held across the native dialog.
+fn checked_project_action<T>(
+    protection: Option<String>, access: (crate::scope::AccessState, bool, bool),
+    unavailable: impl FnOnce() -> bool,
+    verify_identity: impl FnOnce() -> Result<(), String>,
+    proceed: impl FnOnce(bool) -> Result<T, String>,
+) -> Result<T, String> {
+    use crate::scope::AccessState;
+    if let Some(note) = protection { return Err(note); }
+    match access {
+        (AccessState::Granted, true, write) => {
+            verify_identity()?;
+            proceed(write)
+        }
+        (AccessState::Revoked, false, false) => {
+            let error = if unavailable() { UNVERIFIED_PROJECT_SCOPE } else { MISSING_PROJECT_SCOPE };
+            Err(error.into())
+        }
+        _ => Err(UNVERIFIED_PROJECT_SCOPE.into()),
+    }
+}
+
+pub(crate) fn with_project_scope<T>(
+    root: &Path, directory: &fs::File, proceed: impl FnOnce(bool) -> Result<T, String>,
+) -> Result<T, String> {
+    checked_project_action(
+        crate::scope::is_protected_path(root).then(|| crate::scope::protection_note(root)),
+        crate::scope::access_state(root),
+        || crate::scope::scope_status().store_unsupported || is_reparse_point(root)
+            || fs::canonicalize(root).ok().as_deref() != Some(root),
+        || {
+            // Check both the covering Computer Access grant and the selected
+            // folder. A nested project can have a different identity.
+            crate::scope::verify_attachment_scope(root, None)?;
+            if FolderIdentity::read(directory)? != FolderIdentity::read(&hold_project_directory(root)?)? {
+                return Err(ACCESS_CHANGED.into());
+            }
+            Ok(())
+        },
+        proceed,
+    )
+}
+
 fn activate_folder_locked(
     s:&mut BrokerState, root:PathBuf, directory:fs::File, remember:bool,
 ) -> Result<BrokerStatus,String> {
     idle_chat_binding(s)?;
-    // Computer Access is the only authority that can open a project session.
-    let (read, write) = crate::scope::effective_access(&root);
-    if !read {
-        return Err("This folder is not in PAIGE's Computer Access scope. Add it under Settings > Computer Access first.".into());
-    }
-    let remembered = if remember {
-        let identity = FolderIdentity::read(&directory)?;
-        project_access::update(&display_path(&root), Some(identity.clone()))?;
-        s.suppressed_projects.remove(&project_key(&root));
-        Some(identity)
-    } else {
-        None
-    };
-    activate_root(s, Grant { root, _directory: Some(directory), remembered, read, write })
+    // The scope or the directory could have changed while the dialog was open.
+    let write = with_project_scope(&root, &directory, Ok)?;
+    let remembered = confirmed_folder_memory(s,&root,&directory,remember)?;
+    activate_root(s, Grant { root, _directory: Some(directory), remembered, read: true, write })
 }
 
 #[tauri::command]
-pub fn broker_revoke(state: tauri::State<Mutex<BrokerState>>, root: Option<String>) -> Result<BrokerStatus, String> {
+pub fn broker_revoke(app: tauri::AppHandle, state: tauri::State<Mutex<BrokerState>>, root: Option<String>) -> Result<BrokerStatus, String> {
     let mut s = state.lock().unwrap();
     let root = root.or_else(|| s.grant.as_ref().map(|grant| display_path(&grant.root)));
+    let outcome = revoke_session(&mut s, root.as_deref());
+    // Never hold the broker while taking the project lock. Retire the
+    // transient Git entry even if removal from durable storage failed.
+    drop(s);
+    if let Some(path) = root { crate::project::retire_workflow(&app, &path); }
+    outcome
+}
+
+fn revoke_session(s: &mut BrokerState, root: Option<&str>) -> Result<BrokerStatus,String> {
+    s.binding_generation = s.binding_generation.wrapping_add(1);
     let mut durable = Ok(());
-    if let Some(root) = &root {
-        let key = root.clone();
+    if let Some(root) = root {
+        let key = root.to_string();
         durable = project_access::update(root, None)
             .map_err(|error| format!("Session access was revoked. The saved approval could not be removed. {error}"));
         if durable.is_err() {
@@ -763,7 +945,7 @@ pub fn broker_revoke(state: tauri::State<Mutex<BrokerState>>, root: Option<Strin
         s.session_projects.remove(&key);
         if s.grant.as_ref().is_none_or(|active| project_key(&active.root) != key) {
             durable?;
-            return Ok(status_of(&s));
+            return Ok(status_of(s));
         }
     }
     s.grant = None;
@@ -774,7 +956,7 @@ pub fn broker_revoke(state: tauri::State<Mutex<BrokerState>>, root: Option<Strin
         }
     }
     durable?;
-    Ok(status_of(&s))
+    Ok(status_of(s))
 }
 
 // Check the current grant without collecting or disclosing filenames.
@@ -1512,6 +1694,60 @@ pub(crate) fn write_temp_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn project_scope_denials_never_reach_prompt_or_activation() {
+        use crate::scope::AccessState::*;
+        for (protected, access, unavailable, expected) in [
+            (None, (Revoked, false, false), false,
+                "This folder needs access. Choose the folder in your chat to review permissions."),
+            (Some("protected"), (Revoked, false, false), false, "protected"),
+            (Some("protected"), (Granted, true, true), false, "protected"),
+            (None, (Unverifiable, false, false), false, UNVERIFIED_PROJECT_SCOPE),
+            (None, (Revoked, false, false), true, UNVERIFIED_PROJECT_SCOPE),
+            (None, (Revoked, false, true), false, UNVERIFIED_PROJECT_SCOPE),
+        ] {
+            let result = checked_project_action::<()>(
+                protected.map(str::to_owned), access, || unavailable,
+                || panic!("identity checked after scope denial"),
+                |_| panic!("prompted or granted after scope denial"),
+            );
+            assert_eq!(result.unwrap_err(), expected);
+        }
+        let changed = checked_project_action::<()>(
+            None, (Granted, true, true), || false,
+            || Err(ACCESS_CHANGED.into()), |_| panic!("prompted for a replaced folder"),
+        );
+        assert_eq!(changed.unwrap_err(), ACCESS_CHANGED);
+    }
+
+    #[test]
+    fn project_scope_checks_identity_before_prompt_and_rechecks_after_confirmation() {
+        use crate::scope::AccessState::*;
+        use std::cell::Cell;
+        let step = Cell::new(0);
+        let prompt = checked_project_action(None, (Granted, true, false), || false, || {
+            step.set(1);
+            Ok(())
+        }, |write| {
+            assert_eq!(step.get(), 1);
+            assert!(!write);
+            step.set(2);
+            Ok(true)
+        });
+        assert_eq!(prompt, Ok(true));
+        assert_eq!(step.get(), 2);
+        let revoked = checked_project_action::<()>(
+            None, (Revoked, false, false), || false, || Ok(()),
+            |_| panic!("remembered access after revocation"),
+        );
+        assert_eq!(revoked.unwrap_err(), MISSING_PROJECT_SCOPE);
+        let declined = checked_project_action::<()>(
+            None, (Granted, true, true), || false, || Ok(()),
+            |write| { assert!(write); Err("declined".into()) },
+        );
+        assert_eq!(declined.unwrap_err(), "declined");
+    }
+
     fn chat_scope_fixture() -> Mutex<BrokerState> {
         let mut s = BrokerState::new();
         s.grant = Some(Grant { root: PathBuf::from(r"C:\Fixture\Workshop"), _directory: None,
@@ -1548,11 +1784,13 @@ mod tests {
             state.lock().unwrap().proposals.insert(p.id.clone(), p);
             let busy = matches!(status, Pending | Approved | Applying);
             assert_eq!(preflight_chat_binding(&state).is_err(), busy);
-            assert!(park_chat_binding(&state,r"C:\Wrong",None).is_err());
+            assert!(park_chat_binding::<()>(&state,r"C:\Wrong",None,||panic!()).is_err());
             let root=before.as_ref().map(|(root,_)| root);
-            assert_eq!(park_chat_binding(&state,r"C:\Missing",root).is_err(),busy);
+            assert_eq!(park_chat_binding(&state,r"C:\Missing",root,||Ok(())).is_err(),busy);
             if busy {
-                assert!(park_chat_binding(&state,r"C:\Fixture\Workshop",root).is_err());
+                assert!(park_chat_binding::<()>(&state,r"C:\Fixture\Workshop",root,||panic!()).is_err());
+            } else {
+                assert!(park_chat_binding::<()>(&state,r"C:\Fixture\Workshop",root,||Err("disk".into())).is_err());
             }
             assert_eq!(active_grant_root(&state),before);
             assert_eq!(state.lock().unwrap().proposals["sample"].status,status);

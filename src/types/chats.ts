@@ -59,6 +59,8 @@ export interface Chat {
   team?: ChatTeam;
   specialists?: TeamMember[];
   project_roots: string[];
+  /** Saved connections are destinations, never proof of currently granted access. */
+  project_connections?: string[];
   no_project?: boolean;
   messages: ChatMessage[];
   execution: ExecutionEvent[];

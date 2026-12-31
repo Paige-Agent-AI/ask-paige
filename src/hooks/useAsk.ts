@@ -5,6 +5,7 @@ import { invoke, listen, type UnlistenFn } from "../adapter/core";
 import { followAcceptedTurn, HOSTED_CONVERSATION_EVENT, type AcceptedTurn, type HostedConversationEvent, type HostedReply } from "../adapter/web";
 import { guardHostedReply } from "../ask/hostedHistory";
 import { discoverPickerRoutes, pickerRoutes, replacePickerRoute, scopedProviderStatus, type ConnectionStatusRoute, type PickerRoute } from "../ask/pickerDiscovery";
+import { confirmsComposerSend } from "../ask/nativeComposerDraft";
 import { hasRenderableModelStatus } from "../types/ask";
 import type {
   AskReceipt,
@@ -63,7 +64,7 @@ export interface UseAskResult {
   activeTurnId: string | null;
   phase: {turn_id: string; summary: string} | null;
   stopping: boolean;
-  send: (message: string, composer: ComposerState, chatId: string | null, expectedHostedScope?: string) => Promise<AskTurnStarted | null>;
+  send: (message: string, composer: ComposerState, chatId: string | null, expectedHostedScope?: string, expectedRoot?: string | null, composerRevision?: string) => Promise<AskTurnStarted | null>;
   resume: (chatId: string, workspaceRoot?: string, useOpenrouterFree?: boolean, afterRestart?: boolean, toModel?: string) => Promise<AskTurnStarted | null>;
   observeHostedReply: (turn: AcceptedTurn) => boolean;
   cancel: () => Promise<void>;
@@ -402,10 +403,12 @@ export function useAsk(): UseAskResult {
   );
 
   const send = useCallback(
-    (message: string, composer: ComposerState, chatId: string | null, expectedHostedScope?: string) => start(requestId => invoke<AskTurnStarted>("ask_send", {
+    (message: string, composer: ComposerState, chatId: string | null, expectedHostedScope?: string, expectedRoot?: string | null, composerRevision?: string) => start(requestId => invoke<AskTurnStarted>("ask_send", {
       ...(expectedHostedScope === undefined ? {} : { expectedHostedScope }),
       request: {
-        ...(hostAdapter.isNative ? {request_id: requestId, explicit_build: composer.explicitBuild === true} : {}),
+        ...(hostAdapter.isNative ? {request_id: requestId,
+          ...(composerRevision ? {composer_revision: composerRevision} : {}),
+          expected_project_roots: expectedRoot ? [expectedRoot] : [], explicit_build: composer.explicitBuild === true} : {}),
         message, mode: composer.mode, attachments: composer.attachments.map((path) => ({ path })),
         context_refs: composer.contextRefs, chat_id: chatId, persist_chat: true, model_choice: composer.modelChoice,
         workflow: composer.workflow, skill_id: composer.skillId, specialist_handle: composer.specialistHandle,
@@ -413,6 +416,11 @@ export function useAsk(): UseAskResult {
         // its plan/build mode and never receives this field.
         ...(!hostAdapter.isNative && composer.temporary === true ? { temporary: true } : {}),
       },
+    }).then(started => {
+      if (hostAdapter.isNative && composerRevision && !confirmsComposerSend(chatId, composerRevision, started)) {
+        throw Error("Couldn’t confirm which conversation received your message. Check the conversation before sending again.");
+      }
+      return started;
     })),
     [start],
   );

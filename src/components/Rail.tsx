@@ -1,3 +1,4 @@
+import { stopAccessPrompt } from "../ask/scopeEntities";
 import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
 import { invoke } from "../adapter/core";
 import { hostAdapter } from "../adapter";
@@ -59,8 +60,10 @@ export function Rail({ active, onNavigate, canOpenConversation, onNewConversatio
   }, [nativeComputerAccess, refreshStatus]);
 
   const emergencyStop = () => {
-    if (window.confirm("Stop PAIGE's file and terminal access now? This switches to Observe mode and stops running terminal work. Granted workspaces stay listed in Projects; their permissions return if you switch back.")) {
-      void invoke("scope_revoke_all").then(refreshStatus).catch(() => refreshStatus());
+    if (window.confirm(stopAccessPrompt)) {
+      void invoke("scope_revoke_all")
+        .catch(error => window.alert("PAIGE could not confirm the stop. Check Computer Access and running Work.\n\n" + String(error)))
+        .finally(() => window.dispatchEvent(new CustomEvent("paige-scope-changed")));
     }
   };
 
@@ -103,7 +106,7 @@ export function Rail({ active, onNavigate, canOpenConversation, onNewConversatio
             type="button"
             className="rail-stop"
             onClick={emergencyStop}
-            title="Emergency stop — revoke PAIGE's active file and terminal access"
+            title="Emergency stop — end temporary access and pause writes and terminals"
             aria-label="Emergency stop — revoke active access"
           >
             <span className="rail-stop-mark" aria-hidden="true" />

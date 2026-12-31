@@ -100,6 +100,7 @@ fn candidate(chat: &Chat, event: &ExecutionEvent, turn: &str, completed: bool) -
         (image.path, image.sha256, image.bytes, Preview::Image)
     } else {
         let root = root?;
+        if !chat.turn_bound_to_active_project(turn) { return None; }
         if !completed || !matches!(event.outcome.as_str(), "committed_verified" | "target_verified")
             || details["readback_verified"] != true || details["outcome"] != event.outcome.as_str() {
             return None;

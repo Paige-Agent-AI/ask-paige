@@ -38,8 +38,10 @@ export function useBroker(expectedRoot?: string) {
     try {
       const s = (await invoke("broker_status")) as BrokerStatus;
       setStatus(s);
+      return s;
     } catch (e) {
       fail("Status refresh failed: " + String(e));
+      return null;
     }
   }, [fail]);
 

@@ -18,8 +18,17 @@ use crate::ask::AskReceipt;
 pub(crate) fn chat_review_draft(app: AppHandle, chat_id: String, request: review_draft::Request) -> Result<review_draft::Snapshot,String> {
     review_draft::access_native(app, chat_id, request)
 }
+
+#[tauri::command(async)]
+pub(crate) fn chat_composer_draft(
+    app: AppHandle, chat_id: Option<String>, request: review_draft::ComposerRequest,
+) -> Result<review_draft::ComposerSnapshot,String> {
+    review_draft::composer_native(app, chat_id, request)
+}
+
 use crate::broker::{self, BrokerState};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager};
 use crate::continuation::Checkpoint;
 use crate::secrets::config_dir;
@@ -198,6 +207,17 @@ pub struct ExecutionEvent {
     pub turn_id: Option<String>,
 }
 
+// Historical ownership is a half-open message interval. It never authorizes
+// the project, and never extends the contiguous context for a new request.
+#[derive(Clone, Serialize, Deserialize, Debug)]
+struct ProjectInterval {
+    root: String,
+    start: usize,
+    end: usize,
+    #[serde(default)]
+    legacy: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Chat {
     pub id: String,
@@ -213,6 +233,11 @@ pub struct Chat {
     pub specialists: Vec<Member>,
     #[serde(default)]
     pub project_roots: Vec<String>,
+    // Display history only. project_roots remains the singleton active target.
+    #[serde(default)]
+    pub project_connections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    project_intervals: Vec<ProjectInterval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_bound_from: Option<usize>,
     #[serde(default)]
@@ -367,6 +392,12 @@ impl ChatsStore {
                     return Err("Chat history uses an unsupported version. The original chats.json was preserved.".into());
                 }
                 store.chats = file.chats;
+                for chat in &mut store.chats {
+                    if let [root] = chat.project_roots.as_slice()
+                        && !chat.project_connections.contains(root) {
+                        chat.project_connections.push(root.clone());
+                    }
+                }
                 store.active_id = file.active_id;
                 store.checkpoints = file.checkpoints;
                 store.review_drafts = file.review_drafts;
@@ -402,17 +433,21 @@ impl ChatsStore {
     }
 
     fn access<R>(write: bool, f: impl FnOnce(&mut Self) -> Result<R, String>) -> Result<R, String> {
+        Self::locked(|store,path| {
+            let result = f(store)?;
+            if write { store.save(path)?; }
+            Ok(result)
+        })
+    }
+
+    fn locked<R>(f: impl FnOnce(&mut Self, &Path) -> Result<R,String>) -> Result<R,String> {
         let dir = config_dir()?;
         let lock = OpenOptions::new().create(true).read(true).write(true).truncate(false)
             .open(dir.join("chats.lock")).map_err(|e| format!("Could not open chat history lock: {e}"))?;
         lock.lock().map_err(|e| format!("Could not lock chat history: {e}"))?;
         let path = dir.join("chats.json");
         let mut store = Self::load(&path)?;
-        let result = f(&mut store)?;
-        if write {
-            store.save(&path)?;
-        }
-        Ok(result)
+        f(&mut store, &path)
     }
 
     pub fn find(&self, id: &str) -> Option<&Chat> {
@@ -443,6 +478,8 @@ impl ChatsStore {
             team: None,
             specialists: Vec::new(),
             project_bound_from: (!project_roots.is_empty()).then_some(0),
+            project_connections: project_roots.clone(),
+            project_intervals: Vec::new(),
             project_roots,
             no_project: false,
             messages: Vec::new(),
@@ -549,7 +586,13 @@ impl ChatsStore {
         message: Option<ChatMessage>,
         checkpoint: Option<&Checkpoint>,
     ) -> Result<(), String> {
-        Self::access(true, |store| {
+        Self::access(true, |store| Self::record_locked(store,id,receipt,message,checkpoint))
+    }
+
+    fn record_locked(
+        store: &mut Self, id: &str, receipt: &AskReceipt,
+        message: Option<ChatMessage>, checkpoint: Option<&Checkpoint>,
+    ) -> Result<(), String> {
             {
                 let chat = store.find(id).ok_or("Conversation was not found.")?;
                 check_write_review(chat, store.checkpoints.get(id), checkpoint, receipt)?;
@@ -591,7 +634,6 @@ impl ChatsStore {
                 store.checkpoints.remove(id);
             }
             Ok(())
-        })
     }
 
     fn put_checkpoint(&mut self, id: &str, checkpoint: &Checkpoint) -> Result<(), String> {
@@ -601,7 +643,11 @@ impl ChatsStore {
             || self.checkpoints.get(id).is_some_and(|saved| saved.turn_id != checkpoint.turn_id) {
             return Err("The saved coding task no longer belongs to this conversation.".into());
         }
-        self.checkpoints.insert(id.into(), checkpoint.clone());
+        let mut next = checkpoint.clone();
+        if self.checkpoints.get(id).is_some_and(|prior| prior.blocked.as_deref() == Some(ATTACH_SETTLING)) {
+            next.blocked = Some(ATTACH_SETTLING.into());
+        }
+        self.checkpoints.insert(id.into(), next);
         Ok(())
     }
 
@@ -680,11 +726,23 @@ impl ChatsStore {
         })
     }
 
+    fn unique_chat(&self, id: &str) -> Result<&Chat, String> {
+        let mut rows = self.chats.iter().filter(|chat| chat.id == id);
+        let chat = rows.next().ok_or("Conversation was not found.")?;
+        if rows.next().is_some() { return Err(PROJECT_CHANGED.into()); }
+        Ok(chat)
+    }
+
+    fn select_checked(&mut self, requested: Option<String>) -> Result<(), String> {
+        if let Some(key) = requested.as_deref().or(self.active_id.as_deref()) {
+            self.unique_chat(key)?.verified_target()?;
+        }
+        if let Some(key) = requested { self.active_id = Some(key); }
+        Ok(())
+    }
+
     pub(crate) fn workspace(id: &str) -> Result<(Option<String>, bool), String> {
-        Self::access(false, |store| {
-            let chat = store.find(id).ok_or("Conversation was not found.")?;
-            Ok((chat.project_roots.first().cloned(), chat.no_project))
-        })
+        Self::access(false, |store| store.unique_chat(id)?.verified_target())
     }
 
     fn output_chat(&self, id: &str) -> Result<&Chat, String> {
@@ -726,7 +784,8 @@ impl ChatsStore {
     pub(crate) fn last_listed_png(id: &str) -> Result<Option<String>, String> {
         Self::access(false, |store| {
             let chat = store.find(id).ok_or("Conversation was not found.")?;
-            let bound_messages = &chat.messages[chat.project_bound_from.unwrap_or(0).min(chat.messages.len())..];
+            let first = chat.switched_project_boundary().or(chat.project_bound_from).unwrap_or(0);
+            let bound_messages = &chat.messages[first.min(chat.messages.len())..];
             let Some(event) = chat.execution.iter().rev().find(|event| event.tool == "list_files"
                 && event.kind == "tool" && event.outcome == "ok"
                 && bound_messages.iter().any(|msg| msg.role == "user" && msg.turn_id.is_some() && msg.turn_id == event.turn_id))
@@ -747,32 +806,9 @@ impl ChatsStore {
     pub(crate) fn workflow_request(id: &str, turn_id: &str) -> Result<Option<WorkflowRequest>, String> {
         Self::access(false, |store| {
             let chat = store.find(id).ok_or("Conversation was not found.")?;
+            chat.check_workflow_project(turn_id)?;
             Ok(chat.workflow_runs.iter().find(|run| run.turn_id == turn_id)
                 .map(|run| run.request.clone()))
-        })
-    }
-
-    /// Advance only the HEAD of the workflow that just committed on its bound
-    /// root. Missing run (auto-attached turn) is a no-op; any mismatch fails closed.
-    pub(crate) fn refresh_workflow_binding(
-        id: &str, turn_id: &str, root: &str, old_head: &str,
-        new_identity: &crate::project::WorktreeIdentity,
-    ) -> Result<(), String> {
-        Self::access(true, |store| {
-            let chat = store.find_mut(id).ok_or("Conversation was not found.")?;
-            let Some(run) = chat.workflow_runs.iter_mut().find(|run| run.turn_id == turn_id) else {
-                return Ok(());
-            };
-            if chat.archived || run.request.workspace_root != root {
-                return Err("The workflow conversation changed before the commit could be recorded.".into());
-            }
-            let bound = run.request.worktree.as_mut()
-                .ok_or("The saved workflow has no worktree binding.")?;
-            if bound.head() != old_head || !bound.same_worktree(new_identity) {
-                return Err("The saved workflow binding changed before the commit could be recorded.".into());
-            }
-            *bound = new_identity.clone();
-            Ok(())
         })
     }
 
@@ -784,6 +820,8 @@ impl ChatsStore {
             Ok(chat.execution.iter().rev()
                 .filter(|event| event.kind == "tool"
                     && event.tool == crate::word_report::CREATE
+                    && (chat.project_intervals.is_empty()
+                        || event.turn_id.as_deref().is_some_and(|id| chat.turn_bound_to_active_project(id)))
                     && matches!(event.outcome.as_str(), "committed_verified" | "target_verified")
                     && event.turn_id.as_deref().unwrap_or("") != exclude_turn)
                 .find_map(|event| {
@@ -797,6 +835,7 @@ impl ChatsStore {
     pub(crate) fn visual_run(id: &str, turn_id: &str) -> Result<(WorkflowRun, Vec<ExecutionEvent>), String> {
         Self::access(false, |store| {
             let chat = store.find(id).ok_or("Conversation was not found.")?;
+            chat.check_workflow_project(turn_id)?;
             let run = chat.workflow_runs.iter().find(|run| run.turn_id == turn_id
                 && run.request.template == WorkflowTemplate::VisualQaV1 && run.request.visual.is_some())
                 .ok_or("The Visual QA run was not found.")?;
@@ -809,6 +848,7 @@ impl ChatsStore {
     pub(crate) fn word_report_for_open(id: &str, turn_id: &str) -> Result<(WorkflowRun, ResearchArtifact), String> {
         Self::access(false, |store| {
             let chat = store.find(id).ok_or("Conversation was not found.")?;
+            chat.check_workflow_project(turn_id)?;
             let run = chat.workflow_runs.iter().find(|run| run.turn_id == turn_id && run.request.word_report())
                 .ok_or("The Word report run was not found.")?;
             let artifact = research_artifact(chat, turn_id).ok_or("The Word report is not verified.")?;
@@ -822,6 +862,7 @@ impl ChatsStore {
             if chat.archived {
                 return Err("Unarchive this conversation before accepting its artifact.".into());
             }
+            chat.check_workflow_project(turn_id)?;
             let run = chat.workflow_runs.iter().find(|run| run.turn_id == turn_id
                 && run.request.template == WorkflowTemplate::ResearchV1)
                 .ok_or("The research run was not found.")?;
@@ -844,6 +885,7 @@ impl ChatsStore {
     pub(crate) fn record_workflow_decision(id: &str, turn_id: &str, mut event: ExecutionEvent) -> Result<(), String> {
         Self::access(true, |store| {
             let chat = store.find_mut(id).ok_or("Conversation was not found.")?;
+            chat.check_workflow_project(turn_id)?;
             if chat.archived || !chat.workflow_runs.iter().any(|run| run.turn_id == turn_id) {
                 return Err("The workflow conversation changed during confirmation.".into());
             }
@@ -870,6 +912,15 @@ impl ChatsStore {
         id: Option<&str>, turn_id: &str, text: String, may_send_while_paused: bool,
         workflow: Option<WorkflowRequest>, checked_root: Option<&str>,
     ) -> Result<(String, Vec<serde_json::Value>), String> {
+        Self::begin_with_draft(id,turn_id,text,may_send_while_paused,workflow,checked_root,None)
+            .map(|(id, history, _)| (id, history))
+    }
+
+    pub(crate) fn begin_with_draft(
+        id: Option<&str>, turn_id: &str, text: String, may_send_while_paused: bool,
+        workflow: Option<WorkflowRequest>, checked_root: Option<&str>,
+        submission: Option<review_draft::Submission<'_>>,
+    ) -> Result<(String, Vec<serde_json::Value>, Option<String>), String> {
         Self::access(true, |store| {
             // A model probe can outlast a workspace switch. Never reactivate
             // the earlier conversation or apply a stale approval on completion.
@@ -892,6 +943,7 @@ is still here.".into());
                 }
             }
             let at = now_ms();
+            let original_chat = id;
             let id = match id {
                 Some(id) => id.to_string(),
                 None => store.new_chat(vec![], at).id,
@@ -915,6 +967,13 @@ is still here.".into());
             if chat.archived {
                 return Err("Unarchive the conversation before sending a message.".into());
             }
+            if submission.is_some() && (turn_id.is_empty()
+                || chat.messages.iter().any(|m| m.turn_id.as_deref() == Some(turn_id))
+                || chat.execution.iter().any(|r| r.turn_id.as_deref() == Some(turn_id))
+                || chat.recorded_turn_ids.iter().any(|id| id == turn_id)
+                || chat.workflow_runs.iter().any(|run| run.turn_id == turn_id)) {
+                return Err("This message already has a saved turn. Check the conversation.".into());
+            }
             let failed: std::collections::HashSet<_> = chat.execution.iter()
                 .filter(|event| event.tool == "turn_ended" && event.outcome == "failed")
                 .filter_map(|event| event.turn_id.as_deref())
@@ -929,7 +988,11 @@ is still here.".into());
                     || (event.kind == "handoff" && event.tool != crate::team::DESKTOP_DELEGATE))
                 .filter_map(|event| event.turn_id.as_deref())
                 .collect();
-            let history = chat.messages.iter()
+            // After switching projects, do not replay earlier roots' responses
+            // as model context, including the tail of a turn that switched.
+            let current = chat.switched_project_boundary().unwrap_or(0);
+            let history = chat.messages[current..].iter()
+                .skip_while(|m| current != 0 && m.role != "user")
                 .filter(|_| !side_turn)
                 .filter(|m| !m.turn_id.as_deref().is_some_and(|turn| local_or_handoff_turns.contains(turn)))
                 .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
@@ -952,8 +1015,20 @@ is still here.".into());
                 model: None, gateway: None, turn_id: Some(turn_id.into()),
             });
             chat.updated_at = at;
+            // One locked replacement publishes the user turn, initial native
+            // receipts and empty marker. A failed write keeps the old draft.
+            let revision = if let Some(submitted) = submission {
+                let sent = chat.messages.last().ok_or("Missing submitted text.")?.text.clone();
+                for receipt in submitted.receipts {
+                    if receipt.turn_id != turn_id || !matches!(receipt.tool.as_str(),"select_model" | "workflow_selected") {
+                        return Err("The saved request does not match this turn.".into());
+                    }
+                    Self::record_locked(store,&id,receipt,None,None)?;
+                }
+                Some(review_draft::consume(store, original_chat, &sent, &submitted)?)
+            } else { None };
             store.active_id = Some(id.clone());
-            Ok((id, history))
+            Ok((id, history, revision))
         })
     }
     // The caller checks the live read grant. Recheck the persisted chat
@@ -1048,18 +1123,97 @@ fn initial_title(message: &str) -> Option<String> {
 }
 
 impl Chat {
-    pub(crate) fn bound_at(&self, index: usize) -> bool {
-        self.project_bound_from.is_some_and(|first| first<=index) && !self.no_project
-            && self.project_roots.len()==1
-    }
-    fn bind_project(&mut self, root: String) -> Result<(), String> {
-        if let Some(saved) = self.project_roots.first() {
-            if saved != &root { return Err("This chat is already pinned to a project.".into()); }
-        } else {
-            self.project_bound_from = Some(self.messages.len());
-            self.project_roots.push(root);
+    fn verified_target(&self) -> Result<(Option<String>, bool), String> {
+        match self.project_roots.as_slice() {
+            [] => Ok((None, self.no_project)),
+            [root] if !self.no_project && !root.trim().is_empty() => Ok((Some(root.clone()), false)),
+            _ => Err(PROJECT_CHANGED.into()),
         }
+    }
+
+    pub(crate) fn bound_at(&self, index: usize) -> bool {
+        self.switched_project_boundary().or(self.project_bound_from).is_some_and(|first| first<=index)
+            && !self.no_project && self.project_roots.len()==1
+    }
+
+    pub(crate) fn switched_project_boundary(&self) -> Option<usize> {
+        let last = self.project_intervals.last()?;
+        let limit = self.messages.len();
+        let mut end = 0;
+        for interval in &self.project_intervals {
+            if interval.start < end || interval.end < interval.start || interval.end > limit {
+                return Some(limit);
+            }
+            end = interval.end;
+        }
+        // An unused pin can be disconnected only with no intervening messages.
+        // Keep subsequent project-free exchanges rather than moving the boundary.
+        if self.no_project && self.project_roots.is_empty() { return Some(last.end); }
+        Some(self.project_bound_from.filter(|first| *first >= end && *first <= limit).unwrap_or(limit))
+    }
+    // Only for encrypted review drafts. Access is still bound separately to
+    // the current account, chat, selected root and verified folder identity.
+    fn review_epoch(&self) -> Option<usize> {
+        if let [root] = self.project_roots.as_slice()
+            && let Some(interval) = self.project_intervals.iter().find(|i| &i.root == root) {
+            return (!interval.legacy).then_some(interval.start);
+        }
+        self.project_bound_from
+    }
+
+    pub(crate) fn turn_bound_to_active_project(&self, turn: &str) -> bool {
+        let [active] = self.project_roots.as_slice() else { return false };
+        if self.no_project || active.is_empty() || turn.is_empty() { return false; }
+        // Legacy single-root receipts retain the old output checks (some
+        // records predate turn-tagged messages). Never infer across a switch.
+        if self.project_intervals.is_empty() && self.project_bound_from.is_none() { return true; }
+        let Some(current) = self.project_bound_from.filter(|n| *n <= self.messages.len()) else { return false };
+        let mut users = self.messages.iter().enumerate().filter(|(_,m)|
+            m.role == "user" && m.turn_id.as_deref() == Some(turn));
+        let Some((index,_)) = users.next() else { return false };
+        if users.next().is_some() { return false; }
+        let mut end = 0;
+        let mut same = index >= current;
+        for interval in &self.project_intervals {
+            if interval.start < end || interval.end < interval.start || interval.end > current {
+                return false;
+            }
+            end = interval.end;
+            if interval.start <= index && index < end { same = &interval.root == active; }
+        }
+        same
+    }
+
+    fn bind_project(&mut self, root: String) -> Result<(), String> {
+        if root.is_empty() || self.project_roots.len() > 1 { return Err(PROJECT_CHANGED.into()); }
+        if let Some(saved) = self.project_roots.first() {
+            if self.no_project { return Err(PROJECT_CHANGED.into()); }
+            if saved == &root { return Ok(()); }
+            let end = self.messages.len();
+            // A legacy pin with no known boundary cannot own earlier messages.
+            let start = self.project_bound_from.unwrap_or(end);
+            if start > end || self.project_intervals.last().is_some_and(|i| i.end > start) {
+                return Err(PROJECT_CHANGED.into());
+            }
+            self.project_intervals.push(ProjectInterval {
+                root: saved.clone(), start, end, legacy: self.project_bound_from.is_none(),
+            });
+            if !self.project_connections.contains(saved) { self.project_connections.push(saved.clone()); }
+        }
+        if !self.project_connections.contains(&root) { self.project_connections.push(root.clone()); }
+        self.project_bound_from = Some(self.messages.len());
+        self.project_roots = vec![root];
         self.no_project = false;
+        Ok(())
+    }
+
+    fn check_workflow_project(&self, turn: &str) -> Result<(), String> {
+        if !self.project_intervals.is_empty()
+            && (!self.turn_bound_to_active_project(turn)
+                || self.workflow_runs.iter().any(|run| run.turn_id == turn
+                    && self.project_roots.first() != Some(&run.request.workspace_root))) {
+            return Err("Switch back to the project that owns this task first.".into());
+        }
         Ok(())
     }
 
@@ -1100,7 +1254,8 @@ impl Chat {
         // A title may have been generated from the first prompt even when a
         // later, unrelated command is the most recent verified step.
         let hide_title = self.execution.iter().any(from_research);
-        let mut entries = self.messages.iter().skip(self.project_bound_from.unwrap_or(0))
+        let first = self.switched_project_boundary().or(self.project_bound_from).unwrap_or(0);
+        let mut entries = self.messages.iter().skip(first)
             .rev().filter(|message| message.role == "user").filter_map(|user| {
             let turn = user.turn_id.as_deref()?;
             let events = self.execution.iter().filter(|event| event.turn_id.as_deref() == Some(turn));
@@ -1134,6 +1289,7 @@ impl Chat {
             };
             Some(ProjectMemoryEntry {
                 chat_id: self.id.clone(), title: if hide_title { "Project research".into() }
+                    else if !self.project_intervals.is_empty() { "Project conversation".into() }
                     else { bounded_text(&self.title, 72) }, turn_id: turn.to_owned(),
                 request, reported_result, verified_steps,
             })
@@ -1234,15 +1390,14 @@ pub fn chat_select(app: AppHandle, id: Option<String>) -> Result<(), String> {
     // while the turn lock is held and inside the same chat-store transaction.
     let turn = ChatsStore::lock_turn().ok();
     ChatsStore::access(id.is_some(), |store| {
-        if let Some(id) = id {
-            store.find(&id).ok_or("Conversation was not found.")?;
-            store.active_id = Some(id);
-        }
+        // Includes startup (no explicit id). Validate before either the active id
+        // or a parked grant can be changed, even during read-only navigation.
+        store.select_checked(id)?;
         if turn.is_some() {
             if let Some(chat) = store.active_id.as_deref().and_then(|id| store.find(id))
                 .filter(|chat| !chat.archived) {
                 let broker_state = app.state::<Mutex<BrokerState>>();
-                if let Some(root) = chat.project_roots.first() {
+                if let [root] = chat.project_roots.as_slice() {
                     let restored = broker::select_session_project(&app, broker_state, root, false)?;
                     // Re-register the pinned git root as a session-scoped
                     // workflow folder so read-only Git tools work on it after a
@@ -1263,6 +1418,7 @@ pub fn chat_select(app: AppHandle, id: Option<String>) -> Result<(), String> {
 }
 
 const PROJECT_CHANGED: &str = "This conversation or project changed. Open it again and review the folder.";
+const ATTACH_SETTLING: &str = "The project changed before this request finished. Review the selected project and start a new request.";
 const KEEP_WORK: &str = "This chat has project work. Keep it connected and start a separate chat without a project.";
 
 // A folder picked by mistake is reversible. Project tools, paused tasks,
@@ -1285,13 +1441,36 @@ fn detachable(chat: &Chat, expected: &str, has_checkpoint: bool) -> Result<(), S
 }
 
 impl ChatsStore {
-    fn detach_project(&mut self, id: &str, root: &str, park: impl FnOnce() -> Result<(),String>) -> Result<Chat,String> {
+    /// Advance only the HEAD of the workflow that just committed on its bound
+    /// root. Missing run (auto-attached turn) is a no-op; any mismatch fails closed.
+    pub(crate) fn refresh_workflow_binding(
+        id: &str, turn_id: &str, root: &str, old_head: &str,
+        new_identity: &crate::project::WorktreeIdentity,
+    ) -> Result<(), String> {
+        Self::access(true, |store| {
+            let chat = store.find_mut(id).ok_or("Conversation was not found.")?;
+            let Some(run) = chat.workflow_runs.iter_mut().find(|run| run.turn_id == turn_id) else {
+                return Ok(());
+            };
+            if chat.archived || run.request.workspace_root != root {
+                return Err("The workflow conversation changed before the commit could be recorded.".into());
+            }
+            let bound = run.request.worktree.as_mut()
+                .ok_or("The saved workflow has no worktree binding.")?;
+            if bound.head() != old_head || !bound.same_worktree(new_identity) {
+                return Err("The saved workflow binding changed before the commit could be recorded.".into());
+            }
+            *bound = new_identity.clone();
+            Ok(())
+        })
+    }
+
+    fn detach_project(&mut self, id: &str, root: &str) -> Result<Chat,String> {
         let chat = self.output_chat(id)?;
         detachable(chat, root, self.checkpoints.contains_key(id))?;
-        // Do not revoke remembered access or cancel an approved/queued write.
-        park()?;
         let chat = self.find_mut(id).ok_or(PROJECT_CHANGED)?;
         chat.project_roots.clear();
+        chat.project_connections.retain(|path| path != root);
         chat.project_bound_from = None;
         chat.no_project = true;
         chat.updated_at = now_ms();
@@ -1320,14 +1499,99 @@ fn confirm_project_binding(
     Ok(())
 }
 
-fn check_chat_binding(store:&ChatsStore,id:&str,root:&str) -> Result<(),String> {
-    if !store.output_chat(id)?.project_roots.is_empty() { return Err(PROJECT_CHANGED.into()); }
-    if let Some(saved)=store.checkpoints.get(id) {
-        match saved.root.as_deref() {
-            Some(workspace) if workspace!=root => return Err("This task uses a different project.".into()),
-            None if !saved.needs_workspace() => return Err("Resume or end the paused task first.".into()),
-            _ => {}
+#[derive(Clone, Copy)]
+struct AttachCall<'a> { turn: &'a str, call: &'a str, write: bool, cancel: &'a AtomicBool }
+
+fn check_attach_cancelled(call: Option<AttachCall<'_>>) -> Result<(),String> {
+    if call.is_some_and(|request| request.cancel.load(Ordering::Acquire)) {
+        return Err("cancelled".into());
+    }
+    Ok(())
+}
+
+fn expected_project(chat: &Chat, expected: Option<&str>, target: &str) -> Result<bool,String> {
+    if target.is_empty() || chat.archived { return Err(PROJECT_CHANGED.into()); }
+    match chat.project_roots.as_slice() {
+        [] if expected.is_none() => Ok(false),
+        [old] if !old.is_empty() && !chat.no_project
+            && (expected == Some(old.as_str()) || (old == target && expected.is_none())) => Ok(old == target),
+        _ => Err(PROJECT_CHANGED.into()),
+    }
+}
+
+// A native attach call may finish its own exact, final pending request. A
+// renderer cannot supply this exception or use it to redirect paused work.
+fn matching_attach(saved: &Checkpoint, request: AttachCall<'_>, current: Option<&str>) -> bool {
+    saved.turn_id == request.turn && saved.root.as_deref() == current
+        && matches!(saved.pending.as_slice(), [id] if id == request.call)
+        && saved.in_flight.as_ref().is_some_and(|f|
+            f.tool == "attach_project" && f.id == request.call && f.edit.is_none() && f.relative_path.is_none()
+            && !f.approved && !f.apply_started && f.effect.is_none())
+        && saved.verified_edits.is_empty() && saved.verified_effects.is_empty()
+        && saved.blocked.is_none() && saved.specialist.is_none()
+        // Pinned Build creates a default plan before any tools run. Only
+        // that pristine placeholder may settle with the attachment.
+        && saved.workbench_plan.as_ref().is_none_or(|plan| plan == &crate::workbench_plan::PlanState::default())
+        && !saved.waiting_for_workspace && saved.engineering_state.is_none() && saved.restart_test.is_none()
+}
+
+fn check_chat_binding(
+    store: &ChatsStore, id: &str, expected: Option<&str>, root: &str, call: Option<AttachCall<'_>>,
+) -> Result<(u64,u64,usize,usize,bool),String> {
+    check_attach_cancelled(call)?;
+    let chat = store.output_chat(id)?;
+    let same = expected_project(chat,expected,root)?;
+    if chat.resume.is_some() || store.chats.iter().filter(|c| c.id == id).count() != 1 {
+        return Err(PROJECT_CHANGED.into());
+    }
+    if let Some(req) = call {
+        if req.turn.trim().is_empty() || req.call.trim().is_empty()
+            || chat.recorded_turn_ids.iter().any(|id| id == req.turn)
+            || chat.workflow_runs.iter().any(|run| run.turn_id == req.turn)
+            || !chat.messages.last().is_some_and(|m| m.role == "user" && m.turn_id.as_deref() == Some(req.turn))
+            || !chat.execution.last().is_some_and(|e|
+                e.turn_id.as_deref() == Some(req.turn) && e.kind == "tool_start" && e.actor == "agent"
+                && e.tool == "attach_project" && e.outcome == "started"
+                && serde_json::from_str::<serde_json::Value>(&e.details).is_ok_and(|v| v["call_id"] == req.call)) {
+            return Err(PROJECT_CHANGED.into());
         }
+    }
+    if let Some(saved) = store.checkpoints.get(id) {
+        let allowed = match call {
+            Some(req) => matching_attach(saved,req,chat.project_roots.first().map(String::as_str)),
+            None => match saved.root.as_deref() {
+                Some(workspace) => workspace == root && (chat.project_roots.is_empty() || same),
+                None => chat.project_roots.is_empty() && saved.needs_workspace(),
+            },
+        };
+        if !allowed { return Err("Resume or end the paused task in its original project first.".into()); }
+    }
+    if chat.execution.iter().rev().find(|e| e.kind == "approval").is_some_and(|e|
+        matches!(e.outcome.as_str(), "awaiting_review" | "awaiting_confirmation" | "applying" | "confirmed")
+        && !e.turn_id.as_ref().is_some_and(|turn| chat.recorded_turn_ids.contains(turn))) {
+        return Err("Resolve the pending approval before changing projects.".into());
+    }
+    Ok((chat.created_at,chat.updated_at,chat.messages.len(),chat.execution.len(),same))
+}
+
+fn confirm_target(
+    id: &str, old: Option<&str>, root: &str, read_only: bool,
+    confirm: impl FnOnce(&str,&str) -> bool,
+) -> Result<(),String> {
+    if old.is_none() && !read_only { return confirm_project_binding(id,root,false,confirm); }
+    if [id,old.unwrap_or("No project"),root].iter().any(|s| s.is_empty() || s.chars().any(|c|
+        c.is_control() || matches!(c,'\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))) {
+        return Err(PROJECT_CHANGED.into());
+    }
+    let before = old.unwrap_or("No project");
+    let permission = if read_only {
+        "Allow reading this project for this session. Existing permissions are unchanged."
+    } else {
+        "Future requests use the selected folder's existing permissions. File changes still require approval."
+    };
+    let message = format!("Change the active project for this conversation?\n\nConversation: {id}\nFrom: {before}\nTo: {root}\n\n{permission}\nPrevious messages and files stay intact.");
+    if !confirm(&message,"Ask PAIGE · Change project") {
+        return Err("Project selection cancelled. The conversation is unchanged.".into());
     }
     Ok(())
 }
@@ -1335,79 +1599,117 @@ fn check_chat_binding(store:&ChatsStore,id:&str,root:&str) -> Result<(),String> 
 #[tauri::command(async)]
 pub fn chat_pin_workspace(
     app:AppHandle, window:tauri::WebviewWindow, id:Option<String>, root:String,
-    detach:Option<bool>, open_folder:Option<bool>,
+    detach:Option<bool>, open_folder:Option<bool>, expected_root:Option<String>,
 ) -> Result<Chat,String> {
-    pin_workspace(app, window, id, root, detach, open_folder, None)
+    pin_workspace_controlled(app, window, id, root, detach, open_folder, expected_root, None)
 }
 
 // A model-requested binding in a Go turn must recheck its round authority
 // before the project association is written.
+#[allow(dead_code)]
 pub(crate) fn chat_pin_workspace_for_turn(
     app: AppHandle, window: tauri::WebviewWindow, id: Option<String>, root: String,
     detach: Option<bool>, open_folder: Option<bool>,
     authorize_effect: &dyn Fn() -> Result<(), String>,
 ) -> Result<Chat, String> {
-    pin_workspace(app, window, id, root, detach, open_folder, Some(authorize_effect))
+    pin_workspace_controlled(app, window, id, root, detach, open_folder, None, Some(authorize_effect))
 }
 
-fn pin_workspace(
-    app:AppHandle, window:tauri::WebviewWindow, id:Option<String>, root:String,
-    detach:Option<bool>, open_folder:Option<bool>,
-    authorize_effect:Option<&dyn Fn() -> Result<(), String>>,
+fn pin_workspace_controlled(
+    app: AppHandle, window: tauri::WebviewWindow, id: Option<String>, root: String,
+    detach: Option<bool>, open_folder: Option<bool>, expected_root: Option<String>,
+    authorize_effect: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<Chat,String> {
     let _turn=ChatsStore::lock_turn()?;
     let state=app.state::<Mutex<BrokerState>>();
-    let detach=detach.unwrap_or(false);
     let open=open_folder.unwrap_or(false);
-    if detach {
-        let id=id.as_deref().filter(|_|!open).ok_or(PROJECT_CHANGED)?;
+    if detach.unwrap_or(false) {
+        let id=id.as_deref().filter(|_| !open && expected_root.as_deref()==Some(root.as_str())).ok_or(PROJECT_CHANGED)?;
         ChatsStore::access(false, |store| {
             detachable(store.output_chat(id)?, &root,store.checkpoints.contains_key(id))
         })?;
         let previous=broker::preflight_chat_binding(state.inner())?;
         confirm_project_binding(id,&root,true,broker::native_confirm)?;
-        return ChatsStore::access(true, |store| {
-            store.detach_project(id,&root, || broker::park_chat_binding(state.inner(),&root,previous.as_ref()))
+        if let Some(authorize) = authorize_effect { authorize()?; }
+        return ChatsStore::locked(|store,file| {
+            broker::park_chat_binding(state.inner(),&root,previous.as_ref(),|| {
+                let detached = store.detach_project(id,&root)?;
+                store.save(file)?;
+                Ok(detached)
+            })
         });
     }
-    if let Some(id)=id.as_deref() {
-        let chat=ChatsStore::read_outputs(id,|chat|Ok(chat.clone()))?;
-        if !chat.project_roots.is_empty() {
-            let active=broker::broker_status(state.clone());
-            return if matches!(chat.project_roots.as_slice(), [bound] if bound==&root)
-                && !chat.no_project && active.read && active.root.as_deref()==Some(root.as_str()) {
-                Ok(chat)
-            } else { Err("This chat already has a project. Review its access first.".into()) }
+    bind_target(&app,&window,id.as_deref(),&root,expected_root.as_deref(),open,None,authorize_effect)
+}
+
+pub(crate) fn attach_for_turn(
+    app: AppHandle, window: tauri::WebviewWindow, id: &str, root: String,
+    expected_root: Option<String>, turn_id: &str, call_id: &str, write: bool, cancel: &AtomicBool,
+    authorize_effect: &dyn Fn() -> Result<(), String>,
+) -> Result<Chat,String> {
+    let _turn = ChatsStore::lock_turn()?;
+    bind_target(&app,&window,Some(id),&root,expected_root.as_deref(),true,
+        Some(AttachCall { turn:turn_id, call:call_id, write, cancel }), Some(authorize_effect))
+}
+
+fn bind_target(
+    app: &AppHandle, window: &tauri::WebviewWindow, id: Option<&str>, root: &str,
+    expected: Option<&str>, open: bool, call: Option<AttachCall<'_>>,
+    authorize_effect: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<Chat,String> {
+    check_attach_cancelled(call)?;
+    let state = app.state::<Mutex<BrokerState>>();
+    let (canonical,path,folder) = crate::project::chat_folder(root)?;
+    let read_only = call.is_some_and(|req| !req.write);
+    let checked = broker::prepare_chat_binding(state.inner(),&canonical,&folder,call.is_some_and(|req| req.write))?;
+    let Some(id) = id else {
+        // A draft is created on first send only, against its exact, already
+        // authorized target. A bookmark or parked grant cannot start a chat.
+        if open || expected.is_some() || path != root || !checked.active() {
+            return Err("Authorize the project before pinning it to this chat.".into());
         }
-        let previous=broker::preflight_chat_binding(state.inner())?;
-        let (canonical,path,folder)=crate::project::chat_folder(&root)?;
-        let needs_access=previous.as_ref()!=Some(&canonical);
-        if !open && needs_access {return Err("Authorize this project first.".into());}
-        ChatsStore::access(false,|store|check_chat_binding(store,id,&path))?;
-        confirm_project_binding(id,&path,false,broker::native_confirm)?;
-        let remember=if needs_access {
-            Some(crate::project::chat_folder_access(&window,&path)?)
-        } else { None };
-        let chat=ChatsStore::access(true,|store| {
-            // Recheck the active conversation after both prompts. No selected
-            // grant is changed by a stale selection or declined confirmation.
-            check_chat_binding(store,id,&path)?;
-            if let Some(authorize)=authorize_effect { authorize()?; }
-            let chat=store.find_mut(id).ok_or(PROJECT_CHANGED)?;
-            chat.bind_project(path.clone())?;
-            broker::activate_chat_binding(state.inner(),previous,canonical.clone(),folder,remember)?;
-            Ok(chat.clone())
-        })?;
-        crate::project::register_open_folder(&app,&canonical,&path);
-        return Ok(chat);
+        return ChatsStore::locked(|store,file| {
+            let chat = store.new_chat(vec![path],now_ms());
+            broker::activate_chat_binding(state.inner(),checked,canonical,folder,None,false,||store.save(file))?;
+            Ok(chat)
+        });
+    };
+    let check = |store: &mut ChatsStore| check_chat_binding(store,id,expected,&path,call);
+    let before = ChatsStore::access(false,check)?;
+    if !open && checked.needs_access() { return Err("Authorize this project first.".into()); }
+    // A picker-initiated fresh connection shows both decisions in one
+    // native dialog. Model-initiated actions retain their separate approvals.
+    let combined = call.is_none() && open && checked.needs_access();
+    if !combined && (!before.4 || !checked.active()) {
+        check_attach_cancelled(call)?;
+        confirm_target(id,expected,&path,read_only,broker::native_confirm)?;
     }
-    if open {return Err(PROJECT_CHANGED.into());}
-    // An unpersisted draft is still pinned on its first send only.
-    let active=broker::broker_status(state);
-    if !active.read || active.root.as_deref()!=Some(root.as_str()) {
-        return Err("Authorize the project before pinning it to this chat.".into());
-    }
-    ChatsStore::access(true,|store| Ok(store.new_chat(vec![root],now_ms())))
+    let remember = if checked.needs_access() {
+        check_attach_cancelled(call)?;
+        // A model's read request never creates a durable write-capable grant.
+        Some(if read_only { false } else { crate::project::chat_folder_access(window,&path,combined.then_some((id,expected)))? })
+    } else { None };
+    let chat = ChatsStore::locked(|store,file| {
+        if check(store)? != before { return Err(PROJECT_CHANGED.into()); }
+        let chat = store.find_mut(id).ok_or(PROJECT_CHANGED)?;
+        if let Some(authorize) = authorize_effect { authorize()?; }
+        chat.bind_project(path.clone())?;
+        if !before.4 { chat.updated_at = now_ms(); }
+        let result = chat.clone();
+        // An interrupted switch cannot resume its old tool queue under a
+        // different grant. Normal terminal publication removes this checkpoint.
+        if call.is_some() && !before.4 && let Some(saved) = store.checkpoints.get_mut(id) {
+            saved.blocked = Some(ATTACH_SETTLING.into());
+        }
+        broker::activate_chat_binding(state.inner(),checked,canonical.clone(),folder,remember,read_only,
+            || {
+                check_attach_cancelled(call)?;
+                if before.4 { Ok(()) } else { store.save(file) }
+            })?;
+        Ok(result)
+    })?;
+    crate::project::register_open_folder(app,&canonical,&path);
+    Ok(chat)
 }
 
 #[tauri::command]
@@ -1533,6 +1835,134 @@ mod tests {
 
 
     #[test]
+    fn invalid_selection_does_not_activate_or_restore_any_folder() {
+        let mut s = fresh_store();
+        let active = s.active_id.clone();
+        let id = s.chats.iter().find(|c| !c.project_roots.is_empty()).unwrap().id.clone();
+        s.find_mut(&id).unwrap().project_roots.push("second".into());
+        assert!(s.select_checked(Some(id.clone())).is_err());
+        assert_eq!(s.active_id,active);
+        s.active_id=Some(id.clone());
+        assert!(s.select_checked(None).is_err());
+        let c = s.find_mut(&id).unwrap();
+        c.project_roots.pop();
+        c.no_project=true;
+        assert!(s.select_checked(None).is_err());
+        s.find_mut(&id).unwrap().no_project=false;
+        assert!(s.select_checked(None).is_ok());
+        s.chats.push(s.find(&id).unwrap().clone());
+        assert!(s.select_checked(None).is_err());
+    }
+
+    #[test]
+    fn upgrade_legacy_chat_and_reopen_with_two_projects() {
+        let dir = std::env::temp_dir().join(format!("paige-switch-v1-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("chats.json");
+        let mut source = fresh_store();
+        source.review_drafts.insert("fixture".into(),"opaque-draft".into());
+        source.save(&file).unwrap();
+        let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for row in old["chats"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("project_connections");
+        }
+        fs::write(&file,serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut migrated = ChatsStore::load(&file).unwrap();
+        let chat = migrated.chats.iter_mut().find(|c| !c.project_roots.is_empty()).unwrap();
+        let first = chat.project_roots[0].clone();
+        let id = chat.id.clone();
+        assert_eq!(chat.project_connections, [first.clone()]);
+        chat.bind_project("B".into()).unwrap();
+        migrated.save(&file).unwrap();
+        let after = ChatsStore::load(&file).unwrap();
+        assert_eq!(after.review_drafts, source.review_drafts);
+        assert_eq!(after.active_id, source.active_id);
+        let mut reopened = after.find(&id).unwrap().clone();
+        assert_eq!(reopened.project_connections,[first.clone(), "B".to_owned()]);
+        assert_eq!(reopened.verified_target().unwrap(),(Some("B".into()),false));
+        reopened.no_project = true;
+        assert!(reopened.verified_target().is_err());
+        reopened.no_project = false;
+        reopened.project_roots.push(first);
+        assert!(reopened.verified_target().is_err());
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn project_history_round_trips_without_crossing_message_partitions() {
+        let mut store = fresh_store();
+        let id = store.active_id.clone().unwrap();
+        let chat = store.find_mut(&id).unwrap();
+        for (target,turn) in [("A","before"),("B","middle"),("A","after")] {
+            chat.bind_project(target.into()).unwrap();
+            for role in ["user","assistant"] {
+                chat.messages.push(serde_json::from_value(serde_json::json!({
+                    "turn_id": turn, "role": role, "text": turn
+                })).unwrap());
+            }
+        }
+        let reloaded: Chat = serde_json::from_slice(&serde_json::to_vec(chat).unwrap()).unwrap();
+        assert_eq!(reloaded.project_connections, ["A","B"]);
+        assert_eq!(reloaded.project_roots, ["A"]);
+        assert_eq!(reloaded.messages, chat.messages);
+        assert_eq!(reloaded.switched_project_boundary(),Some(4));
+        assert_eq!(reloaded.review_epoch(),Some(0));
+        assert!(reloaded.turn_bound_to_active_project("before"));
+        assert!(!reloaded.turn_bound_to_active_project("middle"));
+        assert!(reloaded.turn_bound_to_active_project("after"));
+        assert!(!reloaded.bound_at(0));
+        assert!(reloaded.bound_at(4));
+    }
+
+    #[test]
+    fn model_switch_requires_the_saved_user_turn_and_native_call() {
+        let mut store = fresh_store();
+        let id = store.active_id.clone().unwrap();
+        let chat = store.find_mut(&id).unwrap();
+        chat.bind_project("A".into()).unwrap();
+        chat.messages.push(serde_json::from_value(serde_json::json!({
+            "turn_id":"one","role":"user","text":"Connect B"
+        })).unwrap());
+        chat.execution.push(serde_json::from_value(serde_json::json!({
+            "timestamp":1,"turn_id":"one","kind":"tool_start","tool":"attach_project",
+            "gateway":"sovereign","model":"fixture","summary":"Tool request recorded",
+            "outcome":"started","actor":"agent","details":"{\"call_id\":\"fixture\"}"
+        })).unwrap());
+        let cancel = AtomicBool::new(false);
+        let call = AttachCall { turn:"one", call:"fixture", write:false, cancel:&cancel };
+        let valid = |store:&ChatsStore| check_chat_binding(store,&id,Some("A"),"B",Some(call)).is_ok();
+        assert!(valid(&store));
+        cancel.store(true,Ordering::Release);
+        assert!(!valid(&store));
+        cancel.store(false,Ordering::Release);
+        assert!(check_chat_binding(&store,&id,Some("A"),"B",Some(AttachCall { call:"other", ..call })).is_err());
+        let mut saved = Checkpoint::new("one", crate::gateway::ModelCandidate {
+            id:"auto/best-free".into(),gateway:"omniroute".into(),coding_tier:4,tools:true,
+            context_bytes:128_000,reasoning_supported:false,reasoning_levels:Vec::new(),vision_supported:false,
+        },Some("A".into()),vec![]);
+        saved.pending.push("fixture".into());
+        saved.workbench_plan = Some(Default::default());
+        saved.in_flight = Some(crate::continuation::InFlight {
+            id:"fixture".into(), tool:"attach_project".into(), relative_path:None,
+            edit:None, approved:false, apply_started:false, effect:None,
+        });
+        store.checkpoints.insert(id.clone(), saved);
+        assert!(valid(&store));
+        store.checkpoints.get_mut(&id).unwrap().workbench_plan.as_mut().unwrap()
+            .record_read("A",&serde_json::json!({"path":"file.txt","sha256":"a".repeat(64)}));
+        assert!(!valid(&store));
+        store.checkpoints.remove(&id);
+        store.find_mut(&id).unwrap().execution[0].actor = "@other".into();
+        assert!(!valid(&store));
+        store.find_mut(&id).unwrap().execution[0].actor = "agent".into();
+        store.find_mut(&id).unwrap().recorded_turn_ids.push("one".into());
+        assert!(!valid(&store));
+        store.active_id = None;
+        assert!(check_chat_binding(&store,&id,Some("A"),"B",None).is_err());
+    }
+
+    #[test]
     fn detach_only_active_expected_project_and_preserve_every_message() {
         let mut store=fresh_store();
         let other=store.chats[1].clone();
@@ -1545,18 +1975,17 @@ mod tests {
         chat.recorded_turn_ids.push("saved".into());
         chat.bind_project(root.into()).unwrap();
         let before=chat.clone();
-        assert!(store.detach_project(&other.id,r"C:\repo",|| panic!()).is_err());
-        assert!(store.detach_project(&id,r"C:\wrong",|| panic!()).is_err());
-        assert!(store.detach_project(&id,root,||Err("Pending write".into())).is_err());
+        assert!(store.detach_project(&other.id,r"C:\repo").is_err());
+        assert!(store.detach_project(&id,r"C:\wrong").is_err());
         assert_eq!(store.find(&id).unwrap().project_roots,before.project_roots);
-        let detached=store.detach_project(&id,root,||Ok(())).unwrap();
+        let detached=store.detach_project(&id,root).unwrap();
         assert_eq!(detached.id,id);
         assert_eq!(detached.recorded_turn_ids,before.recorded_turn_ids);
         assert_eq!(detached.messages,before.messages);
         assert_eq!(detached.execution,before.execution);
         assert!(detached.project_roots.is_empty() && detached.no_project && detached.project_bound_from.is_none());
         assert_eq!(serde_json::to_value(&other).unwrap(),serde_json::to_value(store.find(&other.id).unwrap()).unwrap());
-        assert!(store.detach_project(&id,root,||panic!()).is_err());
+        assert!(store.detach_project(&id,root).is_err());
         let reloaded: Chat=serde_json::from_slice(&serde_json::to_vec(&detached).unwrap()).unwrap();
         assert_eq!(reloaded.messages,before.messages);
         assert!(reloaded.no_project && reloaded.project_roots.is_empty());
@@ -1573,7 +2002,8 @@ mod tests {
             context_bytes:128_000,reasoning_supported:false,reasoning_levels:Vec::new(),vision_supported:false,
         },Some(root.into()),vec![]);
         store.checkpoints.insert(id.clone(),checkpoint);
-        assert!(store.detach_project(&id,root,||panic!()).is_err());
+        assert!(check_chat_binding(&store,&id,Some(root),r"C:\other",None).is_err());
+        assert!(store.detach_project(&id,root).is_err());
         assert!(store.checkpoints.remove(&id).is_some());
         let mut chat = store.find(&id).unwrap().clone();
         chat.execution.push(ExecutionEvent {

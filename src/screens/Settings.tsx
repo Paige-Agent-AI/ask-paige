@@ -1,3 +1,4 @@
+import { scopeEntities, stopAccessPrompt } from "../ask/scopeEntities";
 import { MemorySettings } from "./MemorySettings";
 import { useContext, useEffect, useState } from "react";
 import { OwnerContext } from "../components/ownerContext";
@@ -24,6 +25,7 @@ interface ScopeGrant {
   granted_at: number;
   confirmed_via: string;
   full_access?: boolean;
+  session_only?: boolean;
 }
 
 interface ScopeStatus {
@@ -33,16 +35,10 @@ interface ScopeStatus {
   profile_root: string | null;
 }
 
-const scopeEntities = [
-  { id: "personal", name: "Personal" },
-  { id: "paige-agent-ai", name: "PAIGE Agent AI Inc." },
-  { id: "coreconnect", name: "CoreConnect Technology Inc." },
-];
-
 const scopeModes: { value: ScopeMode; label: string; detail: string }[] = [
-  { value: "observe", label: "Observe", detail: "Read-only inspection inside granted roots. No writes, no terminal, no effectful tools." },
-  { value: "selected", label: "Selected Resources", detail: "Only the roots you grant below, each with its own read/write permissions." },
-  { value: "full", label: "Full Computer Access", detail: "Ordinary operations across your user profile and added roots, within your Windows account's own permissions. UAC prompts still apply; sensitive actions still ask." },
+  { value: "observe", label: "Observe", detail: "PAIGE can read approved folders. File edits and terminal commands are paused." },
+  { value: "selected", label: "Selected Resources", detail: "You choose which folders PAIGE can read or edit." },
+  { value: "full", label: "Full Computer Access", detail: "Ordinary operations across your user profile and added folders, within your Windows account's own permissions. UAC prompts still apply; sensitive actions still ask." },
 ];
 
 function ComputerAccess() {
@@ -56,7 +52,12 @@ function ComputerAccess() {
     try { setScope(await invoke<ScopeStatus>("scope_status")); setError(null); }
     catch (e) { setError(String(e)); }
   };
-  useEffect(() => { void refresh(); }, []);
+  useEffect(() => {
+    void refresh();
+    const reload = () => { void refresh(); };
+    window.addEventListener("paige-scope-changed", reload);
+    return () => window.removeEventListener("paige-scope-changed", reload);
+  }, []);
 
   const run = async (action: () => Promise<ScopeStatus>) => {
     if (busy) return;
@@ -66,7 +67,10 @@ function ComputerAccess() {
       // The rail's trust dot follows real scope changes, not navigation.
       window.dispatchEvent(new CustomEvent("paige-scope-changed"));
     }
-    catch (e) { setError(String(e)); }
+    catch (e) {
+      await refresh();
+      setError(String(e));
+    }
     finally { setBusy(false); }
   };
 
@@ -96,7 +100,7 @@ function ComputerAccess() {
       <div className="settings-scope-body">
       {scope?.store_unsupported && (
         <p className="settings-scope-error" role="alert">
-          The saved scope registry could not be read and was preserved. Remove scope.json in the app config folder to start a fresh one.
+          PAIGE couldn’t verify saved folder permissions. Your settings were preserved. New access is paused until they can be verified.
         </p>
       )}
       <div className="settings-row" role="group" aria-label="Computer Access mode">
@@ -116,11 +120,11 @@ function ComputerAccess() {
       </p>
       <div className="settings-scope-block">
         <div className="settings-scope-head">
-          <strong>Granted roots</strong>
+          <strong>Approved folders</strong>
           <div className="settings-scope-actions">
             <label>
               Workspace
-              <select value={entity} onChange={(e) => setEntity(e.target.value)} aria-label="Owning workspace for new roots">
+              <select value={entity} onChange={(e) => setEntity(e.target.value)} aria-label="Workspace for new folders">
                 {scopeEntities.map((option) => (
                   <option key={option.id} value={option.id}>{option.name}</option>
                 ))}
@@ -131,7 +135,7 @@ function ComputerAccess() {
               <input value={customName} maxLength={80} placeholder="Workspace name"
                 aria-label="New workspace name" onChange={(e) => setCustomName(e.target.value)} />
             )}
-            <Button size="sm" onClick={addRoot} disabled={busy || (entity === "custom" && !customName.trim())}>Add root…</Button>
+            <Button size="sm" onClick={addRoot} disabled={busy || (entity === "custom" && !customName.trim())}>Add folder…</Button>
           </div>
         </div>
         <ul className="settings-scope-list">
@@ -147,6 +151,7 @@ function ComputerAccess() {
                 {grant.entity_name}
               </span>
               <span className="settings-scope-rights" aria-label="Granted permissions">
+                {grant.session_only && <em>until PAIGE closes</em>}
                 {grant.read && <em>read</em>}
                 {grant.write && <em>write</em>}
                 {grant.full_access && <em title="Created by Full Computer Access; withdrawn when you leave that mode">full scope</em>}
@@ -158,7 +163,7 @@ function ComputerAccess() {
             </li>
           ))}
           {scope && scope.grants.length === 0 && (
-            <li className="settings-scope-empty">No roots are granted. PAIGE cannot touch any folder until you add one.</li>
+            <li className="settings-scope-empty">No folders connected. Choose a folder here or from a chat.</li>
           )}
         </ul>
       </div>
@@ -166,11 +171,11 @@ function ComputerAccess() {
         <strong>Emergency stop</strong>
         <Button size="sm" variant="secondary" disabled={busy}
           onClick={() => {
-            if (window.confirm("Stop PAIGE's file and terminal access now? This switches to Observe mode and stops running terminal work. Any granted roots stay listed; if you later switch back to Selected Resources, their permissions return.")) {
+            if (window.confirm(stopAccessPrompt)) {
               void run(() => invoke<ScopeStatus>("scope_revoke_all"));
             }
           }}>
-          Revoke active access
+          Stop and switch to Observe
         </Button>
       </div>
       {error && <p className="settings-scope-error" role="alert">{error}</p>}

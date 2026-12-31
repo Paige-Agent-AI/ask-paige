@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use crate::project_access::FolderIdentity;
 use tauri::{AppHandle, Manager};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -47,6 +48,9 @@ pub struct ProjectGrant {
     pub revoked: bool,
     #[serde(skip)]
     workflow_only: bool,
+    // A path or a project label alone is never a session Git grant.
+    #[serde(skip)]
+    workflow_identity: Option<FolderIdentity>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -276,33 +280,71 @@ fn validate_git_root(state: &ProjectState, root: &str) -> Result<PathBuf, String
     Ok(canon)
 }
 
-/// Read-only Git commands may run against the workspace pinned to the active
-/// chat, including roots registered as workflow-only session folders that the
-/// stricter owner-grant boundary deliberately excludes. Mutating Git commands
-/// keep `validate_git_root`.
-fn validate_git_read_root(state: &ProjectState, root: &str) -> Result<PathBuf, String> {
-    let p = PathBuf::from(root);
-    let canon = std::fs::canonicalize(&p)
-        .map_err(|e| format!("path is inaccessible: {e}"))?;
-    let canon_display = display_path(&canon);
-    let allowed = state.grants.values().filter(|g| !g.revoked).any(|g| {
-        // Canonicalize the grant root so 8.3 short names (e.g. RUNNER~1 on CI)
-        // resolve to the same full path as `canon`.
-        let grant_canon = std::fs::canonicalize(&g.root).unwrap_or_else(|_| PathBuf::from(&g.root));
-        let grant_root = display_path(&grant_canon);
-        Path::new(&canon_display).starts_with(Path::new(&grant_root))
-    });
-    if !allowed {
-        return Err("project root is not authorized".to_string());
+type GitReadRoot = (PathBuf, Option<std::fs::File>);
+
+fn live_workflow_folder(root: &Path, expected: Option<&FolderIdentity>) -> Result<std::fs::File, String> {
+    checked_workflow_folder(root, expected, |held| crate::broker::with_project_scope(root, held, |_| Ok(())))
+}
+
+fn checked_workflow_folder(
+    root: &Path, expected: Option<&FolderIdentity>, scope: impl FnOnce(&std::fs::File) -> Result<(), String>,
+) -> Result<std::fs::File, String> {
+    let held = crate::broker::hold_project_directory(root)?;
+    if let Some(expected) = expected && &FolderIdentity::read(&held)? != expected {
+        return Err("The Git folder changed. Review project access.".into());
     }
+    scope(&held)?;
+    Ok(held)
+}
+
+fn verified_workflow(grant: &ProjectGrant, canon: &Path) -> Result<std::fs::File, String> {
+    if grant.revoked || !grant.workflow_only || !grant.root.eq_ignore_ascii_case(&display_path(canon)) {
+        return Err("This project no longer has workflow access.".into());
+    }
+    let expected = grant.workflow_identity.as_ref().ok_or("Open the project again to verify its folder.")?;
+    live_workflow_folder(canon, Some(expected))
+}
+
+fn workflow_live(grant: &ProjectGrant) -> bool {
+    std::fs::canonicalize(&grant.root).is_ok_and(|root| verified_workflow(grant, &root).is_ok())
+}
+
+fn prune_workflows(state: &mut ProjectState, stop: bool, live: impl Fn(&ProjectGrant) -> bool) {
+    state.grants.retain(|_, grant| !grant.workflow_only || (!stop && live(grant)));
+}
+
+pub(crate) fn retire_workflow(app: &AppHandle, root: &str) {
+    let state = app.state::<Mutex<ProjectState>>();
+    prune_workflows(&mut state.lock().unwrap(), false, |g| !g.root.eq_ignore_ascii_case(root));
+}
+
+pub(crate) fn prune_workflow_grants(app: &AppHandle, stop: bool) {
+    let state = app.state::<Mutex<ProjectState>>();
+    prune_workflows(&mut state.lock().unwrap(), stop, workflow_live);
+}
+
+/// A workflow-only row authorizes inspection of the exact registered
+/// directory only while the owner still allows it. Hold it throughout Git.
+/// Independently granted Git projects retain their existing boundary.
+fn validate_git_read_root(state: &ProjectState, root: &str) -> Result<GitReadRoot, String> {
+    let canon = std::fs::canonicalize(root)
+        .map_err(|e| format!("path is inaccessible: {e}"))?;
     if !canon.is_dir() {
         return Err("path is not a directory".to_string());
     }
-    Ok(canon)
+    let display = display_path(&canon);
+    if let Some(grant) = state.grants.values().find(|g| g.workflow_only &&
+        (g.root.eq_ignore_ascii_case(&display) || g.root.eq_ignore_ascii_case(root))) {
+        let held = verified_workflow(grant, &canon)?;
+        return Ok((canon, Some(held)));
+    }
+    if !state.is_authorized(&canon) { return Err("project root is not authorized".into()); }
+    Ok((canon, None))
 }
 
 pub(crate) fn verify_pinned_git_root(root: &str) -> Result<(), String> {
     let expected = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
+    let _held = live_workflow_folder(&expected, None)?;
     let top = run_workflow_git(&expected, &["rev-parse", "--show-toplevel"])?;
     let actual = std::fs::canonicalize(top.trim()).map_err(|error| error.to_string())?;
     if actual != expected {
@@ -312,7 +354,7 @@ pub(crate) fn verify_pinned_git_root(root: &str) -> Result<(), String> {
 }
 
 pub fn git_status(state: &ProjectState, root: &str) -> Result<Vec<GitFileStatus>, String> {
-    let cwd = validate_git_read_root(state, root)?;
+    let (cwd, _held) = validate_git_read_root(state, root)?;
     let out = run_workflow_git(&cwd, &["status", "--porcelain"])?;
     let mut files = Vec::new();
     for line in out.lines() {
@@ -332,10 +374,12 @@ pub fn git_status(state: &ProjectState, root: &str) -> Result<Vec<GitFileStatus>
 }
 
 pub fn git_branch_info(state: &ProjectState, root: &str) -> Result<(String, String, u64, u64), String> {
-    let cwd = validate_git_read_root(state, root)?;
-    let branch = run_git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_string();
-    let head = run_git(&cwd, &["rev-parse", "HEAD"])?.trim().to_string();
-    let (ahead, behind) = match run_git(&cwd, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]) {
+    let (cwd, _held) = validate_git_read_root(state, root)?;
+    let branch = run_workflow_git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_string();
+    let (cwd, _held_head) = validate_git_read_root(state, root)?;
+    let head = run_workflow_git(&cwd, &["rev-parse", "HEAD"])?.trim().to_string();
+    let (cwd, _held_upstream) = validate_git_read_root(state, root)?;
+    let (ahead, behind) = match run_workflow_git(&cwd, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]) {
         Ok(out) => {
             let parts: Vec<&str> = out.trim().split('\t').collect();
             if parts.len() == 2 {
@@ -350,7 +394,7 @@ pub fn git_branch_info(state: &ProjectState, root: &str) -> Result<(String, Stri
 }
 
 pub fn git_log(state: &ProjectState, root: &str, limit: usize) -> Result<Vec<GitLogEntry>, String> {
-    let cwd = validate_git_read_root(state, root)?;
+    let (cwd, _held) = validate_git_read_root(state, root)?;
     let format = "%H|%an|%ai|%s";
     let out = run_workflow_git(&cwd, &["log", &format!("--pretty=format:{format}"), &format!("-{limit}")])?;
     let mut entries = Vec::new();
@@ -377,7 +421,7 @@ pub(crate) fn workflow_diff(state: &ProjectState, root: &str) -> Result<Vec<GitD
 }
 
 fn git_diff_with_policy(state: &ProjectState, root: &str, staged: bool, workflow: bool) -> Result<Vec<GitDiff>, String> {
-    let cwd = if workflow { validate_workflow_git_root(state, root)? } else { validate_git_read_root(state, root)? };
+    let (cwd, _held) = if workflow { validate_workflow_git_root(state, root)? } else { validate_git_read_root(state, root)? };
     let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
     if staged {
         args.push("--cached");
@@ -428,7 +472,7 @@ fn git_diff_with_policy(state: &ProjectState, root: &str, staged: bool, workflow
 }
 
 pub fn git_branches(state: &ProjectState, root: &str) -> Result<Vec<String>, String> {
-    let cwd = validate_git_read_root(state, root)?;
+    let (cwd, _held) = validate_git_read_root(state, root)?;
     let out = run_workflow_git(&cwd, &["branch", "--list"])?;
     Ok(out
         .lines()
@@ -459,21 +503,12 @@ impl WorktreeIdentity {
     }
 }
 
-fn validate_workflow_git_root(state: &ProjectState, root: &str) -> Result<PathBuf, String> {
-    let canon = std::fs::canonicalize(root).map_err(|error| format!("Path is inaccessible: {error}"))?;
-    let display = display_path(&canon);
-    let selected = state.grants.values().any(|grant| !grant.revoked && grant.root.eq_ignore_ascii_case(&display));
-    if !selected && !state.is_authorized(&canon) {
-        return Err("Project root is not authorized.".into());
-    }
-    if !canon.is_dir() {
-        return Err("Project root is not a directory.".into());
-    }
-    Ok(canon)
+fn validate_workflow_git_root(state: &ProjectState, root: &str) -> Result<GitReadRoot, String> {
+    validate_git_read_root(state, root)
 }
 
 fn read_worktree_identity(state: &ProjectState, root: &str, require_linked: bool) -> Result<WorktreeIdentity, String> {
-    let cwd = validate_workflow_git_root(state, root)
+    let (cwd, _held) = validate_workflow_git_root(state, root)
         .map_err(|error| format!("Authorize the project or worktree in Projects before continuing Engineering. {error}"))?;
     let identity = run_workflow_git(&cwd, &[
         "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "HEAD",
@@ -564,8 +599,9 @@ fn sanitize_worktree_branch(branch: &str) -> Result<String, String> {
 /// Governed transition from an authorized PRIMARY checkout to an isolated
 /// linked worktree (Owner Customer Zero 2026-12-27): when the owner or PAIGE
 /// wants conflict isolation, the worktree is created from HEAD, held, natively
-/// confirmed, activated and granted through the existing project mechanisms.
-/// The primary working tree is never touched; declining removes the folder.
+/// confirmed, and parked/granted through the existing project mechanisms.
+/// The primary working tree is never touched; creation authorizes the new
+/// folder but never switches the chat's project binding.
 /// A linked worktree remains an option for Engineering, never a prerequisite.
 #[tauri::command]
 pub async fn project_provision_worktree(
@@ -588,18 +624,59 @@ fn lock_provision() -> Result<std::sync::MutexGuard<'static, ()>, String> {
     Ok(WORKTREE_PROVISION.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+fn check_provision_scope(state: &ProjectState, root: &Path, target: &str) -> Result<(), String> {
+    let source = display_path(root);
+    if state.grants.values().any(|g| g.revoked &&
+        (g.root.eq_ignore_ascii_case(&source) || g.root.eq_ignore_ascii_case(target))) {
+        return Err("Project access was revoked. Review access in Projects before continuing.".into());
+    }
+    if validate_workflow_git_root(state, &source)?.0 != root {
+        return Err("The project folder changed. Review it in Projects before continuing.".into());
+    }
+    Ok(())
+}
+
+fn require_unused_target(target: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(target) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Cannot check the worktree folder: {error}")),
+        Ok(_) => Err("That worktree folder already exists. Choose another branch name.".into()),
+    }
+}
+
 pub(crate) fn provision_worktree_sync(app: &AppHandle, owner: usize, root: &str, branch: &str) -> Result<String, String> {
-    provision_worktree_for_turn(app, owner, root, branch, &|| Ok(()))
+    provision_worktree_for_turn(
+        app, owner, root, branch, &std::sync::atomic::AtomicBool::new(false), &|| Ok(()),
+    )
 }
 
 pub(crate) fn provision_worktree_for_turn(
     app: &AppHandle, owner: usize, root: &str, branch: &str,
+    cancel: &std::sync::atomic::AtomicBool,
     authorize_effect: &dyn Fn() -> Result<(), String>,
 ) -> Result<String, String> {
+    let check_cancel = || -> Result<(), String> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        Ok(())
+    };
+    check_cancel()?;
     let branch = sanitize_worktree_branch(branch)?;
     let _turn = lock_provision()?;
+    check_cancel()?;
     let state = app.state::<Mutex<ProjectState>>();
-    let cwd = validate_workflow_git_root(&state.lock().unwrap(), root)?;
+    let (cwd, _held) = validate_workflow_git_root(&state.lock().unwrap(), root)?;
+    let broker = app.state::<Mutex<crate::broker::BrokerState>>();
+    let primary = crate::broker::lock_workflow_root(broker.clone(), &display_path(&cwd), true)?;
+    let source = crate::broker::prepare_chat_binding(broker.inner(), &cwd, &primary, true)?;
+    let check_source = || -> Result<(), String> {
+        if !source.active() || crate::broker::prepare_chat_binding(broker.inner(), &cwd, &primary, true)? != source {
+            return Err("The active project changed. Review it before creating a worktree.".into());
+        }
+        Ok(())
+    };
+    {
         let probe = run_workflow_git(&cwd, &[
             "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir",
         ])?;
@@ -616,46 +693,61 @@ pub(crate) fn provision_worktree_for_turn(
         if g != c {
             return Err("This folder is already a linked Git worktree. Choose it directly for Engineering.".into());
         }
-        let slug = branch.replace('/', "-");
-        let target = cwd.join(".paige-worktrees").join(&slug);
-        if target.exists() {
-            return Err(format!(
-                ".paige-worktrees\\{slug} already exists. Remove it in Git first, or choose another branch name."
-            ));
-        }
+    }
+    let slug = branch.replace('/', "-");
+    let parent = cwd.join(".paige-worktrees");
+    let target = parent.join(&slug);
+    let display = display_path(&target);
+    check_provision_scope(&state.lock().unwrap(), &cwd, &display)?;
+    require_unused_target(&target)?;
+    check_cancel()?;
+    let remember = if crate::broker::uses_test_confirmation() {
+        false
+    } else {
+        confirm_folder_access(owner, &display, Some(&branch), None)?
+    };
+
+    // Never hold the project or broker mutex across the dialog or the Git process.
+    check_source()?;
+    check_provision_scope(&state.lock().unwrap(), &cwd, &display)?;
+    check_cancel()?;
+    authorize_effect()?;
+    std::fs::create_dir_all(&parent)
+        .map_err(|error| format!("Cannot create the worktrees folder: {error}"))?;
+    let _parent = crate::broker::hold_project_directory(&parent)?;
+    require_unused_target(&target)?;
+    check_cancel()?;
+    authorize_effect()?;
+    run_workflow_git(&cwd, &["worktree", "add", "-b", &branch, "--", &display])
+        .map_err(|error| format!("Git could not create the worktree: {error}"))?;
+
+    // Never remove a created worktree on a late error. It may now contain user work.
+    // Creation authorizes the new folder, never a chat switch. Only a later
+    // confirmed chat binding may make this parked grant the active project.
+    let park = || -> Result<(), String> {
+        check_cancel()?;
+        let hold = crate::broker::hold_project_directory(&target)?;
+        let identity = FolderIdentity::read(&hold)?;
+        let checked = crate::broker::prepare_chat_binding(broker.inner(), &target, &hold, true)?;
+        check_source()?;
+        let mut projects = state.lock().unwrap();
+        check_provision_scope(&projects, &cwd, &display)?;
+        check_cancel()?;
         authorize_effect()?;
-        std::fs::create_dir_all(cwd.join(".paige-worktrees"))
-            .map_err(|error| format!("Cannot create the worktrees folder: {error}"))?;
-        let display = display_path(&target);
-        authorize_effect()?;
-        run_workflow_git(&cwd, &["worktree", "add", "-b", branch.as_str(), "--", display.as_str()])
-            .map_err(|error| format!("Git could not create the worktree: {error}"))?;
-        let wt = std::fs::canonicalize(&target).map_err(|error| error.to_string())?;
-        let path = display_path(&wt);
-        let hold = crate::broker::hold_project_directory(&wt)?;
-        if !crate::broker::uses_test_confirmation() {
-            let approved = confirm_project_access(owner, &path)?;
-            if !approved {
-                let _ = run_workflow_git(&cwd, &["worktree", "remove", path.as_str()]);
-                return Err("Worktree access was declined. Your original folder is unchanged.".into());
-            }
+        crate::broker::park_created_worktree(broker.inner(), &source, checked, target, hold, remember)?;
+        // Folder memory is independent of general Git authority. Preserve explicit grants.
+        if !projects.grants.values().any(|g| g.root.eq_ignore_ascii_case(&display)) {
+            register_project(&mut projects, format!("{slug} worktree"), display.clone(), Some(identity));
         }
-        authorize_effect()?;
-        let broker = app.state::<Mutex<crate::broker::BrokerState>>();
-        crate::broker::activate_project_folder(broker, wt.clone(), hold, true)?;
-        {
-            let mut s = state.lock().unwrap();
-            if s.grants.values().any(|grant| grant.revoked && grant.root.eq_ignore_ascii_case(&path)) {
-                return Err("This worktree path was previously revoked. Restore it in Projects first.".into());
-            }
-            register_project(&mut s, format!("{slug} worktree"), path.clone(), false);
-            s.persist()?;
-        }
-    Ok(path)
+        projects.persist()?;
+        Ok(())
+    };
+    park().map_err(|error| format!("The worktree was created at {display}. Review it in Projects. {error}"))?;
+    Ok(display)
 }
 pub fn git_worktree_list(state: &ProjectState, root: &str) -> Result<Vec<GitWorktreeInfo>, String> {
-    let cwd = validate_git_read_root(state, root)?;
-    let out = run_git(&cwd, &["worktree", "list", "--porcelain"])?;
+    let (cwd, _held) = validate_git_read_root(state, root)?;
+    let out = run_workflow_git(&cwd, &["worktree", "list", "--porcelain"])?;
     Ok(parse_worktrees(out.lines(),&cwd))
 }
 
@@ -701,7 +793,7 @@ pub(crate) fn scoped_worktrees(
     state: &ProjectState, root: &str, cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Vec<GitWorktreeInfo>,String> {
     use std::sync::atomic::Ordering;
-    let cwd = validate_git_read_root(state,root)?;
+    let (cwd, _workflow_hold) = validate_git_read_root(state,root)?;
     let _hold = crate::broker::hold_project_directory(&cwd)?;
     crate::scope::verify_attachment_scope(&cwd,Some(root))?;
     let raw = git_sync::worktree_records(&cwd,cancel)?;
@@ -853,7 +945,7 @@ pub fn project_grant(
 
     let (grant, saved) = {
         let mut s = state.lock().unwrap();
-        let grant = register_project(&mut s, request.name, display_path(&canon), false);
+        let grant = register_project(&mut s, request.name, display_path(&canon), None);
         let saved = s.persist();
         (grant, saved)
     };
@@ -864,11 +956,12 @@ pub fn project_grant(
 #[cfg(test)]
 pub(crate) fn inspection_fixture(root: &str) -> ProjectState {
     let mut state=ProjectState {grants:HashMap::new(),next_id:1,store_unsupported:false};
-    register_project(&mut state,"source fixture".into(),root.to_owned(),false);
+    register_project(&mut state,"source fixture".into(),root.to_owned(),None);
     state
 }
 
-fn register_project(state: &mut ProjectState, name: String, root: String, workflow_only: bool) -> ProjectGrant {
+fn register_project(state: &mut ProjectState, name: String, root: String, workflow_identity: Option<FolderIdentity>) -> ProjectGrant {
+    let workflow_only = workflow_identity.is_some();
     if let Some(grant) = state.grants.values_mut().find(|grant| grant.root.eq_ignore_ascii_case(&root)) {
         grant.name = name;
         grant.granted_at = now_secs();
@@ -878,6 +971,7 @@ fn register_project(state: &mut ProjectState, name: String, root: String, workfl
             grant.workflow_only &= workflow_only;
         }
         grant.revoked = false;
+        grant.workflow_identity = if grant.workflow_only { workflow_identity } else { None };
         return grant.clone();
     }
     let id = format!("proj-{}", state.next_id);
@@ -889,6 +983,7 @@ fn register_project(state: &mut ProjectState, name: String, root: String, workfl
         granted_at: now_secs(),
         revoked: false,
         workflow_only,
+        workflow_identity,
     };
     state.grants.insert(id, grant.clone());
     grant
@@ -1027,17 +1122,36 @@ fn selected_project_path(path: &str) -> Result<PathBuf, String> {
         return Err("Choose a local project folder.".into());
     }
     require_specific_project(&canonical, &project_home()?)?;
-    if display.encode_utf16().count() > 650 || display.chars().any(|ch|
-        ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
-        return Err("This folder path cannot be displayed safely in the approval dialog.".into());
-    }
+    check_dialog_path(&display)?;
     if !canonical.is_dir() {
         return Err("Select a folder rather than a file.".into());
     }
     Ok(canonical)
 }
 
+fn check_dialog_path(display: &str) -> Result<(), String> {
+    if display.encode_utf16().count() > 650 || display.chars().any(|ch|
+        ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+        return Err("This folder path cannot be displayed safely in the approval dialog.".into());
+    }
+    Ok(())
+}
+
 fn confirm_project_access(owner: usize, path: &str) -> Result<bool, String> {
+    confirm_folder_access(owner, path, None, None)
+}
+
+fn project_switch_summary(id: &str, previous: Option<&str>) -> Result<String, String> {
+    let before = previous.unwrap_or("No project");
+    for label in [id, before] {
+        if label.trim().is_empty() { return Err("Check the active conversation and folder.".into()); }
+        check_dialog_path(label)?;
+    }
+    Ok(format!("Conversation: {id}\nFrom: {before}\nTo: "))
+}
+
+fn confirm_folder_access(owner: usize, path: &str, branch: Option<&str>, switch: Option<&str>) -> Result<bool, String> {
+    check_dialog_path(path)?;
     use windows::{
         Win32::{
             Foundation::HWND,
@@ -1051,23 +1165,36 @@ fn confirm_project_access(owner: usize, path: &str) -> Result<bool, String> {
 
     const ALLOW: i32 = 100;
     const CANCEL: i32 = 2;
+    let action = branch.map(|name| format!(
+        "Create a linked worktree from HEAD on the new local branch {name}. This chat stays in its current folder until you confirm a switch.\n\n"
+    )).unwrap_or_default();
+    let temporary = crate::scope::session_only_root(Path::new(path));
+    let duration = if temporary {
+        "Access ends when you close Ask PAIGE."
+    } else {
+        "Leave Remember unchecked for this session. You can revoke remembered access in Projects."
+    };
+    let change = switch.unwrap_or("");
+    let continuity = if switch.is_some() { "Previous messages and files stay intact. " } else { "" };
     let content: Vec<u16> = format!(
-        "{path}\n\nPAIGE can read this folder and propose edits. Each file edit still requires separate approval.\n\n\
-        Remembered access is available when PAIGE reopens this folder. You can revoke it in Projects."
+        "{action}{change}{path}\n\n{continuity}PAIGE can read this folder and propose edits. Each file edit still requires separate approval.\n\n{duration}"
     ).encode_utf16().chain(std::iter::once(0)).collect();
-    let allow = TASKDIALOG_BUTTON { nButtonID: ALLOW, pszButtonText: w!("Allow access") };
+    let allow = TASKDIALOG_BUTTON { nButtonID: ALLOW, pszButtonText:
+        if branch.is_some() { w!("Create and allow access") } else if switch.is_some() { w!("Connect and allow access") } else { w!("Allow access") } };
     let dialog = TASKDIALOGCONFIG {
         cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
         hwndParent: HWND(owner as *mut _),
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
         dwCommonButtons: TDCBF_CANCEL_BUTTON,
         pszWindowTitle: w!("Ask PAIGE - Authorize project folder"),
-        pszMainInstruction: w!("Allow access to this project?"),
+        pszMainInstruction: if branch.is_some() { w!("Create and authorize this Git worktree?") }
+            else if switch.is_some() { w!("Use this folder in the current conversation?") }
+            else { w!("Allow access to this project?") },
         pszContent: PCWSTR(content.as_ptr()),
         cButtons: 1,
         pButtons: &allow,
         nDefaultButton: CANCEL,
-        pszVerificationText: w!("Remember this project"),
+        pszVerificationText: if temporary { PCWSTR::null() } else { w!("Remember this project") },
         ..Default::default()
     };
 
@@ -1079,22 +1206,31 @@ fn confirm_project_access(owner: usize, path: &str) -> Result<bool, String> {
     if button != ALLOW {
         return Err("Project folder authorization was declined.".into());
     }
-    Ok(checked.as_bool())
+    Ok(!temporary && checked.as_bool())
 }
 
 pub(crate) fn register_open_folder(app: &AppHandle, canonical: &Path, path: &str) {
+    if display_path(canonical) != path { return; }
+    let Ok(held) = live_workflow_folder(canonical, None) else { return };
+    let Ok(identity) = FolderIdentity::read(&held) else { return };
     let is_git_root = run_workflow_git(canonical, &["rev-parse", "--show-toplevel"]).ok()
         .and_then(|top| std::fs::canonicalize(top.trim()).ok()).as_deref() == Some(canonical);
     if is_git_root {
         let name = canonical.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let project = app.state::<Mutex<ProjectState>>();
         let mut state = project.lock().unwrap();
-        // An owner-revoked project stays revoked: re-opening a chat must not
-        // silently re-grant registry authorization.
-        if state.grants.values().any(|g| g.revoked && g.root.eq_ignore_ascii_case(path)) {
+        // A chat pin or reopen must preserve revocations, explicit Git rights,
+        // and owner-chosen labels. Only a previously unknown root needs a grant.
+        if state.grants.values().any(|g| g.root.eq_ignore_ascii_case(path)) {
             return;
         }
-        register_project(&mut state, name, path.into(), true);
+        // Recheck after acquiring the project lock in case the user revoked
+        // the broker while Git was identifying the repository.
+        let broker = app.state::<Mutex<crate::broker::BrokerState>>();
+        if crate::broker::active_grant_root(broker.inner()).is_some_and(|(active, _)| active == canonical)
+            && live_workflow_folder(canonical, Some(&identity)).is_ok() {
+            register_project(&mut state, name, path.into(), Some(identity));
+        }
     }
 }
 
@@ -1103,26 +1239,43 @@ pub(crate) fn register_open_folder(app: &AppHandle, canonical: &Path, path: &str
 pub(crate) fn chat_folder(input:&str) -> Result<(PathBuf,String,std::fs::File),String> {
     let root = selected_project_path(input)?;
     let folder = crate::broker::hold_project_directory(&root)?;
+    // This also precedes the separate chat switch prompt in bind_target.
+    crate::broker::with_project_scope(&root, &folder, Ok)?;
     let path = display_path(&root);
     Ok((root,path,folder))
 }
 
-pub(crate) fn chat_folder_access(window:&tauri::WebviewWindow, path:&str) -> Result<bool,String> {
+pub(crate) fn chat_folder_access(window:&tauri::WebviewWindow, path:&str, switch:Option<(&str,Option<&str>)>) -> Result<bool,String> {
     let owner=window.hwnd().map_err(|error|error.to_string())?.0 as usize;
-    confirm_project_access(owner,path)
+    // The user may have changed access during the previous switch prompt.
+    let canonical = selected_project_path(path)?;
+    if display_path(&canonical) != path { return Err("The selected folder changed. Choose it again.".into()); }
+    let folder = crate::broker::hold_project_directory(&canonical)?;
+    let summary = switch.map(|(id,previous)| project_switch_summary(id,previous)).transpose()?;
+    crate::broker::with_project_scope(&canonical, &folder, |_| confirm_folder_access(owner,path,None,summary.as_deref()))
 }
 
 #[tauri::command]
 pub async fn project_open_folder(
     app: AppHandle, window: tauri::WebviewWindow, root: String, remember_access: Option<bool>,
+    reuse_only: Option<bool>,
 ) -> Result<crate::broker::BrokerStatus, String> {
     let owner = window.hwnd().map_err(|error| error.to_string())?.0 as usize;
     tauri::async_runtime::spawn_blocking(move || {
         let _turn = crate::chats::ChatsStore::lock_turn()?;
-        let canonical = selected_project_path(&root)?;
-        let folder = crate::broker::hold_project_directory(&canonical)?;
-        let path = display_path(&canonical);
+        let (canonical, path, folder) = chat_folder(&root)?;
         let broker = app.state::<Mutex<crate::broker::BrokerState>>();
+        // Restoring navigation must never fall through to a new grant or upgrade
+        // read access. A missing or expired grant remains a choice in the picker.
+        if reuse_only == Some(true) {
+            if remember_access == Some(true) || path != root {
+                return Err("Review the original project folder before continuing.".into());
+            }
+            if !crate::broker::select_session_project(&app, broker.clone(), &path, false)? {
+                return Err("This folder needs access. Review access in the project picker.".into());
+            }
+            return Ok(crate::broker::broker_status(broker));
+        }
         let reuse = crate::broker::select_session_project(&app, broker.clone(), &path, true)?;
         if reuse {
             let status = crate::broker::broker_status(broker.clone());
@@ -1133,10 +1286,10 @@ pub async fn project_open_folder(
         }
 
         // Only the native checkbox can turn today's access into remembered access.
-        let remember = if crate::broker::uses_test_confirmation() {
+        let remember = crate::broker::with_project_scope(&canonical, &folder, |_| if crate::broker::uses_test_confirmation() {
             // Exercise restart recovery against an isolated test profile only.
-            remember_access == Some(true) && crate::project_access::can_remember_test_project(&path)
-        } else { confirm_project_access(owner, &path)? };
+            Ok(remember_access == Some(true) && crate::project_access::can_remember_test_project(&path))
+        } else { confirm_project_access(owner, &path) })?;
         let status = crate::broker::activate_project_folder(broker, canonical.clone(), folder, remember)?;
         register_open_folder(&app, &canonical, &path);
         Ok(status)
@@ -1184,16 +1337,29 @@ pub fn project_remove(
 }
 
 pub(crate) fn grant_entries(state: &ProjectState) -> Vec<(String, String, bool)> {
-    state.grants.values().filter(|g| !g.revoked)
+    state.grants.values().filter(|g| !g.revoked && (!g.workflow_only || workflow_live(g)))
         .map(|g| (g.name.clone(), g.root.clone(), g.workflow_only)).collect()
+}
+
+// The picker needs to distinguish a session workflow from an explicit Git
+// grant. Keep the navigation hint out of ProjectGrant's persisted format.
+#[derive(Serialize)]
+pub struct ProjectListEntry {
+    #[serde(flatten)]
+    grant: ProjectGrant,
+    workflow_only: bool,
+}
+
+fn list_entry(grant: &ProjectGrant) -> ProjectListEntry {
+    ProjectListEntry { grant: grant.clone(), workflow_only: grant.workflow_only }
 }
 
 #[tauri::command]
 pub fn project_list(
     state: tauri::State<std::sync::Mutex<ProjectState>>,
-) -> Vec<ProjectGrant> {
+) -> Vec<ProjectListEntry> {
     let s = state.lock().unwrap();
-    s.grants.values().cloned().collect()
+    s.grants.values().map(list_entry).collect()
 }
 
 #[tauri::command]
@@ -1208,7 +1374,8 @@ pub fn project_status(
     }
     let root = grant.root.clone();
 
-    let is_git = run_git(Path::new(&root), &["rev-parse", "--git-dir"]).is_ok();
+    let (cwd, _held) = validate_git_read_root(&s, &root)?;
+    let is_git = run_workflow_git(&cwd, &["rev-parse", "--git-dir"]).is_ok();
     let (branch, head, ahead, behind) = if is_git {
         git_branch_info(&s, &root)?
     } else {
@@ -1555,6 +1722,7 @@ mod tests {
             id: "fixture".into(), name: "Fixture".into(),
             root: display_path(&base.join("paige-boundary-project")), granted_at: 0, revoked: false,
             workflow_only: false,
+            workflow_identity: None,
         });
         assert!(!state.is_authorized(&base.join("paige-boundary-project-other")));
     }
@@ -1580,20 +1748,43 @@ mod tests {
     }
 
     #[test]
-    fn read_only_git_validation_accepts_workflow_only_pinned_roots() {
-        let folder = std::env::temp_dir().join("paige-read-git-boundary");
-        std::fs::create_dir_all(&folder).unwrap();
+    fn read_only_git_requires_exact_workflow_folder_and_live_scope() {
+        let _scope = crate::secrets::scope_test_config_dir("workflow_read_scope");
+        let folder = crate::secrets::config_dir().unwrap().join("fixture");
+        std::fs::create_dir(&folder).unwrap();
+        let folder = std::fs::canonicalize(folder).unwrap();
+        let held = crate::broker::hold_project_directory(&folder).unwrap();
+        let identity = FolderIdentity::read(&held).unwrap();
         let mut state = ProjectState { grants: HashMap::new(), next_id: 1, store_unsupported: false };
         let root = display_path(&folder);
-        state.grants.insert("w".into(), ProjectGrant {
-            id: "w".into(), name: "Chat Folder".into(),
-            root: root.clone(), granted_at: 1, revoked: false, workflow_only: true,
-        });
-        // The strict mutation boundary still excludes the session folder.
+        register_project(&mut state, "Chat Folder".into(), root.clone(), Some(identity.clone()));
         assert!(validate_git_root(&state, &root).is_err());
-        // Read-only Git inspection accepts the chat-pinned folder.
-        assert!(validate_git_read_root(&state, &root).is_ok());
-        let _ = std::fs::remove_dir(&folder);
+        assert!(checked_workflow_folder(&folder, Some(&identity), |_| Ok(())).is_ok());
+        assert!(checked_workflow_folder(&folder, Some(&identity), |_| Err("revoked".into())).is_err());
+        // Production validation denies the uninitialized scope in this test process.
+        assert!(validate_git_read_root(&state, &root).is_err());
+        assert!(validate_workflow_git_root(&state, &root).is_err());
+        let other = folder.join("different");
+        std::fs::create_dir(&other).unwrap();
+        assert!(checked_workflow_folder(&other, Some(&identity), |_| panic!("different folder")).is_err());
+        assert!(validate_git_read_root(&state, &display_path(&other)).is_err());
+    }
+
+    #[test]
+    fn workflow_revocation_and_stop_preserve_independent_git_grants() {
+        let mut state = ProjectState { grants: HashMap::new(), next_id: 1, store_unsupported: false };
+        let identity: FolderIdentity = serde_json::from_str(
+            r#"{"volume":1,"file":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"created":1}"#
+        ).unwrap();
+        let one = register_project(&mut state, "one".into(), "one".into(), Some(identity.clone()));
+        let two = register_project(&mut state, "two".into(), "two".into(), Some(identity));
+        let explicit = register_project(&mut state, "explicit".into(), "explicit".into(), None);
+        prune_workflows(&mut state, false, |g| g.id == two.id);
+        assert!(!state.grants.contains_key(&one.id));
+        assert!(state.grants.contains_key(&two.id));
+        prune_workflows(&mut state, true, |_| panic!());
+        assert_eq!(state.grants.len(), 1);
+        assert!(state.grants.contains_key(&explicit.id));
     }
 
     #[test]
@@ -1605,11 +1796,43 @@ mod tests {
         state.grants.insert("r".into(), ProjectGrant {
             id: "r".into(), name: "Revoked".into(),
             root: root.clone(), granted_at: 1, revoked: true, workflow_only: true,
+            workflow_identity: None,
         });
         assert!(validate_git_read_root(&state, &root).is_err(), "revoked roots stay unauthorized");
         let clean = ProjectState { grants: HashMap::new(), next_id: 1, store_unsupported: false };
         assert!(validate_git_read_root(&clean, &root).is_err(), "unknown roots stay unauthorized");
         let _ = std::fs::remove_dir(&folder);
+    }
+
+    #[test]
+    fn read_only_git_validation_accepts_workflow_only_pinned_roots() {
+        // Merge adaptation: an owner-granted Git project remains readable, while a
+        // workflow-only row without a verified live FolderIdentity now fails closed
+        // (Codex workspace90). The live-identity path is covered by
+        // read_only_git_requires_exact_workflow_folder_and_live_scope.
+        let folder = std::env::temp_dir().join("paige-read-git-boundary");
+        let workflow_folder = std::env::temp_dir().join("paige-read-git-workflow-boundary");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&workflow_folder).unwrap();
+        let root = display_path(&folder);
+        let workflow_root = display_path(&workflow_folder);
+        let mut state = ProjectState { grants: HashMap::new(), next_id: 1, store_unsupported: false };
+        state.grants.insert("p".into(), ProjectGrant {
+            id: "p".into(), name: "Owner Project".into(),
+            root: root.clone(), granted_at: 1, revoked: false, workflow_only: false,
+            workflow_identity: None,
+        });
+        assert!(validate_git_read_root(&state, &root).is_ok());
+        state.grants.insert("w".into(), ProjectGrant {
+            id: "w".into(), name: "Unverified Workflow Folder".into(),
+            root: workflow_root.clone(), granted_at: 1, revoked: false, workflow_only: true,
+            workflow_identity: None,
+        });
+        assert!(validate_git_root(&state, &workflow_root).is_err());
+        assert!(validate_git_read_root(&state, &workflow_root).is_err(),
+            "workflow-only rows require a verified live folder identity");
+        let _ = std::fs::remove_dir(&folder);
+        let _ = std::fs::remove_dir(&workflow_folder);
     }
 
     #[test]
@@ -1626,6 +1849,7 @@ mod tests {
         state.grants.insert("proj-7".into(), ProjectGrant {
             id: "proj-7".into(), name: "My Project".into(),
             root: "C:\\repo".into(), granted_at: 42, revoked: false, workflow_only: false,
+            workflow_identity: None,
         });
         save_state(&state, &path).unwrap();
         let loaded = load_state(&path).expect("store should load");
@@ -1650,6 +1874,7 @@ mod tests {
         state.grants.insert("proj-1".into(), ProjectGrant {
             id: "proj-1".into(), name: "Old Name".into(),
             root: "C:\\repo".into(), granted_at: 1, revoked: false, workflow_only: false,
+            workflow_identity: None,
         });
         let grant = state.rename("proj-1", "  New Name  ").unwrap();
         assert_eq!(grant.name, "New Name");
@@ -1664,10 +1889,28 @@ mod tests {
         state.grants.insert("proj-1".into(), ProjectGrant {
             id: "proj-1".into(), name: "Keep On Disk".into(),
             root: "C:\\repo".into(), granted_at: 1, revoked: false, workflow_only: false,
+            workflow_identity: None,
         });
         state.remove("proj-1").unwrap();
         assert!(!state.grants.contains_key("proj-1"), "the PAIGE list entry is removed");
         assert!(state.remove("proj-1").is_err(), "removing twice is an error");
+    }
+
+    #[test]
+    fn project_list_reports_workflow_scope_without_changing_stored_grants() {
+        for workflow_only in [true, false] {
+            let grant = ProjectGrant {
+                id: "p".into(), name: "Folder".into(), root: "C:\\Folder".into(),
+                granted_at: 1, revoked: false, workflow_only,
+                workflow_identity: None,
+            };
+            let stored = serde_json::to_value(&grant).unwrap();
+            assert!(stored.get("workflow_only").is_none());
+            let mut listed = serde_json::to_value(list_entry(&grant)).unwrap();
+            assert_eq!(listed["workflow_only"].as_bool(), Some(workflow_only));
+            listed.as_object_mut().unwrap().remove("workflow_only");
+            assert_eq!(listed, stored);
+        }
     }
 
     #[test]
@@ -1678,10 +1921,12 @@ mod tests {
         state.grants.insert("proj-w".into(), ProjectGrant {
             id: "proj-w".into(), name: "Chat Folder".into(),
             root: "C:\\chat-opened-folder".into(), granted_at: 1, revoked: false, workflow_only: true,
+            workflow_identity: None,
         });
         state.grants.insert("proj-p".into(), ProjectGrant {
             id: "proj-p".into(), name: "Owner Project".into(),
             root: "C:\\owner-project".into(), granted_at: 1, revoked: false, workflow_only: false,
+            workflow_identity: None,
         });
         save_state(&state, &path).unwrap();
         let loaded = load_state(&path).expect("store should load");
@@ -2308,6 +2553,7 @@ pub(crate) mod git_sync {
                     granted_at: 1,
                     revoked: false,
                     workflow_only: false,
+                    workflow_identity: None,
                 };
                 let state = ProjectState {
                     grants: [("scope".into(), grant)].into(),
@@ -2422,6 +2668,8 @@ pub(crate) mod git_sync {
                 granted_at: 1,
                 revoked: false,
                 workflow_only: false,
+                // Merge adaptation: Codex G-6/workspace90 added workflow_identity to ProjectGrant.
+                workflow_identity: None,
             };
             let state = ProjectState {
                 grants: [("primary".into(), grant)].into(),
@@ -2511,6 +2759,20 @@ pub(crate) mod git_sync {
             );
             f.state.grants.get_mut("scope").unwrap().revoked = true;
             assert!(f.plan("git_fetch").is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod project_switch_tests {
+    use super::*;
+    #[test]
+    fn identifies_exact_conversation_and_rejects_ambiguous_labels() {
+        assert_eq!(project_switch_summary("chat-402",None).unwrap(),"Conversation: chat-402\nFrom: No project\nTo: ");
+        assert!(project_switch_summary("chat-401",Some("Old folder")).unwrap().contains("From: Old folder\nTo: "));
+        for invalid in ["", " ", "fake\nTo: X", "hidden\u{2066}"] {
+            assert!(project_switch_summary(invalid,None).is_err());
+            assert!(project_switch_summary("chat",Some(invalid)).is_err());
         }
     }
 }

@@ -36,6 +36,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Manager};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -96,6 +97,10 @@ pub struct ScopeGrant {
     /// an existing v1 store loads unchanged.
     #[serde(default)]
     pub full_access: bool,
+    /// Session-only Computer Access lives in the registry until revocation
+    /// or process exit. It is never a source of standing authority on disk.
+    #[serde(default)]
+    pub session_only: bool,
 }
 
 #[derive(Serialize)]
@@ -139,6 +144,33 @@ struct ScopeState {
 }
 
 static REGISTRY: RwLock<Option<ScopeState>> = RwLock::new(None);
+// Read/advance only under REGISTRY's lock. Ordinary edits still serialize on
+// the turn lock, but STOP can invalidate an edit waiting in a native dialog.
+static STOP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn mutation_snapshot() -> Result<(ScopeState, u64), String> {
+    let guard = REGISTRY.read().unwrap();
+    let state = guard.as_ref().ok_or("The scope registry is not available.")?;
+    Ok((state.clone(), STOP_EPOCH.load(Ordering::Relaxed)))
+}
+
+fn publish_locked(
+    current: &mut Option<ScopeState>, proposed: ScopeState, expected: u64, actual: u64,
+    save: impl FnOnce(&ScopeState) -> Result<(), String>,
+) -> Result<(), String> {
+    if expected != actual {
+        return Err("Computer Access was stopped. Review the folder again before granting access.".into());
+    }
+    save(&proposed)?;
+    *current = Some(proposed);
+    Ok(())
+}
+
+fn publish_change(state: ScopeState, epoch: u64, durable: bool) -> Result<(), String> {
+    let mut guard = REGISTRY.write().unwrap();
+    publish_locked(&mut guard, state, epoch, STOP_EPOCH.load(Ordering::Relaxed),
+        |state| if durable { persist(state) } else { Ok(()) })
+}
 
 fn scope_path() -> Result<PathBuf, String> {
     Ok(config_dir()?.join("scope.json"))
@@ -167,6 +199,7 @@ fn baseline_grants(now: u64) -> Vec<ScopeGrant> {
                 identity,
                 confirmed_via: "built-in baseline (pre-existing owner grants)".into(),
                 full_access: false,
+                session_only: false,
             })
         })
         .collect()
@@ -180,6 +213,7 @@ fn validate_loaded_grants(grants: Vec<ScopeGrant>) -> Vec<ScopeGrant> {
     grants
         .into_iter()
         .filter(|grant| {
+            if grant.session_only || grant.id.starts_with("scope-session-") { return false; }
             let root = Path::new(&grant.root);
             if !root.is_absolute() {
                 return false;
@@ -223,7 +257,10 @@ fn load_state() -> ScopeState {
                         continue;
                     }
                     if let Ok(canon) = std::fs::canonicalize(&root) {
-                        if crate::broker::is_reparse_point(&canon) {
+                        if compare_form(Path::new(&root)) != compare_form(&canon)
+                            || crate::broker::is_reparse_point(&canon) || is_protected_path(&canon)
+                            || broker::hold_project_directory(&canon)
+                                .and_then(|file| FolderIdentity::read(&file)).as_ref() != Ok(&identity) {
                             continue;
                         }
                         grants.push(ScopeGrant {
@@ -237,6 +274,7 @@ fn load_state() -> ScopeState {
                             identity,
                             confirmed_via: "previously remembered owner access".into(),
                             full_access: false,
+                            session_only: false,
                         });
                     }
                 }
@@ -293,14 +331,28 @@ pub fn init() {
     *REGISTRY.write().unwrap() = Some(state);
 }
 
-fn persist(state: &ScopeState) -> Result<(), String> {
-    let path = scope_path()?;
-    let file = ScopeFile {
+fn standing_scope(state: &ScopeState) -> ScopeFile {
+    ScopeFile {
         version: SCOPE_STORE_VERSION,
         mode: state.mode,
         next_id: state.next_id,
-        grants: state.grants.clone(),
-    };
+        grants: state.grants.iter().filter(|g| !g.session_only && !g.id.starts_with("scope-session-")).cloned().collect(),
+    }
+}
+
+// Missing scope.json triggers the legacy remembered-project import on next
+// launch. Never start a temporary grant against a failed first-run store.
+fn check_session_store() -> Result<(), String> {
+    let valid = std::fs::read(scope_path()?).ok()
+        .and_then(|bytes| serde_json::from_slice::<ScopeFile>(&bytes).ok())
+        .is_some_and(|file| file.version == SCOPE_STORE_VERSION
+            && file.grants.iter().all(|g| !g.session_only && !g.id.starts_with("scope-session-")));
+    if valid { Ok(()) } else { Err("Computer Access settings are unavailable. Check Privacy & Security and try again.".into()) }
+}
+
+fn persist(state: &ScopeState) -> Result<(), String> {
+    let path = scope_path()?;
+    let file = standing_scope(state);
     let json = serde_json::to_vec_pretty(&file)
         .map_err(|e| format!("Could not encode the scope registry: {e}"))?;
     let tmp = path.with_extension("json.tmp");
@@ -354,7 +406,29 @@ fn grant_covers(grant: &ScopeGrant, canon: &Path, want_write: bool, mode: ScopeM
     }
     let canon = compare_form(canon);
     let grant_root = compare_form(Path::new(&grant.root));
-    canon == grant_root || canon.starts_with(&grant_root)
+    canon.starts_with(&grant_root) && (!grant.session_only || session_identity_matches(grant))
+}
+
+fn session_identity_matches(grant: &ScopeGrant) -> bool {
+    let Ok(canon) = std::fs::canonicalize(&grant.root) else { return false };
+    grant_matches_root(grant, &canon) && !is_protected_path(&canon)
+        && broker::hold_project_directory(&canon)
+            .and_then(|file| FolderIdentity::read(&file)).as_ref() == Ok(&grant.identity)
+}
+
+// A stale temporary grant still blocks remembering that folder. Only the
+// normal authorization checks decide whether it is usable for work.
+fn scope_key(path: &Path) -> PathBuf {
+    PathBuf::from(compare_form(path).to_string_lossy().to_lowercase())
+}
+
+fn has_session_root(grants: &[ScopeGrant], path: &Path) -> bool {
+    let key = scope_key(path);
+    grants.iter().any(|g| g.session_only && key.starts_with(scope_key(Path::new(&g.root))))
+}
+
+pub(crate) fn session_only_root(path: &Path) -> bool {
+    read_scope(|state| has_session_root(&state.grants, path))
 }
 
 /// Locations no grant ever covers, not even Full Computer Access: the app's own
@@ -507,7 +581,8 @@ pub fn workspace_roots() -> Vec<PathBuf> {
         if state.mode == ScopeMode::Observe {
             Vec::new()
         } else {
-            state.grants.iter().filter(|g| g.read && g.write).map(|g| g.root.clone()).collect()
+            state.grants.iter().filter(|g| g.read && g.write && (!g.session_only || session_identity_matches(g)))
+                .map(|g| g.root.clone()).collect()
         }
     });
     roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()).collect()
@@ -520,6 +595,115 @@ pub fn display_roots() -> Vec<String> {
 
 fn grant_matches_root(grant: &ScopeGrant, canon: &Path) -> bool {
     compare_form(Path::new(&grant.root)) == compare_form(canon)
+}
+
+fn safe_consent_text(value: &str) -> bool {
+    !value.is_empty() && value.encode_utf16().count() <= 650
+        && !value.chars().any(|c| c.is_control() || matches!(c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+fn scope_folder(input: &str) -> Result<(PathBuf, std::fs::File, FolderIdentity), String> {
+    let path = Path::new(input);
+    if !path.is_absolute() || !safe_consent_text(input) || broker::is_reparse_point(path) {
+        return Err("Choose the original folder using its full path.".into());
+    }
+    let canon = std::fs::canonicalize(path).map_err(|_| "The selected folder is unavailable.")?;
+    let display = display_path(&canon);
+    if !safe_consent_text(&display) || compare_form(&canon) != compare_form(path) {
+        return Err("The selected folder was redirected or cannot be displayed safely.".into());
+    }
+    if is_protected_path(&canon) { return Err(protection_note(&canon)); }
+    let folder = broker::hold_project_directory(&canon)?;
+    let identity = FolderIdentity::read(&folder)?;
+    Ok((canon, folder, identity))
+}
+
+fn recheck_folder(input: &str, root: &Path, held: &std::fs::File, expected: &FolderIdentity) -> Result<(), String> {
+    let (current, _open, actual) = scope_folder(input)?;
+    if current != root || &actual != expected || FolderIdentity::read(held)? != actual {
+        return Err("The selected folder changed during approval. Choose it again.".into());
+    }
+    Ok(())
+}
+
+fn specific_session_folder(path: &Path, home: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    if !matches!(path.components().next(), Some(std::path::Component::Prefix(prefix)) if
+        matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) {
+        return Err("Choose a local project folder.".into());
+    }
+    let key = scope_key(path);
+    if key.parent().is_none() || scope_key(home).starts_with(&key) {
+        return Err("Choose a specific project folder, not a drive or the whole profile.".into());
+    }
+    Ok(())
+}
+
+const OVERLAP: &str = "This folder overlaps another Computer Access grant. Review the existing folder and workspace in Privacy & Security.";
+
+// A new session can neither shadow an existing grant nor be absorbed by
+// another one. Only an explicit, exact, same-workspace durable approval can
+// replace a temporary grant, and it inherits none of the temporary rights.
+fn stage_grant(
+    state: &mut ScopeState,
+    mut proposed: ScopeGrant,
+    confirm: impl FnOnce(&str) -> Result<(), String>,
+    recheck: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    proposed.write &= state.mode != ScopeMode::Observe;
+    let key = scope_key(Path::new(&proposed.root));
+    let mut replace = None;
+    let mut needs_dialog = true;
+    for (index, prior) in state.grants.iter().enumerate() {
+        let existing = scope_key(Path::new(&prior.root));
+        if existing != key {
+            if (prior.session_only || proposed.session_only)
+                && (key.starts_with(&existing) || existing.starts_with(&key) || prior.identity == proposed.identity) {
+                return Err(OVERLAP.into());
+            }
+            continue;
+        }
+        if replace.is_some() || proposed.session_only || prior.identity != proposed.identity
+            || prior.entity_id != proposed.entity_id || prior.entity_name != proposed.entity_name {
+            return Err(OVERLAP.into());
+        }
+        replace = Some(index);
+        if !prior.session_only {
+            needs_dialog = prior.full_access || (!prior.read && proposed.read) || (!prior.write && proposed.write);
+            proposed.id = prior.id.clone();
+            proposed.read |= prior.read;
+            proposed.write |= prior.write;
+        }
+    }
+    if needs_dialog {
+        let rights = if proposed.write { "Read and write" } else { "Read only" };
+        let duration = if proposed.session_only {
+            "Until PAIGE exits, or until you remove this folder. This applies across PAIGE, including other chats."
+        } else {
+            "Saved across restarts until you remove this folder."
+        };
+        confirm(&format!(
+            "Allow Computer Access to this folder?\n\n{}\n\nWorkspace: {} ({})\nPermissions: {rights}\nDuration: {duration}\n\nWindows permissions still apply. You can remove this access in Privacy & Security.",
+            proposed.root, proposed.entity_name, proposed.entity_id,
+        ))?;
+    }
+    recheck()?;
+    if !needs_dialog { return Ok(()); }
+    if proposed.session_only {
+        let mut nonce = [0u8; 16];
+        broker::os_random_bytes(&mut nonce)?;
+        proposed.id = format!("scope-session-{}", hex::encode(nonce));
+    } else if proposed.id.is_empty() {
+        proposed.id = format!("scope-{}", state.next_id);
+        state.next_id = state.next_id.checked_add(1).ok_or("Cannot allocate a Computer Access grant.")?;
+    }
+    if let Some(index) = replace {
+        state.grants[index] = proposed;
+    } else {
+        state.grants.push(proposed);
+    }
+    Ok(())
 }
 
 /// Drop only the synthetic profile-scope grants created by Full Computer
@@ -584,10 +768,7 @@ pub fn scope_set_mode(
     let _turn = crate::chats::ChatsStore::lock_turn()?;
     // Work on a copy and commit only after a successful persist, so a failed
     // write can never leave authority live in memory while absent on disk.
-    let mut state = {
-        let guard = REGISTRY.read().unwrap();
-        guard.as_ref().ok_or("The scope registry is not available.")?.clone()
-    };
+    let (mut state, epoch) = mutation_snapshot()?;
     {
         if state.store_unsupported {
             return Err("The saved scope registry could not be read and was preserved. Remove scope.json to start a fresh one.".into());
@@ -602,6 +783,14 @@ pub fn scope_set_mode(
             // identity).
             let profile = std::env::var("USERPROFILE")
                 .map_err(|_| "The Windows user profile is unavailable.".to_string())?;
+            let (canon, held, identity) = scope_folder(&profile)?;
+            let home = scope_key(&canon);
+            if state.grants.iter().any(|g| g.session_only && {
+                let key = scope_key(Path::new(&g.root));
+                key.starts_with(&home) || home.starts_with(&key) || g.identity == identity
+            }) {
+                return Err(OVERLAP.into());
+            }
             let text = format!(
                 "Grant PAIGE Full Computer Access?\n\nScope: ordinary read and write operations inside {}\nand the other roots listed in Computer Access, using your Windows account's own permissions.\n\nElevation is never performed: Windows UAC prompts still apply. Destructive and sensitive actions still ask separately. You can revoke this at any time.",
                 profile
@@ -611,20 +800,14 @@ pub fn scope_set_mode(
             {
                 return Err("Full Computer Access was declined.".into());
             }
-            let canon = std::fs::canonicalize(&profile)
-                .map_err(|e| format!("The user profile is inaccessible: {e}"))?;
-            if crate::broker::is_reparse_point(&canon) {
-                return Err("The user profile cannot be identified reliably.".into());
-            }
-            let identity = crate::broker::hold_project_directory(&canon)
-                .and_then(|file| FolderIdentity::read(&file).map_err(|e| e.to_string()))
-                .map_err(|e| format!("{e}"))?;
+            recheck_folder(&profile, &canon, &held, &identity)?;
             let confirmed_via = if crate::broker::uses_test_confirmation() {
                 "test confirmation".to_string()
             } else {
                 "owner dialog (identity unverified)".to_string()
             };
             if let Some(existing) = state.grants.iter_mut().find(|g| grant_matches_root(g, &canon)) {
+                if existing.identity != identity { return Err(OVERLAP.into()); }
                 existing.read = true;
                 existing.write = true;
                 existing.confirmed_via = confirmed_via;
@@ -641,20 +824,22 @@ pub fn scope_set_mode(
                     identity,
                     confirmed_via,
                     full_access: true,
+                    session_only: false,
                 });
                 state.next_id += 1;
             }
-        } else if state.mode == ScopeMode::Full {
+        } else if state.mode == ScopeMode::Full && new_mode != ScopeMode::Full {
             // Leaving Full Computer Access withdraws the standing profile-scope
             // grant. Without this, returning to Selected would silently keep
             // full authority and a "revoked" root would still be reachable.
             withdraw_full_access(&mut state.grants);
         }
         state.mode = new_mode;
-        persist(&state)?;
-        *REGISTRY.write().unwrap() = Some(state);
+        publish_change(state, epoch, true)?;
     }
-    enforce_after_change(&app)?;
+    let enforced = enforce_after_change(&app);
+    crate::project::prune_workflow_grants(&app, false);
+    enforced?;
     Ok(scope_status())
 }
 
@@ -666,9 +851,13 @@ pub fn scope_add_root(
     entity_name: String,
     read: bool,
     write: bool,
+    session_only: Option<bool>,
 ) -> Result<ScopeStatus, String> {
-    if !read && !write {
-        return Err("Choose at least read or write for this root.".into());
+    if !read {
+        return Err("Choose read access for this folder before enabling writes.".into());
+    }
+    if !safe_consent_text(&entity_name) || entity_id.as_deref().is_some_and(|id| !safe_consent_text(id)) {
+        return Err("Choose a workspace name and identifier that can be displayed safely.".into());
     }
     let entity_name = entity_name.trim().to_string();
     if entity_name.is_empty() || entity_name.len() > 80 {
@@ -687,92 +876,38 @@ pub fn scope_add_root(
     let _turn = crate::chats::ChatsStore::lock_turn()?;
     // Work on a copy and commit only after a successful persist, so a failed
     // write can never leave authority live in memory while absent on disk.
-    let mut state = {
-        let guard = REGISTRY.read().unwrap();
-        guard.as_ref().ok_or("The scope registry is not available.")?.clone()
-    };
+    let (mut state, epoch) = mutation_snapshot()?;
     {
         if state.store_unsupported {
             return Err("The saved scope registry could not be read and was preserved. Remove scope.json to start a fresh one.".into());
         }
-        let canon = std::fs::canonicalize(&root)
-            .map_err(|e| format!("path is inaccessible: {e}"))?;
-        if !canon.is_dir() {
-            return Err("path is not a directory".into());
+        let session_only = session_only.unwrap_or(false);
+        let (canon, held, identity) = scope_folder(&root)?;
+        if session_only {
+            let home = std::env::var_os("USERPROFILE").ok_or("The Windows profile is unavailable.")?;
+            let home = std::fs::canonicalize(home).map_err(|_| "The Windows profile is unavailable.")?;
+            specific_session_folder(&canon, &home)?;
+            check_session_store()?;
         }
-        if crate::broker::is_reparse_point(&canon) {
-            return Err("root must not be a reparse point".into());
-        }
-        if is_protected_path(&canon) {
-            return Err("PAIGE's own settings and saved credentials can never be granted.".into());
-        }
-        // Observe mode never stores write authority; say so in the dialog so
-        // the owner is not told something broader than what is stored.
-        let stored_write = write && state.mode != ScopeMode::Observe;
-        // Adding a root is itself a widening grant: confirm it natively
-        // unless it only re-affirms an existing grant that already covers it.
-        let already_covers = state
-            .grants
-            .iter()
-            .find(|g| grant_matches_root(g, &canon))
-            .is_some_and(|g| g.read || !read)
-            && state
-                .grants
-                .iter()
-                .find(|g| grant_matches_root(g, &canon))
-                .is_some_and(|g| g.write || !stored_write);
-        if !already_covers && !crate::broker::uses_test_confirmation() {
-            let text = format!(
-                "Add this root to PAIGE's Computer Access?\n\n{}\n\nPermissions: {}\nWorkspace: {}\n\nFiles inside stay under your Windows account's permissions. You can remove this root at any time.{}",
-                display_path(&canon),
-                if read && stored_write { "read and write" } else if read { "read only" } else { "write" },
-                entity_name,
-                if read && write && !stored_write {
-                    " Write access stays paused while Observe mode is active."
-                } else {
-                    ""
-                },
-            );
-            if !crate::broker::native_confirm(&text, "Ask PAIGE - Add Computer Access root") {
+        let proposed = ScopeGrant {
+            id: String::new(), root: display_path(&canon), read, write,
+            entity_id, entity_name, granted_at: now_secs(), identity: identity.clone(),
+            confirmed_via: if broker::uses_test_confirmation() { "test confirmation" }
+                           else { "owner dialog (identity unverified)" }.into(),
+            full_access: false,
+            session_only,
+        };
+        stage_grant(&mut state, proposed, |message| {
+            if !broker::uses_test_confirmation() && !broker::native_confirm(message, "Ask PAIGE - Add Computer Access root") {
                 return Err("The new root was declined.".into());
             }
-        }
-        let write = stored_write;
-        let identity = crate::broker::hold_project_directory(&canon)
-            .and_then(|file| FolderIdentity::read(&file).map_err(|e| e.to_string()))
-            .map_err(|e| format!("{e}"))?;
-        let confirmed_via = if crate::broker::uses_test_confirmation() {
-            "test confirmation".to_string()
-        } else {
-            "owner dialog (identity unverified)".to_string()
-        };
-        if let Some(grant) = state.grants.iter_mut().find(|g| grant_matches_root(g, &canon)) {
-            grant.read = grant.read || read;
-            grant.write = grant.write || write;
-            grant.entity_id = entity_id;
-            grant.entity_name = entity_name;
-            grant.identity = identity;
-            grant.confirmed_via = confirmed_via;
-            // An explicit owner add is a named grant the owner keeps; it is no
-            // longer the synthetic Full Access grant that leaving Full drops.
-            grant.full_access = false;
-        } else {
-            state.grants.push(ScopeGrant {
-                id: format!("scope-{}", state.next_id),
-                root: display_path(&canon),
-                read,
-                write,
-                entity_id,
-                entity_name,
-                granted_at: now_secs(),
-                identity,
-                confirmed_via,
-                full_access: false,
-            });
-            state.next_id += 1;
-        }
-        persist(&state)?;
-        *REGISTRY.write().unwrap() = Some(state);
+            Ok(())
+        }, || {
+            recheck_folder(&root, &canon, &held, &identity)?;
+            if session_only { check_session_store()?; }
+            Ok(())
+        })?;
+        publish_change(state, epoch, !session_only)?;
     }
     enforce_after_change(&app)?;
     Ok(scope_status())
@@ -783,48 +918,51 @@ pub fn scope_remove_root(app: AppHandle, id: String) -> Result<ScopeStatus, Stri
     let _turn = crate::chats::ChatsStore::lock_turn()?;
     // Work on a copy and commit only after a successful persist, so a failed
     // write can never leave authority live in memory while absent on disk.
-    let mut state = {
-        let guard = REGISTRY.read().unwrap();
-        guard.as_ref().ok_or("The scope registry is not available.")?.clone()
-    };
+    let (mut state, epoch) = mutation_snapshot()?;
     {
         if state.store_unsupported {
             return Err("The saved scope registry could not be read and was preserved. Remove scope.json to start a fresh one.".into());
         }
-        let before = state.grants.len();
-        state.grants.retain(|g| g.id != id);
-        if state.grants.len() == before {
-            return Err("That root is not in PAIGE's Computer Access list.".into());
-        }
+        let temporary = revoke_grant(&mut state, &id)?;
         // Removing a root only drops the PAIGE list entry. The Windows folder
         // is never touched.
-        persist(&state)?;
-        *REGISTRY.write().unwrap() = Some(state);
+        publish_change(state, epoch, !temporary)?;
     }
-    enforce_after_change(&app)?;
+    let enforced = enforce_after_change(&app);
+    crate::project::prune_workflow_grants(&app, false);
+    enforced?;
     Ok(scope_status())
 }
 
-/// Owner STOP: switch to Observe, kill terminal execution outside the
-/// remaining read scope, and suspend any broker session that is no longer
-/// authorized. Grants are preserved as read-only records; revoke individually
-/// with scope_remove_root.
+fn revoke_grant(state: &mut ScopeState, id: &str) -> Result<bool, String> {
+    let index = state.grants.iter().position(|g| g.id == id)
+        .ok_or("That root is not in PAIGE's Computer Access list.")?;
+    Ok(state.grants.remove(index).session_only)
+}
+
+fn stop_locked(state: &mut ScopeState, save: impl FnOnce(&ScopeState) -> Result<(), String>) -> Result<(), String> {
+    state.mode = ScopeMode::Observe;
+    state.grants.retain(|grant| !grant.session_only && !grant.full_access);
+    if state.store_unsupported {
+        return Err("Computer Access stopped for this session. The saved registry is unavailable.".into());
+    }
+    save(state).map_err(|_| "Computer Access stopped for this session. The change could not be saved for the next launch.".into())
+}
+
+/// STOP never waits for the active Ask turn or a pending approval. Apply
+/// revocation to live authority even if saving the durable downgrade fails.
 #[tauri::command]
 pub fn scope_revoke_all(app: AppHandle) -> Result<ScopeStatus, String> {
-    let _turn = crate::chats::ChatsStore::lock_turn()?;
-    let mut state = {
-        let guard = REGISTRY.read().unwrap();
-        guard.as_ref().ok_or("The scope registry is not available.")?.clone()
+    let saved = {
+        let mut guard = REGISTRY.write().unwrap();
+        STOP_EPOCH.fetch_add(1, Ordering::Relaxed);
+        let live = guard.as_mut().ok_or("The scope registry is not available.")?;
+        stop_locked(live, persist)
     };
-    {
-        if state.store_unsupported {
-            return Err("The saved scope registry could not be read and was preserved. Remove scope.json to start a fresh one.".into());
-        }
-        state.mode = ScopeMode::Observe;
-        persist(&state)?;
-        *REGISTRY.write().unwrap() = Some(state);
-    }
-    enforce_after_change(&app)?;
+    let enforced = enforce_after_change(&app);
+    crate::project::prune_workflow_grants(&app, true);
+    saved?;
+    enforced?;
     Ok(scope_status())
 }
 
@@ -851,6 +989,7 @@ mod tests {
             identity: identity_fixture(),
             confirmed_via: "test".into(),
             full_access: false,
+            session_only: false,
         };
         let mode = ScopeMode::Observe;
         assert!(!grant_covers(&grant, Path::new("C:\\does-not-matter"), true, mode),
@@ -868,6 +1007,7 @@ mod tests {
             identity: identity_fixture(),
             confirmed_via: "test".into(),
             full_access: false,
+            session_only: false,
         };
         assert!(grant_covers(&grant, Path::new("C:\\repo\\sub"), true, ScopeMode::Selected));
         assert!(!grant_covers(&grant, Path::new("C:\\repo-other"), true, ScopeMode::Selected),
@@ -883,6 +1023,7 @@ mod tests {
             identity: identity_fixture(),
             confirmed_via: "test".into(),
             full_access: false,
+            session_only: false,
         };
         assert!(!grant_covers(&grant, Path::new("C:\\repo"), true, ScopeMode::Selected));
         assert!(grant_covers(&grant, Path::new("C:\\repo"), false, ScopeMode::Selected));
@@ -904,7 +1045,8 @@ mod tests {
                 entity_name: "PAIGE Agent AI Inc.".into(), granted_at: 7,
                 identity: identity_fixture(),
                 confirmed_via: "test".into(),
-            full_access: false,
+                full_access: false,
+                session_only: false,
             }],
         };
         std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
@@ -943,6 +1085,143 @@ mod tests {
             identity: identity_fixture(),
             confirmed_via: "test".into(),
             full_access: false,
+            session_only: false,
+        }
+    }
+
+    fn empty_scope() -> ScopeState {
+        ScopeState { mode: ScopeMode::Selected, grants: vec![], next_id: 7, store_unsupported: false }
+    }
+
+    fn temporary() -> ScopeGrant {
+        let mut grant = grant_at(r"C:\Fixture\Selected");
+        grant.session_only = true;
+        grant.id.clear();
+        grant
+    }
+
+    #[test]
+    fn stop_retires_temporary_and_full_rights_even_when_saving_fails() {
+        for fail in [false, true] {
+            let mut state = empty_scope();
+            state.mode = ScopeMode::Full;
+            let mut full = grant_at(r"C:\Users\Fixture");
+            full.full_access = true;
+            state.grants = vec![full, temporary(), grant_at(r"D:\Independent")];
+            let result = stop_locked(&mut state, |live| {
+                assert_eq!(live.mode, ScopeMode::Observe);
+                assert_eq!(standing_scope(live).grants.len(), 1);
+                if fail { Err("disk".into()) } else { Ok(()) }
+            });
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(state.mode, ScopeMode::Observe);
+            state.mode = ScopeMode::Selected;
+            assert_eq!(state.grants.len(), 1);
+            assert_eq!(state.grants[0].root, r"D:\Independent");
+        }
+    }
+
+    #[test]
+    fn stop_invalidates_open_approval_before_persistence_and_publication() {
+        let mut pending = empty_scope();
+        pending.grants.push(temporary());
+        let mut current = Some(empty_scope());
+        stop_locked(current.as_mut().unwrap(), |_| Ok(())).unwrap();
+        assert!(publish_locked(&mut current, pending.clone(), 3, 4,
+            |_| panic!("stale approval must not write")).is_err());
+        assert_eq!(current.as_ref().unwrap().mode, ScopeMode::Observe);
+        assert!(publish_locked(&mut current, pending.clone(), 4, 4, |_| Err("disk".into())).is_err());
+        assert!(current.as_ref().unwrap().grants.is_empty());
+        publish_locked(&mut current, pending, 4, 4, |_| Ok(())).unwrap();
+        assert_eq!(current.unwrap().grants.len(), 1);
+    }
+
+    #[test]
+    fn session_scope_never_round_trips_or_consumes_a_standing_id() {
+        let mut state = empty_scope();
+        stage_grant(&mut state, temporary(), |text| {
+            assert!(text.contains(r"C:\Fixture\Selected"));
+            assert!(text.contains("Personal (personal)") && text.contains("Read and write"));
+            assert!(text.contains("Until PAIGE exits") && text.contains("other chats"));
+            Ok(())
+        }, || Ok(())).unwrap();
+        assert_eq!(state.next_id, 7);
+        assert_eq!(state.mode, ScopeMode::Selected);
+        let id = state.grants[0].id.clone();
+        assert!(id.starts_with("scope-session-"));
+        assert!(serde_json::to_value(&state.grants[0]).unwrap()["session_only"] == true);
+        assert!(has_session_root(&state.grants, Path::new(r"\\?\C:\fixture\Selected\child")));
+        assert!(!has_session_root(&state.grants, Path::new(r"C:\Fixture\Selected-2")));
+        state.grants.push(grant_at(r"D:\Other"));
+        state.mode = ScopeMode::Observe;
+        let bytes = serde_json::to_vec(&standing_scope(&state)).unwrap();
+        let saved: ScopeFile = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved.grants.len(), 1);
+        assert_eq!(saved.grants[0].root, r"D:\Other");
+        assert_eq!(saved.mode, ScopeMode::Observe);
+        assert!(revoke_grant(&mut state, &id).unwrap());
+        assert!(revoke_grant(&mut state, &id).is_err());
+        assert!(!has_session_root(&state.grants, Path::new(r"C:\Fixture\Selected")));
+        let mut legacy = serde_json::to_value(&saved.grants[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("session_only");
+        assert!(!serde_json::from_value::<ScopeGrant>(legacy).unwrap().session_only);
+    }
+
+    #[test]
+    fn session_scope_preserves_observe_and_decline_or_identity_change_grant_nothing() {
+        let mut state = empty_scope();
+        state.mode = ScopeMode::Observe;
+        assert!(stage_grant(&mut state, temporary(), |_| Err("cancel".into()), || panic!()).is_err());
+        assert!(stage_grant(&mut state, temporary(), |_| Ok(()), || Err("replaced".into())).is_err());
+        assert!(state.grants.is_empty());
+        stage_grant(&mut state, temporary(), |text| {
+            assert!(text.contains("Read only"));
+            Ok(())
+        }, || Ok(())).unwrap();
+        state.mode = ScopeMode::Selected;
+        assert!(!state.grants[0].write);
+    }
+
+    #[test]
+    fn session_scope_rejects_overlap_and_never_silently_upgrades_or_reattributes() {
+        let mut state = empty_scope();
+        stage_grant(&mut state, temporary(), |_| Ok(()), || Ok(())).unwrap();
+        let id = state.grants[0].id.clone();
+        let mut durable = temporary();
+        durable.session_only = false;
+        durable.write = false;
+        let mut renamed = durable.clone();
+        renamed.entity_id = "another".into();
+        let mut replaced = durable.clone();
+        replaced.identity = serde_json::from_str(
+            r#"{"volume":2,"file":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"created":1}"#
+        ).unwrap();
+        for grant in [temporary(), renamed, replaced,
+            grant_at(r"C:\Fixture"), grant_at(r"C:\fixture\Selected\Nested")] {
+            assert!(stage_grant(&mut state, grant, |_| panic!(), || panic!()).is_err());
+        }
+        assert!(stage_grant(&mut state, durable.clone(), |_| Err("cancel".into()), || panic!()).is_err());
+        assert!(state.grants[0].session_only);
+        stage_grant(&mut state, durable, |text| {
+            assert!(text.contains("Saved across restarts") && text.contains("Read only"));
+            Ok(())
+        }, || Ok(())).unwrap();
+        let file = standing_scope(&state);
+        assert_eq!(file.grants.len(), 1);
+        assert_ne!(file.grants[0].id, id);
+        assert!(!file.grants[0].session_only && !file.grants[0].write);
+        assert!(stage_grant(&mut state, temporary(), |_| panic!(), || panic!()).is_err());
+    }
+
+    #[test]
+    fn session_scope_limits_prompt_to_specific_unambiguous_folders() {
+        let home = Path::new(r"C:\Users\Fixture");
+        for root in [r"C:\", r"C:\Users", r"\\?\C:\users\fixture", r"D:\"] {
+            assert!(specific_session_folder(Path::new(root), home).is_err());
+        }
+        assert!(specific_session_folder(Path::new(r"C:\Users\Fixture\Work"), home).is_ok());
+        for label in ["", "Team\nOther", "Team\u{2066}", "Team\u{202e}", "Team\u{2028}Other"] {
+            assert!(!safe_consent_text(label));
         }
     }
 
@@ -1016,6 +1295,7 @@ mod tests {
             identity: identity_fixture(),
             confirmed_via: "test".into(),
             full_access: false,
+            session_only: false,
         }];
         assert!(validate_loaded_grants(grants).is_empty());
     }

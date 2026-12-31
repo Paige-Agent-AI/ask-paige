@@ -117,6 +117,7 @@ export interface ToolResultEvent {
 export interface AskTurnStarted {
   turn_id: string;
   chat_id: string | null;
+  composer_revision?: string;
   selection?: ModelSelection | null;
 }
 

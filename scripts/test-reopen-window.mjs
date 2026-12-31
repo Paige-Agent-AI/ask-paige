@@ -17,10 +17,6 @@ for (const scenario of ['normal','retry','reflow','express','blocked','other','e
  });
  await context.addInitScript(scenario=>{
    const returning=!!localStorage.getItem('return');
-   if(returning&&scenario==='retry'){
-     sessionStorage.setItem('paige.composer-draft.v1.local.new','Unrelated draft');
-     sessionStorage.setItem('paige.composer-draft.v1.local.chat-381','Winter draft');
-   }
    localStorage.setItem('paige.startup',returning&&scenario==='express'?'express':'instant');
    localStorage.setItem('paige.appearance',scenario==='retry'?'dark':'light');
    window.isTauri=true;
@@ -48,6 +44,12 @@ for (const scenario of ['normal','retry','reflow','express','blocked','other','e
     invoke:async (cmd,args={})=>{
 
      f.calls.push([cmd,args.chatId,args.afterRestart]);
+     if(cmd==='chat_composer_draft'){
+       if(args.request.kind!=='read')throw Error('Unexpected draft write on reopen');
+       const body=returning&&scenario==='retry'
+         ? args.chatId==='chat-381'?'Winter draft':'Unrelated draft' : '';
+       return {revision:'a'.repeat(64),body};
+     }
      if(cmd==='chat_list'){
        await new Promise(resolve=>setTimeout(resolve,220));
        if(returning&&scenario==='retry'&&!f.failed){ f.failed=true;throw Error('Synthetic read failure'); }
@@ -96,7 +98,7 @@ for (const scenario of ['normal','retry','reflow','express','blocked','other','e
      await page.screenshot({path:path.join(out,'retry.png')});
      await retry.click();
      await page.waitForFunction(()=>document.querySelector('textarea[aria-label="Message Ask PAIGE"]')?.value==='Winter draft');
-     assert.equal(await page.evaluate(()=>sessionStorage.getItem('paige.composer-draft.v1.local.new')),'Unrelated draft');
+     assert.deepEqual(await page.evaluate(()=>window.fixture.calls.filter(([cmd])=>cmd==='chat_composer_draft').map(call=>call[1])),['chat-381']);
      assert(await composer.isEnabled());
      assert(await page.locator('.ask-add-project').isEnabled());
    }
