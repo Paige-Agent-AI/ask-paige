@@ -947,8 +947,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   // Windows can expose the destination address before chat_select finishes.
   // Conceal the old editor, approvals and timeline for that entire transition.
   const switchingChat = !hosted && !reading && !running && !teamPicker && visible &&
-    (selectingNative || (!chatError && !!requestedChat && requestedChat !== activeChatId &&
-      chats.some(chat => chat.id === requestedChat)));
+    // null explicitly requests New. Only undefined means no chat destination.
+    // Keep startup recovery accessible if the initial list could not be read.
+    (selectingNative || (historyLoaded && requestedChat !== undefined && requestedChat !== activeChatId));
   // A specialist draft belongs to the open conversation. Keep Cancel and the
   // draft available even when the user presses Back during team setup.
   useLayoutEffect(() => {
@@ -2105,13 +2106,22 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     setExportMsg(null);
   };
 
+  const reviewNotice = "This chat stayed open to protect your edits in Versions.";
+  const showReviewNotice = workbenchVisible && workbenchTab === "Versions" && chatError === reviewNotice;
+  const reviewNoticeRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (showReviewNotice) reviewNoticeRef.current?.scrollIntoView({ block: "nearest" });
+  }, [showReviewNotice]);
   const newChat = (initialText = "", websiteEntry: WebsiteDraft | null = null, fromHistory = false, temporary = false) => {
     if (!historyLoaded || websiteDraftRecovery !== null || chatAction.current || ask.busy) return false;
     if (!hosted && reviewWriteOpen(activeChatId)) {
-      setChatError("Finish saving your draft in Versions before leaving this chat.");
+      setChatError(reviewNotice);
       return false;
     }
-    if (!hosted) ask.clearError();
+    if (!hosted) {
+      ask.clearError();
+      setChatError(previous => previous === reviewNotice ? null : previous);
+    }
     setTemporaryDraft(hosted && temporary);
     if (!activeChatId && !initialText && !websiteEntry) {
       if (!fromHistory) navigation?.navigate({ screen: "ask", chat: null });
@@ -2233,8 +2243,13 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     onDraftAvailability(canOpenDraft);
   }, [canOpenDraft, onDraftAvailability]);
   useEffect(() => {
-    if (visible && canOpenDraft && requestedChat === null && activeChatId) openRequestedDraft("", null, true);
-  }, [visible, canOpenDraft, requestedChat, activeChatId]);
+    if (!visible || !canOpenDraft || requestedChat !== null || !activeChatId) return;
+    // A history traversal has already changed the address. A refused New
+    // must return to the owner of the pending edit without adding a Back loop.
+    if (!openRequestedDraft("", null, true) && !hosted) {
+      navigation?.navigate({ screen: "ask", chat: activeChatId, panel: "Versions" }, true);
+    }
+  }, [visible, canOpenDraft, requestedChat, activeChatId, hosted, navigation]);
   useEffect(() => {
     if (!hosted || !visible || !canOpenDraft || !websiteDraft) return;
     const current = readWebsiteDraft();
@@ -2537,7 +2552,10 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     if (!visible || !canOpenDraft || !requestedChat || activeChatId === requestedChat) return;
     if (!chats.some((chat) => chat.id === requestedChat)) {
       // The current session's list is the authority for which history can open.
-      if (!chatError) navigation?.navigate({ ...askRoute, screen: "ask", chat: activeChatId }, true);
+      // An earlier selection error belongs to the current chat. Keep it
+      // visible, but never apply the missing destination's panel or document.
+      if (!hosted) navigation?.navigate({ screen: "ask", chat: activeChatId }, true);
+      else if (!chatError) navigation?.navigate({ ...askRoute, screen: "ask", chat: activeChatId }, true);
       return;
     }
     if (attemptedHistory.current === requestedChat && chatError) {
@@ -2547,7 +2565,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     }
     attemptedHistory.current = requestedChat;
     openSelectedChat(requestedChat);
-  }, [activeChatId, askRoute, canOpenDraft, chatError, chats, navigation, requestedChat, visible]);
+  }, [activeChatId, askRoute, canOpenDraft, chatError, chats, hosted, navigation, requestedChat, visible]);
   useEffect(() => {
     if (visible && historyLoaded && askRoute && requestedChat === undefined) {
       navigation?.navigate({ ...askRoute, chat: activeChatId }, true);
@@ -3399,10 +3417,15 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               onClick={() => void withChatAction(async () => {
                 await restoreSelection();
               })}>Reconnect conversation</Button>}
-            {chatError && websiteDraftRecovery === null && (
+            {chatError && !showReviewNotice && websiteDraftRecovery === null && (
               <div className="ask-error-banner" role="alert">
                 {!chats.length && (hosted || !historyLoaded) ? "Saved conversations couldn’t be loaded." : chatError}
-                {chatError.startsWith("Folder access remains") ?
+                {chatError === reviewNotice ?
+                  <Button variant="ghost" size="sm" onClick={() => {
+                    setChatError(null);
+                    chooseWorkbench("Versions");
+                  }}>Review edits</Button> :
+                  chatError.startsWith("Folder access remains") ?
                   <Button variant="ghost" size="sm" onClick={() => setChatError(null)}>Dismiss</Button> :
                   <Button variant="ghost" size="sm" onClick={reloadConversations} disabled={chatPending}>
                     Reload conversations
@@ -3909,6 +3932,13 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
             </div>
             <div className="ask-workbench-view" role="tabpanel" id="workbench-view-Versions"
               aria-labelledby="workbench-tab-Versions" hidden={workbenchTab !== "Versions"}>
+              {showReviewNotice && <div ref={reviewNoticeRef} className="ask-hosted-status" role="status">
+                {reviewNotice}
+                <Button variant="ghost" size="sm" onClick={() => {
+                  setChatError(null);
+                  document.getElementById("workbench-tab-Versions")?.focus();
+                }}>Dismiss</Button>
+              </div>}
               <WorkbenchVersions key={JSON.stringify([versionsKey, activeChat?.created_at,activeChat?.archived,pinnedWorkspace,grantedWorkspace,noProject,owner?.ownerAccount])} versionsCache={versionCache.current} conversationKey={versionsKey}
                 selectedDocument={workbenchTab === "Versions" ? askRoute?.document : undefined}
                 replies={savedReplies} chatId={activeChat?.temporary || activeChat?.archived ? undefined : activeChat?.id} revisionBlock={revisionBlock}

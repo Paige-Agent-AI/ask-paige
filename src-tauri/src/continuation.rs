@@ -16,6 +16,27 @@ pub(crate) fn read_exchange(
     checked_read_exchange(events, model, roster, root, false)
 }
 
+// Only host awareness reads are independent of a workspace. Reuse the
+// existing checker for actor, route, call counts, order and unique call IDs.
+// A matching final answer permits authored text only, never tool payloads.
+pub(crate) fn awareness_exchange(
+    events: &[&crate::chats::ExecutionEvent],
+    model: &ModelCandidate,
+) -> bool {
+    events.iter().any(|e| e.kind == "tool_start")
+        && events.iter().all(|e| match (e.kind.as_str(), e.tool.as_str()) {
+            ("tool_start" | "tool", "capabilities_status" | "read_acceptance_register") => true,
+            ("model_turn", "model_round") => {
+                let Ok(d) = serde_json::from_str::<Value>(&e.details) else { return false };
+                matches!((e.outcome.as_str(), d["finish_reason"].as_str()),
+                    ("answered", Some("stop")) | ("tools_returned", Some("tool_calls")))
+            }
+            ("model_turn", "select_model" | "final_answer") => true,
+            _ => false,
+        })
+        && checked_read_exchange(events, model, &[], "", false)
+}
+
 pub(crate) fn model_web_exchange(
     events: &[&crate::chats::ExecutionEvent],
     model: &ModelCandidate,

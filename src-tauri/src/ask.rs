@@ -4189,14 +4189,25 @@ fn checked_segment(chat: &crate::chats::Chat, model: &ModelCandidate, root: Opti
             && !chat.workflow_runs.iter().any(|run|run.turn_id==id)
             && chat.recorded_turn_ids.iter().filter(|t|t.as_str()==id).count()==1;
         // Keep the authored conversation. Raw source payloads use explicit evidence selection.
-        let projectless_web_scope = !project && !continuing
+        // The first folder may be attached after PAIGE has already answered
+        // a readiness question. Both messages must predate that first binding.
+        // Neither a legacy root without a boundary nor an old project qualifies.
+        let before_first_folder = project && offset_in_chat == 0
+            && chat.switched_project_boundary().is_none()
+            && chat.bound_at(chat.messages.len())
+            && !chat.bound_at(chat.messages.len() - remaining.len() - 1);
+        let unbound_read_scope = (!project || before_first_folder) && !continuing
             && model.gateway == GatewayId::Sovereign.key()
             && crate::gateway::is_sovereign_qualified(&model.id)
             && events.iter().any(|e| e.kind == "tool_start")
             && chat.recorded_turn_ids.iter().filter(|t| t.as_str() == id).count() == 1;
         let discovery = (bound_turn && !continuing
             && crate::continuation::read_exchange(&events,model,&chat.specialists,root?))
-            || (projectless_web_scope && crate::continuation::model_web_exchange(&events,model));
+            || (unbound_read_scope && !project
+                && crate::continuation::model_web_exchange(&events,model))
+            || (unbound_read_scope && !reply.text.trim().is_empty()
+                && events.last()?.summary == truncate(&reply.text, 200)
+                && crate::continuation::awareness_exchange(&events,model));
         if discovery && events.iter().any(|e| e.kind == "tool"
             && matches!(e.tool.as_str(), crate::web_search::READ_TOOL | crate::web_search::SEARCH_TOOL))
             && events.last()?.summary != truncate(&reply.text, 200) { return None; }
@@ -7994,6 +8005,86 @@ mod route12_tests {
         assert_eq!(checked(&named).unwrap(),expected);
         named["specialists"]=json!([]);
         assert!(checked(&named).is_none());
+    }
+
+    #[test]
+    fn sovereign_awareness_survives_first_folder_without_tool_replay() {
+        use serde_json::json;
+        let id = SOVEREIGN_CHAT[0];
+        let model = roster("sovereign", &[id], true).1.remove(0);
+        let answer = format!("{}{} done", "x".repeat(199), '\u{20ac}');
+        let event = |kind, tool: &str, outcome, details: serde_json::Value| json!({
+            "timestamp":1,"turn_id":"check","kind":kind,"tool":tool,"outcome":outcome,
+            "gateway":"sovereign","model":id,"actor":"agent",
+            "summary":if tool == "final_answer" { truncate(&answer, 200) } else { "fixture".to_owned() },
+            "details":details.to_string()
+        });
+        let mut saved = json!({
+            "id":"test","title":"Test","created_at":1,"updated_at":1,"archived":false,
+            "no_project":true,"recorded_turn_ids":["check"],
+            "messages":[
+                {"role":"user","text":"Check readiness.","turn_id":"check"},
+                {"role":"assistant","text":answer,"turn_id":"check","gateway":"sovereign","model":id}
+            ],
+            "execution":[
+                event("model_turn","select_model","selected",json!({})),
+                event("model_turn","model_round","tools_returned",json!({"returned_tool_calls":2,"finish_reason":"tool_calls"})),
+                event("tool_start","capabilities_status","started",json!({"call_id":"one"})),
+                event("tool","capabilities_status","ok",json!({"private":"never relay"})),
+                event("tool_start","read_acceptance_register","started",json!({"call_id":"two"})),
+                event("tool","read_acceptance_register","ok",json!({"private":"raw register"})),
+                event("model_turn","model_round","answered",json!({"returned_tool_calls":0,"finish_reason":"stop"})),
+                event("model_turn","final_answer","complete",json!({}))
+            ]
+        });
+        let parse = |v: &serde_json::Value| -> crate::chats::Chat {
+            serde_json::from_str(&v.to_string()).unwrap()
+        };
+        let expected = vec![json!({"role":"user","content":"Check readiness."}),
+            json!({"role":"assistant","content":answer})];
+        let unbound = scoped_history(&parse(&saved), &model, None);
+        saved["project_roots"] = json!(["work"]);
+        saved["no_project"] = json!(false);
+        saved["project_bound_from"] = json!(2);
+        saved["recorded_turn_ids"] = json!(["check","hello"]);
+        saved["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"user","text":"Hello","turn_id":"hello"}),
+            json!({"role":"assistant","text":LOCAL_GREETING,"turn_id":"hello"})
+        ]);
+        saved["execution"].as_array_mut().unwrap().push(json!({
+            "timestamp":2,"turn_id":"hello","kind":"conversation","tool":"final_answer",
+            "outcome":"complete","gateway":"","model":"","actor":"agent","summary":LOCAL_GREETING,"details":""
+        }));
+        let history = |v: &serde_json::Value| scoped_history(&parse(v), &model, Some("work"));
+        assert_eq!(history(&saved), Some(expected.clone()));
+        assert_eq!(unbound, Some(expected));
+        assert!(scoped_history(&parse(&saved), &model, Some("other")).is_none());
+        for start in [json!(null), json!(1), json!(5)] {
+            let mut bad = saved.clone();
+            bad["project_bound_from"] = start;
+            assert!(history(&bad).is_none());
+        }
+        for name in ["read_file","git_status","attach_project","write_file","run_command"] {
+            let mut bad = saved.clone();
+            for i in [2usize,3] { bad["execution"][i]["tool"] = json!(name); }
+            assert!(history(&bad).is_none(), "{name}");
+        }
+        for (i,key,value) in [
+            (0,"gateway",json!("opencode-go")), (3,"model",json!("other")),
+            (4,"details",json!(r#"{"call_id":"one"}"#)), (5,"actor",json!("@other")),
+            (5,"tool",json!("capabilities_status")), (5,"outcome",json!("cancelled")),
+            (6,"details",json!(r#"{"returned_tool_calls":0,"finish_reason":"length"}"#)),
+            (7,"summary",json!("unrelated")), (7,"outcome",json!("failed")),
+        ] {
+            let mut bad = saved.clone();
+            bad["execution"][i][key] = value;
+            assert!(history(&bad).is_none(), "{i} {key}");
+        }
+        let mut missing = saved.clone();
+        missing["execution"].as_array_mut().unwrap().remove(5);
+        assert!(history(&missing).is_none());
+        saved["recorded_turn_ids"] = json!(["check","hello","check"]);
+        assert!(history(&saved).is_none());
     }
 
     #[test]

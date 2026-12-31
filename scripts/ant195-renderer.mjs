@@ -4,13 +4,15 @@ import {build} from 'vite';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 const {chromium}=createRequire(import.meta.url)(process.env.PW_CORE);
+const navigationOnly=process.argv[4]==='--navigation';
+const navigationCases=['blockedNew','missingAfterError','missingSameRoot'];
 const referencesOnly=process.argv[4]==='--folder-references';
 const tag=process.argv[2]||'rerun';assert.match(tag,/^[a-zA-Z0-9_-]+$/);const path='check70.local/ux90/'+tag;
 if(!referencesOnly)fs.mkdirSync(path,{recursive:true});
 // Inject the historical defect into the isolated bundle only. This mode must fail.
 const breakPicker=process.argv[4]==='--break-bound-picker';
 let mutations=0;
-const {output}=await build({root:process.argv[3] || '.',...(referencesOnly?{configLoader:'native'}:{}),logLevel:'error',plugins:breakPicker?[{
+const {output}=await build({root:process.argv[3] || '.',...(referencesOnly||navigationOnly?{configLoader:'native'}:{}),logLevel:'error',plugins:breakPicker?[{
  name:'ant195-removed-bound-destinations',enforce:'pre',
  transform(input,id){
   if(!id.replaceAll('\\','/').endsWith('/src/screens/AskPaige.tsx'))return;
@@ -25,11 +27,12 @@ const browser=await chromium.launch({executablePath:process.env.PW_BIN,headless:
 try {
 const referenceCases=['home','continue','restore','review','unstage','team','workflow','back','teamBack','draftBack','draftRetry','draftExpired','plainFolder','plainModel','plainDetach'];
 const viewports=[[1366,820,'light'],[640,720,'dark'],[980,535,'light']];
-const selected=referencesOnly&&process.argv[5]?viewports.filter(([width])=>width===Number(process.argv[5])):viewports;
+const selected=(referencesOnly||navigationOnly)&&process.argv[5]?viewports.filter(([width])=>width===Number(process.argv[5])):viewports;
 assert.ok(selected.length,'Unknown renderer test width');
 for (const [width,height,theme] of selected)
-for (const referenceCase of (referencesOnly ? referenceCases : breakPicker ? [null] : [null,...referenceCases])){
+for (const referenceCase of (navigationOnly ? navigationCases : referencesOnly ? referenceCases : breakPicker ? [null] : [null,...referenceCases,...navigationCases])){
 const page=await browser.newPage({viewport:{width,height},reducedMotion:'reduce',serviceWorkers:'block'});
+const navigationCase=navigationCases.includes(referenceCase);
 const workbookOnly=true,index=0,errs=[],calls=[];
 page.setDefaultTimeout(7000);
 page.on('pageerror',e=>errs.push(e.stack.slice(0,390)));
@@ -68,6 +71,7 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase})=>{
    window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};
    const chat={id:index?'demo-2':'demo-1',title:'Winter field notes',archived:false,updated_at:1700000000000,created_at:1700000000000,
     recorded_turn_ids:["turn-demo-1"],project_roots:[],no_project:true,messages:[{role:'user',text:'Put the winter survey results in a short report.'},{role:'assistant',text:'The survey report is ready to review.'}],execution:[],workflow_runs:[]};
+   if(referenceCase==='missingSameRoot')Object.assign(chat,{project_roots:['C:/Fictional/Studio'],no_project:false});
    const saved=localStorage.getItem('fixture-saved');
    if(saved)Object.assign(chat,JSON.parse(saved));
    const folder='C:/Fictional/Studio';
@@ -140,9 +144,18 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase})=>{
        localStorage.setItem('fixture-saved',JSON.stringify(chat));
        return chat;
      }
+     if(cmd==='chat_review_draft' && referenceCase==='blockedNew'){
+       if(args.request.action==='save'){
+         if(args.chatId!=='demo-1')throw Error('Wrong draft owner');
+         await new Promise(resolve=>{f.finishWrite=resolve;});
+         return {revision:'b'.repeat(64),draft:args.request.draft,retained:false};
+       }
+       return {revision:'a'.repeat(64),draft:null,retained:null};
+     }
      if(cmd==='chat_review_draft')return window.checkpoint(args);
      if(cmd==='chat_composer_draft'){
        const snapshot=await window.composerDraft(args);
+       if(args.request.kind==='save')f.savedChat=args.chatId;
        if(args.request.kind==='save' && args.chatId===null)f.draftAcknowledged=true;
        return snapshot;
      }
@@ -153,7 +166,9 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase})=>{
          const paths=[...attachments.map(item=>item.path),...context_refs];
          const root=f.pinned?.project_roots[0];
          f.requests.push({chat_id,expected_project_roots,attachments,context_refs,contents:paths.map(path=>f.files[root]?.[path])});
-         if(chat_id!==f.pinned?.id || root!==f.projectOpened)throw Error('Unbound send');
+         if(referenceCase==='blockedNew' || referenceCase.startsWith('missing')){
+           if(chat_id!==chat.id || f.selected!==chat.id)throw Error('Wrong owner after recovery');
+         }else if(chat_id!==f.pinned?.id || root!==f.projectOpened)throw Error('Unbound send');
          const composer_revision=await window.acceptDraft(args.request);
          f.accepted=true;
          return {turn_id:'fixture-2',chat_id,composer_revision};
@@ -167,6 +182,12 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase})=>{
        ...(delayed?{no_project:false,project_roots:['C:/Fictional/Other/Studio']}: {})};
      if(cmd==='chat_select'){
        const id=args.id??f.selected??chat.id;
+       if(referenceCase?.startsWith('missing') && args.id==='demo-2' && !f.failedOnce){
+         f.failedOnce=true;
+         throw Error('Unavailable in fixture');
+       }
+       if(referenceCase?.startsWith('missing') && args.id==='demo-2')
+         await new Promise(resolve=>{f.releaseRetry=resolve;});
        if(delayed || referenceCase==='restore'||referenceCase?.startsWith('plain')){
          const owner=id===chat.id?chat:other;
          f.projectOpened=owner.project_roots[0]??null;
@@ -179,7 +200,8 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase})=>{
      }
      if(cmd==='chat_list'||cmd==='chat_select')return {chats:[...(f.pinned?[f.pinned]:[]),chat,other],active_id:args.id||f.pinned?.id||f.selected||chat.id};
      if(cmd==='ask_set_model_selection'){f.selection=args.selection;f.manual=args.manualPin;return;}
-     if(cmd==='ask_status'||cmd==='ask_probe'){
+     if(cmd==='ask_probe_picker_route' && args.route!=='sovereign')return {gateways:[],catalog:[],openrouter_connected:false};
+     if(cmd==='ask_status'||cmd==='ask_probe'||cmd==='ask_probe_picker_route'){
        if(cmd==='ask_probe') f.probed=(f.probed||0)+1;
        if(f.selection==='auto')f.afterAuto=true;
        if(f.selection==='manual' && cmd==='ask_status')return {gateways:[],catalog:[],selection:'manual',manual_pin:f.manual,openrouter_connected:false};
@@ -223,6 +245,104 @@ const browse=async root=>{
  await page.evaluate(path=>window.fixture.pick=path,root);
  await menu.getByRole('button',{name:/Browse…/}).click();
 };
+if(navigationCase){
+ const route = async id => page.evaluate(id=>{
+   history.pushState({},'', '#workspace/chat/'+id);
+   dispatchEvent(new PopStateEvent('popstate',{state:history.state}));
+ },id);
+ const owner = '#workspace/chat/demo-1';
+ // Seed an older entry without touching the active editor. Use a real Back
+ // traversal, as happens when a previously valid destination becomes stale.
+ const backTo = async id => page.evaluate(id=>new Promise(resolve=>{
+   const original=location.href;
+   history.pushState({},'', '#workspace/chat/'+id);
+   history.pushState({},'', original);
+   addEventListener('popstate',()=>resolve(true),{once:true});
+   history.back();
+ }),id);
+ const guarded = async () => {
+   await page.waitForFunction(()=>location.hash.split('/')[2]==='demo-1' &&
+     !document.querySelector('.ask-topbar-conversation[aria-busy=true]'),null,{timeout:1800});
+   assert.equal(await page.title(),'Winter field notes · Ask PAIGE');
+   assert.equal(await page.evaluate(()=>window.fixture.sentCount??0),0);
+   assert.deepEqual(await page.evaluate(()=>window.fixture.requests),[]);
+   assert.equal(await page.evaluate(()=>window.fixture.selected??window.fixture.chat.id),'demo-1');
+ };
+ await box.fill('Keep the original draft');
+ await page.waitForFunction(()=>window.fixture.savedChat==='demo-1');
+ if(referenceCase==='blockedNew'){
+   await route('demo-1/versions');
+   const versions=page.locator('#workbench-view-Versions');
+   await versions.waitFor();
+   await versions.locator('input[type=file]').setInputFiles({name:'Notes.txt',mimeType:'text/plain',buffer:Buffer.from('Original notes')});
+   await versions.getByRole('button',{name:'Edit a copy'}).click();
+   const editor=versions.getByRole('textbox',{name:'Edit a copy'});
+   await editor.fill('Retain this revision');
+   await versions.getByRole('button',{name:'Keep draft'}).click();
+   await page.waitForFunction(()=>!!window.fixture.finishWrite);
+   await backTo('new');
+   await page.waitForFunction(()=>document.querySelector('#workbench-view-Versions .ask-hosted-status, .ask-error-banner')?.textContent.includes('Versions'));
+   await guarded();
+   assert.equal(new URL(page.url()).hash,owner+'/versions');
+   await versions.waitFor();
+   assert.equal(await editor.inputValue(),'Retain this revision');
+   const notice=versions.getByRole('status').filter({hasText:'protect your edits'});
+   await notice.waitFor();
+   assert.ok(await notice.evaluate(node=>{
+     const box=node.getBoundingClientRect(), pane=node.closest('[role=tabpanel]').getBoundingClientRect();
+     return box.top>=Math.max(0,pane.top) && box.bottom<=Math.min(innerHeight,pane.bottom)
+       && box.left>=Math.max(0,pane.left) && box.right<=Math.min(innerWidth,pane.right);
+   }),'Recovery notice and Dismiss must be inside the visible Versions pane');
+   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+   await page.screenshot({path:path+'/'+width+'-versions.png'});
+   await page.evaluate(()=>window.fixture.finishWrite());
+   await versions.getByText('All edits saved',{exact:true}).waitFor();
+   await page.getByRole('button',{name:'Close Workbench',exact:true}).click();
+   await box.waitFor();
+   await page.getByRole('alert').getByRole('button',{name:'Review edits'}).waitFor();
+   assert.equal(await box.inputValue(),'Keep the original draft');
+   await route('new');
+   await page.waitForFunction(()=>location.hash.endsWith('/new') &&
+     !document.querySelector('.ask-topbar-conversation[aria-busy=true]') &&
+     document.querySelector('textarea[aria-label="Message Ask PAIGE"]')?.value==='');
+   assert.equal(await page.locator('.ask-error-banner').count(),0,'Old refusal must not follow the new chat');
+ }else{
+   await route('demo-2');
+   await page.getByRole('alert').filter({hasText:'Unavailable in fixture'}).waitFor();
+   await guarded();
+   await backTo('missing/versions');
+   await guarded();
+   assert.equal(new URL(page.url()).hash,owner,'Do not borrow panels from missing chats');
+   assert.equal(await page.locator('#ask-right-panel').isVisible(),false);
+   assert.equal(await box.inputValue(),'Keep the original draft');
+   await page.getByRole('alert').filter({hasText:'Unavailable in fixture'}).waitFor();
+   await page.screenshot({path:path+'/'+width+'-'+referenceCase+'.png'});
+   await route('demo-2');
+   await page.waitForFunction(()=>!!window.fixture.releaseRetry);
+   assert.equal(await box.isVisible(),false);
+   await page.keyboard.press('Enter');
+   assert.equal(await page.evaluate(()=>window.fixture.sentCount??0),0);
+   await page.evaluate(()=>window.fixture.releaseRetry());
+   await page.waitForFunction(()=>window.fixture.selected==='demo-2');
+   await page.waitForFunction(()=>document.title==='Other conversation · Ask PAIGE');
+   assert.equal(await box.inputValue(),'');
+ }
+ await route('demo-1');
+ await guarded();
+ await box.waitFor();
+ assert.equal(await box.inputValue(),'Keep the original draft');
+ assert.deepEqual(await page.evaluate(()=>window.fixture.calls.filter(c=>c[0]==='chat_select').map(c=>c[1])),
+   referenceCase==='blockedNew'?['demo-1']:['demo-2','demo-2','demo-1']);
+ await box.press('Enter');
+ await page.waitForFunction(()=>window.fixture.accepted);
+ assert.deepEqual(await page.evaluate(()=>window.fixture.requests.map(r=>[r.chat_id,r.expected_project_roots??[]])),
+   [['demo-1',referenceCase==='missingSameRoot'?['C:/Fictional/Studio']:[]]]);
+ assert.equal(await page.evaluate(()=>window.fixture.sentCount),1);
+ assert.deepEqual(errs,[]);
+ console.log('PASS',width,'navigation',referenceCase);
+ await page.close();
+ continue;
+}
 if(referenceCase==='back'||referenceCase==='teamBack'){
   if(referenceCase==='back' && width===1366){
    const toggle=page.locator('#ask-right-toggle');
