@@ -121,3 +121,12 @@ Reconciliation result (verified file:line at 3f868b7/40c6951):
 - Test added: sovereign_and_native_surfaces_offer_authorized_public_web_tools_without_weakening_gates;
   existing exclusion pins updated. Suite 443/443+2 (commit pending push). Live/installed L3 spot
   check on a Sovereign session still required before promotion claim.
+
+
+## Update 2026-12-30 ~19:1x ET — Codex Receiving 89 received + integrated (RC24 line)
+
+- Receiving 89A (team accounting patch, sha256 97D71D9A...) + 89B (conversation renderer patch, sha256 C785F713..., supersedes 9894c3a) — both LF-byte verified and applied clean at 40c6951-based tip (cc21d71). Files: src-tauri/src/team.rs; src/ask/activityProjection.ts; src/screens/AskPaige.css; src/screens/AskPaige.tsx.
+- Customer effect: New chat / Ctrl+N drafts independently while a running turn keeps its project and request mounted; per-chat drafts + pending approval return preserved across switching and failure recovery; specialist coordination distinguishes prepared/approval/dispatch/returned/uncertain/unsent receipts and returned answer vs independently verified result.
+- Gates: cargo 443/443+2, tsc 0, node 96/96 (activity-projection, specialist-handoff, composer-draft, chat-intent). Commit pending push.
+- Codex concurrency finding recorded: true simultaneous independent execution is blocked by shared runtime resources (project authorization/active workspace, single pending approval owner, execution lock, cancellation/recovery identities); guard is turn-scoped cross-process (838770f permits same-thread re-entry only). RC24 runtime work item: broker isolation, scoped attempt identity, late-event rejection, per-attempt review + cancellation, capacity admission — required before removing the guard.
+- Relay disposition for Codex report: the 23:33:53Z sync failure (dead-PID taskkill stderr) was already repaired at 18:43 ET (Ready 23:43:02Z, supervised listener 94556, anchor re-sealed); promote.ps1 hardened. Sovereign availability confirmed by supervisor + listener state.
