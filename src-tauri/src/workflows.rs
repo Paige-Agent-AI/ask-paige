@@ -97,7 +97,23 @@ impl WorkflowTemplate {
 
     pub(crate) fn worktree_identity(self, app: &AppHandle, workspace: &str) -> Result<Option<crate::project::WorktreeIdentity>, String> {
         let state = app.state::<Mutex<crate::project::ProjectState>>();
-        self.worktree_identity_in(&state.lock().unwrap(), workspace)
+        match self {
+            Self::EngineeringV1 => {
+                // The live broker grant authorizes ordinary folders opened/attached
+                // through Computer Access (including non-Git business folders).
+                let broker_authorized = crate::broker::lock_workflow_root(
+                    app.state::<Mutex<BrokerState>>(), workspace, true,
+                ).is_ok();
+                crate::project::workflow_project_identity(
+                    &state.lock().unwrap(), workspace, broker_authorized,
+                )
+            }
+            // Visual QA and Git-only workflow paths keep the Git identity requirement.
+            Self::VisualQaV1 => Ok(Some(crate::project::linked_worktree_identity(
+                &state.lock().unwrap(), workspace,
+            )?)),
+            Self::ResearchV1 => Ok(None),
+        }
     }
 
     pub fn local_tool(self, name: &str) -> bool {

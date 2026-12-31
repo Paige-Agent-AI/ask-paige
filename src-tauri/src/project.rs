@@ -508,6 +508,43 @@ pub(crate) fn workflow_worktree_identity(state: &ProjectState, root: &str) -> Re
     read_worktree_identity(state, root, false)
 }
 
+/// Engineering file work does not require Git. An authorized directory is a
+/// valid ordinary (non-Git) workspace: Git top-levels return their pinned
+/// identity, while an authorized non-Git folder (or a subfolder that is not a
+/// Git root) returns None. Git-only effects keep `workflow_worktree_identity`
+/// and `linked_worktree_identity`, so none of them can run from this None case.
+/// `broker_authorized` carries the live broker grant check for folders the owner
+/// opened/attached through Computer Access rather than the legacy Git registry.
+pub(crate) fn workflow_project_identity(
+    state: &ProjectState, root: &str, broker_authorized: bool,
+) -> Result<Option<WorktreeIdentity>, String> {
+    let canon = std::fs::canonicalize(root).map_err(|error| format!("Path is inaccessible: {error}"))?;
+    let display = display_path(&canon);
+    let state_authorized = state.grants.values()
+        .any(|grant| !grant.revoked && grant.root.eq_ignore_ascii_case(&display))
+        || state.is_authorized(&canon);
+    if !state_authorized && !broker_authorized {
+        return Err("Authorize the project or worktree in Projects before continuing Engineering. Project root is not authorized.".into());
+    }
+    if !canon.is_dir() {
+        return Err("Project root is not a directory.".into());
+    }
+    let top = match run_workflow_git(&canon, &["rev-parse", "--show-toplevel"]) {
+        Ok(top) => top,
+        Err(_) => return Ok(None),
+    };
+    let top = std::fs::canonicalize(top.trim()).map_err(|error| error.to_string())?;
+    if top != canon {
+        // A folder inside a repository is not a Git root; it may still receive
+        // ordinary file edits, but Git tools require the verified repository root.
+        return Ok(None);
+    }
+    if !state_authorized {
+        return Err("Authorize the project or worktree in Projects before continuing Engineering. Project root is not authorized.".into());
+    }
+    Ok(Some(read_worktree_identity(state, root, false)?))
+}
+
 
 fn sanitize_worktree_branch(branch: &str) -> Result<String, String> {
     let b = branch.trim();
