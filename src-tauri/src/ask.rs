@@ -8056,7 +8056,14 @@ mod route12_tests {
             "outcome":"complete","gateway":"","model":"","actor":"agent","summary":LOCAL_GREETING,"details":""
         }));
         let history = |v: &serde_json::Value| scoped_history(&parse(v), &model, Some("work"));
-        assert_eq!(history(&saved), Some(expected.clone()));
+        // RC28: the verified local greeting is part of checked history too, so the
+        // first bound turn keeps the pre-binding readiness pair and the greeting.
+        let mut expected_bound = expected.clone();
+        expected_bound.extend([
+            json!({"role":"user","content":"Hello"}),
+            json!({"role":"assistant","content":LOCAL_GREETING}),
+        ]);
+        assert_eq!(history(&saved), Some(expected_bound));
         assert_eq!(unbound, Some(expected));
         assert!(scoped_history(&parse(&saved), &model, Some("other")).is_none());
         for start in [json!(null), json!(1), json!(5)] {

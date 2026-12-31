@@ -1,8 +1,9 @@
 # Governing instructions source of truth (AskPAIGE)
 
-**Current Owner-approved governing revision: 2026-12-31 / governance reconciliation 6 (delivery catch-up and release custody)**
-- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2026-12-31-r6.md`
-- SHA-256: `48A7222FD002D04C6CA56E911389A6FD1828402FE49C2016A8AFD09D513A4FED`
+**Current Owner-approved governing revision: 2026-12-31 / governance reconciliation 7 (continuous execution to installed delivery)**
+- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2026-12-31-r7.md`
+- SHA-256: `9DC29954E7BD03DDDF04F92A8F13E89DBAC3818188FAA5F16E4C04981DE15210`
+- r7 adds continuous execution to installed delivery: progress reports are checkpoints, not stop commands; keep going through applicable delivery responsibilities; adopt PAIGE-native continuous execution; synchronize r7 at the next non-conflicting checkpoint without restamping frozen candidates. Historical copies: r6 `AGENTS-2026-12-31-r6.md` (48A7222F…), r5 (75E60DA8…), r4 (71864F39…), r2 (DA3CCA13…), r1 (4386FF6F…); r3 sha 04E22446….
 - r6 adds the Dec 31 delivery catch-up directive: OpenCode sole coordinated installer; custody returned regardless of Codex install; backlog reconciliation. Historical copies: r5 (75E60DA8…), r4 (71864F39…), r2 (DA3CCA13…), r1 (4386FF6F…); r3 sha 04E22446….
 - Historical copies: r4 `AGENTS-2026-12-30-r4.md` (71864F39…), r2 (DA3CCA13…), r1 (4386FF6F…); r3 sha 04E22446… recorded by r4.
 - r4 adds P0 Customer Experience First + conditional release-custody return (rev 3, sha 04E22446…).
