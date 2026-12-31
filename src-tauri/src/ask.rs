@@ -1819,9 +1819,37 @@ fn resolve_reasoning(model: &crate::gateway::ModelCandidate) -> (Option<String>,
 }
 
 
-fn chat_request(agent:&ureq::Agent, url:&str, key:Option<&str>)->ureq::Request {
-    let req=agent.post(url).set("Content-Type","application/json");
-    if let Some(k)=key {req.set("Authorization",&format!("Bearer {k}"))} else {req}
+#[derive(Clone, Copy)]
+struct GoRequestScope<'a> {
+    authorize: &'a dyn Fn(bool) -> Result<(), String>,
+    session: &'a str,
+}
+
+fn go_inference_session(binding: &[u8; 32], conversation_id: &str) -> String {
+    // The provider receives an opaque identifier, not the local conversation ID or binding.
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"paige/opencode-go/session/v1\0");
+    digest.update(binding);
+    digest.update(conversation_id.as_bytes());
+    format!("ses_{}", hex::encode(digest.finalize()))
+}
+
+fn chat_request(
+    agent: &ureq::Agent,
+    url: &str,
+    key: Option<&str>,
+    go_session: Option<&str>,
+) -> ureq::Request {
+    let mut request = agent.post(url).set("Content-Type", "application/json");
+    if let Some(key) = key {
+        request = request.set("Authorization", &format!("Bearer {key}"));
+    }
+    if let Some(session) = go_session {
+        request = request
+            .set("User-Agent", concat!("AskPAIGE/", env!("CARGO_PKG_VERSION")))
+            .set("x-opencode-session", session);
+    }
+    request
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1830,7 +1858,7 @@ fn stream_chat(
     gateway: &GatewayId,
     sovereign_endpoint: Option<&str>,
     api_key: Option<&str>,
-    go_round_guard: Option<&dyn Fn(bool) -> Result<(), String>>,
+    go_round_scope: Option<GoRequestScope<'_>>,
     model: &str,
     messages: &[serde_json::Value],
     tools: &[serde_json::Value],
@@ -1851,15 +1879,15 @@ fn stream_chat(
         if sovereign_endpoint.is_some() {
             return Err(GO_SCOPE.into());
         }
-        let authorize = go_round_guard.ok_or(GO_RECONNECT)?;
+        let scope = go_round_scope.ok_or(GO_RECONNECT)?;
         let work = !tools.is_empty() || required_tool.is_some()
             || messages.iter().any(|message| message["role"] == "tool");
-        authorize(work)?;
+        (scope.authorize)(work)?;
         let fresh = go_selected(go_key(api_key)?, model)?;
         if context_bytes != fresh.context_bytes {
             return Err(GO_RECONNECT.into());
         }
-        Some((authorize, work))
+        Some((scope, work))
     } else {
         None
     };
@@ -1934,14 +1962,17 @@ fn stream_chat(
             !engineering_session && !scoped_read && (!tools.is_empty() || required_tool.is_some()))?;
     }
     // Connection, Work and project authority may change during the live quota check.
-    if let Some((authorize, work)) = go_scope {
-        authorize(work)?;
-    }
+    let go_session = if let Some((scope, work)) = go_scope {
+        (scope.authorize)(work)?;
+        Some(scope.session)
+    } else {
+        None
+    };
     let response = send_with_capacity_policy(
         matches!(gateway, GatewayId::Magnitude),
         cancel,
         || {
-            chat_request(&agent,&url,api_key).send_string(&body)
+            chat_request(&agent, &url, api_key, go_session).send_string(&body)
         },
         std::thread::sleep,
     ).ok_or_else(|| "cancelled".to_string())?;
@@ -4000,6 +4031,7 @@ fn closed_foreign_text_prefix(
 }
 
 mod binding_history;
+mod go_grounded_history;
 
 fn scoped_history(chat: &crate::chats::Chat, model: &ModelCandidate, root: Option<&str>) -> Option<Vec<serde_json::Value>> {
     if let Some(start) = chat.switched_project_boundary() {
@@ -4358,21 +4390,19 @@ fn select_ask_model(request: &AskSendRequest, handoff: bool, has_root: bool, cfg
     if probe_scope(pin)==ProbeScope::Go {
         if include_test || request.model_choice.is_none() || !go_scope(request,has_root,handoff,route_trusted_for_work(GatewayId::OpencodeGo.key())) {return unavailable(GO_SCOPE);}
         let Some((_,id))=pin.and_then(|p|p.split_once("::")) else{return unavailable(GO_SCOPE)};
-        let candidate=ModelCandidate{gateway:GatewayId::OpencodeGo.key().into(),id:id.into(),..Default::default()};
         // MS-9 (Owner green light 2026-12-28): a Go conversation may be entered from any chat,
         // including one that previously used another route. Provider-facing state is still never
         // replayed across a re-sealed connection - the stored Go history lookup is only a cache of
         // that route's own model-facing text, so a miss simply means we start that cache clean.
         // Refusing the turn and telling the customer to open a new chat was the wrong enforcement
         // of a correct isolation rule.
-        let history=go_stored_text(request,&candidate,cfg).unwrap_or_default();
         let key=cfg.opencode_go_key().ok().flatten();
         let selected=go_key(key.as_deref()).and_then(|k|go_selected(k,id));
         return match selected {
             Ok(m)=>{
-                *checked_history=Some(history);
+                *checked_history = Some(go_stored_text(request, &m, cfg).unwrap_or_default());
                 ModelSelection{selected:Some(m),manual_pin_honored:true,considered:1,
-                    rationale:"OpenCode Go · selected model · project-free Plan".into()}
+                    rationale:"OpenCode Go · selected model".into()}
             },
             Err(reason)=>unavailable(&reason),
         };
@@ -5174,6 +5204,7 @@ pub fn ask_resume(
 ) -> Result<AskTurnStarted, String> {
     let guard = ChatsStore::lock_turn()?;
     let mut saved = ChatsStore::checkpoint(&chat_id, true)?.ok_or("This chat has no saved coding task.")?;
+    let explicit_target = to_model.as_deref().map(str::trim).filter(|target| !target.is_empty());
     let after_restart = after_restart.unwrap_or(false);
     if after_restart && (!ChatsStore::is_active(&chat_id)? || saved.restart_test.is_none()) {
         return Err("This conversation has no active restart verification.".into());
@@ -5185,8 +5216,8 @@ pub fn ask_resume(
         if !test.ready() {
             return Err(RESTART_FOR_TESTS.into());
         }
-        if use_openrouter_free == Some(true) || workspace_root.is_some() {
-            return Err("Restart verification uses the saved project and test command.".into());
+        if use_openrouter_free == Some(true) || workspace_root.is_some() || explicit_target.is_some() {
+            return Err("Restart verification uses the saved project, model and test command.".into());
         }
     }
     let mut resume_endpoint=None;
@@ -5225,7 +5256,17 @@ pub fn ask_resume(
     if let Some(reason) = &saved.blocked {
         return Err(reason.clone());
     }
+    let resumed_go_binding = if saved.model.gateway == GatewayId::OpencodeGo.key()
+        && explicit_target.is_none() && !use_openrouter_free
+    {
+        Some(rebind_saved_go(&chat_id, &saved)?)
+    } else {
+        None
+    };
     let (pinned_workspace, no_project) = ChatsStore::workspace(&chat_id)?;
+    if resumed_go_binding.is_some() && !saved.needs_workspace() && saved.root != pinned_workspace {
+        return Err("Reopen the original project for this saved Work. The checkpoint and receipts are saved.".into());
+    }
     if no_project {
         crate::broker::suspend_session_project(app.state::<Mutex<BrokerState>>())?;
     }
@@ -5290,7 +5331,7 @@ pub fn ask_resume(
     // history, receipts, plan, verified edits and the checkpoint itself stay the same;
     // only the intelligence route changes, recorded as a human-actor receipt.
     let mut transitioned = false;
-    if let Some(raw_target) = to_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_target) = explicit_target {
         if use_openrouter_free { return Err("Choose one continuation route at a time.".into()); }
         let (gkey, mid) = raw_target.split_once("::").ok_or("Name the target route as gateway::model.")?;
         let gateway = GatewayId::from_key(gkey).ok_or("Unknown target gateway.")?;
@@ -5303,7 +5344,11 @@ pub fn ask_resume(
             return Err("This task already continues on that route.".into());
         }
         validate_resume_transition(&saved, &target)?;
-        if !matches!(gateway.key(), "sovereign" | "magnitude") && !crate::broker::uses_test_confirmation() {
+        let consent_basis = if matches!(gateway.key(), "sovereign" | "magnitude") {
+            "explicit-internal-selection"
+        } else if crate::broker::uses_test_confirmation() {
+            "isolated-test-selection"
+        } else {
             let approved = crate::broker::native_confirm(&format!(
                 "Continue this saved task on {raw_target}?\n\nThis conversation may include private source content from {}.\nOnly the model context leaves this machine; files, receipts and Work stay local.\nThe route is zero-cost under the current spend policy.",
                 saved.root.as_deref().unwrap_or("this workspace")),
@@ -5311,8 +5356,10 @@ pub fn ask_resume(
             if !approved {
                 return Err("Continuation was declined. The task stays saved on its original route.".into());
             }
-        }
-        let previous = saved.model.clone();
+            "native-confirmed"
+        };
+        // Restore the selected route and its receipt together after an interruption.
+        let previous = std::mem::replace(&mut saved.model, target.clone());
         publish_with_checkpoint(&app, Some(&chat_id), AskReceipt {
             timestamp: now_ms(), turn_id: turn_id.clone(), kind: "model_turn".into(),
             tool: "route_transition".into(), gateway: target.gateway.clone(), model: target.id.clone(),
@@ -5321,12 +5368,10 @@ pub fn ask_resume(
             actor: "human".into(),
             details: serde_json::json!({
                 "previous_gateway": previous.gateway, "previous_model": previous.id,
-                "consent": "native-confirmed", "cost_basis": "zero-cost qualified route",
+                "consent": consent_basis, "cost_basis": "zero-cost qualified route",
                 "preserved": ["turn_id", "messages", "verified_edits", "pending", "workbench_plan", "receipts"],
             }).to_string(),
         }, None, Some(&saved))?;
-        saved.model = target;
-        ChatsStore::save_checkpoint(&chat_id, &saved)?;
         transitioned = true;
     }
     let selection = if use_openrouter_free {
@@ -5369,7 +5414,8 @@ pub fn ask_resume(
         let request = AskSendRequest {
             composer_revision:None, expected_project_roots:None, request_id:None, explicit_build:false, message: String::new(), mode: "build".into(), attachments: Vec::new(), context_refs: Vec::new(),
             history: Vec::new(), model_choice: None, chat_id: Some(chat_id.clone()), persist_chat: true,
-            workflow, pinned_workspace, no_project, sovereign_endpoint: resume_endpoint, go_binding: None, prior_build: None, skill_id: None, specialist_handle: None,
+            workflow, pinned_workspace, no_project, sovereign_endpoint: resume_endpoint,
+            go_binding: resumed_go_binding, prior_build: None, skill_id: None, specialist_handle: None,
         };
         let route = (model.gateway.clone(), model.id.clone());
         let result = run_turn(&app, "build".into(), request, model, &flag, &turn_id, Some(saved), None, false);
@@ -6436,7 +6482,20 @@ fn go_stored_text(request:&AskSendRequest,model:&ModelCandidate,cfg:&GatewayConf
     if !request.history.is_empty() {return None;}
     let envelope=cfg.opencode_go_key_protected.as_deref().filter(|s|!s.is_empty())?;
     let Some(id)=request.chat_id.as_deref() else {return Some(Vec::new());};
-    ChatsStore::read_outputs(id,|chat|Ok(go_history(chat,model,envelope))).ok().flatten()
+    ChatsStore::read_outputs(id, |chat| {
+        let history = if let Some(root) = request.pinned_workspace.as_deref() {
+            go_grounded_history::project(chat, model, root, envelope)
+        } else {
+            // Text-only history has its own closed-turn rules, including for a trusted Go model.
+            let text_model = ModelCandidate {
+                gateway: model.gateway.clone(),
+                id: model.id.clone(),
+                ..Default::default()
+            };
+            go_history(chat, &text_model, envelope)
+        };
+        Ok(history)
+    }).ok().flatten()
 }
 
 // A reconnect can replace the protected envelope even when the API key is unchanged.
@@ -6471,6 +6530,67 @@ fn require_go_round(
         return Err(GO_SCOPE.into());
     }
     Ok(())
+}
+
+fn go_saved_selection<'a>(
+    chat: &'a crate::chats::Chat,
+    turn_id: &str,
+    model: &ModelCandidate,
+) -> Option<&'a crate::chats::ExecutionEvent> {
+    if chat.archived || turn_id.is_empty() || model.id.is_empty()
+        || model.gateway != GatewayId::OpencodeGo.key() || !model.tools
+        || chat.recorded_turn_ids.iter().any(|id| id == turn_id)
+    {
+        return None;
+    }
+    let mut messages = chat.messages.iter().filter(|message| message.turn_id.as_deref() == Some(turn_id));
+    if messages.next().is_none_or(|message| message.role != "user") || messages.next().is_some() {
+        return None;
+    }
+    let mut selected = None;
+    for event in chat.execution.iter().filter(|event| event.turn_id.as_deref() == Some(turn_id)) {
+        if matches!(event.tool.as_str(), "route_transition" | "route_fallback" | "turn_ended" | "final_answer") {
+            // A live checkpoint cannot reopen a closed task or inherit a different route's context.
+            return None;
+        }
+        if event.tool == "select_model" {
+            if selected.is_some() || event.kind != "model_turn" || event.actor != "agent"
+                || event.outcome != "selected" || event.gateway != model.gateway || event.model != model.id
+            {
+                return None;
+            }
+            selected = Some(event);
+        } else if event.kind == "model_turn" && event.tool == "model_round"
+            && (selected.is_none() || event.gateway != model.gateway || event.model != model.id)
+        {
+            return None;
+        }
+    }
+    selected
+}
+
+fn rebind_saved_go(
+    chat_id: &str,
+    saved: &crate::continuation::Checkpoint,
+) -> Result<[u8; 32], String> {
+    let cfg = GatewayConfig::load();
+    if !cfg.external_intelligence_permitted() || !route_trusted(&cfg, GatewayId::OpencodeGo.key()) {
+        return Err(GO_SCOPE.into());
+    }
+    let envelope = go_key(cfg.opencode_go_key_protected.as_deref())?;
+    let matches = ChatsStore::read_outputs(chat_id, |chat| {
+        let valid = go_saved_selection(chat, &saved.turn_id, &saved.model)
+            .and_then(|event| serde_json::from_str::<serde_json::Value>(&event.details).ok())
+            .is_some_and(|details| {
+                details["manual_pin_honored"] == true
+                    && details["go_connection"] == go_connection_tag(envelope, &saved.turn_id)
+            });
+        Ok(valid)
+    })?;
+    if !matches {
+        return Err("This saved Work could not be verified on the original OpenCode Go connection. Its receipts are saved.".into());
+    }
+    Ok(go_binding(envelope))
 }
 
 fn checked_history_allowed(request:&AskSendRequest, model:Option<&ModelCandidate>, checked:bool)->bool {
@@ -8953,6 +9073,19 @@ fn run_turn(
         }
         Ok(())
     };
+    let go_session = if matches!(gateway, GatewayId::OpencodeGo) {
+        request.go_binding.as_ref().map(|binding| {
+            // A detached single turn has no durable conversation to identify.
+            let conversation = request.chat_id.as_deref().unwrap_or(turn_id);
+            go_inference_session(binding, conversation)
+        })
+    } else {
+        None
+    };
+    let go_round_scope = go_session.as_deref().map(|session| GoRequestScope {
+        authorize: &authorize_go_round,
+        session,
+    });
     let authorize_model_effect = || {
         if matches!(gateway, GatewayId::OpencodeGo) {
             authorize_go_round(true)?;
@@ -9641,7 +9774,7 @@ fn run_turn(
                 } else { None };
 model_round.set(true);
                 let result = stream_chat(engineering_session, &gateway, request.sovereign_endpoint.as_deref(), api_key.as_deref(),
-                     Some(&authorize_go_round), &model.id, outbound, tools,
+                     go_round_scope, &model.id, outbound, tools,
                     required_tool, cancel, on_delta, started, &mut evidence, model.context_bytes, effort.as_deref(), reasoning);
                 evidence.elapsed_ms = started.elapsed().as_millis();
                 let (status, summary) = match &result {
@@ -13158,13 +13291,41 @@ assert!(!sovereign_lane_allows(SovereignLane::ReadSurface, "write_file", false))
         assert_eq!(go_usage(&weekly).unwrap_err(),"Go paused: weekly allowance reached. Resets 2026-12-28 at 00:00 UTC.");
     }
     #[test]
-    fn protected_dispatch_header_without_network(){
-        for k in [None,Some(""),Some(" "),Some("a\nb")] {assert!(go_key(k).is_err());}
-        let k=go_key(Some("fictional")).unwrap();
-        let req=chat_request(&ureq::AgentBuilder::new().redirects(0).build(),
-            "https://opencode.ai/inference/go/openai/v1/chat/completions",Some(k));
-        assert_eq!(req.header("Authorization"),Some("Bearer fictional"));
-        assert!(chat_request(&ureq::agent(),"https://example.invalid",None).header("Authorization").is_none());
+    fn protected_dispatch_header_without_network() {
+        for key in [None, Some(""), Some(" "), Some("a\nb")] {
+            assert!(go_key(key).is_err());
+        }
+        let key = go_key(Some("fictional")).unwrap();
+        let session = go_inference_session(&[7; 32], "synthetic-conversation");
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let go = chat_request(
+            &agent,
+            "https://opencode.ai/inference/go/openai/v1/chat/completions",
+            Some(key),
+            Some(&session),
+        );
+        assert_eq!(go.header("Authorization"), Some("Bearer fictional"));
+        assert_eq!(go.header("x-opencode-session"), Some(session.as_str()));
+        assert_eq!(go.header("User-Agent"), Some(concat!("AskPAIGE/", env!("CARGO_PKG_VERSION"))));
+
+        let other = chat_request(&agent, "https://example.invalid", None, None);
+        assert!(other.header("Authorization").is_none());
+        assert!(other.header("x-opencode-session").is_none());
+        assert_ne!(other.header("User-Agent"), go.header("User-Agent"));
+    }
+
+    #[test]
+    fn go_inference_session_is_scoped() {
+        let saved_binding = [7; 32];
+        let conversation = "synthetic-conversation";
+        let session = go_inference_session(&saved_binding, conversation);
+        assert_eq!(session, go_inference_session(&saved_binding, conversation));
+        assert_ne!(session, go_inference_session(&saved_binding, "different-conversation"));
+        assert_ne!(session, go_inference_session(&[8; 32], conversation));
+        let opaque = session.strip_prefix("ses_").unwrap();
+        assert_eq!(opaque.len(), 64);
+        assert!(opaque.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(!session.contains(conversation));
     }
     #[test]
     fn project_free_scope_only(){

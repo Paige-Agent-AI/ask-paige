@@ -76,6 +76,24 @@ function parseValue(value, type) {
 
 function coverageMatches(coverage, detail) {
   if (!coverage || typeof coverage !== 'object') return false;
+  if (coverage.representation === 'json_text') {
+    const jsonMediaType = coverage.media_type === 'application/json' ||
+      (typeof coverage.media_type === 'string' &&
+        /^application\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*\+json$/u.test(coverage.media_type));
+    if (!jsonMediaType || detail.truncated !== false || detail.body_limit !== false ||
+        detail.excerpt_limit !== false || typeof detail.text !== 'string' ||
+        !Number.isSafeInteger(detail.bytes) || detail.bytes <= 0 || detail.bytes > MAX_BODY ||
+        coverage.body_bytes_observed !== detail.bytes || coverage.body_bytes_total !== detail.bytes ||
+        Buffer.byteLength(detail.text, 'utf8') !== detail.bytes) return false;
+    try {
+      // Validate completeness without retaining parsed numbers. The source text
+      // and its digest carry the publisher's original numeric tokens.
+      JSON.parse(detail.text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   const mime = new Map([
     ['text/plain', 'plain_text'],
     ['text/html', 'static_html_text'],
@@ -390,7 +408,12 @@ export function buildResearchOutcome(run, previous = null, receiving = null) {
     sources: run.sources.map(source => {
       const read = reads.get(source.id);
       return { id: source.id, label: source.label, url: publicUrl(source.url), state: read.state,
-        ...(read.lineage && { lineage: read.lineage }) };
+        ...(read.lineage && { lineage: read.lineage }),
+        ...(read.lineage && read.state === 'read' && read.coverage?.representation === 'json_text' && {
+          structuredEvidence: { text: read.text, sha256: read.sha256, publishedOn: source.publishedOn,
+            retrievedAt: read.retrievalTime, receiptAt: read.receiptTime, responseCoverage: read.coverage },
+        }),
+      };
     }),
     records: results, changes,
   };
