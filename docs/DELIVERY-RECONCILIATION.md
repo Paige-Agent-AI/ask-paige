@@ -173,3 +173,6 @@ Reconciliation result (verified file:line at 3f868b7/40c6951):
   6. Post-install probe + PAIGE-authored operational outcomes (six-stage ledger updated).
 - My governance/application-code work continues in parallel: rev-gov-wt (G-1..G-5) and
   rev-gov-harness (G-6) in flight → RC25+ line.
+
+## Housekeeping checkpoint (Keep the House Clean, Dec 31 ~05:0xZ)
+Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Adobe Creative Cloud (~76 MiB); Adobe Creative Cloud Experience (~91 MiB); Adobe Creative Cloud (~6 MiB); Adobe Creative Cloud Experience (~0 MiB); Adobe Sync (~45 MiB); ADCRefs (~0 MiB); Acrobat (~607 MiB); Adobe Desktop Common (~301 MiB); Adobe OS Extension (~3 MiB); CEP (~50 MiB); Color (~18 MiB). Owner directive recorded in AGENTS.md + register; cleanup to follow within authorized operator/coordination bounds.

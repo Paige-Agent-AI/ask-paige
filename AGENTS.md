@@ -27,3 +27,21 @@ Develop the way we use GitHub: a fresh branch per change (PAIGE uses `paige/*`, 
 Say exactly what you did. *Built* means compiled. *Loaded to my path* or *staged* means the owner is **not** running it. Only *LIVE on your mainline* means installed on their machine, and only after the owner says go live — via `ops\promote.ps1 promote -Id <build> -GoLive "<owner phrase>"`, which records the phrase, the previous hash, and a verified rollback image. When work is ready, report the branch, build id, executable hash, what was verified, what was not, and the exact command the owner runs. You never run it for them.
 
 Full policy: [`ops/DEPLOYMENT-ZONES.md`](../../ops/DEPLOYMENT-ZONES.md) on this laptop, with the current live hash and incident record in `ops\MAINLINE-ROLLBACK.json`.
+
+## Keep the House Clean — Workstation Resource Stewardship (Owner-approved standing directive, 2026-12-30 ET; ANT-183)
+
+Every internal PAIGE agent owns the cleanliness and efficiency of its engineering resources; OpenCode
+coordinates shared workstation capacity and one authorized cleanup operator while each lane retires its
+own demonstrably obsolete, regenerable outputs at safe checkpoints.
+- Maintain a **75 GiB free-space working target** during intensive development; alert and coordinate
+  urgently below **25 GiB** or when estimated peak temporary demand is unsafe.
+- Measure space BEFORE heavy work and after completion/handback (compatible cache reuse, bounded
+  scratch/logs, restore-test replica lifecycle).
+- Verify resolved targets, active consumers, source/unique evidence and preservation of original
+  backup manifests/receipts before cleanup. Retain: current builds, frozen candidates, actual
+  backups/rollback, installed app, credentials, history, Work, personal/customer data.
+- Measure actual free space before/after and record paths, ownership and exceptions in existing
+  delivery/continuity records.
+- No extra release gate, interruption, unapproved spend, model downloads, authority expansion, or
+  mass/unsafe deletion; coordinate authorized operators where needed. Codex temporary installation
+  custody and OpenCode conditional handback remain separate. Only the Owner may amend this directive.
