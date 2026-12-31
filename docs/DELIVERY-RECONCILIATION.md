@@ -134,3 +134,10 @@ Reconciliation result (verified file:line at 3f868b7/40c6951):
 
 ### RC24 independent verification (detached rev-rc24) — SAFE TO PROMOTE
 443/443+2 fresh compile; pins green; break-experiments (a) sovereign allowlist, (b) dispatch arm/tripwire, (c) team promised-vs-result all ARMED; F-06 warnings 0 E0133; tsc 0; WDI 68/68; renderer 96/96; diff 13 commits/26 files fully explained; tool defs 23 unique.
+
+
+## CORRECTION 2026-12-31T00:50Z — RC24 INSTALLATION HOLD; SAFE-TO-PROMOTE superseded
+
+- Owner INSTALLATION HOLD (ANT-195 00:50:33Z): RC24 (0ec1087) predates the folder-selection/multi-project correction (Coordinator triage 00:14:50Z; workspace90/Receiving 90 composition 89e63b3c review-only). The earlier RC24 'SAFE TO PROMOTE' verdict is WITHDRAWN AS AN INSTALLATION DISPOSITION; narrower delta-verification credit retained.
+- promote.ps1 ARMED: hash 4DCC1D22... (was A110F9AB...): fail-closed refusal on INSTALLATION-HOLD.txt or missing/mismatched PREINSTALL-CONTINUITY-GATE.json (exact staged artifact digest, PASS, pack, cases, independent review). Contract: ops/INSTALLATION-GUARD.md. Hold marker: custody/ZONES/RC24/INSTALLATION-HOLD.txt.
+- RC24 stage row: RC24 = HELD candidate (built, not installed) — installation requires the corrected candidate + exact-candidate continuity gate PASS + owner promote.
