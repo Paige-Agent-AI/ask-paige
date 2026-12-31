@@ -443,6 +443,14 @@ pub(crate) struct WorktreeIdentity {
     head: String,
 }
 
+impl WorktreeIdentity {
+    /// A primary checkout has its git directory at the common directory; a
+    /// linked worktree has a separate git directory under common/worktrees.
+    pub(crate) fn is_primary_checkout(&self) -> bool {
+        self.git_dir == self.common_dir
+    }
+}
+
 fn validate_workflow_git_root(state: &ProjectState, root: &str) -> Result<PathBuf, String> {
     let canon = std::fs::canonicalize(root).map_err(|error| format!("Path is inaccessible: {error}"))?;
     let display = display_path(&canon);
@@ -456,23 +464,40 @@ fn validate_workflow_git_root(state: &ProjectState, root: &str) -> Result<PathBu
     Ok(canon)
 }
 
-pub(crate) fn linked_worktree_identity(state: &ProjectState, root: &str) -> Result<WorktreeIdentity, String> {
+fn read_worktree_identity(state: &ProjectState, root: &str, require_linked: bool) -> Result<WorktreeIdentity, String> {
     let cwd = validate_workflow_git_root(state, root)
-        .map_err(|error| format!("Authorize the worktree in Projects before continuing Engineering. {error}"))?;
+        .map_err(|error| format!("Authorize the project or worktree in Projects before continuing Engineering. {error}"))?;
     let identity = run_workflow_git(&cwd, &[
         "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "HEAD",
     ])?;
     let fields: Vec<_> = identity.lines().collect();
     let [top, git_dir, common_dir, head] = fields.as_slice() else {
-        return Err("Could not identify the selected Git worktree.".into());
+        return Err("Could not identify the selected Git project or worktree.".into());
     };
     let canonical = |path: &str| std::fs::canonicalize(path).map_err(|error| error.to_string());
+    let top = canonical(top)?;
     let git_dir = canonical(git_dir)?;
     let common_dir = canonical(common_dir)?;
-    if canonical(top)? != cwd || git_dir == common_dir {
-        return Err("Choose an existing linked Git worktree in this chat before using Engineering.".into());
+    let primary = git_dir == common_dir;
+    if top != cwd || (require_linked && primary) {
+        return Err(if require_linked {
+            "Choose an existing linked Git worktree in this chat before using Engineering.".into()
+        } else {
+            "Choose the Git project or linked worktree root in this chat before using Engineering.".into()
+        });
     }
     Ok(WorktreeIdentity { git_dir, common_dir, head: (*head).into() })
+}
+
+pub(crate) fn linked_worktree_identity(state: &ProjectState, root: &str) -> Result<WorktreeIdentity, String> {
+    read_worktree_identity(state, root, true)
+}
+
+/// Engineering may run in either an isolated linked worktree or an authorized
+/// primary checkout. The identity pins the exact Git top-level and HEAD so the
+/// workflow remains bound to the root the owner authorized.
+pub(crate) fn workflow_worktree_identity(state: &ProjectState, root: &str) -> Result<WorktreeIdentity, String> {
+    read_worktree_identity(state, root, false)
 }
 
 
@@ -492,11 +517,11 @@ fn sanitize_worktree_branch(branch: &str) -> Result<String, String> {
 }
 
 /// Governed transition from an authorized PRIMARY checkout to an isolated
-/// linked worktree (Owner Customer Zero 2026-12-27): the Engineering gate
-/// requires a linked worktree, and a dirty primary must not dead-end the
-/// customer. The primary working tree is never touched; the new folder is
-/// created from HEAD, then held, natively confirmed, activated and granted
-/// through the existing project mechanisms. Declining removes the folder.
+/// linked worktree (Owner Customer Zero 2026-12-27): when the owner or PAIGE
+/// wants conflict isolation, the worktree is created from HEAD, held, natively
+/// confirmed, activated and granted through the existing project mechanisms.
+/// The primary working tree is never touched; declining removes the folder.
+/// A linked worktree remains an option for Engineering, never a prerequisite.
 #[tauri::command]
 pub async fn project_provision_worktree(
     app: AppHandle, window: tauri::WebviewWindow, root: String, branch: String,
@@ -1265,6 +1290,15 @@ pub(crate) fn push_branch_allowed(branch: &str) -> bool {
         && branch.len() >= 8 && !branch.contains("..")
 }
 
+/// A primary checkout is the owner's working copy as well as a legitimate
+/// Engineering root. Commits there stay on a named development branch so the
+/// mainline ref is never modified by an agent turn; an isolated worktree keeps
+/// its existing behavior. This is operation-specific, not a lane exclusion.
+pub(crate) fn primary_commit_branch_allowed(branch: &str) -> bool {
+    (branch.starts_with("paige/") || branch.starts_with("feature/"))
+        && git_sync::valid_branch(branch)
+}
+
 /// RC23-P1 (owner: publishing is a ladder, not a permanent role limit).
 /// Push the CURRENT branch to origin ONLY for paige/** development branches; every
 /// other ref (main/master/release/codex/others) is refused HERE regardless of what
@@ -1321,6 +1355,16 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn primary_commit_branch_requires_development_namespace() {
+        for allowed in ["paige/feature-x", "feature/cleanup-1", "paige/run-2026"] {
+            assert!(primary_commit_branch_allowed(allowed), "{allowed} should be allowed");
+        }
+        for denied in ["main", "master", "HEAD", "release/rc25", "codex/work", "paige/", "feature/", "feature/../main", "paige/a b"] {
+            assert!(!primary_commit_branch_allowed(denied), "{denied} must be refused on primary checkout");
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -1735,7 +1779,7 @@ pub(crate) mod git_sync {
             return Err("Select a configured remote.".into());
         }
         let cwd = super::validate_git_root(state, root).map_err(|_|
-            "Use Add project to authorize this linked worktree, then select it in the chat.")?;
+            "Use Add project to authorize this project or worktree, then select it in the chat.")?;
         let read = |args: &[&str]| git(&cwd, args, cancel);
         // Verify exact top-level and linked identity with bounded, isolated processes.
         let fields = read(&[
@@ -1757,14 +1801,21 @@ pub(crate) mod git_sync {
             common_dir: canon(common)?,
             head: head.to_string(),
         };
+        let local_branch_action = matches!(action, "git_create_branch" | "check_branch");
+        let linked = identity
+            .git_dir
+            .starts_with(identity.common_dir.join("worktrees"));
+        let primary = identity.is_primary_checkout();
         if canon(top)? != cwd
-            || !identity
-                .git_dir
-                .starts_with(identity.common_dir.join("worktrees"))
+            || !(linked || (primary && local_branch_action))
             || !oid(head)
             || display_path(&cwd).chars().any(char::is_control)
         {
-            return Err("Select the root of an authorized linked worktree.".into());
+            return Err(if local_branch_action {
+                "Select the root of an authorized Git project or linked worktree.".into()
+            } else {
+                "Select the root of an authorized linked worktree.".into()
+            });
         }
         let keys = read(&["config", "--show-scope", "--name-only", "--list"])?;
         if keys
@@ -2198,6 +2249,45 @@ pub(crate) mod git_sync {
             assert_eq!(std::fs::read_to_string(root.join("draft.txt")).unwrap(), "keep");
             assert_eq!(run(root, &["symbolic-ref", "HEAD"]), "refs/heads/experiment");
             assert_eq!(run(root, &["rev-parse", "HEAD"]), head);
+        }
+
+        #[test]
+        fn primary_checkout_supports_local_branch_identity_but_remote_sync_stays_linked_only() {
+            let dir = std::env::temp_dir().join(format!(
+                "paige-primary-gitsync-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            run(&dir, &["init", "-q", "-b", "main", "primary"]);
+            let primary = dir.join("primary");
+            commit(&primary, "one");
+            let root = display_path(&primary);
+            let grant = ProjectGrant {
+                id: "primary".into(),
+                name: "Fixture".into(),
+                root: root.clone(),
+                granted_at: 1,
+                revoked: false,
+                workflow_only: false,
+            };
+            let state = ProjectState {
+                grants: [("primary".into(), grant)].into(),
+                next_id: 2,
+                store_unsupported: false,
+            };
+            let plan = prepare(&state, &root, "check_branch", None, Some("main")).unwrap();
+            assert_eq!(plan.branch, "main");
+            assert!(prepare(&state, &root, "git_create_branch", None, None).is_ok(),
+                "primary checkout must support the local branch lifecycle");
+            for remote in ["git_fetch", "git_pull", "git_push"] {
+                assert!(prepare(&state, &root, remote, None, None).is_err(),
+                    "{remote} must remain limited to linked worktrees");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
