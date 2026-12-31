@@ -199,3 +199,11 @@ Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Ado
   backup images untouched. Adobe inventory: 15 dirs, Acrobat DC ~1.0 GiB (largest).
 - Agent item-3/report details: rev-gov-2 (primary push+binding refresh) & rev-gov-harness (G-6)
   reports received; guard-merge report + addendum received.
+
+## Checkpoint Dec 31 ~02:1xZ - r5 adopted, verifier SAFE, register recovered, RC25* held, WDI 5b1888b + ANT-197 stack tracked
+- r5 75E60DA8... adopted (commit 772af88).
+- Independent verifier (rev-verify-gov @ d2bdd6c): SAFE TO MERGE-TO-NEXT-RELEASE; 4/4 break-experiments; G-6 digest 5955a444...; full-suite covered by fresh combined run.
+- Register: 13/13 boundaries; recovered 398,304 B sha 6dc385c2...; original archived gzip; evidence file; append-only rule.
+- Ignored tests: 2 opt-in public checks (disposition above).
+- RC25/25b/25c held (wrong-folder defect).
+- WDI 5b1888b received (object); rebase needed (ask.rs conflict; depends on workspace90 line). ANT-197 four-patch stack requested (not yet in custody).
