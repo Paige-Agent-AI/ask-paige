@@ -428,7 +428,7 @@ fn native_pin(pin: Option<&str>) -> bool {
 // Narrow background status and turn discovery before reading provider keys.
 // This controls catalog probes only. It never grants permission to use a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProbeScope { All, Native, Sovereign, Free, Go }
+enum ProbeScope { All, Native, Sovereign, Free, Go, OpenrouterDirect, Omniroute }
 
 const SOVEREIGN_HOURS: &str = "The pilot accepts new requests from 10 AM until 9:45 PM Eastern. Local hours can only narrow that window.";
 const SOVEREIGN_CLOSED: &str = "PAIGE Sovereign is outside its available hours. The pilot accepts requests from 10 AM until 9:45 PM Eastern, subject to narrower local settings. No other model was used.";
@@ -1263,11 +1263,23 @@ fn probe_scope(pin: Option<&str>) -> ProbeScope {
     }
 }
 
+/// Route-scoped discovery for an exact manual choice. The Connections view keeps
+/// its existing refresh and catalog scopes so other choices remain discoverable.
+fn selected_route_probe_scope(pin: Option<&str>) -> ProbeScope {
+    match pin.and_then(|pin| pin.split_once("::").map(|(gateway, _)| gateway)) {
+        Some("openrouter-direct") => ProbeScope::OpenrouterDirect,
+        Some("omniroute") => ProbeScope::Omniroute,
+        _ => probe_scope(pin),
+    }
+}
+
 fn production_probes(scope: ProbeScope, fixture: bool) -> &'static [GatewayId] {
     if fixture { return &[]; }
     match scope {
         ProbeScope::Free => &[GatewayId::Omniroute, GatewayId::OpenrouterDirect],
         ProbeScope::Go => &[GatewayId::OpencodeGo],
+        ProbeScope::OpenrouterDirect => &[GatewayId::OpenrouterDirect],
+        ProbeScope::Omniroute => &[GatewayId::Omniroute],
         ProbeScope::Native => &[GatewayId::Magnitude],
         ProbeScope::Sovereign => &[GatewayId::Sovereign],
         ProbeScope::All => PRODUCTION_GATEWAYS,
@@ -1299,7 +1311,8 @@ fn probe_gateways(cfg: &GatewayConfig, scope: ProbeScope) -> (Vec<GatewayHealth>
         if gw.is_sovereign() && !sovereign_open(cfg) { continue; }
         if matches!(gw, GatewayId::OpencodeGo) {
             let key=cfg.opencode_go_key().ok().flatten();
-            let (status,models)=go_probe(key.as_deref(),rank);
+            let trusted = route_trusted(cfg, GatewayId::OpencodeGo.key());
+            let (status,models)=go_probe(key.as_deref(),rank,trusted);
             healths.push(status);
             catalog.extend(models);
             continue;
@@ -1768,7 +1781,14 @@ fn resolve_reasoning(model: &crate::gateway::ModelCandidate) -> (Option<String>,
         return (None, false);
     }
     let stored = crate::secrets::GatewayConfig::load().reasoning_level;
-    (stored, true)
+    // The stored preference survives a model change. For Sovereign, only send a
+    // level this selected model actually offers; keep its automatic defaults otherwise.
+    let effort = if model.gateway == GatewayId::Sovereign.key() {
+        stored.filter(|level| model.reasoning_levels.contains(level))
+    } else {
+        stored
+    };
+    (effort, true)
 }
 
 
@@ -1783,6 +1803,7 @@ fn stream_chat(
     gateway: &GatewayId,
     sovereign_endpoint: Option<&str>,
     api_key: Option<&str>,
+    go_round_guard: Option<&dyn Fn(bool) -> Result<(), String>>,
     model: &str,
     messages: &[serde_json::Value],
     tools: &[serde_json::Value],
@@ -1798,23 +1819,23 @@ fn stream_chat(
     if isolated_harness() && !gateway.is_test_only() {
         return Err("This test run can use only the local fixture.".into());
     }
-    // Go is a separate subscription, never a free wildcard or private fallback.
-    if matches!(gateway,GatewayId::OpencodeGo) {
-        // Tools ride this route only under the owner's explicit assertion, and only
-        // because they pinned it: fallback selection never lands here regardless.
-        if (!tools.is_empty() || required_tool.is_some()) && !route_trusted_for_work(gateway.key()) {
-            return Err(GO_SCOPE.into());
-        }
+    // A tool-free final answer still carries Work when the prompt includes a tool result.
+    let go_scope = if matches!(gateway, GatewayId::OpencodeGo) {
         if sovereign_endpoint.is_some() {
             return Err(GO_SCOPE.into());
         }
-        let key=go_key(api_key)?;
-        if GatewayConfig::load().opencode_go_key().ok().flatten().as_deref()!=Some(key) {
+        let authorize = go_round_guard.ok_or(GO_RECONNECT)?;
+        let work = !tools.is_empty() || required_tool.is_some()
+            || messages.iter().any(|message| message["role"] == "tool");
+        authorize(work)?;
+        let fresh = go_selected(go_key(api_key)?, model)?;
+        if context_bytes != fresh.context_bytes {
             return Err(GO_RECONNECT.into());
         }
-        let fresh=go_selected(key,model)?;
-        if context_bytes!=fresh.context_bytes { return Err(GO_RECONNECT.into()); }
-    }
+        Some((authorize, work))
+    } else {
+        None
+    };
     // Free-only policy: fail closed before any request leaves the app.
     if !gateway.is_test_only() && !crate::gateway::free_only_route(gateway.key(), model) {
         return Err("Free-only policy: this model is not a qualified zero-cost route. Choose a free model or PAIGE Auto.".into());
@@ -1885,10 +1906,9 @@ fn stream_chat(
         check_sovereign_send(sovereign_open(&cfg), model,
             !engineering_session && !scoped_read && (!tools.is_empty() || required_tool.is_some()))?;
     }
-    // Rebuild only the same request, with its original endpoint, pin and credentials.
-    if matches!(gateway,GatewayId::OpencodeGo) {
-        go_bound(api_key.map(go_binding),GatewayConfig::load().opencode_go_key()
-            .map_err(|_|GO_RECONNECT.to_owned())?.as_deref())?;
+    // Connection, Work and project authority may change during the live quota check.
+    if let Some((authorize, work)) = go_scope {
+        authorize(work)?;
     }
     let response = send_with_capacity_policy(
         matches!(gateway, GatewayId::Magnitude),
@@ -2379,7 +2399,7 @@ pub(crate) fn dispatch_saved_visual_test(
 ) -> Result<serde_json::Value, String> {
     let call = ToolCall { id: call_id, name: "run_command".into(), args_json: arguments.to_string() };
     dispatch_tool(app, "build", &call, &AtomicBool::new(false), Some(&workflow.workspace_root),
-        None, Some(workflow), None, None, record_approval)
+        None, Some(workflow), None, None, None, &|| Ok(()), record_approval)
 }
 
 // A positive native decision is not releasable if its review can no
@@ -2536,7 +2556,8 @@ fn operating_context_projects(app: &AppHandle) -> serde_json::Value {
 /// Two guarantees are load-bearing here: the owner always sees the path and the conversation
 /// before anything changes, and a folder outside the owner's scope is refused by the broker
 /// no matter what she asks for.
-fn attach_requested_workspace(app: &AppHandle, chat_id: Option<&str>, path: &str, reason: &str, write: bool) -> Result<serde_json::Value, String> {
+fn attach_requested_workspace(app: &AppHandle, chat_id: Option<&str>, path: &str, reason: &str, write: bool,
+    authorize_effect: &dyn Fn() -> Result<(), String>) -> Result<serde_json::Value, String> {
     let window = app.get_webview_window("main").ok_or("No application window for the owner confirmation.")?;
     let canon = std::fs::canonicalize(path).map_err(|_| "That folder is not reachable on this machine.".to_string())?;
     if !canon.is_dir() { return Err("That path is not a folder.".into()); }
@@ -2544,9 +2565,10 @@ fn attach_requested_workspace(app: &AppHandle, chat_id: Option<&str>, path: &str
 
     // Association first: this is the step that asks the owner, naming folder and conversation.
     if let Some(id) = chat_id.filter(|id| !id.is_empty()) {
-        crate::chats::chat_pin_workspace(app.clone(), window.clone(), Some(id.to_string()),
-            root.clone(), None, Some(false))?;
+        crate::chats::chat_pin_workspace_for_turn(app.clone(), window.clone(), Some(id.to_string()),
+            root.clone(), None, Some(false), authorize_effect)?;
     } else {
+        authorize_effect()?;
         if !crate::broker::uses_test_confirmation() && !crate::broker::native_confirm(
             &format!("PAIGE needs a folder to do this work.\n\n{root}\n\nWhy: {reason}\n\nShe is asking for {} access. Files stay on this computer, every change is receipted, and choosing No leaves the conversation unchanged.", if write { "read and write" } else { "read-only" }),
             "Ask PAIGE - Connect project") {
@@ -2555,6 +2577,7 @@ fn attach_requested_workspace(app: &AppHandle, chat_id: Option<&str>, path: &str
     }
 
     // Then the actual grant, which still enforces the owner's Computer Access scope.
+    authorize_effect()?;
     let state = app.state::<Mutex<BrokerState>>();
     let status = crate::broker::broker_grant_root(state, root.clone(), true, write)?;
     Ok(serde_json::json!({
@@ -2654,7 +2677,120 @@ pub fn ask_set_provider_writes(entries: Vec<String>) -> Result<Vec<String>, Stri
     Ok(cleaned)
 }
 
-fn capabilities_snapshot(app: &AppHandle, mode: &str, workspace: Option<&str>) -> serde_json::Value {
+fn private_status_gateway(gateway: Option<&str>) -> bool {
+    matches!(gateway, Some("sovereign" | "magnitude"))
+}
+
+fn intelligence_probe_scope(gateway: Option<&str>, external_allowed: bool) -> Option<ProbeScope> {
+    match gateway {
+        Some("sovereign" | "magnitude") if external_allowed => Some(ProbeScope::All),
+        Some("sovereign") => Some(ProbeScope::Sovereign),
+        Some("magnitude") => Some(ProbeScope::Native),
+        Some("opencode-go") if external_allowed => Some(ProbeScope::Go),
+        Some("openrouter-direct") if external_allowed => Some(ProbeScope::OpenrouterDirect),
+        Some("omniroute") if external_allowed => Some(ProbeScope::Omniroute),
+        _ => None,
+    }
+}
+
+struct SovereignScheduleObservation {
+    open: bool,
+    schedule_only: bool,
+}
+
+fn observe_sovereign_schedule(
+    health: &mut Vec<GatewayHealth>, configured: bool, open: bool,
+) -> SovereignScheduleObservation {
+    let schedule_only = !open && !health.iter().any(|route| route.gateway == "sovereign");
+    reflect_sovereign_status(health, configured, open);
+    SovereignScheduleObservation { open, schedule_only }
+}
+
+/// Model-facing projection of existing Fabric records. This is not a selection decision.
+fn intelligence_routes(
+    health: &[GatewayHealth],
+    catalog: &[ModelCandidate],
+    observing_gateway: Option<&str>,
+    external_allowed: bool,
+    sovereign_schedule: Option<&SovereignScheduleObservation>,
+) -> serde_json::Value {
+    use crate::gateway::GatewayState;
+
+    let private_observer = private_status_gateway(observing_gateway);
+    let routes: Vec<_> = health.iter()
+        .filter(|route| {
+            let own = private_status_gateway(Some(&route.gateway));
+            (own || external_allowed)
+                && (private_observer || observing_gateway == Some(route.gateway.as_str()))
+        })
+        .map(|route| {
+            let schedule = sovereign_schedule.filter(|_| route.gateway == "sovereign");
+            let schedule_only = schedule.is_some_and(|status| status.schedule_only);
+            let reachability = if schedule_only {
+                None
+            } else if route.reachable {
+                Some(true)
+            } else if matches!(route.state, GatewayState::SavedUnchecked | GatewayState::NotConfigured) {
+                None
+            } else {
+                Some(false)
+            };
+            let catalog_authenticated = route.reachable
+                .then_some(route.authenticated || route.state == GatewayState::NoModels);
+            let current_catalog = route.reachable && route.authenticated
+                && route.state == GatewayState::Connected && route.catalog_count > 0;
+            // Keep the tool response small even for gateways with hundreds of candidates.
+            const CANDIDATE_PREVIEW_LIMIT: usize = 4;
+            let route_candidates = || catalog.iter()
+                .filter(|model| current_catalog && model.gateway == route.gateway);
+            let candidate_count = route_candidates().count();
+            let models: Vec<_> = route_candidates()
+                .take(CANDIDATE_PREVIEW_LIMIT)
+                .map(|model| serde_json::json!({
+                    "id": model.id,
+                    "evidence": "selection_candidate",
+                    "candidate_capabilities": {
+                        "tools": model.tools,
+                        "reasoning": model.reasoning_supported,
+                        "reasoning_levels": model.reasoning_supported.then_some(&model.reasoning_levels),
+                        "vision": model.vision_supported,
+                        "context_bytes": model.context_bytes,
+                    },
+                    "inference_available": null,
+                    "serving_runtime": null,
+                    "capacity": null,
+                    "performance": null,
+                    "quota": null,
+                    "measured_cost_usd": null,
+                    "safe_to_resume_work": null,
+                }))
+                .collect();
+            serde_json::json!({
+                "gateway": route.gateway,
+                "configured": route.configured,
+                "reachable": reachability,
+                "catalog_authenticated": catalog_authenticated,
+                "connection_status": if schedule_only && route.configured {
+                    serde_json::json!("scheduled_closed")
+                } else {
+                    serde_json::json!(route.state)
+                },
+                "schedule_open": schedule.map(|status| status.open),
+                "selection_candidate_count": candidate_count,
+                "selection_candidates_omitted": candidate_count - models.len(),
+                "selection_candidates": models,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "scope": if private_observer { "authorized_connections" } else { "observing_route" },
+        "evidence": "Connection observations and selection candidates. Candidate capabilities combine live metadata and compatibility defaults. A candidate does not establish that its ID was advertised, loaded or usable. Null fields lack qualifying evidence for this request.",
+        "routes": routes,
+    })
+}
+
+fn capabilities_snapshot(app: &AppHandle, mode: &str, workspace: Option<&str>,
+    observing_gateway: Option<&str>) -> serde_json::Value {
     let broker = crate::broker::broker_status(app.state::<Mutex<crate::broker::BrokerState>>());
     let proj = app.state::<Mutex<crate::project::ProjectState>>();
     let (repositories, linked_now, primary_now) = {
@@ -2673,7 +2809,16 @@ fn capabilities_snapshot(app: &AppHandle, mode: &str, workspace: Option<&str>) -
     let connectors: Vec<&str> = crate::mcp::provider_routes(app.state::<Mutex<crate::mcp::McpState>>().inner())
         .keys().copied().collect();
     let cfg = GatewayConfig::load();
-    let (health, catalog) = probe_gateways(&cfg, ProbeScope::All);
+    let external_allowed = cfg.external_intelligence_permitted();
+    let scope = intelligence_probe_scope(observing_gateway, external_allowed);
+    let (mut health, catalog) = scope.map(|scope| probe_gateways(&cfg, scope)).unwrap_or_default();
+    let sovereign_schedule = (private_status_gateway(observing_gateway)
+        && !isolated_harness() && std::env::var_os("PAIGE_OFFLINE_FIXTURE").is_none()).then(|| {
+        let schedule = observe_sovereign_schedule(&mut health, cfg.sovereign_base_url.is_some(), sovereign_open(&cfg));
+        if external_allowed { reflect_saved_gateways(&mut health, &cfg); }
+        schedule
+    });
+    let intelligence = intelligence_routes(&health, &catalog, observing_gateway, external_allowed, sovereign_schedule.as_ref());
     let gateways: Vec<serde_json::Value> = health.iter().map(|g| serde_json::json!({
         "gateway": g.gateway, "reachable": g.reachable, "authenticated": g.authenticated,
         "models": g.catalog_count, "detail": g.detail })).collect();
@@ -2719,6 +2864,7 @@ fn capabilities_snapshot(app: &AppHandle, mode: &str, workspace: Option<&str>) -
         },
         "write_allowlist_note": "Sovereign may use only these named connector write tools, and only in Build mode with native approval; everything else from a connector is read-only.",
         "gateways": gateways, "catalog_models": catalog.len(),
+        "intelligence": intelligence,
         "workflows": ["engineering_v1", "research_v1", "visual_qa_v1"], "skills_installed": skills,
         "acceptance_register": acceptance_register_digest(),
         "meaning": { "linked_worktree_ready": "the pinned workspace is an authorized linked Git worktree",
@@ -2825,6 +2971,8 @@ fn dispatch_tool(
     workflow: Option<&WorkflowRequest>,
     confirmed_source: Option<(&str,&str)>,
     chat_id: Option<&str>,
+    observing_gateway: Option<&str>,
+    authorize_effect: &dyn Fn() -> Result<(), String>,
     mut record_approval: impl FnMut(&str, &str, &str, &str) -> Result<(), String>,
 ) -> Result<serde_json::Value, String> {
     let args: serde_json::Value = match serde_json::from_str(&call.args_json) {
@@ -3177,7 +3325,7 @@ fn dispatch_tool(
             let out = crate::project::git_push_cmd(proj, root.to_string())?;
             Ok(serde_json::json!({ "result": out }))
         }
-        "capabilities_status" => Ok(capabilities_snapshot(app, mode, workspace)),
+        "capabilities_status" => Ok(capabilities_snapshot(app, mode, workspace, observing_gateway)),
         "read_acceptance_register" => Ok(acceptance_register_digest()),
         "discover_projects" => Ok(operating_context_projects(app)),
         "attach_project" => {
@@ -3186,7 +3334,7 @@ fn dispatch_tool(
             let reason = args.get("reason").and_then(|r| r.as_str()).map(str::trim)
                 .filter(|r| !r.is_empty()).ok_or("say what the assignment needs from this folder")?;
             let write = args.get("access").and_then(|a| a.as_str()) == Some("read_write");
-            attach_requested_workspace(app, chat_id, path, reason, write)
+            attach_requested_workspace(app, chat_id, path, reason, write, authorize_effect)
         }
         "provision_worktree" => {
             if mode != "build" {
@@ -3198,7 +3346,7 @@ fn dispatch_tool(
             let window = app.get_webview_window("main")
                 .ok_or("No application window for the owner confirmation.")?;
             let owner = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
-            let created = crate::project::provision_worktree_sync(app, owner, root, &branch)?;
+            let created = crate::project::provision_worktree_for_turn(app, owner, root, &branch, authorize_effect)?;
             Ok(serde_json::json!({ "path": created, "note": "Worktree created after the owner's native confirmation. Ask the owner to pin this chat to it, then continue Engineering there." }))
         }
         other => Err(format!("unknown tool: {other}")),
@@ -3234,9 +3382,10 @@ pub struct AskStatus {
     pub opencode_go_in_auto: bool,
 }
 
-#[tauri::command(async)]
-pub fn ask_status() -> AskStatus {
-    status_for_connections(false)
+#[tauri::command]
+pub async fn ask_status() -> Result<AskStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| status_for_connections(false))
+        .await.map_err(|_| "Could not check model status.".to_owned())
 }
 
 fn status_scope(cfg: &GatewayConfig, explicit_refresh: bool) -> ProbeScope {
@@ -3310,11 +3459,15 @@ fn reflect_saved_gateways(gateways: &mut Vec<GatewayHealth>, cfg: &GatewayConfig
 
 fn status_for_connections(explicit_refresh: bool) -> AskStatus {
     let cfg = GatewayConfig::load();
-    let (mut gateways, catalog) = probe_gateways(&cfg, status_scope(&cfg, explicit_refresh));
+    status_from_scope(&cfg, Some(status_scope(&cfg, explicit_refresh)))
+}
+
+fn status_from_scope(cfg: &GatewayConfig, scope: Option<ProbeScope>) -> AskStatus {
+    let (mut gateways, catalog) = scope.map(|scope| probe_gateways(cfg, scope)).unwrap_or_default();
     if !isolated_harness() && std::env::var_os("PAIGE_OFFLINE_FIXTURE").is_none() {
-        reflect_sovereign_status(&mut gateways, cfg.sovereign_base_url.is_some(), sovereign_open(&cfg));
+        reflect_sovereign_status(&mut gateways, cfg.sovereign_base_url.is_some(), sovereign_open(cfg));
     }
-    reflect_saved_gateways(&mut gateways, &cfg);
+    reflect_saved_gateways(&mut gateways, cfg);
     // "Connected" means the stored key VERIFIED live against OpenRouter's
     // authenticated endpoint during this probe — not merely that a key exists.
     let openrouter_verified = gateways
@@ -3331,87 +3484,275 @@ fn status_for_connections(explicit_refresh: bool) -> AskStatus {
         reasoning_level: cfg.reasoning_level.clone(),
         sovereign_window: cfg.sovereign_window,
         opencode_go_in_auto: cfg.opencode_go_in_auto,
-        go_project_work: route_trusted(&cfg, GatewayId::OpencodeGo.key()),
+        go_project_work: route_trusted(cfg, GatewayId::OpencodeGo.key()),
     }
 }
 
-#[tauri::command(async)]
-pub fn ask_probe() -> AskStatus {
+#[tauri::command]
+pub async fn ask_probe() -> Result<AskStatus, String> {
     // Explicit catalog refresh has no chat, prompt or tool arguments.
-    status_for_connections(true)
+    tauri::async_runtime::spawn_blocking(|| status_for_connections(true))
+        .await.map_err(|_| "Could not refresh model connections.".to_owned())
 }
 
-#[tauri::command]
-pub fn ask_connect_openrouter(key: String) -> Result<AskStatus, String> {
-    require_provider_connection()?;
-    let key = key.trim().to_string();
-    // Verify the key against the authenticated credits endpoint BEFORE
-    // storing it (the public /v1/models catalog cannot validate a key).
-    let verified = verify_openrouter_key(&key)?;
-    if !verified {
-        return Err("OpenRouter rejected the key; nothing was stored".to_string());
+// The chat picker checks supported adapters independently and never accepts an endpoint from the caller.
+fn picker_probe_scope(route: &str, external_allowed: bool) -> Option<ProbeScope> {
+    match route {
+        "sovereign" => Some(ProbeScope::Sovereign),
+        "magnitude" => Some(ProbeScope::Native),
+        "openrouter-direct" if external_allowed => Some(ProbeScope::OpenrouterDirect),
+        "opencode-go" if external_allowed => Some(ProbeScope::Go),
+        _ => None,
     }
-    let mut cfg = GatewayConfig::load();
-    cfg.set_openrouter_key(&key)?;
-    Ok(ask_probe())
 }
 
 #[tauri::command]
-pub fn ask_disconnect_openrouter() -> Result<AskStatus, String> {
-    let mut cfg = GatewayConfig::load();
-    cfg.clear_openrouter_key()?;
-    Ok(ask_probe())
+pub async fn ask_probe_picker_route(route: String) -> Result<AskStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || probe_picker_route(&route))
+        .await.map_err(|_| "Could not check the model connection.".to_owned())
 }
 
-#[tauri::command]
-pub fn ask_connect_omniroute(key: String) -> Result<AskStatus, String> {
-    require_provider_connection()?;
-    let key = key.trim().to_string();
-    if key.is_empty() {
-        return Err("empty key".to_string());
+fn probe_picker_route(route: &str) -> AskStatus {
+    connection_route_status(route, true, false)
+}
+
+fn connection_route_scope(route: &str, external_allowed: bool, settings: bool) -> Option<ProbeScope> {
+    if settings && route == "omniroute" && external_allowed {
+        Some(ProbeScope::Omniroute)
+    } else {
+        picker_probe_scope(route, external_allowed)
     }
-    // Verify the key against OmniRoute's /v1/models endpoint before storing.
-    let url = "http://127.0.0.1:20128/v1/models";
-    let verified = match ureq::get(url)
-        .set("Authorization", &format!("Bearer {key}"))
-        .timeout(std::time::Duration::from_secs(15))
-        .call()
-    {
-        Ok(r) => {
-            let status = r.status();
-            if status == 200 {
-                // Defense-in-depth: require a parseable non-empty model list,
-                // not just any 200 response (matches probe_gateways strictness).
-                let body = r.into_string().unwrap_or_default();
-                serde_json::from_str::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| !a.is_empty()))
-                    .unwrap_or(false)
-            } else {
-                false
-            }
-        }
-        Err(ureq::Error::Status(code, _)) => {
-            if code == 401 || code == 403 {
-                return Err("OmniRoute rejected the key; nothing was stored".to_string());
-            }
-            return Err(format!("OmniRoute returned HTTP {code}"));
-        }
-        Err(e) => return Err(format!("network: {e}")),
+}
+
+fn connection_route_status(route: &str, check: bool, settings: bool) -> AskStatus {
+    let cfg = GatewayConfig::read_picker_snapshot();
+    let scope = check.then(|| connection_route_scope(route, cfg.external_intelligence_permitted(), settings)).flatten();
+    let was_open = route == "sovereign" && sovereign_open(&cfg);
+    let mut status = status_from_scope(&cfg, scope);
+    let current = GatewayConfig::read_picker_snapshot();
+    let eligible = connection_route_scope(route, current.external_intelligence_permitted(), settings).is_some();
+    let same_connection = match route {
+        "sovereign" => cfg.sovereign_base_url == current.sovereign_base_url
+            && cfg.sovereign_key_protected == current.sovereign_key_protected
+            && was_open == sovereign_open(&current),
+        "magnitude" => cfg.magnitude_key_protected == current.magnitude_key_protected,
+        "openrouter-direct" => cfg.openrouter_key_protected == current.openrouter_key_protected,
+        "omniroute" => cfg.omniroute_key_protected == current.omniroute_key_protected,
+        "opencode-go" => cfg.opencode_go_key_protected == current.opencode_go_key_protected
+            && route_trusted(&cfg, route) == route_trusted(&current, route),
+        _ => false,
     };
-    if !verified {
-        return Err("OmniRoute rejected the key; nothing was stored".to_string());
+    // Restore configuration-only status if the connection changed during the probe.
+    if scope.is_none() || !same_connection {
+        status = status_from_scope(&current, None);
     }
-    let mut cfg = GatewayConfig::load();
-    cfg.set_omniroute_key(&key)?;
-    Ok(ask_probe())
+    status.gateways.retain(|row| eligible && row.gateway == route);
+    status.catalog.retain(|model| eligible && model.gateway == route);
+    status.openrouter_connected = eligible && route == "openrouter-direct" && status.openrouter_connected;
+    status.go_project_work = eligible && route == "opencode-go" && same_connection
+        && route_trusted(&current, GatewayId::OpencodeGo.key());
+    status
+}
+
+#[derive(Clone, Copy)]
+enum ConnectionProvider {
+    OpenRouter,
+    OpenCodeGo,
+    OmniRoute,
+    Sovereign,
+}
+
+impl ConnectionProvider {
+    fn from_route(route: &str) -> Option<Self> {
+        match route {
+            "openrouter-direct" => Some(Self::OpenRouter),
+            "opencode-go" => Some(Self::OpenCodeGo),
+            "omniroute" => Some(Self::OmniRoute),
+            "sovereign" => Some(Self::Sovereign),
+            _ => None,
+        }
+    }
+
+    fn route(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "openrouter-direct",
+            Self::OpenCodeGo => "opencode-go",
+            Self::OmniRoute => "omniroute",
+            Self::Sovereign => "sovereign",
+        }
+    }
+}
+
+const CONNECTION_SUPERSEDED: &str = "A newer request changed this connection.";
+#[derive(Clone, Copy)]
+struct ConnectionTicket { revision: u32, claimed: bool }
+
+struct ConnectionOrder {
+    sequence: u32,
+    providers: [ConnectionTicket; 4],
+}
+
+static CONNECTION_INTENTS: std::sync::Mutex<ConnectionOrder> = std::sync::Mutex::new(ConnectionOrder {
+    sequence: 0,
+    providers: [ConnectionTicket { revision: 0, claimed: true }; 4],
+});
+
+// Synchronous IPC records the settings request before queuing its blocking worker.
+// A ticket orders requests; credential checks still decide whether a connect is allowed.
+#[tauri::command]
+pub fn ask_begin_connection_change(route: String) -> Result<u32, String> {
+    let provider = ConnectionProvider::from_route(&route).ok_or("Unknown model connection.")?;
+    ConnectionIntent::issue(provider)
+}
+
+#[derive(Clone, Copy)]
+struct ConnectionIntent {
+    provider: ConnectionProvider,
+    revision: u32,
+}
+
+impl ConnectionIntent {
+    fn issue(provider: ConnectionProvider) -> Result<u32, String> {
+        let mut order = CONNECTION_INTENTS.lock().map_err(|_| "Connection settings are unavailable.")?;
+        let revision = order.sequence.checked_add(1).ok_or("Connection settings are unavailable.")?;
+        order.sequence = revision;
+        order.providers[provider as usize] = ConnectionTicket { revision, claimed: false };
+        Ok(revision)
+    }
+
+    fn claim(provider: ConnectionProvider, revision: u32) -> Result<Self, String> {
+        let mut revisions = CONNECTION_INTENTS.lock().map_err(|_| "Connection settings are unavailable.")?;
+        let ticket = &mut revisions.providers[provider as usize];
+        if ticket.revision != revision || ticket.claimed { return Err(CONNECTION_SUPERSEDED.into()); }
+        ticket.claimed = true;
+        Ok(Self { provider, revision })
+    }
+
+    fn while_current<T>(self, effect: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let revisions = CONNECTION_INTENTS.lock().map_err(|_| "Connection settings are unavailable.")?;
+        if revisions.providers[self.provider as usize].revision != self.revision {
+            return Err(CONNECTION_SUPERSEDED.into());
+        }
+        effect()
+    }
+
+    // Keep the short whole-config update on the existing settings writer thread.
+    // Neither credential verification nor a catalog request runs inside this callback.
+    fn commit(
+        self, app: &AppHandle,
+        apply: impl FnOnce(&mut GatewayConfig) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        let (result, wait) = std::sync::mpsc::sync_channel(1);
+        app.run_on_main_thread(move || {
+            let result_value = self.while_current(|| {
+                let mut cfg = GatewayConfig::load_for_connection_update()?;
+                apply(&mut cfg)
+            });
+            let _ = result.send(result_value);
+        }).map_err(|_| "Could not update the connection settings.")?;
+        wait.recv().map_err(|_| "Could not confirm the connection change.".to_owned())?
+    }
+
+    fn observe(self, connected: bool) -> Result<AskStatus, String> {
+        self.while_current(|| Ok(()))?;
+        let status = connection_route_status(self.provider.route(), connected, true);
+        self.while_current(|| Ok(status))
+    }
+}
+
+async fn update_connection<T: Send + 'static>(
+    provider: ConnectionProvider,
+    ticket: u32,
+    update: impl FnOnce(ConnectionIntent) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let intent = ConnectionIntent::claim(provider, ticket)?;
+    tauri::async_runtime::spawn_blocking(move || update(intent)).await
+        .map_err(|_| "Could not update the connection.".to_owned())?
 }
 
 #[tauri::command]
-pub fn ask_disconnect_omniroute() -> Result<AskStatus, String> {
-    let mut cfg = GatewayConfig::load();
-    cfg.clear_omniroute_key()?;
-    Ok(ask_probe())
+pub async fn ask_connect_openrouter(app: AppHandle, ticket: u32, key: String) -> Result<AskStatus, String> {
+    update_connection(ConnectionProvider::OpenRouter, ticket, move |intent| {
+        require_provider_connection()?;
+        let entitlement = GatewayConfig::read_picker_snapshot().third_party_intelligence_enabled;
+        let key = key.trim().to_string();
+        // Verify the key against the authenticated credits endpoint BEFORE
+        // storing it (the public /v1/models catalog cannot validate a key).
+        let verified = verify_openrouter_key(&key)?;
+        if !verified {
+            return Err("OpenRouter rejected the key; nothing was stored".to_string());
+        }
+        intent.commit(&app, move |cfg| {
+            if cfg.third_party_intelligence_enabled != entitlement { return Err(CONNECTION_SUPERSEDED.into()); }
+            cfg.set_openrouter_key(&key)
+        })?;
+        intent.observe(true)
+    }).await
+}
+
+#[tauri::command]
+pub async fn ask_disconnect_openrouter(app: AppHandle, ticket: u32) -> Result<AskStatus, String> {
+    update_connection(ConnectionProvider::OpenRouter, ticket, move |intent| {
+        intent.commit(&app, GatewayConfig::clear_openrouter_key)?;
+        intent.observe(false)
+    }).await
+}
+
+#[tauri::command]
+pub async fn ask_connect_omniroute(app: AppHandle, ticket: u32, key: String) -> Result<AskStatus, String> {
+    update_connection(ConnectionProvider::OmniRoute, ticket, move |intent| {
+        require_provider_connection()?;
+        let entitlement = GatewayConfig::read_picker_snapshot().third_party_intelligence_enabled;
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            return Err("empty key".to_string());
+        }
+        // Verify the key against OmniRoute's /v1/models endpoint before storing.
+        let url = "http://127.0.0.1:20128/v1/models";
+        let verified = match ureq::get(url)
+            .set("Authorization", &format!("Bearer {key}"))
+            .timeout(std::time::Duration::from_secs(15))
+            .call()
+        {
+            Ok(r) => {
+                let status = r.status();
+                if status == 200 {
+                    // Defense-in-depth: require a parseable non-empty model list,
+                    // not just any 200 response (matches probe_gateways strictness).
+                    let body = r.into_string().unwrap_or_default();
+                    serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| !a.is_empty()))
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                if code == 401 || code == 403 {
+                    return Err("OmniRoute rejected the key; nothing was stored".to_string());
+                }
+                return Err(format!("OmniRoute returned HTTP {code}"));
+            }
+            Err(e) => return Err(format!("network: {e}")),
+        };
+        if !verified {
+            return Err("OmniRoute rejected the key; nothing was stored".to_string());
+        }
+        intent.commit(&app, move |cfg| {
+            if cfg.third_party_intelligence_enabled != entitlement { return Err(CONNECTION_SUPERSEDED.into()); }
+            cfg.set_omniroute_key(&key)
+        })?;
+        intent.observe(true)
+    }).await
+}
+
+#[tauri::command]
+pub async fn ask_disconnect_omniroute(app: AppHandle, ticket: u32) -> Result<AskStatus, String> {
+    update_connection(ConnectionProvider::OmniRoute, ticket, move |intent| {
+        intent.commit(&app, GatewayConfig::clear_omniroute_key)?;
+        intent.observe(false)
+    }).await
 }
 
 #[tauri::command]
@@ -4000,7 +4341,7 @@ fn select_ask_model(request: &AskSendRequest, handoff: bool, has_root: bool, cfg
 
     // Manual Native and approved manual provider choices retain their separate
     // scopes. Isolated fixtures cannot probe any production route.
-    let (healths, catalog) = probe_gateways(cfg, probe_scope(pin));
+    let (healths, catalog) = probe_gateways(cfg, selected_route_probe_scope(pin));
     if request.workflow.as_ref().is_some_and(|flow| flow.visual.is_some()) {
         let model = pin.filter(|pin| !matches!(*pin, "openrouter/free" | "openrouter-direct::openrouter/free"));
         return if model.is_none() {
@@ -4476,8 +4817,8 @@ pub fn ask_send(
         return Err(selection.rationale);
     }
     if model.as_ref().is_some_and(|m| m.gateway==GatewayId::OpencodeGo.key()) {
-        let key=cfg.opencode_go_key().map_err(|_|GO_RECONNECT.to_owned())?;
-        request.go_binding=Some(go_binding(go_key(key.as_deref())?));
+        let envelope = go_key(cfg.opencode_go_key_protected.as_deref())?;
+        request.go_binding = Some(go_binding(envelope));
     }
     if cancel_flag.load(Ordering::Acquire){return Err("Cancelled before sending. Your draft is still here.".into())}
     // Local marker only. Caller-supplied history can never opt in to windowing.
@@ -5906,12 +6247,37 @@ fn go_stored_text(request:&AskSendRequest,model:&ModelCandidate,cfg:&GatewayConf
     ChatsStore::read_outputs(id,|chat|Ok(go_history(chat,model,envelope))).ok().flatten()
 }
 
-fn go_binding(key:&str) -> [u8;32] {
-    sha2::Sha256::digest(key.as_bytes()).into()
+// A reconnect can replace the protected envelope even when the API key is unchanged.
+fn go_binding(envelope: &str) -> [u8; 32] {
+    sha2::Sha256::digest(envelope.as_bytes()).into()
 }
 
 fn go_bound(binding: Option<[u8;32]>, current: Option<&str>) -> Result<(),String> {
     if binding!=Some(go_binding(go_key(current)?)) {return Err(GO_RECONNECT.into());}
+    Ok(())
+}
+
+fn require_go_round(
+    binding: Option<[u8; 32]>,
+    api_key: Option<&str>,
+    work: bool,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("cancelled".into());
+    }
+    let cfg = GatewayConfig::load();
+    if !cfg.external_intelligence_permitted() {
+        return Err(GO_SCOPE.into());
+    }
+    go_bound(binding, cfg.opencode_go_key_protected.as_deref())?;
+    let current_key = cfg.opencode_go_key().map_err(|_| GO_RECONNECT.to_owned())?;
+    if current_key.as_deref() != Some(go_key(api_key)?) {
+        return Err(GO_RECONNECT.into());
+    }
+    if work && !route_trusted(&cfg, GatewayId::OpencodeGo.key()) {
+        return Err(GO_SCOPE.into());
+    }
     Ok(())
 }
 
@@ -5984,7 +6350,8 @@ fn go_models(body: &serde_json::Value, trusted: bool) -> Result<Vec<ModelCandida
 }
 
 fn verify_opencode_go_key(key: &str) -> Result<bool,String> {
-    Ok(go_models(&go_read(GO_MODELS_URL,key)?, route_trusted_for_work(GatewayId::OpencodeGo.key())).is_ok())
+    // Authentication is independent of the current Work trust setting.
+    Ok(go_models(&go_read(GO_MODELS_URL,key)?, false).is_ok())
 }
 
 fn go_usage(body: &serde_json::Value) -> Result<(), String> {
@@ -6013,10 +6380,9 @@ fn go_allowance(key: &str) -> Result<(),String> {
     go_usage(&go_read(GO_USAGE_URL,key).map_err(|_|GO_LIMIT_UNKNOWN.to_owned())?)
 }
 
-fn go_probe(key: Option<&str>, rank:usize) -> (GatewayHealth,Vec<ModelCandidate>) {
+fn go_probe(key: Option<&str>, rank:usize, trusted: bool) -> (GatewayHealth,Vec<ModelCandidate>) {
     use crate::gateway::GatewayState;
     let gateway=GatewayId::OpencodeGo;
-    let trusted=route_trusted_for_work(gateway.key());
     let result=key.and_then(|k| go_read(GO_MODELS_URL,k).and_then(|v|go_models(&v,trusted)).ok());
     let verified=result.is_some();
     let models=result.unwrap_or_default();
@@ -6070,31 +6436,37 @@ fn go_scope(request:&AskSendRequest, rooted:bool, handoff:bool, trusted: bool)->
 /// Connect OpenCode Go: the key is verified against the owner's console before
 /// anything is stored; a rejection stores NOTHING. DPAPI custody only.
 #[tauri::command]
-pub fn ask_connect_opencode_go(key: String) -> Result<AskStatus, String> {
-    require_provider_connection()?;
-    let key = key.trim().to_string();
-    if key.is_empty() {
-        return Err("Paste the API key from your OpenCode console.".to_string());
-    }
-    let verified = verify_opencode_go_key(&key)?;
-    if !verified {
-        return Err(
-            "OpenCode rejected that key, or the account has no Go subscription; nothing was stored."
-                .to_string(),
-        );
-    }
-    let mut cfg = GatewayConfig::load();
-    cfg.set_opencode_go_key(&key)?;
-    Ok(ask_probe())
+pub async fn ask_connect_opencode_go(app: AppHandle, ticket: u32, key: String) -> Result<AskStatus, String> {
+    update_connection(ConnectionProvider::OpenCodeGo, ticket, move |intent| {
+        require_provider_connection()?;
+        let entitlement = GatewayConfig::read_picker_snapshot().third_party_intelligence_enabled;
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            return Err("Paste the API key from your OpenCode console.".to_string());
+        }
+        let verified = verify_opencode_go_key(&key)?;
+        if !verified {
+            return Err(
+                "OpenCode rejected that key, or the account has no Go subscription; nothing was stored."
+                    .to_string(),
+            );
+        }
+        intent.commit(&app, move |cfg| {
+            if cfg.third_party_intelligence_enabled != entitlement { return Err(CONNECTION_SUPERSEDED.into()); }
+            cfg.set_opencode_go_key(&key)
+        })?;
+        intent.observe(true)
+    }).await
 }
 
 /// Disconnect removes the sealed key but never touches the routing
 /// preference, so reconnecting restores the previous posture.
 #[tauri::command]
-pub fn ask_disconnect_opencode_go() -> Result<AskStatus, String> {
-    let mut cfg = GatewayConfig::load();
-    cfg.clear_opencode_go_key()?;
-    Ok(ask_probe())
+pub async fn ask_disconnect_opencode_go(app: AppHandle, ticket: u32) -> Result<AskStatus, String> {
+    update_connection(ConnectionProvider::OpenCodeGo, ticket, move |intent| {
+        intent.commit(&app, GatewayConfig::clear_opencode_go_key)?;
+        intent.observe(false)
+    }).await
 }
 
 /// Sovereignty gate: OpenCode Go joins PAIGE Auto only by explicit owner opt-in.
@@ -6111,59 +6483,72 @@ pub fn ask_set_opencode_go_auto(enabled: bool) -> Result<serde_json::Value, Stri
 /// base to the recorded 12-24 acceptance behavior: verified against its live
 /// /models catalog BEFORE storing anything (verify-before-store).
 #[tauri::command]
-pub fn ask_connect_sovereign(url: String, key: Option<String>) -> Result<serde_json::Value, String> {
-    require_provider_connection()?;
-    let url = url.trim().trim_end_matches('/').to_string();
-    crate::secrets::GatewayConfig::validate_sovereign_endpoint(&url)?;
-    let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
-    if !sovereign_open(&GatewayConfig::load()) { return Err(SOVEREIGN_CLOSED.into()); }
-    #[cfg(windows)]
-    founder_session::require(&url)?;
-    let probe = format!("{url}/models");
-    let agent = ureq::AgentBuilder::new().redirects(0).build();
-    let mut req = agent.get(&probe).timeout(std::time::Duration::from_secs(15));
-    if let Some(k) = &key {
-        req = req.set("Authorization", &format!("Bearer {k}"));
-    }
-    let body = match req.call() {
-        Ok(r) if (200..300).contains(&r.status()) => {
-            let mut bytes = Vec::new();
-            use std::io::Read;
-            r.into_reader().take(1_000_001).read_to_end(&mut bytes)
-                .map_err(|_| "The sovereign catalog could not be read.".to_string())?;
-            if bytes.len() > 1_000_000 { return Err("The sovereign catalog response is too large.".into()); }
-            String::from_utf8_lossy(&bytes).to_string()
+pub async fn ask_connect_sovereign(app: AppHandle, ticket: u32, url: String, key: Option<String>) -> Result<serde_json::Value, String> {
+    update_connection(ConnectionProvider::Sovereign, ticket, move |intent| {
+        require_provider_connection()?;
+        let url = url.trim().trim_end_matches('/').to_string();
+        crate::secrets::GatewayConfig::validate_sovereign_endpoint(&url)?;
+        let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+        let verified_cfg = GatewayConfig::read_picker_snapshot();
+        if !sovereign_open(&verified_cfg) { return Err(SOVEREIGN_CLOSED.into()); }
+        #[cfg(windows)]
+        founder_session::require(&url)?;
+        let probe = format!("{url}/models");
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let mut req = agent.get(&probe).timeout(std::time::Duration::from_secs(15));
+        if let Some(k) = &key {
+            req = req.set("Authorization", &format!("Bearer {k}"));
         }
-        Ok(r) if r.status() == 401 || r.status() == 403 =>
-            return Err("The sovereign endpoint rejected the key; nothing was stored".to_string()),
-        Ok(r) => return Err(format!("The sovereign endpoint returned HTTP {}", r.status())),
-        Err(e) => return Err(format!("network: {e}")),
-    };
-    let listed = serde_json::from_str::<serde_json::Value>(&body)
-        .map_err(|_| "The Sovereign catalog could not be read.")?;
-    let items = listed["data"].as_array()
-        .ok_or("The sovereign endpoint did not serve a usable model catalog; nothing was stored")?;
-    let eligible: Vec<_> = items.iter().filter_map(|item| item["id"].as_str())
-        .filter(|id| crate::gateway::is_sovereign_qualified(id)).collect();
-    let count = eligible.len();
-    if count == 0 {
-        return Err("The Sovereign catalog has no qualified text model. Nothing was stored.".into());
-    }
-    // Catalog discovery is not permission to run a sample completion.
-    // The existing connection-level flag is not bound to a model identity.
-    let reasoning_verified = false;
-    let mut config = crate::secrets::GatewayConfig::load();
-    config.set_sovereign_endpoint(&url, key.as_deref())?;
-    config.set_sovereign_reasoning_verified(reasoning_verified)?;
-    Ok(serde_json::json!({"connected": true, "endpoint": url, "models": count, "reasoning_verified": reasoning_verified}))
+        let body = match req.call() {
+            Ok(r) if (200..300).contains(&r.status()) => {
+                let mut bytes = Vec::new();
+                use std::io::Read;
+                r.into_reader().take(1_000_001).read_to_end(&mut bytes)
+                    .map_err(|_| "The sovereign catalog could not be read.".to_string())?;
+                if bytes.len() > 1_000_000 { return Err("The sovereign catalog response is too large.".into()); }
+                String::from_utf8_lossy(&bytes).to_string()
+            }
+            Ok(r) if r.status() == 401 || r.status() == 403 =>
+                return Err("The sovereign endpoint rejected the key; nothing was stored".to_string()),
+            Ok(r) => return Err(format!("The sovereign endpoint returned HTTP {}", r.status())),
+            Err(e) => return Err(format!("network: {e}")),
+        };
+        let listed = serde_json::from_str::<serde_json::Value>(&body)
+            .map_err(|_| "The Sovereign catalog could not be read.")?;
+        let items = listed["data"].as_array()
+            .ok_or("The sovereign endpoint did not serve a usable model catalog; nothing was stored")?;
+        let eligible: Vec<_> = items.iter().filter_map(|item| item["id"].as_str())
+            .filter(|id| crate::gateway::sovereign_chat_qualified(id, &verified_cfg))
+            .map(str::to_owned).collect();
+        let count = eligible.len();
+        if count == 0 {
+            return Err("The Sovereign catalog has no qualified text model. Nothing was stored.".into());
+        }
+        // Catalog discovery is not permission to run a sample completion.
+        // The existing connection-level flag is not bound to a model identity.
+        let reasoning_verified = false;
+        let endpoint = url.clone();
+        intent.commit(&app, move |cfg| {
+            if !sovereign_open(cfg) { return Err(SOVEREIGN_CLOSED.into()); }
+            if !eligible.iter().any(|id| crate::gateway::sovereign_chat_qualified(id, cfg)) {
+                return Err("The Sovereign model list changed. Check the connection again.".into());
+            }
+            cfg.sovereign_reasoning_verified = reasoning_verified;
+            cfg.set_sovereign_endpoint(&url, key.as_deref())
+        })?;
+        let status = intent.observe(true)?;
+        Ok(serde_json::json!({"connected": true, "endpoint": endpoint, "models": count,
+            "reasoning_verified": reasoning_verified, "status": status}))
+    }).await
 }
 
 /// Disconnect clears BOTH the endpoint and the sealed key (fail-closed reverse).
 #[tauri::command]
-pub fn ask_disconnect_sovereign() -> Result<serde_json::Value, String> {
-    let mut config = crate::secrets::GatewayConfig::load();
-    config.clear_sovereign_endpoint()?;
-    Ok(serde_json::json!({"connected": false}))
+pub async fn ask_disconnect_sovereign(app: AppHandle, ticket: u32) -> Result<serde_json::Value, String> {
+    update_connection(ConnectionProvider::Sovereign, ticket, move |intent| {
+        intent.commit(&app, GatewayConfig::clear_sovereign_endpoint)?;
+        Ok(serde_json::json!({"connected": false, "status": intent.observe(false)?}))
+    }).await
 }
 
 /// Persist the owner's separated-reasoning preference (validated). It takes
@@ -8220,8 +8605,26 @@ fn run_turn(
         _ => None,
     };
 
-    if matches!(gateway,GatewayId::OpencodeGo) {
-        go_bound(request.go_binding,api_key.as_deref())?;
+    let go_selected_for_work = model.tools;
+    let authorize_go_round = |work| {
+        let work = work || go_selected_for_work;
+        require_go_round(request.go_binding, api_key.as_deref(), work, cancel)?;
+        if work && let Some(root) = request.pinned_workspace.as_deref() {
+            require_active_chat_project(app, Some(root))?;
+            if !crate::scope::effective_access(std::path::Path::new(root)).0 {
+                return Err("Authorize this chat’s pinned project in Projects.".into());
+            }
+        }
+        Ok(())
+    };
+    let authorize_model_effect = || {
+        if matches!(gateway, GatewayId::OpencodeGo) {
+            authorize_go_round(true)?;
+        }
+        Ok(())
+    };
+    if matches!(gateway, GatewayId::OpencodeGo) {
+        authorize_go_round(false)?;
     }
     require_active_chat_project(app, request.pinned_workspace.as_deref())?;
     let _workflow_root_handle = request.workflow.as_ref()
@@ -8639,7 +9042,6 @@ fn run_turn(
     let lead_closing_pass = usize::from(!selected_lead && specialist.is_some() && checkpoint.is_none());
     for round in 0..=rounds_per_session + lead_closing_pass {
         let round_workflow = active_workflow.clone();
-        if round>0 && matches!(gateway,GatewayId::OpencodeGo) {return Err(GO_INCOMPLETE.into());}
         if let Some(flow) = engineering_owned.as_ref()
             && round > 0 && round < rounds_per_session && round % BUILD_ROUNDS_PER_SESSION == 0
             && let (Some(id), Some(saved)) = (chat_id, checkpoint.as_ref())
@@ -8705,7 +9107,7 @@ fn run_turn(
                     emit_turn_phase(app,turn_id,"File read. Requesting an edit from PAIGE Sovereign…");
                     let mut receiving=false;
                     let response=stream_chat(false, &gateway,request.sovereign_endpoint.as_deref(),api_key.as_deref(),
-                        &model.id,&prompt,&[],None,cancel,&mut |_|{
+                        None,&model.id,&prompt,&[],None,cancel,&mut |_|{
                             if !receiving {
                                 receiving=true;
                                 emit_turn_phase(app,turn_id,"Receiving the proposed edit…");
@@ -8890,7 +9292,8 @@ fn run_turn(
                     Some(binding)
                 } else { None };
 model_round.set(true);
-                let result = stream_chat(engineering_session, &gateway, request.sovereign_endpoint.as_deref(), api_key.as_deref(), &model.id, outbound, tools,
+                let result = stream_chat(engineering_session, &gateway, request.sovereign_endpoint.as_deref(), api_key.as_deref(),
+                     Some(&authorize_go_round), &model.id, outbound, tools,
                     required_tool, cancel, on_delta, started, &mut evidence, model.context_bytes, effort.as_deref(), reasoning);
                 evidence.elapsed_ms = started.elapsed().as_millis();
                 let (status, summary) = match &result {
@@ -9243,6 +9646,9 @@ above are being answered now; re-issue {name} if it is still needed.")));
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
+            if matches!(gateway, GatewayId::OpencodeGo) {
+                authorize_go_round(true)?;
+            }
             if !executed_calls.insert(tc.id.clone()) {
                 return Err("The gateway repeated a tool-call ID. The call was not rerun.".into());
             }
@@ -9528,6 +9934,9 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 serde_json::from_str::<serde_json::Value>(&tc.args_json).ok()
             } else { None };
             let record_approval = |status: &str, proposal_id: &str, path: &str, summary: &str| {
+                if matches!(gateway, GatewayId::OpencodeGo) && matches!(status, "confirmed" | "applying") {
+                    authorize_go_round(true)?;
+                }
                 if matches!(status,"confirmed"|"applying") && let Some(branch)=created.as_ref() {
                     branch.verify(app,writes_file && observed.targets.is_empty() && (!engineering_session ||
                         checkpoint.as_ref().and_then(|c|c.engineering_state.as_ref()).is_some_and(|s|s.created)),cancel)?;
@@ -9621,7 +10030,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                     // refactor); and_then carries preparation errors through, and Ok(None) is
                     // the normal no-write case handled inside dispatch_tool - same shape as the
                     // general path below. An added ok_or_else here mismatches the types.
-                    prepared_write.and_then(|write| dispatch_tool(app, &mode, tc, cancel, workspace.as_deref(), write, active_workflow.as_ref(), None, chat_id, record_approval))
+                    prepared_write.and_then(|write| dispatch_tool(app, &mode, tc, cancel, workspace.as_deref(), write, active_workflow.as_ref(), None, chat_id, Some(model.gateway.as_str()), &authorize_model_effect, record_approval))
                 }
             } else if planning_tool {
                 let plan = checkpoint.as_mut().and_then(|saved| saved.workbench_plan.as_mut())
@@ -9647,7 +10056,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 dispatch_provider_tool(app, route, provider_mode, tool, tc, cancel, record_approval)
             } else {
                 let confirmed_source=private_job.as_ref().zip(approved_hash.as_deref()).map(|(j,h)|(j.path.as_str(),h));
-                prepared_write.and_then(|write| dispatch_tool(app, &mode, tc, cancel, workspace.as_deref(), write, active_workflow.as_ref(), confirmed_source, chat_id, record_approval))
+                prepared_write.and_then(|write| dispatch_tool(app, &mode, tc, cancel, workspace.as_deref(), write, active_workflow.as_ref(), confirmed_source, chat_id, Some(model.gateway.as_str()), &authorize_model_effect, record_approval))
             };
             if tc.name == "git_commit" && result.is_ok() && workflow_call_started {
                 if let Some(flow) = active_workflow.as_mut() {
@@ -10070,7 +10479,7 @@ fn inspect_visual(
     ]})];
     let started = std::time::Instant::now();
     let mut evidence = crate::route_evidence::RoundEvidence::default();
-    let response = stream_chat(false, &gateway, None, Some(key), &model.id, &messages, &[], None, cancel,
+    let response = stream_chat(false, &gateway, None, Some(key), None, &model.id, &messages, &[], None, cancel,
         &mut |_| {}, started, &mut evidence, 0, None, false);
     evidence.elapsed_ms = started.elapsed().as_millis();
     if let Ok(response) = &response {
@@ -11056,7 +11465,7 @@ mod tests {
         assert!(all > window, "fixture must exceed the window before compaction");
         let mut evidence = crate::route_evidence::RoundEvidence::default();
         let outcome = stream_chat(
-            false, &GatewayId::TestHarness, None, None, "harness-test", &convo, &[], None, &cancel,
+            false, &GatewayId::TestHarness, None, None, None, "harness-test", &convo, &[], None, &cancel,
             &mut |_| {}, std::time::Instant::now(), &mut evidence, window, None, false,
         );
         match outcome {
@@ -11080,7 +11489,7 @@ mod tests {
         let big = vec![serde_json::json!({"role": "user", "content": "x".repeat(70_000)})];
         let mut evidence = crate::route_evidence::RoundEvidence::default();
         let outcome = stream_chat(
-            false, &GatewayId::TestHarness, None, None, "harness-test", &big, &[], None, &cancel,
+            false, &GatewayId::TestHarness, None, None, None, "harness-test", &big, &[], None, &cancel,
             &mut |_| {}, std::time::Instant::now(), &mut evidence, 32_768, None, false,
         );
         let error = match outcome {
@@ -11094,7 +11503,7 @@ mod tests {
         let small = vec![serde_json::json!({"role": "user", "content": "hi"})];
         let mut evidence2 = crate::route_evidence::RoundEvidence::default();
         let outcome2 = stream_chat(
-            false, &GatewayId::TestHarness, None, None, "harness-test", &small, &[], None, &cancel,
+            false, &GatewayId::TestHarness, None, None, None, "harness-test", &small, &[], None, &cancel,
             &mut |_| {}, std::time::Instant::now(), &mut evidence2, 32_768, None, false,
         );
         match outcome2 {

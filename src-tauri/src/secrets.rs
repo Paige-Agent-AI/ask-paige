@@ -174,7 +174,7 @@ pub fn config_dir() -> Result<PathBuf, String> {
 }
 
 #[cfg(all(not(test), not(feature = "insecure-test-bypass")))]
-pub fn config_dir() -> Result<PathBuf, String> {
+fn config_dir_path() -> Result<PathBuf, String> {
     let dir = match std::env::var("PAIGE_TEST_CONFIG_DIR") {
         Ok(p) if !p.is_empty() => PathBuf::from(p),
         _ => {
@@ -184,6 +184,12 @@ pub fn config_dir() -> Result<PathBuf, String> {
             base.join("paige-desktop")
         }
     };
+    Ok(dir)
+}
+
+#[cfg(all(not(test), not(feature = "insecure-test-bypass")))]
+pub fn config_dir() -> Result<PathBuf, String> {
+    let dir = config_dir_path()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create config dir: {e}"))?;
     Ok(dir)
 }
@@ -359,9 +365,25 @@ reasoning_level: None,
     }
 }
 
+// Serialize legacy backup refresh and primary/backup saves within this app process.
+static GATEWAY_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl GatewayConfig {
     fn path() -> Result<PathBuf, String> {
         Ok(config_dir()?.join("gateways.json"))
+    }
+
+    /// Read only the current primary file for overlapping picker probes.
+    /// A missing or partial save must not restore an older credential from backup.
+    pub(crate) fn read_picker_snapshot() -> GatewayConfig {
+        #[cfg(all(not(test), not(feature = "insecure-test-bypass")))]
+        let dir = config_dir_path();
+        #[cfg(any(test, feature = "insecure-test-bypass"))]
+        let dir = config_dir();
+        dir.ok()
+            .and_then(|dir| std::fs::read(dir.join("gateways.json")).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
     }
 
     pub fn load() -> GatewayConfig {
@@ -395,6 +417,11 @@ impl GatewayConfig {
     /// primary is reloaded FROM the backup instead of silently becoming
     /// defaults. Best-effort: never blocks startup.
     fn backup_and_recover(p: &std::path::Path) -> GatewayConfig {
+        let Ok(_files) = GATEWAY_FILES.lock() else { return GatewayConfig::default(); };
+        Self::read_and_refresh_backup(p)
+    }
+
+    fn read_and_refresh_backup(p: &std::path::Path) -> GatewayConfig {
         let Ok(text) = std::fs::read_to_string(p) else {
             return GatewayConfig::default();
         };
@@ -453,8 +480,24 @@ impl GatewayConfig {
     }
 
 
+    pub(crate) fn load_for_connection_update() -> Result<Self, String> {
+        let path = Self::path()?;
+        let _files = GATEWAY_FILES.lock().map_err(|_| "Connection settings are unavailable.")?;
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice::<Self>(&bytes)
+                    .map_err(|_| "Connection settings could not be read safely. Nothing was changed.")?;
+                Ok(Self::read_and_refresh_backup(&path))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                && matches!(path.with_extension("json.bak").try_exists(), Ok(false)) => Ok(Self::default()),
+            Err(_) => Err("Connection settings could not be read safely. Nothing was changed.".into()),
+        }
+    }
+
     pub fn save(&self) -> Result<(), String> {
         let p = Self::path()?;
+        let _files = GATEWAY_FILES.lock().map_err(|_| "Connection settings are unavailable.")?;
         let mut saved = self.clone();
         saved.saved_explicitly = true;
         let json = serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?;

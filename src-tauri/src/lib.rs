@@ -57,7 +57,7 @@ where
 {
     move |invoke| {
         if offline && !matches!(invoke.message.command(),
-            "chat_list" | "chat_search" | "ask_status" | "ask_probe") {
+            "chat_list" | "chat_search" | "ask_status" | "ask_probe" | "ask_probe_picker_route") {
             if matches!(invoke.message.command(), "ask_send" | "ask_resume" | "terminal_execute" | "broker_apply") {
                 eprintln!("Unexpected execution attempt in offline qualification");
             }
@@ -287,6 +287,8 @@ pub fn run() {
             terminal::terminal_output,
             ask::ask_status,
             ask::ask_probe,
+            ask::ask_probe_picker_route,
+            ask::ask_begin_connection_change,
             ask::ask_connect_openrouter,
             ask::ask_disconnect_openrouter,
             ask::ask_set_model_selection,

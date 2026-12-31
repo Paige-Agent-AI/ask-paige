@@ -552,6 +552,13 @@ fn lock_provision() -> Result<std::sync::MutexGuard<'static, ()>, String> {
 }
 
 pub(crate) fn provision_worktree_sync(app: &AppHandle, owner: usize, root: &str, branch: &str) -> Result<String, String> {
+    provision_worktree_for_turn(app, owner, root, branch, &|| Ok(()))
+}
+
+pub(crate) fn provision_worktree_for_turn(
+    app: &AppHandle, owner: usize, root: &str, branch: &str,
+    authorize_effect: &dyn Fn() -> Result<(), String>,
+) -> Result<String, String> {
     let branch = sanitize_worktree_branch(branch)?;
     let _turn = lock_provision()?;
     let state = app.state::<Mutex<ProjectState>>();
@@ -579,9 +586,11 @@ pub(crate) fn provision_worktree_sync(app: &AppHandle, owner: usize, root: &str,
                 ".paige-worktrees\\{slug} already exists. Remove it in Git first, or choose another branch name."
             ));
         }
+        authorize_effect()?;
         std::fs::create_dir_all(cwd.join(".paige-worktrees"))
             .map_err(|error| format!("Cannot create the worktrees folder: {error}"))?;
         let display = display_path(&target);
+        authorize_effect()?;
         run_workflow_git(&cwd, &["worktree", "add", "-b", branch.as_str(), "--", display.as_str()])
             .map_err(|error| format!("Git could not create the worktree: {error}"))?;
         let wt = std::fs::canonicalize(&target).map_err(|error| error.to_string())?;
@@ -594,6 +603,7 @@ pub(crate) fn provision_worktree_sync(app: &AppHandle, owner: usize, root: &str,
                 return Err("Worktree access was declined. Your original folder is unchanged.".into());
             }
         }
+        authorize_effect()?;
         let broker = app.state::<Mutex<crate::broker::BrokerState>>();
         crate::broker::activate_project_folder(broker, wt.clone(), hold, true)?;
         {

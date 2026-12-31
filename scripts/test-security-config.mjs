@@ -88,6 +88,8 @@ const allowed = new Set([
   "allow-terminal-output",
   "allow-ask-status",
   "allow-ask-probe",
+  "allow-ask-probe-picker-route",
+  "allow-ask-begin-connection-change",
   "allow-ask-connect-openrouter",
   "allow-ask-disconnect-openrouter",
   // Owner-approved parity additions on the recovery branch (recorded 2026-12-24/25:
@@ -187,6 +189,11 @@ const allowed = new Set([
 check("capabilities are the minimal approved set", perms.every((p) => allowed.has(p)), perms.join(", "));
 const manifest = read("src-tauri/build.rs");
 const handlers = read("src-tauri/src/lib.rs");
+check("provider picker and settings tickets use local native handlers",
+  ["ask_probe_picker_route", "ask_begin_connection_change"].every(command =>
+    perms.includes("allow-" + command.replaceAll("_", "-")) && manifest.includes(`"${command}"`) &&
+    handlers.includes(`ask::${command},`) && caps.remote === undefined && caps.local !== false &&
+    JSON.stringify(caps.windows) === '["main"]' && caps.webviews === undefined));
 const chatPermissions = [...allowed].filter((permission) => permission.startsWith("allow-chat-"));
 check("chat capabilities match the native manifest and registered handlers", chatPermissions.every((permission) => {
   const command = permission.slice("allow-".length).replaceAll("-", "_");

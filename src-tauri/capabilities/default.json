@@ -34,6 +34,8 @@
     "allow-terminal-output",
     "allow-ask-status",
     "allow-ask-probe",
+    "allow-ask-probe-picker-route",
+    "allow-ask-begin-connection-change",
     "allow-ask-connect-openrouter",
     "allow-ask-disconnect-openrouter",
     "allow-ask-connect-sovereign",

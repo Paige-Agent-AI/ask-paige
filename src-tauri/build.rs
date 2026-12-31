@@ -64,6 +64,8 @@ fn main() {
         "terminal_output",
         "ask_status",
         "ask_probe",
+        "ask_probe_picker_route",
+        "ask_begin_connection_change",
         "ask_connect_openrouter",
         "ask_disconnect_openrouter",
         "ask_set_model_selection",

@@ -4,6 +4,7 @@ import { hostAdapter, HostAdapterError } from "../adapter";
 import { invoke, listen, type UnlistenFn } from "../adapter/core";
 import { followAcceptedTurn, HOSTED_CONVERSATION_EVENT, type AcceptedTurn, type HostedConversationEvent, type HostedReply } from "../adapter/web";
 import { guardHostedReply } from "../ask/hostedHistory";
+import { discoverPickerRoutes, pickerRoutes, replacePickerRoute, scopedProviderStatus, type ConnectionStatusRoute, type PickerRoute } from "../ask/pickerDiscovery";
 import { hasRenderableModelStatus } from "../types/ask";
 import type {
   AskReceipt,
@@ -44,6 +45,8 @@ export interface ComposerState {
 export interface UseAskResult {
   status: AskStatus | null;
   refreshingModels: boolean;
+  checkingModelRoutes: readonly PickerRoute[];
+  refreshPicker: (force?: boolean) => Promise<void>;
   statusFailure: "access" | "unavailable" | null;
   busy: boolean;
   error: string | null;
@@ -128,11 +131,22 @@ export function useAsk(): UseAskResult {
 
   const [sovereignError, setSovereignError] = useState<string | null>(null);
   const refreshId = useRef(0);
+  const connectionRequests = useRef<Partial<Record<ConnectionStatusRoute, number>>>({});
+  const connectionObservations = useRef<Partial<Record<ConnectionStatusRoute, number>>>({});
+  const connectionInventoryRevision = useRef(0);
+  const activeConnections = useRef(new Set<ConnectionStatusRoute>());
   const [refreshingModels, setRefreshingModels] = useState(false);
+  const [checkingModelRoutes, setCheckingModelRoutes] = useState<readonly PickerRoute[]>([]);
+  const pickerEpoch = useRef<number | null>(null);
+  const pickerStatusAt = useRef(0);
+  const verifiedStoredRoutes = useRef(false);
   // Ignore probes started before a settings update. A preference response
   // changes only that value, never the previously verified catalog.
   const acceptModelChange = useCallback((change: AskStatus | Partial<Pick<AskStatus, "opencode_go_in_auto" | "reasoning_level">>) => {
     ++refreshId.current;
+    pickerEpoch.current = null;
+    pickerStatusAt.current = 0;
+    setCheckingModelRoutes([]);
     setRefreshingModels(false);
     if ("gateways" in change) {
       setStatus(change);
@@ -146,11 +160,18 @@ export function useAsk(): UseAskResult {
      // 2026-12-28, connection lifecycle S-2).
      const statusAt = useRef(0);
      const refresh = useCallback(async (allConnections = false) => {
+    if (!allConnections && pickerEpoch.current !== null) return;
     const id = ++refreshId.current;
+    const connectionRevision = connectionInventoryRevision.current;
+    const fresh = () => id === refreshId.current && connectionRevision === connectionInventoryRevision.current
+      && activeConnections.current.size === 0;
+    pickerEpoch.current = null;
+    pickerStatusAt.current = 0;
+    setCheckingModelRoutes([]);
     setRefreshingModels(allConnections && hostAdapter.isNative);
     try {
       const s = await invoke<AskStatus>(allConnections && hostAdapter.isNative ? "ask_probe" : "ask_status");
-      if (id !== refreshId.current) return;
+      if (!fresh()) return;
       if (!hasRenderableModelStatus(s)) throw new Error("Invalid model status.");
       if (!hostAdapter.isNative && (!s.gateways.some((gateway) => gateway.gateway === "paige_cloud"
         && gateway.reachable === true && gateway.authenticated === true)
@@ -158,11 +179,11 @@ export function useAsk(): UseAskResult {
         throw new Error("The PAIGE Cloud model route is unavailable.");
       }
       if (allConnections && hostAdapter.isNative) setSovereignError(null);
-      setStatus(s);
+      setStatus(current => fresh() ? s : current);
       setStatusFailure(null);
       statusAt.current = Date.now();
     } catch (e) {
-      if (id !== refreshId.current) return;
+      if (!fresh()) return;
       if (hostAdapter.isNative) {
         // Preserve the last explicit pin. A status failure is not a failed chat turn.
         setStatusFailure("unavailable");
@@ -175,10 +196,54 @@ export function useAsk(): UseAskResult {
     }
   }, []);
 
+  const refreshPicker = useCallback(async (force = true) => {
+    if (!hostAdapter.isNative || pickerEpoch.current !== null) return;
+    if (!force && Date.now() - pickerStatusAt.current < 60_000) return;
+
+    const id = ++refreshId.current;
+    pickerEpoch.current = id;
+    const requested = { ...connectionObservations.current };
+    verifiedStoredRoutes.current = true;
+    setRefreshingModels(true);
+    setCheckingModelRoutes(pickerRoutes);
+    setStatusFailure(null);
+    let answered = false;
+    let checked = false;
+
+    try {
+      await discoverPickerRoutes(route => invoke<AskStatus>("ask_probe_picker_route", { route }), (route, observation) => {
+        if (refreshId.current !== id) return;
+        const usable = () => refreshId.current === id && !activeConnections.current.has(route)
+          && requested[route] === connectionObservations.current[route];
+        if (usable()) {
+          checked = true;
+          answered ||= observation !== null;
+          setStatus(current => usable() ? replacePickerRoute(current, route, observation) : current);
+        }
+        setCheckingModelRoutes(current => refreshId.current === id
+          ? current.filter(checking => checking !== route) : current);
+      });
+    } finally {
+      if (refreshId.current === id) {
+        pickerEpoch.current = null;
+        setCheckingModelRoutes([]);
+        setRefreshingModels(false);
+        if (answered) {
+          pickerStatusAt.current = Date.now();
+          statusAt.current = pickerStatusAt.current;
+        } else if (checked) {
+          setStatusFailure("unavailable");
+        }
+      }
+    }
+  }, []);
+
   const refreshIfStale = useCallback(async (maxAgeMs = 120_000) => {
     // A missing status is not merely an old one: always probe when we have never had one.
-    if (statusAt.current === 0 || Date.now() - statusAt.current > maxAgeMs) await refresh();
-  }, [refresh]);
+    if (statusAt.current !== 0 && Date.now() - statusAt.current <= maxAgeMs) return;
+    if (pickerStatusAt.current !== 0) await refreshPicker();
+    else await refresh();
+  }, [refresh, refreshPicker]);
 
   useEffect(() => {
     let mounted = true;
@@ -286,7 +351,6 @@ export function useAsk(): UseAskResult {
   // the owner can simply use them instead of hunting for a key they already entered - the complaint
   // on 2026-12-28 was not that Go failed, it was that Go looked disconnected while its sealed key sat
   // on disk. One probe per session; no key is re-entered and no inference spend occurs.
-  const verifiedStoredRoutes = useRef(false);
   useEffect(() => {
     if (verifiedStoredRoutes.current || !status) return;
     if (!status.gateways.some((gateway) => gateway.state === "saved_unchecked")) return;
@@ -387,81 +451,72 @@ export function useAsk(): UseAskResult {
     return true;
   }, []);
 
-  const connectOpenrouter = useCallback(
-    async (key: string) => {
-      try {
-        const s = (await invoke("ask_connect_openrouter", { key })) as AskStatus;
-        setStatus(s);
-        setStatusFailure(null);
-        return true;
-      } catch (e) {
-        setError(String(e));
-        return false;
-      }
-    },
-    [],
-  );
+  const updateProviderConnection = useCallback(async (
+    route: ConnectionStatusRoute,
+    command: string,
+    args?: { key: string | null; url?: string },
+  ): Promise<boolean> => {
+    const request = (connectionRequests.current[route] ?? 0) + 1;
+    connectionRequests.current[route] = request;
+    activeConnections.current.add(route);
+    const invalidate = () => {
+      ++connectionInventoryRevision.current;
+      connectionObservations.current[route] = (connectionObservations.current[route] ?? 0) + 1;
+    };
+    invalidate();
+    verifiedStoredRoutes.current = true;
+    const latest = () => connectionRequests.current[route] === request;
+    if (route === "sovereign") setSovereignError(null);
+    else setError(null);
 
+    try {
+      const ticket = await invoke<number>("ask_begin_connection_change", { route });
+      if (!latest()) return false;
+      const result = await invoke<AskStatus | { status: AskStatus }>(command, { ...args, ticket });
+      if (!latest()) return false;
+      const scoped = scopedProviderStatus(route, route === "sovereign" && "status" in result ? result.status : result);
+      setStatus(current => latest() ? replacePickerRoute(current, route, scoped) : current);
+      setStatusFailure(null);
+      return true;
+    } catch (error) {
+      if (!latest()) return false;
+      if (route === "sovereign") setSovereignError(String(error));
+      else setError(String(error));
+      if (command === "ask_connect_omniroute") throw error;
+      return false;
+    } finally {
+      if (latest()) {
+        invalidate();
+        activeConnections.current.delete(route);
+        setCheckingModelRoutes(current => current.filter(checking => checking !== route));
+      }
+    }
+  }, []);
+
+  const connectOpenrouter = useCallback((key: string) =>
+    updateProviderConnection("openrouter-direct", "ask_connect_openrouter", { key }), [updateProviderConnection]);
   const disconnectOpenrouter = useCallback(async () => {
-    try {
-      const s = (await invoke("ask_disconnect_openrouter")) as AskStatus;
-      setStatus(s);
-      setStatusFailure(null);
-    } catch (e) {
-      setError(String(e));
-    }
-  }, []);
+    await updateProviderConnection("openrouter-direct", "ask_disconnect_openrouter");
+  }, [updateProviderConnection]);
 
-  const connectOmniroute = useCallback(
-    async (key: string) => {
-      try {
-        const s = (await invoke("ask_connect_omniroute", { key })) as AskStatus;
-        setStatus(s);
-        setStatusFailure(null);
-      } catch (e) {
-        setError(String(e));
-        throw e;
-      }
-    },
-    [],
-  );
-
+  const connectOmniroute = useCallback(async (key: string) => {
+    await updateProviderConnection("omniroute", "ask_connect_omniroute", { key });
+  }, [updateProviderConnection]);
   const disconnectOmniroute = useCallback(async () => {
-    try {
-      const s = (await invoke("ask_disconnect_omniroute")) as AskStatus;
-      setStatus(s);
-      setStatusFailure(null);
-    } catch (e) {
-      setError(String(e));
-    }
-  }, []);
+    await updateProviderConnection("omniroute", "ask_disconnect_omniroute");
+  }, [updateProviderConnection]);
 
-  const connectSovereign = useCallback(
-    async (url: string, key: string | null) => {
-      try {
-        setSovereignError(null);
-        // Verify-before-store is enforced backend-side; a rejection throws and
-        // nothing is saved. Resolves true when the endpoint was accepted.
-        await invoke("ask_connect_sovereign", { url, key });
-        await refresh(true);
-        return true;
-      } catch (e) {
-        setSovereignError(String(e));
-        return false;
-      }
-    },
-    [refresh],
-  );
-
+  const connectSovereign = useCallback((url: string, key: string | null) =>
+    updateProviderConnection("sovereign", "ask_connect_sovereign", { url, key }), [updateProviderConnection]);
   const disconnectSovereign = useCallback(async () => {
-    try {
-      setSovereignError(null);
-      await invoke("ask_disconnect_sovereign");
-      await refresh(true);
-    } catch (e) {
-      setSovereignError(String(e));
-    }
-  }, [refresh]);
+    await updateProviderConnection("sovereign", "ask_disconnect_sovereign");
+  }, [updateProviderConnection]);
+
+  const connectOpencodeGo = useCallback((key: string) =>
+    updateProviderConnection("opencode-go", "ask_connect_opencode_go", { key }), [updateProviderConnection]);
+  const disconnectOpencodeGo = useCallback(async () => {
+    await updateProviderConnection("opencode-go", "ask_disconnect_opencode_go");
+  }, [updateProviderConnection]);
 
   const setReasoningLevel = useCallback(async (level: string) => {
     try {
@@ -481,28 +536,6 @@ export function useAsk(): UseAskResult {
       setSovereignError(String(e));
     }
   }, [refresh]);
-
-  const connectOpencodeGo = useCallback(async (key: string) => {
-    try {
-      // Verify-before-store runs backend-side; rejection throws and stores
-      // nothing. Resolves true only when the Go subscription was confirmed.
-      const s = (await invoke("ask_connect_opencode_go", { key })) as AskStatus;
-      acceptModelChange(s);
-      return true;
-    } catch (e) {
-      setError(String(e));
-      return false;
-    }
-  }, [acceptModelChange]);
-
-  const disconnectOpencodeGo = useCallback(async () => {
-    try {
-      const s = (await invoke("ask_disconnect_opencode_go")) as AskStatus;
-      acceptModelChange(s);
-    } catch (e) {
-      setError(String(e));
-    }
-  }, [acceptModelChange]);
 
   const setOpencodeGoAuto = useCallback(async (enabled: false) => {
     if (enabled !== false) return;
@@ -531,6 +564,8 @@ export function useAsk(): UseAskResult {
   return {
     status,
     refreshingModels,
+    checkingModelRoutes,
+    refreshPicker,
     statusFailure,
     busy,
     error,

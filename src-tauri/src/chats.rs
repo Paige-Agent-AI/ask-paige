@@ -1337,6 +1337,24 @@ pub fn chat_pin_workspace(
     app:AppHandle, window:tauri::WebviewWindow, id:Option<String>, root:String,
     detach:Option<bool>, open_folder:Option<bool>,
 ) -> Result<Chat,String> {
+    pin_workspace(app, window, id, root, detach, open_folder, None)
+}
+
+// A model-requested binding in a Go turn must recheck its round authority
+// before the project association is written.
+pub(crate) fn chat_pin_workspace_for_turn(
+    app: AppHandle, window: tauri::WebviewWindow, id: Option<String>, root: String,
+    detach: Option<bool>, open_folder: Option<bool>,
+    authorize_effect: &dyn Fn() -> Result<(), String>,
+) -> Result<Chat, String> {
+    pin_workspace(app, window, id, root, detach, open_folder, Some(authorize_effect))
+}
+
+fn pin_workspace(
+    app:AppHandle, window:tauri::WebviewWindow, id:Option<String>, root:String,
+    detach:Option<bool>, open_folder:Option<bool>,
+    authorize_effect:Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<Chat,String> {
     let _turn=ChatsStore::lock_turn()?;
     let state=app.state::<Mutex<BrokerState>>();
     let detach=detach.unwrap_or(false);
@@ -1374,6 +1392,7 @@ pub fn chat_pin_workspace(
             // Recheck the active conversation after both prompts. No selected
             // grant is changed by a stale selection or declined confirmation.
             check_chat_binding(store,id,&path)?;
+            if let Some(authorize)=authorize_effect { authorize()?; }
             let chat=store.find_mut(id).ok_or(PROJECT_CHANGED)?;
             chat.bind_project(path.clone())?;
             broker::activate_chat_binding(state.inner(),previous,canonical.clone(),folder,remember)?;

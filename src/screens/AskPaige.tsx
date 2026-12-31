@@ -2460,7 +2460,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     ? displayedMode === "plan" || displayedMode === "build"
     : displayedMode === "plan" && !pinnedWorkspace && !pendingWorkspace && !savedTask;
   const goBlock = hosted ? null : goSelectionBlock(ask.statusFailure ? null : ask.status,
-    modelChoice, chatModelOverride, goChat, ask.refreshingModels);
+    modelChoice, chatModelOverride, goChat, ask.checkingModelRoutes.includes("opencode-go"));
   const scopedModel = modelChoice === "auto" || modelChoice?.startsWith("sovereign::");
   // Derive snapshots from this chat only. Never append them to the imported-file cache.
   const savedReplies = useMemo(() => {
@@ -3490,7 +3490,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                     title={specialists.length ? "Manage specialists" : "Add specialists"}
                     disabled={ask.busy || chatPending || !!activeChat?.archived}>Team{specialists.length ? " (" + specialists.length + ")" : ""}</Button></>}
                 modelNode={!hosted && <div className="ask-composer-model"><ModelPicker status={ask.statusFailure ? null : ask.status} choice={modelChoice} onChange={changeModel}
-                  onRefresh={() => ask.refresh(true)} refreshing={ask.refreshingModels} refreshFailed={!!ask.statusFailure}
+                  onOpen={() => void ask.refreshPicker(false)} onRefresh={ask.refreshPicker}
+                  refreshing={ask.checkingModelRoutes.length > 0} checkingRoutes={ask.checkingModelRoutes} refreshFailed={!!ask.statusFailure}
                   canPinGo={goChat} inheritedGo={chatModelOverride === null && !!savedModel?.startsWith("opencode-go::")}
                   onConnections={() => onNavigate("models")} disabled={ask.busy} />
                   <ReasoningPill status={ask.statusFailure ? null : ask.status} choice={modelChoice} disabled={ask.busy || !ask.status}

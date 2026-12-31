@@ -1,4 +1,5 @@
 import { useId, useRef, useState } from "react";
+import { pickerChoiceChecking } from "../ask/pickerDiscovery";
 import { ChevronRightIcon } from "../components/Icons";
 import { gatewayStateLabels, type AskStatus, type ModelCandidate } from "../types/ask";
 
@@ -66,7 +67,7 @@ export function privateChatStatus(status: AskStatus | null) {
   if (!route) return { label: "Not checked", help: "Refresh status to check private chat.", tone: "" };
   if (route.state === "connected" && route.reachable && route.authenticated && route.catalog_count > 0
     && status?.catalog.some(model => model.gateway === "sovereign" && model.id.trim())) {
-    return { label: "Available", help: "In Plan, try 'Read src/main.rs and explain it' with Qwen 3.8. PAIGE Auto may use other connected models in chats without a project.", tone: "connection-ready" };
+    return { label: "Available", help: "In Plan, try 'Read src/main.rs and explain it' with Qwen 3.8. PAIGE Auto uses PAIGE Sovereign.", tone: "connection-ready" };
   }
   if (route.state === "needs_sign_in" || route.state === "online_unauthenticated") {
     return { label: "Access needed", help: "PAIGE couldn’t verify access. Refresh status to try again.", tone: "connection-attention" };
@@ -106,6 +107,8 @@ interface ModelPickerProps {
   disabled: boolean;
   onConnections?: () => void;
   onRefresh?: () => Promise<void>;
+  onOpen?: () => void;
+  checkingRoutes?: readonly string[];
   refreshing?: boolean;
   refreshFailed?: boolean;
   canPinGo?: boolean;
@@ -114,7 +117,7 @@ interface ModelPickerProps {
 }
 
 export function ModelPicker({ status, choice, disabled, onChange, onConnections,
-  onRefresh, refreshing = false, refreshFailed = false, canPinGo = false, inheritedGo = false }: ModelPickerProps) {
+  onRefresh, onOpen, checkingRoutes, refreshing = false, refreshFailed = false, canPinGo = false, inheritedGo = false }: ModelPickerProps) {
   const panelId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -146,7 +149,7 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
     || matchesQuery("OpenCode Go opencode-go") && (go.label !== "Not checked" || query.trim()))
     ? go.detail : !canPinGo && models.some(([, model]) => model.gateway === "opencode-go")
       ? "Go is chat-only in this conversation. Either start a chat with no project, or turn on \u201cProject work on Go\u201d in Models & Connections \u2192 OpenCode Go \u2192 Details \u2014 then choose it here." : "";
-  const notice = refreshing ? "Checking model connections…"
+  const notice = refreshing ? (catalog.size && checkingRoutes ? "Checking more connections…" : "Checking model connections…")
     : refreshFailed ? "Couldn’t check models. Try Refresh models again."
     : onRefresh && !status ? "Checking model status…"
     : goNotice ? goNotice
@@ -158,8 +161,10 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
     setQuery("");
   }
 
+  const checkingChoice = (key: string) => checkingRoutes ? pickerChoiceChecking(key, checkingRoutes) : refreshing;
+
   function pick(key: string) {
-    if (refreshing || (key.startsWith("opencode-go::") && (!canPinGo || go || !catalog.has(key)))) return;
+    if (checkingChoice(key) || (key.startsWith("opencode-go::") && (!canPinGo || go || !catalog.has(key)))) return;
     close();
     trigger.current?.focus();
     void onChange(key);
@@ -182,7 +187,13 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
       <button ref={trigger} type="button" className="ask-model-trigger" disabled={disabled}
         aria-expanded={open && !disabled} aria-controls={open && !disabled ? panelId : undefined}
         aria-label={`Model: ${label}`} title={label}
-        onClick={() => open ? close() : setOpen(true)}>
+        onClick={() => {
+          if (open) close();
+          else {
+            setOpen(true);
+            onOpen?.();
+          }
+        }}>
         <span>{label}</span>
         <span aria-hidden="true">⌄</span>
       </button>
@@ -204,15 +215,15 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
             </button>}
           </div>
           {notice && <p className="ask-model-notice" id={goReasonId} role="status">{notice}</p>}
-          <div className="ask-model-options" aria-busy={refreshing}>
+          <div className="ask-model-options" aria-busy={checkingRoutes ? refreshing && catalog.size === 0 : refreshing}>
             {showPaigeAuto && (
-              <button type="button" disabled={!status || refreshing} aria-pressed={!choice || choice === "auto"} onClick={() => pick("auto")}>
+              <button type="button" disabled={!status || checkingChoice("auto")} aria-pressed={!choice || choice === "auto"} onClick={() => pick("auto")}>
                 <strong>PAIGE Auto</strong>
-                <small>May use other connected models outside projects. Project chats stay on PAIGE Sovereign.</small>
+                <small>Uses PAIGE Sovereign.</small>
               </button>
             )}
             {autoChoices.map(([key]) => (
-              <button key={key} type="button" disabled={refreshing} aria-pressed={choice === key} onClick={() => pick(key)}>
+              <button key={key} type="button" disabled={checkingChoice(key)} aria-pressed={choice === key} onClick={() => pick(key)}>
                 <strong>{routeLabels[key]}</strong>
                 <small>{key === "openrouter-direct::openrouter/auto" ? "May use paid models"
                   : key === "openrouter-direct::openrouter/free" ? "Free model pool"
@@ -224,7 +235,7 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
               const isGo = model.gateway === "opencode-go";
               const blocked = isGo && (!!go || !canPinGo);
               return (
-                <button key={key} type="button" disabled={refreshing || blocked}
+                <button key={key} type="button" disabled={checkingChoice(key) || blocked}
                   aria-describedby={blocked ? goReasonId : undefined} aria-pressed={!inheritedGo && choice === key}
                   onClick={() => pick(key)}>
                   <strong>{privateLabels[key] ?? model.id}</strong>
