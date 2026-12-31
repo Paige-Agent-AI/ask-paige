@@ -130,3 +130,7 @@ Reconciliation result (verified file:line at 3f868b7/40c6951):
 - Gates: cargo 443/443+2, tsc 0, node 96/96 (activity-projection, specialist-handoff, composer-draft, chat-intent). Commit pending push.
 - Codex concurrency finding recorded: true simultaneous independent execution is blocked by shared runtime resources (project authorization/active workspace, single pending approval owner, execution lock, cancellation/recovery identities); guard is turn-scoped cross-process (838770f permits same-thread re-entry only). RC24 runtime work item: broker isolation, scoped attempt identity, late-event rejection, per-attempt review + cancellation, capacity admission — required before removing the guard.
 - Relay disposition for Codex report: the 23:33:53Z sync failure (dead-PID taskkill stderr) was already repaired at 18:43 ET (Ready 23:43:02Z, supervised listener 94556, anchor re-sealed); promote.ps1 hardened. Sovereign availability confirmed by supervisor + listener state.
+
+
+### RC24 independent verification (detached rev-rc24) — SAFE TO PROMOTE
+443/443+2 fresh compile; pins green; break-experiments (a) sovereign allowlist, (b) dispatch arm/tripwire, (c) team promised-vs-result all ARMED; F-06 warnings 0 E0133; tsc 0; WDI 68/68; renderer 96/96; diff 13 commits/26 files fully explained; tool defs 23 unique.
