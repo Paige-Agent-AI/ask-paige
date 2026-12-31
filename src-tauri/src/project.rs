@@ -449,6 +449,14 @@ impl WorktreeIdentity {
     pub(crate) fn is_primary_checkout(&self) -> bool {
         self.git_dir == self.common_dir
     }
+
+    pub(crate) fn head(&self) -> &str {
+        &self.head
+    }
+
+    pub(crate) fn same_worktree(&self, other: &Self) -> bool {
+        self.git_dir == other.git_dir && self.common_dir == other.common_dir
+    }
 }
 
 fn validate_workflow_git_root(state: &ProjectState, root: &str) -> Result<PathBuf, String> {
@@ -1285,9 +1293,29 @@ pub fn git_add_cmd(
 }
 
 pub(crate) fn push_branch_allowed(branch: &str) -> bool {
-    let mut parts = branch.split('/');
-    matches!(parts.next(), Some("paige")) && parts.next().is_some_and(|seg| !seg.is_empty() && !seg.contains(".."))
-        && branch.len() >= 8 && !branch.contains("..")
+    branch.starts_with("paige/") && branch.len() >= 8 && git_sync::valid_branch(branch)
+}
+
+pub(crate) fn check_push_branch(branch: &str) -> Result<(), String> {
+    if push_branch_allowed(branch) {
+        Ok(())
+    } else {
+        Err(format!("Push refused: `{branch}` is not a paige/** development branch. Mainline and other refs are owner/lane governed."))
+    }
+}
+
+/// Compare the newly created commit against the workflow's prior bound HEAD
+/// and exact commit message before any binding is refreshed.
+pub(crate) fn commit_matches(root: &str, parent: &str, child: &str, message: &str) -> Result<bool, String> {
+    let cwd = std::fs::canonicalize(root).map_err(|error| format!("Path is inaccessible: {error}"))?;
+    let parents = run_workflow_git(&cwd, &["rev-list", "--parents", "-n", "1", child])?;
+    let fields: Vec<_> = parents.split_whitespace().collect();
+    if fields.len() != 2 || fields[0] != child || fields[1] != parent {
+        return Ok(false);
+    }
+    let body = run_workflow_git(&cwd, &["show", "-s", "--format=%B", child])?;
+    let normalize = |text: &str| text.replace("\r\n", "\n").trim_end().to_string();
+    Ok(normalize(&body) == normalize(message))
 }
 
 /// A primary checkout is the owner's working copy as well as a legitimate
@@ -1303,15 +1331,17 @@ pub(crate) fn primary_commit_branch_allowed(branch: &str) -> bool {
 /// Push the CURRENT branch to origin ONLY for paige/** development branches; every
 /// other ref (main/master/release/codex/others) is refused HERE regardless of what
 /// any surface exposes. Visibility is a second layer: owner config flag, default OFF.
+/// An authorized primary checkout publishes under the same rules as a linked worktree.
 /// Per-push native confirm arrives with the RC23 UI pass.
-fn git_push(state: &ProjectState, root: &str) -> Result<String, String> {
+fn git_push_with_policy(state: &ProjectState, root: &str, enabled: bool) -> Result<String, String> {
+    if !enabled {
+        return Err("Publishing is disabled by owner configuration".into());
+    }
     let cwd = validate_git_root(state, root)?;
     let branch = run_workflow_git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map_err(|e| format!("Could not resolve the current branch: {e}"))?
         .trim().to_string();
-    if !push_branch_allowed(&branch) {
-        return Err(format!("Push refused: `{branch}` is not a paige/** development branch. Mainline and other refs are owner/lane governed."));
-    }
+    check_push_branch(&branch)?;
     let head = run_workflow_git(&cwd, &["rev-parse", "HEAD"])
         .map_err(|e| format!("No committed HEAD to publish: {e}"))?.trim().to_string();
     let out = run_workflow_git(&cwd, &["push", "origin", &format!("refs/heads/{branch}:refs/heads/{branch}")])
@@ -1325,7 +1355,8 @@ pub fn git_push_cmd(
     root: String,
 ) -> Result<String, String> {
     let s = state.lock().unwrap();
-    git_push(&s, &root)
+    let enabled = crate::secrets::GatewayConfig::for_decisions().paige_push_enabled;
+    git_push_with_policy(&s, &root, enabled)
 }
 
 #[tauri::command]
@@ -1364,6 +1395,70 @@ mod tests {
         for denied in ["main", "master", "HEAD", "release/rc25", "codex/work", "paige/", "feature/", "feature/../main", "paige/a b"] {
             assert!(!primary_commit_branch_allowed(denied), "{denied} must be refused on primary checkout");
         }
+    }
+
+    #[test]
+    fn agent_git_push_requires_flag_paige_branch_and_works_on_primary_and_linked() {
+        let dir = std::env::temp_dir().join(format!(
+            "paige-agent-push-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git").current_dir(cwd)
+                .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                       "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null"])
+                .args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&dir, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        git(&dir, &["init", "-q", "-b", "main", "primary"]);
+        let primary = dir.join("primary");
+        let remote = display_path(&dir.join("remote.git"));
+        git(&primary, &["remote", "add", "origin", &remote]);
+        std::fs::write(primary.join("lib.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+        git(&primary, &["add", "lib.rs"]);
+        git(&primary, &["commit", "-qm", "one"]);
+        git(&primary, &["checkout", "-q", "-b", "paige/primary-publish"]);
+        let linked = dir.join("linked");
+        let linked_arg = linked.to_str().unwrap();
+        git(&primary, &["worktree", "add", "-q", "-b", "paige/linked", linked_arg]);
+        let primary_root = primary.display().to_string();
+        let linked_root = linked.display().to_string();
+        let primary_state = inspection_fixture(&primary_root);
+        let linked_state = inspection_fixture(&linked_root);
+        let local_head = |root: &Path| git(root, &["rev-parse", "HEAD"]);
+
+        let err = git_push_with_policy(&primary_state, &primary_root, false).unwrap_err();
+        assert!(err.contains("disabled by owner configuration"));
+        git_push_with_policy(&primary_state, &primary_root, true).unwrap();
+        assert_eq!(
+            git(&dir.join("remote.git"), &["rev-parse", "refs/heads/paige/primary-publish"]),
+            local_head(&primary)
+        );
+        for denied in ["main", "master", "release/rc25", "feature/cleanup", "codex/work"] {
+            if denied == "main" {
+                git(&primary, &["checkout", "-q", "main"]);
+            } else {
+                git(&primary, &["checkout", "-q", "-b", denied]);
+            }
+            let err = git_push_with_policy(&primary_state, &primary_root, true).unwrap_err();
+            assert!(err.contains("paige/**"), "{denied}: {err}");
+        }
+        let linked_head = local_head(&linked);
+        let err = git_push_with_policy(&linked_state, &linked_root, false).unwrap_err();
+        assert!(err.contains("disabled by owner configuration"));
+        git_push_with_policy(&linked_state, &linked_root, true).unwrap();
+        assert_eq!(
+            git(&dir.join("remote.git"), &["rev-parse", "refs/heads/paige/linked"]),
+            linked_head
+        );
+        git(&linked, &["checkout", "-q", "main"]);
+        let err = git_push_with_policy(&linked_state, &linked_root, true).unwrap_err();
+        assert!(err.contains("paige/**"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]
@@ -1802,16 +1897,17 @@ pub(crate) mod git_sync {
             head: head.to_string(),
         };
         let local_branch_action = matches!(action, "git_create_branch" | "check_branch");
+        let primary_allowed = local_branch_action || action == "git_push";
         let linked = identity
             .git_dir
             .starts_with(identity.common_dir.join("worktrees"));
         let primary = identity.is_primary_checkout();
         if canon(top)? != cwd
-            || !(linked || (primary && local_branch_action))
+            || !(linked || (primary && primary_allowed))
             || !oid(head)
             || display_path(&cwd).chars().any(char::is_control)
         {
-            return Err(if local_branch_action {
+            return Err(if primary_allowed {
                 "Select the root of an authorized Git project or linked worktree.".into()
             } else {
                 "Select the root of an authorized linked worktree.".into()
@@ -1864,6 +1960,9 @@ pub(crate) mod git_sync {
             || branch.is_some_and(|b| b != current)
         {
             return Err("Only the currently checked-out branch can be synchronized.".into());
+        }
+        if action == "git_push" {
+            super::check_push_branch(current)?;
         }
         let url = if matches!(action,"git_create_branch"|"check_branch") {
             String::new()
@@ -2145,7 +2244,7 @@ pub(crate) mod git_sync {
                 std::fs::create_dir(&dir).unwrap();
                 run(
                     &dir,
-                    &["init", "-q", "--bare", "-b", "feature", "remote.git"],
+                    &["init", "-q", "--bare", "-b", "paige/feature", "remote.git"],
                 );
                 run(&dir, &["init", "-q", "-b", "main", "parent"]);
                 let parent = dir.join("parent");
@@ -2153,8 +2252,8 @@ pub(crate) mod git_sync {
                 let root = display_path(&dir.join("linked"));
                 run(&parent, &["remote", "add", "origin", &remote]);
                 commit(&parent, "one");
-                run(&parent, &["worktree", "add", "-q", "-b", "feature", &root]);
-                run(&parent, &["push", "origin", "main:feature"]);
+                run(&parent, &["worktree", "add", "-q", "-b", "paige/feature", &root]);
+                run(&parent, &["push", "origin", "main:paige/feature"]);
                 let grant = ProjectGrant {
                     id: "scope".into(),
                     name: "Fixture".into(),
@@ -2176,12 +2275,12 @@ pub(crate) mod git_sync {
                 }
             }
             fn plan(&self, name: &str) -> Result<Plan, String> {
-                prepare(&self.state, &self.root, name, None, Some("feature"))
+                prepare(&self.state, &self.root, name, None, Some("paige/feature"))
             }
             fn advance(&self) -> String {
                 let parent = self.dir.join("parent");
                 let sha = commit(&parent, "two");
-                run(&parent, &["push", "origin", "main:feature"]);
+                run(&parent, &["push", "origin", "main:paige/feature"]);
                 sha
             }
         }
@@ -2203,7 +2302,7 @@ pub(crate) mod git_sync {
                 .execute(&f.state, &cancel)
                 .unwrap();
             assert_eq!(
-                run(root, &["rev-parse", "refs/remotes/origin/feature"]),
+                run(root, &["rev-parse", "refs/remotes/origin/paige/feature"]),
                 next
             );
             assert_eq!(run(root, &["rev-parse", "HEAD"]), old);
@@ -2221,7 +2320,7 @@ pub(crate) mod git_sync {
             assert!(plan.summary().contains(&head));
             plan.execute(&f.state, &cancel).unwrap();
             assert_eq!(
-                run(Path::new(&f.remote), &["rev-parse", "refs/heads/feature"]),
+                run(Path::new(&f.remote), &["rev-parse", "refs/heads/paige/feature"]),
                 head
             );
             assert_eq!(run(root, &["rev-parse", "refs/tags/feature"]), old);
@@ -2240,7 +2339,7 @@ pub(crate) mod git_sync {
             first.check_created(&f.state, "fix/vision", &cancel).unwrap();
             assert!(first.create(&f.state, "stale", &cancel).is_err());
             let second = prepare(&f.state, &f.root, "git_create_branch", None, None).unwrap();
-            assert!(second.create(&f.state, "feature", &cancel).is_err());
+            assert!(second.create(&f.state, "paige/feature", &cancel).is_err());
             second.create(&f.state, "experiment", &cancel).unwrap();
             assert!(first.check_created(&f.state, "fix/vision", &cancel).is_err());
             let third = prepare(&f.state, &f.root, "git_create_branch", None, None).unwrap();
@@ -2252,7 +2351,7 @@ pub(crate) mod git_sync {
         }
 
         #[test]
-        fn primary_checkout_supports_local_branch_identity_but_remote_sync_stays_linked_only() {
+        fn primary_checkout_push_uses_paige_allowlist_and_fetch_pull_stay_linked_only() {
             let dir = std::env::temp_dir().join(format!(
                 "paige-primary-gitsync-{}-{}",
                 std::process::id(),
@@ -2262,8 +2361,11 @@ pub(crate) mod git_sync {
                     .as_nanos()
             ));
             std::fs::create_dir_all(&dir).unwrap();
-            run(&dir, &["init", "-q", "-b", "main", "primary"]);
+            run(&dir, &["init", "-q", "--bare", "-b", "paige/primary-publish", "remote.git"]);
+            run(&dir, &["init", "-q", "-b", "paige/primary-publish", "primary"]);
             let primary = dir.join("primary");
+            let remote = display_path(&dir.join("remote.git"));
+            run(&primary, &["remote", "add", "origin", &remote]);
             commit(&primary, "one");
             let root = display_path(&primary);
             let grant = ProjectGrant {
@@ -2279,13 +2381,26 @@ pub(crate) mod git_sync {
                 next_id: 2,
                 store_unsupported: false,
             };
-            let plan = prepare(&state, &root, "check_branch", None, Some("main")).unwrap();
-            assert_eq!(plan.branch, "main");
+            let plan = prepare(&state, &root, "check_branch", None, Some("paige/primary-publish")).unwrap();
+            assert_eq!(plan.branch, "paige/primary-publish");
             assert!(prepare(&state, &root, "git_create_branch", None, None).is_ok(),
                 "primary checkout must support the local branch lifecycle");
-            for remote in ["git_fetch", "git_pull", "git_push"] {
+            for remote in ["git_fetch", "git_pull"] {
                 assert!(prepare(&state, &root, remote, None, None).is_err(),
                     "{remote} must remain limited to linked worktrees");
+            }
+            let head = run(&primary, &["rev-parse", "HEAD"]);
+            let cancel = AtomicBool::new(false);
+            let push = prepare(&state, &root, "git_push", None, Some("paige/primary-publish")).unwrap();
+            push.execute(&state, &cancel).unwrap();
+            assert_eq!(
+                run(&dir.join("remote.git"), &["rev-parse", "refs/heads/paige/primary-publish"]),
+                head
+            );
+            for denied in ["main", "master", "release/rc25"] {
+                run(&primary, &["checkout", "-q", "-b", denied]);
+                let err = prepare(&state, &root, "git_push", None, Some(denied)).unwrap_err();
+                assert!(err.contains("paige/**"), "{denied}: {err}");
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -2340,7 +2455,7 @@ pub(crate) mod git_sync {
             );
             assert_eq!(run(root, &["rev-parse", "HEAD"]), local);
             assert_eq!(
-                run(Path::new(&f.remote), &["rev-parse", "refs/heads/feature"]),
+                run(Path::new(&f.remote), &["rev-parse", "refs/heads/paige/feature"]),
                 next
             );
             assert_eq!(

@@ -176,3 +176,26 @@ Reconciliation result (verified file:line at 3f868b7/40c6951):
 
 ## Housekeeping checkpoint (Keep the House Clean, Dec 31 ~05:0xZ)
 Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Adobe Creative Cloud (~76 MiB); Adobe Creative Cloud Experience (~91 MiB); Adobe Creative Cloud (~6 MiB); Adobe Creative Cloud Experience (~0 MiB); Adobe Sync (~45 MiB); ADCRefs (~0 MiB); Acrobat (~607 MiB); Adobe Desktop Common (~301 MiB); Adobe OS Extension (~3 MiB); CEP (~50 MiB); Color (~18 MiB). Owner directive recorded in AGENTS.md + register; cleanup to follow within authorized operator/coordination bounds.
+
+
+## Update Dec 31 ~00:5xZ — unified guard deployed; storage recovered; combined G-1..G-6 + rev-gov-2 in integration
+
+- UNIFIED GUARD DEPLOYED: ops/promote.ps1 = 76254593 (merged from 5906DC97 + Codex guard-4b6e5b54:
+  Assert-TrustedNode/Assert-Continuity, protected ops/scripts verifiers, held-handle digest-verified
+  promote/rollback, continuity_pin ledger fields, unified gate schema + governance/evidence checks).
+  ops/scripts/ant195-release/continuity.mjs LF sha 35754F89...; packaging helpers copied; old script
+  archived (ops/archive/promote.5906DC97.ps1). Verified: parse PASS, gate harness 51/51, amended
+  continuity suite 8/8, original 7/7. Coordination post on ANT-195 (5b8f5a98...).
+- CODE MERGED INTO RC25+ LINE (uncommitted at time of writing): G-6 governance harness (ask.rs
+  governance_reconciliation module; 3 tests filtered-pass, digest 0e40188f... at r2 base) +
+  rev-gov-2 (primary-checkout publishing: git_push allowed on primary under same paige/** + flag +
+  build + revocation + protected-ref gates; fetch/pull stay linked-only; same-turn workflow binding
+  refresh after successful commit; 5 new tests). Combined full suite running single-ish threads
+  (parallel run OOM-aborted once; two named FAILED were OOM artifacts — both pass alone).
+- STORAGE (Keep the House Clean): recovered +15.3 GB by deleting regenerable src-tauri/target dirs
+  of completed reviewer worktrees (rev-attach, rev-rc23, rev-rc24, rev-sovereign-web, rev-websearch,
+  rev-gov-wt, rev-gov-harness, rev-rc24/node_modules). Free 27.5 -> 42.8 GB (above 25 GiB alert;
+  below 75 GiB target; next cleanup step: none pending). Combined58 target, custody, installs,
+  backup images untouched. Adobe inventory: 15 dirs, Acrobat DC ~1.0 GiB (largest).
+- Agent item-3/report details: rev-gov-2 (primary push+binding refresh) & rev-gov-harness (G-6)
+  reports received; guard-merge report + addendum received.

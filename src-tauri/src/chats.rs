@@ -752,6 +752,30 @@ impl ChatsStore {
         })
     }
 
+    /// Advance only the HEAD of the workflow that just committed on its bound
+    /// root. Missing run (auto-attached turn) is a no-op; any mismatch fails closed.
+    pub(crate) fn refresh_workflow_binding(
+        id: &str, turn_id: &str, root: &str, old_head: &str,
+        new_identity: &crate::project::WorktreeIdentity,
+    ) -> Result<(), String> {
+        Self::access(true, |store| {
+            let chat = store.find_mut(id).ok_or("Conversation was not found.")?;
+            let Some(run) = chat.workflow_runs.iter_mut().find(|run| run.turn_id == turn_id) else {
+                return Ok(());
+            };
+            if chat.archived || run.request.workspace_root != root {
+                return Err("The workflow conversation changed before the commit could be recorded.".into());
+            }
+            let bound = run.request.worktree.as_mut()
+                .ok_or("The saved workflow has no worktree binding.")?;
+            if bound.head() != old_head || !bound.same_worktree(new_identity) {
+                return Err("The saved workflow binding changed before the commit could be recorded.".into());
+            }
+            *bound = new_identity.clone();
+            Ok(())
+        })
+    }
+
     /// CJ-01 revision journey: the latest committed, verified Word report in
     /// this chat from a DIFFERENT turn, taken from its durable receipt.
     pub(crate) fn previous_word_report(id: &str, exclude_turn: &str) -> Result<Option<serde_json::Value>, String> {

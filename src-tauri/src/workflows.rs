@@ -85,20 +85,19 @@ impl WorkflowTemplate {
         }
     }
 
-    pub(crate) fn worktree_identity(self, app: &AppHandle, workspace: &str) -> Result<Option<crate::project::WorktreeIdentity>, String> {
+    pub(crate) fn worktree_identity_in(
+        self, state: &crate::project::ProjectState, workspace: &str,
+    ) -> Result<Option<crate::project::WorktreeIdentity>, String> {
         match self {
-            Self::EngineeringV1 => {
-                let state = app.state::<Mutex<crate::project::ProjectState>>();
-                let identity = crate::project::workflow_worktree_identity(&state.lock().unwrap(), workspace)?;
-                Ok(Some(identity))
-            }
-            Self::VisualQaV1 => {
-                let state = app.state::<Mutex<crate::project::ProjectState>>();
-                let identity = crate::project::linked_worktree_identity(&state.lock().unwrap(), workspace)?;
-                Ok(Some(identity))
-            }
+            Self::EngineeringV1 => Ok(Some(crate::project::workflow_worktree_identity(state, workspace)?)),
+            Self::VisualQaV1 => Ok(Some(crate::project::linked_worktree_identity(state, workspace)?)),
             Self::ResearchV1 => Ok(None),
         }
+    }
+
+    pub(crate) fn worktree_identity(self, app: &AppHandle, workspace: &str) -> Result<Option<crate::project::WorktreeIdentity>, String> {
+        let state = app.state::<Mutex<crate::project::ProjectState>>();
+        self.worktree_identity_in(&state.lock().unwrap(), workspace)
     }
 
     pub fn local_tool(self, name: &str) -> bool {
