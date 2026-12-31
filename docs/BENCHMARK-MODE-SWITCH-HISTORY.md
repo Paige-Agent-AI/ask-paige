@@ -74,3 +74,16 @@
 - `reopen-chats.json` — `631cdd46c176bb89f5acb3f05fa062aab1aa5acf3737cbb217da3fc8e573e0af`
 
 All observations are genuine UI Automation captures and app store snapshots from the exact staged RC27 executable copied into the fixture (`sha256 0e3bbe9c…`, verified at launch). No owner profile, mainline, ledger, or custody file was modified during this measurement.
+
+
+## RC28 re-test addendum (2026-12-31T19:35:09Z) — defects corrected and natively confirmed on staged RC28
+
+- **Candidate:** exact staged RC28 `1f4a60979f4e707e4e812328a5e9f3fadae4a55eaff681f97eed919a3237dc80` (source `de5f3883d16a4f850f495eaed5eb751a33b9c6f4`), isolated fixture `ask-founder-reopen-kPN4uQ`, real PAIGE Sovereign inference (gateway sovereign, model `/models/qwen3.8-gguf/Qwen3.8-27B-UD-Q4_K_XL.gguf`), observations 19:27–19:29Z.
+- **W-MS-2 retest (greeting → follow-up): PASS.** "Hello" → local reply; "What did I just say to you?" → *"You just said “Hello.” Is there something I can help you with?"* — verified greeting preserved in checked history; no `MODE:` leakage.
+- **W-MS-3 retest (greeting → Plan switch → follow-up): PASS.** *"Your first message to me was “Hello.”"*.
+- **W-MS-4 retest (mode-change experience): PASS.** After switching back to Build: *"Your first message was still “Hello” — that hasn't changed in this conversation. And no, you never asked me to report on any mode. ... I don't actually see a mode switch on my side..."* — no mode announcement, no internal marker quotation.
+- **W-MS-5 retest (cancelled → follow-up): PASS** — "Still here — go ahead."
+- **W-MS-6 retest (reopen → follow-up): PASS** — follow-up answered with preserved checked history after close/relaunch.
+- **Root-cause fixes in RC28 source:** verified local-greeting pair is kept in checked history (`checked_segment`, `local_greeting_pair` branch); mode directive removed from user-role model content (mode policy stays in system prompt); authoring validator/fixtures updated; `user_turn_content_is_verbatim_without_mode_marker` and updated greeting/first-bind tests cover positive and negative cases. Full `cargo --lib` 485 passed / 0 failed / 2 ignored; `tsc` 0.
+- **Evidence:** `work/rc28-history/pack/proofs` — `cap-greeting-history-context` c43c085ae70c166e66d447f5265e6414a3a633b74dc140bc1b2f2de865c21cb2, `cap-mode-switch-history` 3d1a6bbd0640dd145d0ceb2c321a69333d11dfb174a03f2e9bcc3fa3ca5f851e, `cap-cancelled-turn-recovery` b024031d0fc423c7612389bf449c46d9644a1311f39d135fb2c10474689db88f, `cap-reopen-history-recovery` a41abc5433f1a13d0894cb6b2fe400d9c05646e8865b8254f1db4eebf1d7a529, core `restore-history` e815c8529d53588144ddae222a3cb5025d5660a646fbc9b87565ae3521d0f262.
+- **Disposition update:** benchmark defects **fixed at source and natively confirmed on staged RC28**; **installed PAIGE exercise still pending** (mainline remains RC23 `860cdf42...`); not yet classified delivered on the Founder workstation until PAIGE herself continues the conversation there.
