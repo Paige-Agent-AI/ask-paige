@@ -183,7 +183,7 @@ mod tests {
     fn prompt() -> Vec<Value> {
         vec![
             json!({"role":"system","content":"stable"}),
-            json!({"role":"user","content":"MODE: BUILD.\nCreate a workbook from notes.csv."}),
+            json!({"role":"user","content":"Create a workbook from notes.csv."}),
         ]
     }
     fn prepare(c: &Chat, root: &str, input: &[Input]) -> Result<Prepared, String> {

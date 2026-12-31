@@ -3884,9 +3884,10 @@ fn unavailable(reason: &str) -> ModelSelection {
 
 const LOCAL_GREETING: &str = "Hey, I’m here. What would you like to work on?";
 
-// Only the host's literal greeting pair and its unique completion receipt may
-// be omitted. A normal model response, including identical text, stays bound
-// to its original model. No change is made to the stored conversation.
+// Only the host's literal greeting pair and its unique completion receipt are
+// recognized as the local greeting. A normal model response, including
+// identical text, stays bound to its original model. No change is made to the
+// stored conversation.
 fn local_greeting_pair(user: &ChatMessage, reply: &ChatMessage, events: &[&crate::chats::ExecutionEvent]) -> bool {
     let [e] = events else { return false };
     is_greeting(&user.text) && reply.text == LOCAL_GREETING
@@ -4165,7 +4166,14 @@ fn checked_segment(chat: &crate::chats::Chat, model: &ModelCandidate, root: Opti
             // Omit the entire failed exchange. Never replay its text or error.
             continue;
         }
-        if local_greeting_pair(user, reply, &events) { continue; }
+        if local_greeting_pair(user, reply, &events) {
+            // The user saw this greeting and reply. Keep the verified plain pair
+            // in checked history so PAIGE remembers what the user said instead
+            // of believing the conversation began at their next message.
+            history.push(serde_json::json!({"role":"user","content":user.text}));
+            history.push(serde_json::json!({"role":"assistant","content":reply.text}));
+            continue;
+        }
         if reply.model.is_none() && reply.gateway.is_none() && reply.model_label.is_none()
             && events.last().is_some_and(|e| e.tool == "attach_project" && e.kind == "tool")
         {
@@ -8281,6 +8289,22 @@ mod route12_tests {
     }
 
     #[test]
+    fn user_turn_content_is_verbatim_without_mode_marker() {
+        let msg = user_turn_message("What did I just say?");
+        assert_eq!(msg["role"], "user");
+        assert_eq!(msg["content"], "What did I just say?");
+        assert!(!msg["content"].as_str().unwrap().contains("MODE:"));
+        // Typed text is the user's own words; the interface mode rides only the
+        // system prompt policy and is never injected into user-role content.
+        let typed = user_turn_message("MODE: PLAN.\nmy own words");
+        assert_eq!(typed["content"], "MODE: PLAN.\nmy own words");
+        assert!(system_prompt("plan", false).contains("PLAN MODE:"));
+        assert!(system_prompt("build", false).contains("BUILD MODE:"));
+        assert!(!system_prompt("plan", false).contains("MODE: PLAN.\n"));
+        assert!(!system_prompt("build", false).contains("MODE: BUILD.\n"));
+    }
+
+    #[test]
     fn typed_greeting_follow_up_keeps_ui_pair_but_sends_only_checked_history() {
         let _scope = crate::secrets::scope_test_config_dir("route12_greeting");
         let _lock = ChatsStore::lock_turn().unwrap();
@@ -8299,7 +8323,12 @@ mod route12_tests {
             checked.is_some()
         }).selected.unwrap();
         begin_saved_turn(&mut req, "question", false, checked, None).unwrap();
-        assert!(req.history.is_empty());
+        // The verified local greeting now travels with the next turn so PAIGE
+        // remembers what the user said first.
+        assert_eq!(req.history, vec![
+            serde_json::json!({"role":"user","content":"Hey PAIGE!"}),
+            serde_json::json!({"role":"assistant","content":LOCAL_GREETING}),
+        ]);
         let mut receipt = local_greeting_result("question").0;
         receipt.gateway = selected.gateway.clone();
         receipt.model = selected.id.clone();
@@ -8319,7 +8348,12 @@ mod route12_tests {
         let chat = ChatsStore::read_outputs(&id, |chat| Ok(chat.clone())).unwrap();
         assert_eq!(chat.messages.len(), 4);
         assert_eq!(chat.messages[1].text, LOCAL_GREETING);
+        // The verified local greeting stays in checked history: the next model
+        // turn must know what the user actually said first.
+        let first_text = chat.messages[0].text.clone();
         assert_eq!(text_history(&chat, &selected).unwrap(), vec![
+            serde_json::json!({"role":"user","content":first_text}),
+            serde_json::json!({"role":"assistant","content":LOCAL_GREETING}),
             serde_json::json!({"role":"user","content":"Explain the tides"}),
             serde_json::json!({"role":"assistant","content":"The Moon affects them."})
         ]);
@@ -10877,6 +10911,10 @@ fn apply_work_guidance(
     Ok(())
 }
 
+fn user_turn_message(message: &str) -> serde_json::Value {
+    serde_json::json!({"role": "user", "content": message})
+}
+
 fn initial_turn_messages(
     app: &AppHandle, request: &AskSendRequest, mode: &str, model: &ModelCandidate,
     cancel: &AtomicBool, turn_id: &str,
@@ -11017,11 +11055,10 @@ fn initial_turn_messages(
     if let Some(guidance) = third_party {
         messages.push(serde_json::json!({ "role": "user", "content": format!("Selected third-party skill reference data:\n{guidance}") }));
     }
-    // The user's instruction.
-    messages.push(serde_json::json!({
-        "role": "user",
-        "content": format!("MODE: {}.\n{}", mode.to_uppercase(), request.message),
-    }));
+    // The user's instruction, verbatim. The active Plan/Build policy already rides
+    // the system prompt; the mode is a UI control and is never presented to the
+    // model as if the user authored it.
+    messages.push(user_turn_message(&request.message));
     Ok(messages)
 }
 

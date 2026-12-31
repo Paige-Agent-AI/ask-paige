@@ -736,7 +736,7 @@ fn assemble(
         || t.system.is_empty()
         || messages.len() < 2
         || messages[0] != json!({"role":"system","content":t.system})
-        || messages[1] != json!({"role":"user","content":format!("MODE: BUILD.\n{text}")})
+        || messages[1] != json!({"role":"user","content":text})
     {
         return Err(UNAVAILABLE.into());
     }
@@ -1371,7 +1371,7 @@ mod journeys {
     fn prompt() -> Vec<Value> {
         vec![
             json!({"role":"system","content":"stable"}),
-            json!({"role":"user","content":"MODE: BUILD.\nCreate a workbook from notes.csv."}),
+            json!({"role":"user","content":"Create a workbook from notes.csv."}),
         ]
     }
     fn send(c: &Chat, r: &str, x: &[Input], s: &str) -> Result<Prepared, String> {
@@ -1449,7 +1449,7 @@ mod journeys {
                 &c,
                 &t,
                 inputs,
-                &[json!({"role":"user","content":"MODE: BUILD.\nOther task."})],
+                &[json!({"role":"user","content":"Other task."})],
                 |_| panic!(),
                 |_| panic!()
             )
@@ -1503,7 +1503,7 @@ mod journeys {
         assert!(send(&missing_results, &root, &inputs, data).is_err());
 
         let mut switched = prompt();
-        switched[1]["content"] = json!("MODE: BUILD.\nEXCLUDED lookup user");
+        switched[1]["content"] = json!("EXCLUDED lookup user");
         assert!(recover(&restored, &t, &switched).is_err());
         assert!(assemble(&restored, &t, &inputs, &switched, |_| panic!(), |_| panic!()).is_err());
         let mut invalid = restored.clone();
