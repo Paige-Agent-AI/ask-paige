@@ -5,6 +5,8 @@ const ID = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const TYPES = new Set(['text', 'date', 'integer', 'usd_cents']);
 const MAX_BODY = 128_000;
 const MAX_EXCERPT = 24_000;
+const MAX_MODEL_READ_DETAILS_BYTES = 24_000;
+const DIRECT_READ = 'direct-web-read';
 const SHA256 = /^[a-f0-9]{64}$/;
 const READ_ACCESS = new Set(['eligible', 'denied', 'revoked', 'expired', 'unavailable']);
 const keyOf = (recordId, field) => recordId + '/' + field;
@@ -92,7 +94,7 @@ function receivingSelection(run, receiving, sources, asOf) {
   'Expected the existing receiving Work and consuming turn.');
   const selections = unique(receiving.selections, selection => selection.sourceId,
     'The receiver must select at most one attempt per source.');
-  const acquisitionTurns = new Set();
+  const acquisitionTurns = new Map();
   for (const selection of selections.values()) {
     const source = sources.get(selection.sourceId);
     requireThat(source && publicUrl(selection.url) === publicUrl(source.url) &&
@@ -100,13 +102,56 @@ function receivingSelection(run, receiving, sources, asOf) {
     if (selection.access !== 'eligible') continue;
     requireThat(selection.workId === run.workId && typeof selection.acquisitionTurnId === 'string' &&
       ID.test(selection.acquisitionTurnId) && selection.acquisitionTurnId !== run.turnId &&
-      !acquisitionTurns.has(selection.acquisitionTurnId) && typeof selection.receiptSha256 === 'string' &&
-      SHA256.test(selection.receiptSha256) &&
+      typeof selection.receiptSha256 === 'string' && SHA256.test(selection.receiptSha256) &&
       [undefined, 'failed', 'denied'].includes(selection.failureState),
-    'Expected one original direct read receipt per acquisition turn in the same Work.');
-    acquisitionTurns.add(selection.acquisitionTurnId);
+    'Expected an original read receipt in the same Work.');
+    const previous = acquisitionTurns.get(selection.acquisitionTurnId);
+    const origin = selection.modelRead;
+    if (origin === undefined) {
+      requireThat(!previous, 'Expected one original direct read receipt per acquisition turn in the same Work.');
+      acquisitionTurns.set(selection.acquisitionTurnId, { direct: true });
+      continue;
+    }
+    requireThat(origin && typeof origin.callId === 'string' && origin.callId.trim() &&
+      typeof origin.gateway === 'string' && origin.gateway.trim() && origin.gateway !== DIRECT_READ &&
+      typeof origin.model === 'string' && origin.model.trim() &&
+      typeof origin.startSha256 === 'string' && SHA256.test(origin.startSha256) &&
+      typeof origin.completionSha256 === 'string' && SHA256.test(origin.completionSha256) &&
+      selection.failureState === undefined && (!previous || (!previous.direct &&
+      previous.gateway === origin.gateway && previous.model === origin.model &&
+      previous.completionSha256 === origin.completionSha256 && !previous.calls.has(origin.callId))),
+    'Expected unique original model calls from one completed acquisition turn.');
+    const calls = previous?.calls ?? new Set();
+    calls.add(origin.callId);
+    acquisitionTurns.set(selection.acquisitionTurnId, { ...origin, calls });
   }
   return selections;
+}
+
+function modelReadMatches(attempt, receipt, selection, consumedAtMs) {
+  const origin = selection.modelRead;
+  const start = attempt.startReceipt;
+  const end = attempt.completionReceipt;
+  if (![start, receipt, end].every(event => event && event.turn_id === selection.acquisitionTurnId &&
+      event.actor === 'agent' && event.gateway === origin.gateway && event.model === origin.model &&
+      Number.isSafeInteger(event.timestamp) && event.timestamp > 0) ||
+      start.kind !== 'tool_start' || start.tool !== 'read_public_url' || start.outcome !== 'started' ||
+      receipt.outcome !== 'ok' || end.kind !== 'model_turn' || end.tool !== 'final_answer' || end.outcome !== 'complete' ||
+      start.timestamp > receipt.timestamp || receipt.timestamp > end.timestamp || end.timestamp > consumedAtMs) return false;
+  try {
+    if (sha(JSON.stringify(start)) !== origin.startSha256 || sha(JSON.stringify(end)) !== origin.completionSha256 ||
+        typeof receipt.details !== 'string' || Buffer.byteLength(receipt.details, 'utf8') > MAX_MODEL_READ_DETAILS_BYTES) return false;
+    const began = JSON.parse(start.details);
+    const result = JSON.parse(receipt.details);
+    const returned = result?.model_read;
+    const urlHash = sha(publicUrl(selection.url));
+    return began?.call_id === origin.callId && began.requested_url_sha256 === urlHash &&
+      returned?.call_id === origin.callId && returned.requested_url_sha256 === urlHash &&
+      Number.isSafeInteger(result.retrieved_at_ms) && result.retrieved_at_ms >= start.timestamp &&
+      coverageMatches(result.source_coverage, result);
+  } catch {
+    return false;
+  }
 }
 
 function inspectSelectedRead(source, attempt, run, asOf, selection, consumedAtMs) {
@@ -126,23 +171,27 @@ function inspectSelectedRead(source, attempt, run, asOf, selection, consumedAtMs
   if (receipt?.timestamp > consumedAtMs || (selection.failureState && receipt?.outcome !== 'error')) {
     return { state: 'invalid' };
   }
+  if (selection.modelRead && !modelReadMatches(attempt, receipt, selection, consumedAtMs)) {
+    return { state: 'invalid' };
+  }
   const read = inspectRead(source, { workId: attempt.workId, receipt, denied: selection.failureState === 'denied' },
-    run, asOf, selection.acquisitionTurnId);
+    run, asOf, selection.acquisitionTurnId, selection.modelRead?.gateway);
   if (read.state === 'invalid') return read;
   return { ...read, lineage: {
     workId: run.workId, acquisitionTurnId: receipt.turn_id, consumingTurnId: run.turnId,
     route: receipt.gateway, receiptSha256: selection.receiptSha256,
+    ...(selection.modelRead && { acquisitionCallId: selection.modelRead.callId, acquisitionModel: receipt.model }),
   } };
 }
 
 // The caller supplies admitted Work and source bindings from the existing runtime.
 // This function checks integrity and scope at the consumer and performs no acquisition.
-function inspectRead(source, attempt, run, asOf, acquisitionTurnId = run.turnId) {
+function inspectRead(source, attempt, run, asOf, acquisitionTurnId = run.turnId, gateway = DIRECT_READ) {
   if (!source.qualified) return { state: 'unqualified' };
   if (!attempt) return { state: 'unread' };
   const receipt = attempt.receipt;
   if (attempt.workId !== run.workId || receipt?.turn_id !== acquisitionTurnId ||
-      receipt.kind !== 'tool' || receipt.tool !== 'read_public_url' || receipt.gateway !== 'direct-web-read' ||
+      receipt.kind !== 'tool' || receipt.tool !== 'read_public_url' || receipt.gateway !== gateway ||
       !Number.isSafeInteger(receipt.timestamp) || receipt.timestamp <= 0 ||
       receipt.timestamp >= asOf + DAY) return { state: 'invalid' };
   if (receipt.outcome === 'error') return { state: attempt.denied === true ? 'denied' : 'failed' };
@@ -490,6 +539,8 @@ export function researchWorkbookRows(outcome) {
   const fields = [['Record', 'Readiness', 'Field', 'Type', 'State', 'Verified value', 'Evidence IDs', 'Qualified alternatives']];
   const evidence = [['Record', 'Field', 'Evidence ID', 'Source', 'URL', 'Published', 'Retrieved UTC',
     'Delivered read SHA-256', 'Start UTF-16', 'End UTF-16', 'State', 'Observed value', 'Excerpt', 'HTTP response coverage']];
+  const includesModelReads = outcome.sources.some(source => source.lineage?.acquisitionCallId);
+  if (includesModelReads) evidence[0].push('Acquisition call', 'Source receipt SHA-256');
   for (const record of outcome.records) {
     for (const field of record.fields) {
       const refs = field.evidence.map(refId);
@@ -501,7 +552,8 @@ export function researchWorkbookRows(outcome) {
           ? coverage.representation + ' · ' + coverage.body_bytes_observed + ' observed / ' +
             (coverage.body_bytes_total ?? 'unknown') + ' total bytes' : '';
         evidence.push([record.title, field.label, refs[i], entry.label, entry.url, entry.publishedOn, entry.retrievedAt,
-          entry.sha256, entry.start, entry.end, entry.status, entry.value, entry.quote, responseSummary]);
+          entry.sha256, entry.start, entry.end, entry.status, entry.value, entry.quote, responseSummary,
+          ...(includesModelReads ? [entry.lineage?.acquisitionCallId ?? null, entry.lineage?.receiptSha256 ?? null] : [])]);
       }
     }
   }
@@ -572,7 +624,7 @@ function fieldReviewDay(field, maxAgeDays) {
 export function buildResearchWatchReview({
   run, receiving = null, occurrence, baseline = null,
   reviewedThroughMs = baseline?.completedAtMs ?? 0,
-  trackedFields = null, comparisonContexts = [], deliveredFindingIds = [], reportNew = false,
+  trackedFields = null, comparisonContexts = [], minimumChanges = [], deliveredFindingIds = [], reportNew = false,
 }) {
   const asOf = day(run?.asOf);
   requireThat(typeof occurrence?.id === 'string' && occurrence.id.length <= 200 &&
@@ -619,8 +671,16 @@ export function buildResearchWatchReview({
     fieldKeys.every(watchSelector) &&
     new Set(fieldKeys).size === fieldKeys.length, 'Expected distinct record and field selectors.');
 
+  requireThat(Array.isArray(minimumChanges) && minimumChanges.every(preference =>
+    fieldKeys.includes(preference?.field) && contexts.has(preference.field) &&
+    ['integer', 'usd_cents'].includes((definitions.get(preference.field) ?? previousFields.get(preference.field))?.field.type) &&
+    typeof preference.unit === 'string' && preference.unit.trim() !== '' &&
+    Number.isSafeInteger(preference.minimum) && preference.minimum > 0),
+  'Set a positive exact minimum for a tracked, comparable numeric field and its unit.');
+  const minimums = unique(minimumChanges, preference => preference.field, 'Duplicate minimum for a tracked field.');
   const delivered = new Set(deliveredFindingIds);
   const notificationCandidates = [];
+  const changesBelowMinimum = [];
   const suppressedFindingIds = [];
   const previouslyDelivered = [];
   const refresh = [];
@@ -651,6 +711,10 @@ export function buildResearchWatchReview({
       refresh.push({ field: key, reason: 'comparison_requires_evidence', qualifiedAlternatives: [] });
       continue;
     }
+    const minimum = minimums.get(key);
+    if (minimum) {
+      requireThat(minimum.unit === currentContext.unit, 'The minimum change unit must match the verified comparison unit.');
+    }
 
     const newlyVerified = !priorVerified && reportNew && record.status === 'ready_for_review';
     if (!newlyVerified && !changed) {
@@ -667,13 +731,18 @@ export function buildResearchWatchReview({
       previouslyDelivered.push({ id, field: key });
       continue;
     }
-    notificationCandidates.push({
+    const finding = {
       id, kind, field: key, label: field.label, recordTitle: record.title, recordState: record.status,
       type: field.type, previousValue: before, currentValue: field.value,
       ...(currentContext && { comparisonContext: currentContext }),
       evidence: watchEvidence(field.evidence.filter(entry => entry.status === 'verified'), outcome.turnId),
       previousEvidence: changed ? watchEvidence(priorEvidence, previous.turnId) : [],
-    });
+    };
+    if (minimum && changed && Math.abs(field.value - before) < minimum.minimum) {
+      changesBelowMinimum.push({ ...finding, minimum: minimum.minimum });
+      continue;
+    }
+    notificationCandidates.push(finding);
   }
 
   const review = {
@@ -683,6 +752,7 @@ export function buildResearchWatchReview({
       turnId: occurrence.turnId, completedAtMs: occurrence.completedAtMs },
     trackedFieldCount: fieldKeys.length, noMaterialChange, notificationCandidates, suppressedFindingIds,
     previouslyDelivered, refresh,
+    ...(minimums.size > 0 && { changesBelowMinimum }),
     nextEvidenceReviewOn: Number.isFinite(nextReview) ? new Date(nextReview).toISOString().slice(0, 10) : null,
     proposedBaseline: refresh.length ? 'retain_accepted_baseline' : 'complete_for_tracked_fields',
   };
@@ -703,7 +773,21 @@ function renderResearchWatchBrief(outcome, review) {
       safeText(observation) + ' · ' + [...links, ...priorLinks].join(', '));
     if (comparisonContext) lines.push('  ' + WATCH_CONTEXT.map(role => safeText(comparisonContext[role])).join(' · '));
   }
-  if (!review.notificationCandidates.length) lines.push('No new verified findings to include.');
+  if (!review.notificationCandidates.length) lines.push(review.changesBelowMinimum?.length
+    ? 'No new findings met the notification criteria.' : 'No new verified findings to include.');
+  if (review.changesBelowMinimum?.length) {
+    lines.push('', '## Verified changes below your minimum', '');
+    for (const { label, recordTitle, type, previousValue, currentValue, minimum, evidence, previousEvidence,
+      comparisonContext } of review.changesBelowMinimum) {
+      const value = amount => display({ type, value: amount });
+      const sources = [...previousEvidence, ...evidence]
+        .map(entry => '[' + safeText(entry.ref) + '](<' + entry.url + '>)');
+      lines.push('- ' + safeText(recordTitle) + ' · ' + safeText(label) + ' · ' +
+        safeText(value(previousValue)) + ' → ' + safeText(value(currentValue)) +
+        ' · Minimum change ' + safeText(value(minimum)) + ' · ' + WATCH_CONTEXT.map(role =>
+          safeText(comparisonContext[role])).join(' · ') + ' · ' + sources.join(', '));
+    }
+  }
   if (review.refresh.length) {
     lines.push('', '## Evidence to refresh', '');
     for (const field of review.refresh) {

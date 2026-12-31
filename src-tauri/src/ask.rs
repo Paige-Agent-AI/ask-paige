@@ -9426,8 +9426,14 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 state.proposed=None;
                 created=Some(new);
             }
+            let public_read_receipt = if !needs_workspace && tc.name == crate::web_search::READ_TOOL {
+                crate::web_search::ModelReadReceipt::from_args(&tc.id, &tc.args_json)
+            } else { None };
             if !needs_workspace {
-                record("tool_start", "started", "Tool request recorded", serde_json::json!({ "call_id": tc.id }).to_string(), "agent", checkpoint.as_ref())?;
+                let details = public_read_receipt.as_ref().map_or_else(
+                    || serde_json::json!({ "call_id": tc.id }).to_string(),
+                    crate::web_search::ModelReadReceipt::start_details);
+                record("tool_start", "started", "Tool request recorded", details, "agent", checkpoint.as_ref())?;
                 let _ = app.emit("ask-tool-start", &serde_json::json!({ "turn_id": turn_id, "tool": tc.name, "call_id": tc.id }));
             }
             let review_preview = prepared_write.as_ref().ok().and_then(|write| write.as_ref())
@@ -9711,6 +9717,8 @@ above are being answered now; re-issue {name} if it is still needed.")));
             let evidence=if (engineering_session || private_job.is_some()) && tc.name=="run_command" && let Ok(mut value)=result.clone() {
                 value.as_object_mut().ok_or("Invalid command evidence.")?.insert("test_call_id".into(),json!(tc.id));
                 value.to_string()
+            } else if status == "ok" && let (Some(binding), Ok(payload)) = (&public_read_receipt, &result) {
+                binding.result_details(payload).unwrap_or_else(|| output.clone())
             } else {output.clone()};
             record(kind, status, &summary, evidence, "agent", checkpoint.as_ref())?;
             // Verified artifacts and restart boundaries can end a turn right

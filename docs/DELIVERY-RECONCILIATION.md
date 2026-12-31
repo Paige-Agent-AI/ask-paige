@@ -211,3 +211,9 @@ Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Ado
 ## FINAL: fresh combined suite at 6ef3d0d (code=d2bdd6c + docs): 456 passed / 0 failed / 2 ignored. OpenCode governance reconciliation assignment disposition: COMPLETE (independent verification SAFE, guard armed, register recovered, r5 propagated, RC25* held). Custody remains Codex until formal handback.
 
 ## Pipeline reconciliation Dec 31 ~02:5xZ: RC25d staged (b60edd16..., frozen 1a91f8dd; Codex custody, no hold); RC25/25b/25c held; WDI stack received (5b1888b, 3ee2c4b, e75fc73) - rebase-prep in rev-wdi-int; ANT-197 stack requested; PAIGE per baseline: capabilities_status ~5-7s / register ~0.14-1.44s during oversized-register period; register now 402KB (direct read ~0.6 ms); post-recovery PAIGE re-measure pending.
+
+
+## WDI stack merged into RC25+ line (Dec 31 ~03:0xZ): 5b1888b + 3ee2c4b + e75fc73
+- Cherry-picked cleanly from rev-wdi-int onto a2527fa (3/3 no conflicts; 8 files, +653/-15: ask.rs ModelReadReceipt start/result evidence, web_search.rs ModelReadReceipt + 2 tests, research-model-read/word-report/watch tests, research-outcome.mjs).
+- Combined suite: cargo test --lib -- --test-threads=2 -> 458 passed; 0 failed; 2 ignored (2 = opt-in live/public checks). Node: 81/81 across 8 ant196 research/browser suites.
+- Supersedes the earlier note (single-commit raw diff had context drift): cherry-pick of the linear stack applied cleanly.

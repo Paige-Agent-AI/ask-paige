@@ -14,6 +14,7 @@ pub(crate) const READ_TOOL: &str = "read_public_url";
 pub(crate) const SEARCH_TOOL: &str = "search_public_web";
 const READ_MAX_BYTES: u64 = 128_000;
 const READ_MAX_CHARS: usize = 24_000;
+const READ_RECEIPT_MAX_BYTES: usize = 24_000;
 const PUBLIC_URL_INPUT_MAX_BYTES: usize = 2_048;
 const PUBLIC_URL_CANONICAL_MAX_BYTES: usize = 3 * PUBLIC_URL_INPUT_MAX_BYTES;
 const MAX_QUERY_CHARS: usize = 200;
@@ -630,6 +631,46 @@ fn read_evidence(url: &str, ctype: &str, mut bytes: Vec<u8>) -> Result<Value,Str
 /// Payload returned to the model for a read_public_url tool call.
 pub(crate) fn model_tool_payload(url: &str) -> Result<Value, String> { read_url(url) }
 
+/// Pair a model's requested public read with the successful receipt saved by
+/// the host. Keep this metadata outside the payload sent back to the model.
+pub(crate) struct ModelReadReceipt {
+    call_id: String,
+    requested_url: String,
+    requested_url_sha256: String,
+}
+
+impl ModelReadReceipt {
+    pub(crate) fn from_args(call_id: &str, arguments: &str) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+
+        if call_id.trim().is_empty() { return None; }
+        let arguments: Value = serde_json::from_str(arguments).ok()?;
+        let url = arguments.get("url")?.as_str()?;
+        let requested_url = public_url(url).ok()?.to_string();
+        let requested_url_sha256 = hex::encode(Sha256::digest(requested_url.as_bytes()));
+        Some(Self { call_id: call_id.into(), requested_url, requested_url_sha256 })
+    }
+
+    pub(crate) fn start_details(&self) -> String {
+        json!({"call_id":self.call_id,"requested_url_sha256":self.requested_url_sha256}).to_string()
+    }
+
+    pub(crate) fn result_details(&self, payload: &Value) -> Option<String> {
+        if payload["url"].as_str() != Some(self.requested_url.as_str())
+            || payload["untrusted_data"] != true || payload.get("model_read").is_some()
+            || !payload["text"].as_str().is_some_and(|text| !text.trim().is_empty())
+            || !payload["source_coverage"].is_object() {
+            return None;
+        }
+        let mut receipt = payload.clone();
+        receipt.as_object_mut()?.insert("model_read".into(), json!({
+            "call_id":self.call_id,"requested_url_sha256":self.requested_url_sha256,
+        }));
+        let details = receipt.to_string();
+        (details.len() <= READ_RECEIPT_MAX_BYTES).then_some(details)
+    }
+}
+
 /// Verify content from a previously selected native public read receipt.
 /// The receiving caller must resolve the receipt in the current authorized Work
 /// and verify the current grant, target route, and final fitted request.
@@ -644,7 +685,7 @@ pub(crate) fn selected_read_payload(
 
     const INVALID: &str = "The selected public source receipt could not be verified.";
     if source_turn.is_empty() || receipt.turn_id != source_turn || receipt.kind != "tool"
-        || receipt.tool != READ_TOOL || receipt.outcome != "ok" || receipt.details.len() > 24_000
+        || receipt.tool != READ_TOOL || receipt.outcome != "ok" || receipt.details.len() > READ_RECEIPT_MAX_BYTES
         || hex::encode(Sha256::digest(receipt.details.as_bytes())) != receipt_details_sha256 {
         return Err(INVALID.into());
     }
@@ -757,6 +798,57 @@ mod read_tests {
             details: details.to_string(),
             actor: default_actor(),
         }
+    }
+
+    #[test]
+    fn model_read_receipts_distinguish_calls_with_identical_values() {
+        let first = "https://example.com/series?a=first";
+        let second = "https://example.com/series?a=second";
+        let open = |call, url| ModelReadReceipt::from_args(call, &json!({"url":url}).to_string()).unwrap();
+        let first_call = open("first", format!("{first}#chart"));
+        let second_call = open("second", second.to_owned());
+        let original = b" { \"period\":2023, \"amount\":58088.3778077995, \"missing\":null }\n";
+        let first_page = read_evidence(first, "application/json", original.to_vec()).unwrap();
+        let second_page = read_evidence(second, "application/json", original.to_vec()).unwrap();
+        assert_eq!(first_page["text_sha256"], second_page["text_sha256"]);
+        assert!(first_call.result_details(&second_page).is_none());
+        assert!(second_call.result_details(&first_page).is_none());
+
+        for (call, page, url) in [(&first_call, &first_page, first), (&second_call, &second_page, second)] {
+            let details = call.result_details(page).unwrap();
+            let reopened: Value = serde_json::from_str(&details).unwrap();
+            let start: Value = serde_json::from_str(&call.start_details()).unwrap();
+            assert_eq!(start["call_id"], reopened["model_read"]["call_id"]);
+            assert_eq!(start["requested_url_sha256"], sha256(url));
+            assert_eq!(start["requested_url_sha256"], reopened["model_read"]["requested_url_sha256"]);
+            assert!(page.get("model_read").is_none());
+            let receipt = saved_public_read("source-turn", &reopened);
+            let selected = selected_read_payload(&receipt, "source-turn", url,
+                page["text_sha256"].as_str().unwrap(), &sha256(&receipt.details)).unwrap();
+            assert_eq!(selected["text"].as_str().unwrap().as_bytes(), original);
+        }
+        let repeat = open("another-read-of-first", first.to_owned());
+        assert_ne!(first_call.result_details(&first_page), repeat.result_details(&first_page));
+    }
+
+    #[test]
+    fn model_read_receipt_refuses_unverifiable_targets_and_keeps_partial_coverage() {
+        let url = "https://example.com/series";
+        assert!(ModelReadReceipt::from_args("", &json!({"url":url}).to_string()).is_none());
+        assert!(ModelReadReceipt::from_args("read", "not-json").is_none());
+        assert!(ModelReadReceipt::from_args("read", r#"{"url":"http://example.com/series"}"#).is_none());
+        let long_url = format!("{url}?q={}", "x".repeat(PUBLIC_URL_INPUT_MAX_BYTES));
+        assert!(ModelReadReceipt::from_args("read", &json!({"url":long_url}).to_string()).is_none());
+        let call = ModelReadReceipt::from_args("read", &json!({"url":url}).to_string()).unwrap();
+        let page = read_evidence(url, "text/plain", vec![b'x'; READ_MAX_BYTES as usize + 1]).unwrap();
+        let saved: Value = serde_json::from_str(&call.result_details(&page).unwrap()).unwrap();
+        assert_eq!(saved["truncated"], true);
+        assert_eq!(saved["source_coverage"], page["source_coverage"]);
+        assert!(call.result_details(&saved).is_none());
+        assert!(call.result_details(&json!({"url":url,"untrusted_data":true,"error":"source unavailable"})).is_none());
+        let mut oversized = page;
+        oversized["padding"] = json!("x".repeat(24_001));
+        assert!(call.result_details(&oversized).is_none());
     }
 
     #[test]

@@ -109,6 +109,83 @@ test('delivery IDs suppress a repeated finding, while receipt-only changes stay 
   assert.notEqual(unchanged.outcome.digest, result.outcome.digest);
 });
 
+const priceMinimum = minimum => [{ field: price, unit: 'USD per month', minimum }];
+
+function pricedRevision(textPrice, id) {
+  const run = turn(marketRevision, id);
+  const competitor = run.reads.find(entry => entry.sourceId === 'competitor-catalog');
+  const details = JSON.parse(competitor.receipt.details);
+  details.text = details.text.replace('monthly price: 32.00', 'monthly price: ' + textPrice);
+  details.text_sha256 = hash(details.text);
+  details.bytes = Buffer.byteLength(details.text);
+  details.characters = [...details.text].length;
+  details.source_coverage.body_bytes_observed = details.bytes;
+  details.source_coverage.body_bytes_total = details.bytes;
+  competitor.receipt.details = JSON.stringify(details);
+  const observation = run.observations.find(entry => entry.field === 'offer-price');
+  observation.quote = observation.quote.replace('monthly price: 32.00', 'monthly price: ' + textPrice);
+  return run;
+}
+
+test('customer minimum is inclusive and uses exact like-for-like cents in either direction', () => {
+  const baseline = first();
+  for (const [amount, value, candidate] of [
+    ['31.99', 3199, false], ['32.00', 3200, true], ['32.01', 3201, true],
+    ['26.00', 2600, true], ['0.00', 0, true],
+  ]) {
+    const run = pricedRevision(amount, 'threshold-' + value);
+    const args = { run, baseline, trackedFields: [price], occurrence: occurrence(run, 'schedule') };
+    const ordinary = buildResearchWatchReview(args);
+    const threshold = buildResearchWatchReview({ ...args, minimumChanges: priceMinimum(300) });
+    assert.equal(threshold.outcome.digest, ordinary.outcome.digest);
+    assert.equal(threshold.review.proposedBaseline, ordinary.review.proposedBaseline);
+    assert.equal(threshold.review.noMaterialChange, 0);
+    assert.equal(threshold.review.notificationCandidates.length, Number(candidate));
+    assert.equal(threshold.review.changesBelowMinimum.length, Number(!candidate));
+    const [finding] = candidate ? threshold.review.notificationCandidates : threshold.review.changesBelowMinimum;
+    assert.equal(finding.id, ordinary.review.notificationCandidates[0].id);
+    assert.equal(finding.previousValue, 2900);
+    assert.equal(finding.currentValue, value);
+    assert.equal(finding.comparisonContext.unit, 'USD per month');
+    assert.ok(finding.evidence[0].readSha256 && finding.previousEvidence[0].readSha256);
+    if (!candidate) assert.match(threshold.brief, /Verified changes below your minimum[\s\S]*\$29\.00 → \$31\.99 · Minimum change \$3\.00/);
+  }
+});
+
+test('minimum preferences preserve earlier delivery receipts and unresolved evidence', () => {
+  const baseline = first();
+  const run = turn(marketRevision, 'threshold-retry');
+  const args = { run, baseline, trackedFields: [price], occurrence: occurrence(run, 'event') };
+  const [finding] = buildResearchWatchReview(args).review.notificationCandidates;
+  const retry = buildResearchWatchReview({ ...args, minimumChanges: priceMinimum(400),
+    deliveredFindingIds: [finding.id] }).review;
+  assert.deepEqual(retry.previouslyDelivered, [{ id: finding.id, field: price }]);
+  assert.deepEqual(retry.changesBelowMinimum, []);
+  assert.deepEqual(retry.notificationCandidates, []);
+
+  const receiving = readSelection(run, baseline.outcome, { 'competitor-catalog': 'unavailable' });
+  const unresolved = buildResearchWatchReview({ ...args, receiving, minimumChanges: priceMinimum(300) }).review;
+  assert.deepEqual(unresolved.refresh, [{ field: price, reason: 'unavailable', qualifiedAlternatives: [] }]);
+  assert.deepEqual(unresolved.changesBelowMinimum, []);
+  assert.equal(unresolved.proposedBaseline, 'retain_accepted_baseline');
+});
+
+test('minimums require exact positive values, one tracked field and verified matching units', () => {
+  const baseline = first();
+  const args = { run: marketRevision, baseline, trackedFields: [price],
+    occurrence: occurrence(marketRevision, 'schedule') };
+  for (const minimumChanges of [priceMinimum(0), priceMinimum(1.2),
+    priceMinimum(Number.MAX_SAFE_INTEGER + 1), [{ ...priceMinimum(300)[0], field: suppliers }]]) {
+    assert.throws(() => buildResearchWatchReview({ ...args, minimumChanges }), /positive exact minimum/);
+  }
+  assert.throws(() => buildResearchWatchReview({ ...args, minimumChanges: [...priceMinimum(300), ...priceMinimum(300)] }),
+    /Duplicate minimum/);
+  const minimumChanges = [{ ...priceMinimum(300)[0], unit: 'USD per year' }];
+  assert.throws(() => buildResearchWatchReview({ ...args, minimumChanges }), /match the verified comparison unit/);
+  assert.throws(() => buildResearchWatchReview({ ...args, run: marketRun, baseline: null, minimumChanges,
+    occurrence: occurrence(marketRun) }), /match the verified comparison unit/);
+});
+
 test('revoked and unavailable observations do not become deletions or disclose earlier values', () => {
   const baseline = first();
   for (const access of ['revoked', 'unavailable', 'expired']) {
