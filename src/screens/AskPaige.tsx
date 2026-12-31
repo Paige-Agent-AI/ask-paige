@@ -1,7 +1,7 @@
 import { finishReviewWrites, reviewWriteOpen } from "../ask/useReviewDraft";
 import { interruptedWithoutReply, liveRows, savedRows, legacyRows, specialistStage } from "../ask/activityProjection";
 import { TurnActivity } from "../ask/TurnActivity";
-import { useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { createContext, useContext, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { createNativeComposerDrafts } from "../ask/nativeComposerDraft";
 import { rememberReading, restoreReading } from "../ask/desktopReading";
 import { HostAdapterError, invoke } from "../adapter/core";
@@ -9,7 +9,8 @@ import { hostAdapter } from "../adapter";
 import { OwnerContext } from "../components/ownerContext";
 import { getHostedChatMode, getHostedConversationScope, hasPendingHostedSend, hasVerifiedHostedSendScope, startNewHostedDraft, type HostedReply } from "../adapter/web";
 import { downloadBlob } from "../browserDownload";
-import Markdown from "react-markdown";
+import Markdown, { type Components } from "react-markdown";
+import "../ask/ResponseBody.css";
 import { AnswerParagraph } from "../ask/AnswerParagraph";
 import { DocumentCopy } from "../ask/DocumentCopy";
 import { showsDocumentCopy } from "../ask/documentAffordance";
@@ -438,22 +439,53 @@ function TurnElapsed({ since }: { since: number }) {
   </span>;
 }
 
+// Keep block component identities stable as deltas arrive. Text is presentation
+// input only. Attachments, verified files and recovery still come from receipts.
+const ReplySource = createContext({ text: "", streaming: false });
+
 function CodePre({ children }: { children?: ReactNode }) {
+  const { streaming } = useContext(ReplySource);
   const ref = useRef<HTMLPreElement>(null);
-  const [copied, setCopied] = useState(false);
+  const [note, setNote] = useState("");
+  useEffect(() => {
+    if (!note) return;
+    const id = setTimeout(() => setNote(""), 2200);
+    return () => clearTimeout(id);
+  }, [note]);
   const copy = async () => {
-    const text = ref.current?.textContent ?? "";
-    try { await navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1500); }
-    catch { /* clipboard unavailable */ }
+    try { await navigator.clipboard.writeText(ref.current?.textContent ?? ""); setNote("Copied"); }
+    catch { setNote("Select the code to copy it manually."); }
   };
   return (
     <div className="ask-code">
-      <button type="button" className="ask-code-copy" onClick={copy} aria-label="Copy code">
-        <CopyIcon width={13} height={13} aria-hidden /> {copied ? "Copied" : "Copy"}
-      </button>
-      <pre ref={ref}>{children}</pre>
+      <div className="paige-code-actions">
+        <span>Code</span>
+        <span role="status">{note}</span>
+        {!streaming && <button type="button" className="ask-code-copy" onClick={copy} aria-label="Copy code">
+          <CopyIcon width={13} height={13} aria-hidden /> Copy
+        </button>}
+      </div>
+      <pre ref={ref} tabIndex={0} aria-label="Code block">{children}</pre>
     </div>
   );
+}
+
+const replyBlocks: Components = {
+  pre: CodePre,
+  p: function ReplyParagraph({ node, children }) {
+    const { text } = useContext(ReplySource);
+    const source = text.slice(node?.position?.start.offset ?? 0, node?.position?.end.offset ?? 0);
+    return <AnswerParagraph source={source}>{children}</AnswerParagraph>;
+  },
+};
+
+function ResponseBody({ text, streaming = false }: { text: string; streaming?: boolean }) {
+  return <ReplySource.Provider value={{ text, streaming }}>
+    <div className={`ask-msg-text ask-reply paige-response${streaming ? " ask-streaming-text" : ""}`}
+      aria-busy={streaming}>
+      <Markdown skipHtml disallowedElements={["a", "img"]} unwrapDisallowed components={replyBlocks}>{text}</Markdown>
+    </div>
+  </ReplySource.Provider>;
 }
 
 function ReplyActions({ text, onActivity, playbackOwner }: {
@@ -1024,6 +1056,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     : currentTool === "run_command" ? "Project command requested…"
     : activeStep ? liveMessage
     : waiting.text;
+  const replying = showLiveReply && ask.busy && !!ask.liveText && !ask.stopping && !refreshingReply
+    && !pendingApproval && !phase && !activeStep;
   const waitTone = waiting.tone;
   const workspaceAccess = accessUncertain ? "Access could not be verified"
     : noProject || !selectedRoot ? "No project selected"
@@ -3148,7 +3182,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 <div className={"ask-msg ask-msg-" + m.role}>
                   <div className="ask-msg-role">{m.role === "assistant" ? "PAIGE" : "You"}</div>
                   {m.role === "assistant" && !connectorReceiptLabels[m.gateway ?? ""] && m.gateway !== "file-broker"
-                    ? <div className="ask-msg-text ask-reply"><Markdown skipHtml disallowedElements={["a","img"]} unwrapDisallowed>{m.text}</Markdown></div>
+                    ? <ResponseBody text={m.text} />
                     : <div className="ask-msg-text">{m.text}</div>}
                 </div>
               </div>)}
@@ -3257,11 +3291,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   </div>
                 ) : <div className="ask-msg-role">You</div>}
                 {m.role === "assistant" && !connectorReceiptLabels[m.gateway ?? ""] && m.gateway !== "file-broker" ? (
-                  <div className="ask-msg-text ask-reply">
-                    <Markdown skipHtml disallowedElements={["a", "img"]} unwrapDisallowed components={{ pre: CodePre,
-                      p: ({node,children}) => <AnswerParagraph source={m.text.slice(node?.position?.start.offset ?? 0,node?.position?.end.offset ?? 0)}>{children}</AnswerParagraph>
-                    }}>{m.text}</Markdown>
-                  </div>
+                  <ResponseBody text={m.text} />
                 ) : <div className="ask-msg-text">{m.text}</div>}
                 {imageReceipt && activeChat && m.turn_id && (
                   <VerifiedPng chatId={activeChat.id} turnId={m.turn_id} label={imageLabel} alt={imageLabel}
@@ -3327,10 +3357,13 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   !activeChat?.recorded_turn_ids.includes(m.turn_id) && (
                   <div className="ask-msg-model">Turn interrupted. Check the recorded activity before retrying.</div>
                 )}
-                {savedReport && m.turn_id && <button type="button" className="ask-file-link"
+                {savedReport && m.turn_id && <button type="button" className="ask-file-link paige-deliverable"
                   onClick={event => reviewReport({ turn: m.turn_id!, path: savedReport.path, sha: savedReport.sha }, event.currentTarget)}>
                   <FileTextIcon width={16} height={16} aria-hidden />
-                  <span>Review <bdi>{savedReport.path.split(/[\\/]/).pop()}</bdi></span>
+                  <span>
+                    <small>{savedReport.kind === "word" ? "Word document" : savedReport.kind === "excel" ? "Excel workbook" : "PDF document"}</small>
+                    Review <bdi>{savedReport.path.split(/[\\/]/).pop()}</bdi>
+                  </span>
                   <ChevronRightIcon width={14} height={14} aria-hidden />
                 </button>}
                 {activeChat && m.turn_id && showsDocumentCopy({
@@ -3374,7 +3407,11 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
             })}
             {(showLiveReply || refreshingReply) && (
               <div className="ask-msg ask-msg-assistant">
-                <div className="ask-msg-role">PAIGE{!hosted && <TurnElapsed since={startedAt} />}</div>
+                <div className="ask-msg-role">
+                  PAIGE{!hosted && <TurnElapsed since={startedAt} />}
+                  {replying && <span className="ask-streaming-caret" aria-hidden="true" />}
+                </div>
+                {replying && <span role="status" className="pta-status">PAIGE is replying</span>}
                 {hosted && startingReply && !ask.liveText ? (
                   <div className="ask-starting" role="status" aria-label="PAIGE is starting a reply">
                     <span aria-hidden="true" /><span aria-hidden="true" /><span aria-hidden="true" />
@@ -3391,10 +3428,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 {!hosted && showLiveReply && runVisible && ask.activeTurnId &&
                   <TurnActivity live key={ask.activeTurnId} rows={liveRows(ask.activity, ask.activeTurnId)} />}
                 {ask.liveText ? (
-                  <div className="ask-streaming-text" role="status" aria-live="polite" aria-label="PAIGE is replying">
-                    <Markdown skipHtml disallowedElements={["a", "img"]} unwrapDisallowed>{ask.liveText}</Markdown>
-                    <span className="ask-streaming-caret" aria-hidden="true" />
-                  </div>
+                  <ResponseBody text={ask.liveText} streaming />
                 ) : null}
                 {livePlan && <button type="button" className="ask-whatpdid-toggle"
                   onClick={(event) => showEvidence(livePlan.turn_id ?? null, "Plan", event.currentTarget)}>View plan</button>}

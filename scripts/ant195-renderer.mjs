@@ -4,6 +4,7 @@ import {build} from 'vite';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 const {chromium}=createRequire(import.meta.url)(process.env.PW_CORE);
+const responsesOnly=process.argv[4]==='--responses';
 const navigationOnly=process.argv[4]==='--navigation';
 const navigationCases=['blockedNew','missingAfterError','missingSameRoot'];
 const referencesOnly=process.argv[4]==='--folder-references';
@@ -12,7 +13,7 @@ if(!referencesOnly)fs.mkdirSync(path,{recursive:true});
 // Inject the historical defect into the isolated bundle only. This mode must fail.
 const breakPicker=process.argv[4]==='--break-bound-picker';
 let mutations=0;
-const {output}=await build({root:process.argv[3] || '.',...(referencesOnly||navigationOnly?{configLoader:'native'}:{}),logLevel:'error',plugins:breakPicker?[{
+const {output}=await build({root:process.argv[3] || '.',...(referencesOnly||navigationOnly||responsesOnly?{configLoader:'native'}:{}),logLevel:'error',plugins:breakPicker?[{
  name:'ant195-removed-bound-destinations',enforce:'pre',
  transform(input,id){
   if(!id.replaceAll('\\','/').endsWith('/src/screens/AskPaige.tsx'))return;
@@ -27,10 +28,11 @@ const browser=await chromium.launch({executablePath:process.env.PW_BIN,headless:
 try {
 const referenceCases=['home','continue','restore','review','unstage','team','workflow','back','teamBack','draftBack','draftRetry','draftExpired','plainFolder','plainModel','plainDetach'];
 const viewports=[[1366,820,'light'],[640,720,'dark'],[980,535,'light']];
-const selected=(referencesOnly||navigationOnly)&&process.argv[5]?viewports.filter(([width])=>width===Number(process.argv[5])):viewports;
+const selected=(referencesOnly||navigationOnly||responsesOnly)&&process.argv[5]?viewports.filter(([width])=>width===Number(process.argv[5])):viewports;
 assert.ok(selected.length,'Unknown renderer test width');
 for (const [width,height,theme] of selected)
-for (const referenceCase of (navigationOnly ? navigationCases : referencesOnly ? referenceCases : breakPicker ? [null] : [null,...referenceCases,...navigationCases])){
+for (const scenario of (responsesOnly ? ['responses'] : navigationOnly ? navigationCases : referencesOnly ? referenceCases : breakPicker ? [null] : [null,...referenceCases,...navigationCases,'responses'])){
+const referenceCase=scenario==='responses'?null:scenario;
 const page=await browser.newPage({viewport:{width,height},reducedMotion:'reduce',serviceWorkers:'block'});
 const navigationCase=navigationCases.includes(referenceCase);
 const workbookOnly=true,index=0,errs=[],calls=[];
@@ -64,7 +66,8 @@ await page.exposeFunction('acceptDraft',request=>{
  return next.revision;
 });
 await page.exposeFunction('selectFixture',async()=>{calls.push("switch")});
-await page.addInitScript(({theme,width,workbookOnly,index,referenceCase})=>{
+const sibling=scenario==='responses'?(await import('./ant195-responses.mjs')).sibling:null;
+await page.addInitScript(({theme,width,workbookOnly,index,referenceCase,sibling})=>{
    if(window!==window.top)return;
    localStorage.setItem('paige.startup','instant');localStorage.setItem('paige.appearance',theme);
    window.isTauri=true;
@@ -159,6 +162,7 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase})=>{
        if(args.request.kind==='save' && args.chatId===null)f.draftAcknowledged=true;
        return snapshot;
      }
+     if(cmd==='ask_cancel' && sibling){f.cancelled=args.turnId;return {cancelled:true};}
      if(cmd==='ask_send'){f.expected=args.request.expected_project_roots;f.sentCount=(f.sentCount||0)+1;
        if(referenceCase){
          f.sentModel=args.request.model_choice;
@@ -178,7 +182,7 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase})=>{
      }
      if(cmd==='chat_select' && args.id)f.calls.push([cmd,args.id]);
      const delayed=['review','back','draftBack','draftRetry','draftExpired'].includes(referenceCase);
-     const other={...chat,title:"Other conversation",id:index?"demo-1":"demo-2",
+     const other={...chat,...(sibling?{messages:[{role:'assistant',text:sibling}]}:{}),title:"Other conversation",id:index?"demo-1":"demo-2",
        ...(delayed?{no_project:false,project_roots:['C:/Fictional/Other/Studio']}: {})};
      if(cmd==='chat_select'){
        const id=args.id??f.selected??chat.id;
@@ -214,7 +218,7 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase})=>{
      if(cmd.startsWith('plugin:event|'))return 1;
      throw new Error("Not connected in fixture");
     }};
- },{theme,width,workbookOnly,index,referenceCase});
+ },{theme,width,workbookOnly,index,referenceCase,sibling});
 try{
 await page.goto('https://fixture.invalid/');
 const box=page.getByRole('textbox',{name:'Message Ask PAIGE'});
@@ -245,6 +249,12 @@ const browse=async root=>{
  await page.evaluate(path=>window.fixture.pick=path,root);
  await menu.getByRole('button',{name:/Browse…/}).click();
 };
+if(scenario==='responses'){
+ const { responseJourney }=await import('./ant195-responses.mjs');
+ await responseJourney({page,box,theme,width,path,errs});
+ await page.close();
+ continue;
+}
 if(navigationCase){
  const route = async id => page.evaluate(id=>{
    history.pushState({},'', '#workspace/chat/'+id);

@@ -33,6 +33,10 @@ export function TurnActivity({rows,live=false,interrupted=false,inspect}: Props)
   const list=useId();
   const latest=rows[rows.length-1];
   if(!latest) return null;
+  // A later tool result must not erase the last customer-facing update.
+  const narrative = live && !expanded
+    ? rows.reduceRight<string | undefined>((text, row) => text ?? row.update, undefined)
+    : undefined;
   const conflict=rows.some(r=>r.conflict);
   const attention=rows.filter(r=>r.attention||r.conflict).length;
   const historicalStop=!live && !interrupted && latest.title==="Work" && latest.attention;
@@ -42,9 +46,6 @@ export function TurnActivity({rows,live=false,interrupted=false,inspect}: Props)
     : historicalStop ? (rows.length===1 ? "1 activity record" : rows.length+" activity records")
     : rows.length===1 ? description(latest)
     : (interrupted && latest.title==="Work" && latest.attention ? latest.state+" · " : "")+(subject ? subject+" · " : "")+rows.length+" activity records";
-  const cut = live ? Math.max(0,rows.length-6) : rows.length;
-  const history=rows.slice(0,cut);
-  const earlierAttention=history.some(row=>row.attention||row.conflict);
   const renderRow=(r:ActivityRow)=>r.update ? <li key={r.index} className="pta-update">
     <Markdown skipHtml disallowedElements={["a","img"]} unwrapDisallowed>{r.update}</Markdown>
   </li> : <li key={r.index} className="ask-activity-row">
@@ -52,22 +53,23 @@ export function TurnActivity({rows,live=false,interrupted=false,inspect}: Props)
   </li>;
   return <div className="paige-turn-activity" data-stream={live?"live":"saved"}>
     <div className="pta-head">
-      {!!history.length && <button type="button" aria-expanded={expanded} aria-controls={list}
+      <button type="button" aria-expanded={expanded} aria-controls={list}
         onClick={()=>setExpanded(value=>!value)}>
         <span aria-hidden="true" className="pta-chevron"/>
-        <span>{live ? expanded?"Hide earlier activity":"Earlier activity" : headline}</span>
-        {live && <span className="pta-count">{history.length}</span>}
-        {live && earlierAttention && <span className="pta-note">Check details</span>}
-        {!live && attention>0 && !conflict && <span className="pta-note">Check details</span>}
-      </button>}
+        <span>{headline}</span>
+        {live && <span className="pta-count">{rows.length} {rows.length === 1 ? "update" : "updates"}</span>}
+        {attention>0 && !conflict && <span className="pta-note">Check details</span>}
+      </button>
       {inspect && <button type="button" className="pta-inspect" onClick={e=>inspect(e.currentTarget)}>View activity</button>}
     </div>
-    {live && <span role="status" aria-atomic="true" className={conflict?"pta-note":"pta-status"}>{headline}</span>}
-    <ol id={list} className="pta-list" aria-label={live?"Earlier activity":"Saved activity"} hidden={!expanded}>
-      {expanded && history.map(renderRow)}
+    {live && <span role="status" aria-atomic="true" className="pta-status">
+      {headline}{attention && !conflict ? " · Check details" : ""}
+    </span>}
+    {narrative && <div className="pta-update">
+      <Markdown skipHtml disallowedElements={["a","img"]} unwrapDisallowed>{narrative}</Markdown>
+    </div>}
+    <ol id={list} className="pta-list" aria-label={live?"Current activity":"Saved activity"} hidden={!expanded}>
+      {expanded && rows.map(renderRow)}
     </ol>
-    {live && <ol className="ask-live-activity pta-list" aria-label="Recent tool activity">
-      {rows.slice(cut).map(renderRow)}
-    </ol>}
   </div>;
 }

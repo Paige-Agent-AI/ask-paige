@@ -15,3 +15,5 @@ Prototype a new or substantially changed user journey before implementing it, us
 For the final design review, run Unslop on the affected source and inspect the finished journey at desktop and compact widths. Check relevant touch, keyboard, theme, empty, denied and recovery states. Address verified findings, rerun the affected checks and record the evidence with the reviewed revision.
 
 These are design methods within the current project, tools, mode, and approvals. Use existing components and APIs. If a required capability or visual proof is unavailable, state what can be demonstrated and what remains unverified.
+
+For generated replies, progress, evidence and professional outputs, apply the [PAIGE Response Presentation Standard](RESPONSE-PRESENTATION.md) under ANT-195.
