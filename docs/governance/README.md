@@ -1,8 +1,12 @@
 # Governing instructions source of truth (AskPAIGE)
 
-**Current Owner-approved governing revision: 2026-12-30 / governance reconciliation 2 (Replica-to-delivery)**
-- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2026-12-30-r2.md`
-- SHA-256: `DA3CCA1316ED7CD64EB08EC8FD85CF9E344E706611F1024DFB9CE9A943291650`
+**Current Owner-approved governing revision: 2026-12-30 / governance reconciliation 4 (customer experience first)**
+- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2026-12-30-r4.md`
+- SHA-256: `71864F391BE12FE3315A79847B6EA488B7299960EB7A7F3D9238BFAB38826FD5`
+- r4 adds P0 Customer Experience First + conditional release-custody return (rev 3, sha 04E22446…).
+  Historical: r2 file `AGENTS-2026-12-30-r2.md` (DA3CCA13…), r1 file `AGENTS-2026-12-30-r1.md`
+  (4386FF6F…), r3 sha `04E22446540CE586D740AFC0F59AF9487A56B5590DCAFA9E762854C24050CCFB`
+  (preserved by its prior canonical record; r4 states the hash).
 - Prior revision preserved as historical evidence: `docs/governance/AGENTS-2026-12-30-r1.md`
   (2026-12-30 / governance reconciliation 1, SHA-256 `4386FF6F…351E1`) — superseded, not active.
 - r2 adds the mandatory Replica benchmark-to-delivery loop (adopt/adapt/defer-with-disposition/reject
