@@ -23,3 +23,9 @@ conflict + status. NOT complete until the installed application demonstrates the
 - Application-code items G-1..G-7: OPEN on RC25 line; none shipped in the held RC24 artifact.
 - Not delivered/claimed: installed application demonstration + PAIGE-authored results (blocked by
   RC24 installation hold pending Codex Receiving 90 workspace composition + continuity gate).
+
+
+## Follow-ups from the 06:39Z receiving review (Codex/Coordinator) - next governance pass
+- On current RC25+ line: ordinary non-Git file writes still denied at ask.rs:12026-28; lacks multi-folder project_connections binding. Preserve the binding; keep Git-specific requirements only for Git effects; ordinary business (non-Git) folder write support is a next-pass convergence item.
+- G-6 harness: include manual API model contexts (openrouter-direct / opencode-go / omniroute) in governance_snapshot contexts next extension.
+- After Codex completes its remediation + handback: compose codex/ant195-native-title-95 (title sync + native Work migration correction + governance fbb20e5 import) onto RC25+ line by rebase; AskPaige.tsx title synchronization and native Work migration regression surfaces remain Codex's reserved narrow correction until handback.
