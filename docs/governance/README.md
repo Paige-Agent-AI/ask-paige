@@ -1,8 +1,9 @@
 # Governing instructions source of truth (AskPAIGE)
 
-**Current Owner-approved governing revision: 2026-12-30 / governance reconciliation 5 (resource stewardship)**
-- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2026-12-30-r5.md`
-- SHA-256: `75E60DA8FC778EE5CC3CF9D11AE4C7F612A7710AE59B9027099F1CC0245C2CC4`
+**Current Owner-approved governing revision: 2026-12-31 / governance reconciliation 6 (delivery catch-up and release custody)**
+- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2026-12-31-r6.md`
+- SHA-256: `48A7222FD002D04C6CA56E911389A6FD1828402FE49C2016A8AFD09D513A4FED`
+- r6 adds the Dec 31 delivery catch-up directive: OpenCode sole coordinated installer; custody returned regardless of Codex install; backlog reconciliation. Historical copies: r5 (75E60DA8…), r4 (71864F39…), r2 (DA3CCA13…), r1 (4386FF6F…); r3 sha 04E22446….
 - Historical copies: r4 `AGENTS-2026-12-30-r4.md` (71864F39…), r2 (DA3CCA13…), r1 (4386FF6F…); r3 sha 04E22446… recorded by r4.
 - r4 adds P0 Customer Experience First + conditional release-custody return (rev 3, sha 04E22446…).
   Historical: r2 file `AGENTS-2026-12-30-r2.md` (DA3CCA13…), r1 file `AGENTS-2026-12-30-r1.md`
