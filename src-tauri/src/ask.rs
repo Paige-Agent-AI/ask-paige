@@ -3717,8 +3717,18 @@ fn scoped_history(chat: &crate::chats::Chat, model: &ModelCandidate, root: Optio
         let bound_turn = project && chat.bound_at(chat.messages.len()-remaining.len()-2)
             && !chat.workflow_runs.iter().any(|run|run.turn_id==id)
             && chat.recorded_turn_ids.iter().filter(|t|t.as_str()==id).count()==1;
-        let discovery = bound_turn && !continuing
-            && crate::continuation::read_exchange(&events,model,&chat.specialists,root?);
+        // Keep the authored conversation. Raw source payloads use explicit evidence selection.
+        let projectless_web_scope = !project && !continuing
+            && model.gateway == GatewayId::Sovereign.key()
+            && crate::gateway::is_sovereign_qualified(&model.id)
+            && events.iter().any(|e| e.kind == "tool_start")
+            && chat.recorded_turn_ids.iter().filter(|t| t.as_str() == id).count() == 1;
+        let discovery = (bound_turn && !continuing
+            && crate::continuation::read_exchange(&events,model,&chat.specialists,root?))
+            || (projectless_web_scope && crate::continuation::model_web_exchange(&events,model));
+        if discovery && events.iter().any(|e| e.kind == "tool"
+            && matches!(e.tool.as_str(), crate::web_search::READ_TOOL | crate::web_search::SEARCH_TOOL))
+            && events.last()?.summary != truncate(&reply.text, 200) { return None; }
         let named_reply = discovery && events.last()?.kind == "handoff";
         // Local lookups stay visible but their arguments, results and receipts
         // never become implicit model input. No bridging other model lanes.
@@ -7387,6 +7397,77 @@ mod route12_tests {
         assert_eq!(checked(&named).unwrap(),expected);
         named["specialists"]=json!([]);
         assert!(checked(&named).is_none());
+    }
+
+    #[test]
+    fn scoped_model_web_history_reopens_without_replaying_tool_payloads() {
+        use serde_json::json;
+
+        let id = SOVEREIGN_CHAT[0];
+        let model = roster("sovereign", &[id], true).1.remove(0);
+        let event = |kind, tool: &str, outcome, details: serde_json::Value| json!({
+            "timestamp":1,"turn_id":"lookup","kind":kind,"tool":tool,"outcome":outcome,
+            "gateway":"sovereign","model":id,"actor":"agent",
+            "summary":if tool == "final_answer" { "I found a table." } else { "fixture" },
+            "details":details.to_string()
+        });
+        let saved = json!({
+            "id":"test","title":"Test","created_at":1,"updated_at":1,"archived":false,
+            "recorded_turn_ids":["lookup"],
+            "messages":[
+                {"role":"user","text":"Find the publisher's table.","turn_id":"lookup"},
+                {"role":"assistant","text":"I found a table.","turn_id":"lookup","gateway":"sovereign","model":id}
+            ],
+            "execution":[
+                event("model_turn","select_model","selected",json!({})),
+                event("model_turn","model_round","tools_returned",json!({"returned_tool_calls":1,"finish_reason":"tool_calls"})),
+                event("tool_start","search_public_web","started",json!({"call_id":"search"})),
+                event("tool","search_public_web","ok",json!({"untrusted_data":true,"pages_read":0,"results":["untrusted search payload"]})),
+                event("model_turn","model_round","tools_returned",json!({"returned_tool_calls":1,"finish_reason":"tool_calls"})),
+                event("tool_start","read_public_url","started",json!({"call_id":"read"})),
+                event("tool","read_public_url","ok",json!({"untrusted_data":true,"url":"https://example.com/","text":"untrusted exact source payload"})),
+                event("model_turn","model_round","answered",json!({"returned_tool_calls":0,"finish_reason":"stop"})),
+                event("model_turn","final_answer","complete",json!({}))
+            ]
+        });
+        let parse = |value: &serde_json::Value| -> crate::chats::Chat {
+            serde_json::from_str(&value.to_string()).unwrap()
+        };
+        let expected = vec![json!({"role":"user","content":"Find the publisher's table."}),
+            json!({"role":"assistant","content":"I found a table."})];
+        for root in [None, Some("work")] {
+            let mut fixture = saved.clone();
+            if let Some(root) = root {
+                fixture["project_roots"] = json!([root]);
+                fixture["project_bound_from"] = json!(0);
+            }
+            assert_eq!(scoped_history(&parse(&fixture), &model, root), Some(expected.clone()));
+            let mut honest_failure = fixture.clone();
+            honest_failure["execution"][6]["outcome"] = json!("error");
+            honest_failure["execution"][6]["details"] = json!(r#"{"error":"Public source unavailable"}"#);
+            assert_eq!(scoped_history(&parse(&honest_failure), &model, root), Some(expected.clone()));
+            for (index, key, value) in [
+                (3,"gateway",json!("other")), (5,"details",json!(r#"{"call_id":"search"}"#)),
+                (6,"tool",json!("write_file")), (7,"outcome",json!("tools_returned")),
+                (6,"details",json!("malformed")), (8,"summary",json!("an unrelated answer")),
+                (7,"details",json!(r#"{"returned_tool_calls":0,"finish_reason":"length"}"#)),
+            ] {
+                let mut changed = fixture.clone();
+                changed["execution"][index][key] = value;
+                assert!(scoped_history(&parse(&changed), &model, root).is_none(), "{index} {key}");
+            }
+            let mut duplicate = parse(&fixture);
+            duplicate.recorded_turn_ids.push("lookup".into());
+            assert!(scoped_history(&duplicate, &model, root).is_none());
+            let mut other_model = model.clone();
+            other_model.id = "different-model".into();
+            assert!(scoped_history(&parse(&fixture), &other_model, root).is_none());
+            if let Some(root) = root {
+                assert!(scoped_history(&parse(&fixture), &model, Some("other-root")).is_none());
+                fixture["project_bound_from"] = json!(2);
+                assert!(scoped_history(&parse(&fixture), &model, Some(root)).is_none());
+            }
+        }
     }
 
     #[test]

@@ -13,6 +13,23 @@ pub(crate) fn read_exchange(
     roster: &[crate::team::Member],
     root: &str,
 ) -> bool {
+    checked_read_exchange(events, model, roster, root, false)
+}
+
+pub(crate) fn model_web_exchange(
+    events: &[&crate::chats::ExecutionEvent],
+    model: &ModelCandidate,
+) -> bool {
+    checked_read_exchange(events, model, &[], "", true)
+}
+
+fn checked_read_exchange(
+    events: &[&crate::chats::ExecutionEvent],
+    model: &ModelCandidate,
+    roster: &[crate::team::Member],
+    root: &str,
+    web_only: bool,
+) -> bool {
     let [first, middle @ .., last] = events else { return false };
     if first.kind != "model_turn" || first.tool != "select_model" || first.outcome != "selected"
         || first.actor != "agent" || events.iter().any(|e| e.gateway != model.gateway || e.model != model.id) {
@@ -33,7 +50,7 @@ pub(crate) fn read_exchange(
                     && d["slug"] == m.slug && d["name"] == m.name)
     };
     if analyst {
-        if !handoff(last, "replied") { return false; }
+        if web_only || !handoff(last, "replied") { return false; }
     } else if actor != "agent" || last.kind != "model_turn" || last.tool != "final_answer"
         || last.outcome != "complete" { return false; }
 
@@ -43,9 +60,11 @@ pub(crate) fn read_exchange(
     let mut outstanding = 0;
     let mut answered = false;
     let mut rounds = 0;
+    let mut used_web = false;
+    let mut web_rounds_match = true;
     for e in middle {
         if answered { return false; }
-        if e.kind == "context" && e.tool == "skill" && e.outcome == "applied"
+        if !web_only && e.kind == "context" && e.tool == "skill" && e.outcome == "applied"
             && e.actor == "agent" && rounds == 0 {
             let Ok(d) = serde_json::from_str::<Value>(&e.details) else { return false };
             if d["selection"] != "automatic" || !matches!(d["skill_id"].as_str(),
@@ -57,33 +76,55 @@ pub(crate) fn read_exchange(
             continue;
         }
         if !assigned || e.actor != actor { return false; }
+        let public_web_tool = !analyst && matches!(e.tool.as_str(),
+            crate::web_search::READ_TOOL | crate::web_search::SEARCH_TOOL);
         match (e.kind.as_str(), e.tool.as_str(), e.outcome.as_str()) {
             ("model_turn", "model_round", outcome) if pending.is_none() && outstanding == 0 => {
                 let Ok(d) = serde_json::from_str::<Value>(&e.details) else { return false };
                 let Some(count) = d["returned_tool_calls"].as_u64() else { return false };
                 rounds += 1;
+                web_rounds_match &= matches!((outcome, d["finish_reason"].as_str()),
+                    ("answered", Some("stop")) | ("tools_returned", Some("tool_calls")));
                 match (outcome, count) {
                     ("answered", 0) => answered = true,
                     ("tools_returned", 1..) => outstanding = count,
                     _ => return false,
                 }
             }
-            ("tool_start", name, "started") if outstanding > 0 && pending.is_none() && matches!(name,
+            ("tool_start", name, "started") if outstanding > 0 && pending.is_none() &&
+                (public_web_tool || (!web_only && matches!(name,
                 "list_files" | "search_files" | "read_file" | "git_status" | "git_log" | "git_diff" |
-                "git_branches" | "git_worktrees" | "capabilities_status" | "read_acceptance_register") => {
+                "git_branches" | "git_worktrees" | "capabilities_status" | "read_acceptance_register"))) => {
                 let Ok(d) = serde_json::from_str::<Value>(&e.details) else { return false };
                 let Some(id) = d["call_id"].as_str().filter(|s| !s.trim().is_empty()) else { return false; };
                 if !ids.insert(id.to_owned()) { return false; }
+                used_web |= public_web_tool;
                 pending = Some(name);
             }
             ("tool", name, "ok" | "error") if pending == Some(name) => {
+                if public_web_tool && !model_web_result_receipt(name, &e.outcome, &e.details) {
+                    return false;
+                }
                 pending = None;
                 outstanding -= 1;
             }
             _ => return false,
         }
     }
-    answered
+    answered && (!web_only || used_web) && (!used_web || web_rounds_match)
+}
+
+fn model_web_result_receipt(name: &str, outcome: &str, details: &str) -> bool {
+    if details.len() > 24_000 { return false; }
+    let Ok(value) = serde_json::from_str::<Value>(details) else { return false; };
+    let has_text = |field: &str| value[field].as_str().is_some_and(|text| !text.trim().is_empty());
+    if outcome == "error" { return has_text("error"); }
+    if value["untrusted_data"] != true { return false; }
+    match name {
+        crate::web_search::SEARCH_TOOL => value["pages_read"] == 0 && value["results"].is_array(),
+        crate::web_search::READ_TOOL => has_text("url") && has_text("text"),
+        _ => false,
+    }
 }
 
 // Local connector results and specialist assignments must stay in their own

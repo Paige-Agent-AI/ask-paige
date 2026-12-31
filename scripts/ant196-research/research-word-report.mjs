@@ -31,7 +31,7 @@ function plain(value) {
     .trim().replace(/^[#|\u0060]+/u, marker => '› ' + marker);
 }
 
-function display(field) {
+export function displayResearchReportField(field) {
   if (field.status !== 'verified') return gapLabels[field.status] ?? 'No verified value';
   if (field.type !== 'usd_cents') return plain(field.verifiedValue);
   const cents = BigInt(field.verifiedValue);
@@ -55,7 +55,7 @@ function citation(observation, input, inventory, sources) {
 // The caller supplies the selected outcome and admission from the existing Work
 // dispatcher. Its artifact handler must still check current access and persist the
 // projection alongside its own native creation/readback receipt.
-export function prepareResearchWordReport(outcome, body, admission,
+export function prepareCitedResearch(outcome, body, admission,
   { withheldValues = [], previousEvidenceDigest = null } = {}) {
   const modelInput = verifyResearchModelBody(outcome, body, admission, withheldValues);
   const input = researchAnalysisInput(outcome, withheldValues);
@@ -65,28 +65,18 @@ export function prepareResearchWordReport(outcome, body, admission,
   const inventory = new Map(input.sources.map(source => [source.id, source]));
   const sources = {};
   const title = Array.from(plain(outcome.title)).slice(0, 120).join('').trim() || 'Research assessment';
-  const lines = ['# ' + title, 'Evidence assessed on ' + input.asOf + '. Dates in Sources are publication dates.'];
   const subjects = input.subjects.map(subject => {
     const hasRequiredGap = subject.fields.some(field => field.required && field.status !== 'verified');
     const readiness = hasRequiredGap && subject.readiness === 'ready_for_review'
       ? 'needs_evidence' : subject.readiness;
-    lines.push('## ' + plain(subject.title), readinessLabels[readiness]);
     const fields = subject.fields.map(field => {
       const observations = field.observations.map(observation => ({
         ...observation,
         citationId: field.status === 'verified' && observation.state === 'verified'
           ? citation(observation, input, inventory, sources) : null,
       }));
-      const markers = [...new Set(observations.map(observation => observation.citationId).filter(Boolean))]
-        .map(id => '[' + id + ']');
-      if (field.status === 'verified' && !markers.length) {
+      if (field.status === 'verified' && !observations.some(observation => observation.citationId)) {
         throw new Error('The verified finding has no admitted source citation.');
-      }
-      const text = [plain(field.label), display(field)].join(' · ');
-      lines.push('- ' + [text, ...markers].join(' '));
-      if (field.alternatives.length) {
-        lines.push('- Sources to check for ' + plain(field.label) + ' · ' +
-          field.alternatives.map(source => plain(source.label)).join(', '));
       }
       return { ...field, observations };
     });
@@ -98,9 +88,28 @@ export function prepareResearchWordReport(outcome, body, admission,
   const manifest = { version: 1, title, modelInput, assessedOn: input.asOf,
     previousDigest: input.previousDigest, revisionChanges: input.revisionChanges ?? [],
     subjects, sources };
-  const manifestSha256 = digest(manifest);
-  lines.push('## Evidence record', 'Evidence version · ' + input.evidenceDigest);
-  if (input.previousDigest) lines.push('Prior evidence version · ' + input.previousDigest);
+  return { sources, manifest, manifestSha256: digest(manifest) };
+}
+
+export function prepareResearchWordReport(outcome, body, admission, options) {
+  const { sources, manifest, manifestSha256 } = prepareCitedResearch(outcome, body, admission, options);
+  const lines = ['# ' + manifest.title,
+    'Evidence assessed on ' + manifest.assessedOn + '. Dates in Sources are publication dates.'];
+  for (const subject of manifest.subjects) {
+    lines.push('## ' + plain(subject.title), readinessLabels[subject.readiness]);
+    for (const field of subject.fields) {
+      const markers = [...new Set(field.observations.map(observation => observation.citationId).filter(Boolean))]
+        .map(id => '[' + id + ']');
+      const text = [plain(field.label), displayResearchReportField(field)].join(' · ');
+      lines.push('- ' + [text, ...markers].join(' '));
+      if (field.alternatives.length) {
+        lines.push('- Sources to check for ' + plain(field.label) + ' · ' +
+          field.alternatives.map(source => plain(source.label)).join(', '));
+      }
+    }
+  }
+  lines.push('## Evidence record', 'Evidence version · ' + manifest.modelInput.evidenceDigest);
+  if (manifest.previousDigest) lines.push('Prior evidence version · ' + manifest.previousDigest);
   lines.push('Citation record SHA-256 · ' + manifestSha256);
   const markdown = lines.join('\n') + '\n';
   if (lines.length > 49 || Buffer.byteLength(markdown, 'utf8') > 12_000) {

@@ -96,6 +96,77 @@ test('Work-owned delivery references remain visible after a baseline advances wi
     [history[0], history[0]]), /prior delivery receipt does not match/);
 });
 
+function changedAward() {
+  const first = opportunityFixture();
+  const original = prepareOpportunityReview(first.watch, first.objective);
+  const revision = opportunityFixture('opportunity-award-revised');
+  revision.watch.baseline = { outcome: original.outcome, completedAtMs: first.watch.occurrence.completedAtMs };
+  revision.watch.occurrence.kind = 'schedule';
+  revision.watch.occurrence.completedAtMs += 3_600_000;
+  const award = revision.watch.run.observations.find(item => item.recordId === 'rapid-access' && item.field === 'award');
+  const { receipt } = revision.watch.run.reads.find(item => item.sourceId === award.sourceId);
+  const details = JSON.parse(receipt.details);
+  details.text = details.text.replace(award.quote, 'Published amount: 30003.99');
+  details.text_sha256 = createHash('sha256').update(details.text, 'utf8').digest('hex');
+  details.retrieved_at_ms += 3_600_000;
+  receipt.timestamp += 3_600_000;
+  receipt.details = JSON.stringify(details);
+  award.quote = 'Published amount: 30003.99';
+  return revision;
+}
+
+test('opportunity review shows a verified below-minimum change with both evidence versions', () => {
+  const { watch, objective } = changedAward();
+  const atMinimum = [{ field: 'rapid-access/award', unit: 'USD', minimum: 300 }];
+  const eligible = prepareOpportunityReview({ ...watch, minimumChanges: atMinimum }, objective);
+  const observed = row(eligible, 'rapid-access').currentFindings.find(finding => finding.field === 'rapid-access/award');
+  const aboveChange = [{ ...atMinimum[0], minimum: 301 }];
+  const review = prepareOpportunityReview({ ...watch, minimumChanges: aboveChange }, objective);
+  const rapid = row(review, 'rapid-access');
+  assert.deepEqual(rapid.changesBelowMinimum, [{ ...observed, minimum: 301 }]);
+  assert.deepEqual(rapid.currentFindings, []);
+  assert.deepEqual(rapid.previousDeliveries, []);
+  assert.ok(row(review, 'document-accessibility-procurement').unresolved.length);
+  assert.equal(rapid.rank, row(eligible, 'rapid-access').rank);
+  assert.equal(review.decision.evidenceDigest, eligible.decision.evidenceDigest);
+  assert.notEqual(review.decision.digest, eligible.decision.digest);
+  assert.match(review.brief, /\n\n### Verified changes below your notification minimum\n\n/);
+  assert.match(review.brief, /Published amount · \$30000\.99 → \$30003\.99 · Minimum change \$3\.01/);
+  assert.ok(review.brief.includes('[Earlier 2026-12-30T14:59:59.999Z · rapid-access-announcement@195](<https://rapid-access.example.org/notice>)'));
+  assert.ok(review.brief.includes('[Current 2026-12-30T15:59:59.999Z · rapid-access-announcement@195](<https://rapid-access.example.org/notice>)'));
+  assert.ok(review.brief.includes('Maximum award per recipient · 2027 funding cycle · Synthetic district · USD'));
+
+  const [header, ...watchRows] = review.worksheets.watchChanges;
+  assert.deepEqual(watchRows.map(cells => cells[header.indexOf('Evidence version')]), ['Earlier', 'Current']);
+  assert.deepEqual(watchRows.map(cells => cells[header.indexOf('Amount (stored)')]), [3000099, 3000399]);
+  assert.ok(watchRows.every(cells => cells[header.indexOf('Minimum change (stored)')] === 301));
+  assert.ok(watchRows.every(cells => cells[header.indexOf('Stored units')] === 'USD cents'));
+  assert.deepEqual(watchRows.map(cells => cells[header.indexOf('Amount (exact display)')]), ['$30000.99', '$30003.99']);
+  assert.ok(watchRows.every(cells => cells[header.indexOf('Minimum change (exact display)')] === '$3.01'));
+  assert.deepEqual(watchRows.map(cells => cells[header.indexOf('Original read SHA-256')]),
+    [observed.previousEvidence[0].readSha256, observed.evidence[0].readSha256]);
+  assert.deepEqual(review.worksheets.priorities[0], eligible.worksheets.priorities[0]);
+  assert.deepEqual(review.worksheets.evidence, eligible.worksheets.evidence);
+  assert.deepEqual(review.worksheets.assignments, eligible.worksheets.assignments);
+  assert.equal(eligible.worksheets.watchChanges, undefined);
+  const { model, messages, admission } = capture(review);
+  assert.equal(verifyOpportunityModelBody(review, JSON.stringify({ model, messages }), admission).decisionDigest,
+    review.decision.digest);
+  const modified = structuredClone(review);
+  row(modified, 'rapid-access').changesBelowMinimum[0].minimum = 300;
+  assert.throws(() => verifyOpportunityModelBody(modified, JSON.stringify({ model, messages }), admission),
+    /does not match/);
+
+  const delivered = prepareOpportunityReview({ ...watch, minimumChanges: aboveChange }, objective, [{
+    workId: watch.run.workId, findingId: observed.id, field: observed.field,
+    deliveredAtMs: watch.occurrence.completedAtMs - 1, receiptId: 'published-amount-notification',
+  }]);
+  assert.deepEqual(row(delivered, 'rapid-access').currentFindings, []);
+  assert.equal(row(delivered, 'rapid-access').changesBelowMinimum, undefined);
+  assert.equal(delivered.worksheets.watchChanges, undefined);
+  assert.equal(row(delivered, 'rapid-access').previousDeliveries[0].receiptId, 'published-amount-notification');
+});
+
 test('written brief and typed worksheet use exact verified figures, source versions and blank unknowns', () => {
   const { watch, objective } = opportunityFixture();
   const result = prepareOpportunityReview(watch, objective);

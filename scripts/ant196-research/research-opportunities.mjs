@@ -142,6 +142,7 @@ function deliveryReferences(watchInputs, deliveryHistory) {
 
 function reviewContext(review, history, recordId) {
   const belongs = entry => entry.field.startsWith(recordId + '/');
+  const changesBelowMinimum = review.changesBelowMinimum?.filter(belongs);
   const delivered = new Map([...history.values()].filter(belongs).map(entry => [entry.id, entry]));
   for (const entry of review.previouslyDelivered.filter(belongs)) {
     if (!delivered.has(entry.id)) delivered.set(entry.id, entry);
@@ -150,6 +151,7 @@ function reviewContext(review, history, recordId) {
     currentFindings: review.notificationCandidates.filter(belongs),
     previousDeliveries: [...delivered.values()],
     unresolved: review.refresh.filter(belongs),
+    ...(changesBelowMinimum?.length && { changesBelowMinimum }),
   };
 }
 
@@ -245,8 +247,10 @@ export function prepareOpportunityReview(watchInputs, objective, deliveryHistory
   return { outcome, decision, brief: renderOpportunityBrief(decision), worksheets: opportunityWorkbookRows(decision) };
 }
 
-function cited(proof) {
-  return (proof?.evidence ?? []).map(entry => '[' + safeResearchText(entry.ref) + '](<' + entry.url + '>)').join(', ');
+function cited(proof, version = '') {
+  return (proof?.evidence ?? []).map(entry =>
+    '[' + (version ? version + ' ' + safeResearchText(entry.retrievedAt) + ' · ' : '') +
+    safeResearchText(entry.ref) + '](<' + entry.url + '>)').join(', ');
 }
 
 function renderOpportunityBrief(decision) {
@@ -284,6 +288,17 @@ function renderOpportunityBrief(decision) {
     lines.push('- Current findings · ' + row.currentFindings.length +
       ' · Previously delivered · ' + row.previousDeliveries.length +
       ' · Unresolved watch fields · ' + row.unresolved.length);
+    if (row.changesBelowMinimum) {
+      lines.push('', '### Verified changes below your notification minimum', '');
+      for (const change of row.changesBelowMinimum) {
+        const value = amount => safeResearchText(displayResearchField({ type: change.type, value: amount }));
+        lines.push('- ' + safeResearchText(change.label) + ' · ' + value(change.previousValue) +
+          ' → ' + value(change.currentValue) + ' · Minimum change ' + value(change.minimum) + ' · ' +
+          DIMENSIONS.map(role => safeResearchText(change.comparisonContext[role])).join(' · ') + ' · ' +
+          cited({ evidence: change.previousEvidence }, 'Earlier') + ', ' + cited(change, 'Current'));
+      }
+      lines.push('');
+    }
     for (const field of row.proposedAssignment?.fields ?? []) {
       lines.push('- Recheck ' + safeResearchText(field.key) + ' · ' + safeResearchText(field.state.replaceAll('_', ' ')));
     }
@@ -302,6 +317,10 @@ function opportunityWorkbookRows(decision) {
   const evidence = [['Opportunity', 'Field', 'State', 'Field type', 'Verified value', 'Reference', 'Source URL',
     'Published', 'Retrieved UTC', 'Original read SHA-256', 'Exact source excerpt']];
   const assignments = [['Opportunity', 'Proposed assignment', 'Next action', 'Unresolved fields']];
+  const watchChanges = [['Opportunity', 'Field', 'Finding ID', 'Evidence version', 'Amount (stored)', 'Stored units',
+    'Minimum change (stored)', 'Comparison basis', 'Reporting period', 'Geography', 'Comparison unit', 'Reference',
+    'Source URL', 'Published', 'Retrieved UTC', 'Original read SHA-256', 'Acquisition turn', 'Consuming turn',
+    'Excerpt start (UTF-16)', 'Excerpt end (UTF-16)', 'Amount (exact display)', 'Minimum change (exact display)']];
   for (const row of decision.rows) {
     priorities.push([row.rank, row.title, row.state,
       row.deadline.days === null ? null : row.deadline.proof.value, row.deadline.days,
@@ -326,8 +345,24 @@ function opportunityWorkbookRows(decision) {
           entry.publishedOn, entry.retrievedAt, entry.readSha256, entry.exactExcerpt]);
       }
     }
+    for (const change of row.changesBelowMinimum ?? []) {
+      const { basis, period, geography, unit } = change.comparisonContext;
+      const storedUnit = change.type === 'usd_cents' ? 'USD cents' : unit;
+      for (const [version, amount, sources] of [
+        ['Earlier', change.previousValue, change.previousEvidence],
+        ['Current', change.currentValue, change.evidence],
+      ]) {
+        for (const entry of sources) {
+          watchChanges.push([row.title, change.label, change.id, version, amount, storedUnit, change.minimum,
+            basis, period, geography, unit, entry.ref, entry.url, entry.publishedOn, entry.retrievedAt,
+            entry.readSha256, entry.acquisitionTurnId, entry.consumingTurnId, entry.startUtf16, entry.endUtf16,
+            String(displayResearchField({ type: change.type, value: amount })),
+            String(displayResearchField({ type: change.type, value: change.minimum }))]);
+        }
+      }
+    }
   }
-  return { priorities, evidence, assignments };
+  return { priorities, evidence, assignments, ...(watchChanges.length > 1 && { watchChanges }) };
 }
 
 export function opportunityResearchInput(result) {
