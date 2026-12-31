@@ -286,3 +286,17 @@ Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Ado
 - Break experiments 4/4 armed with byte-exact restores: (a) sovereign web allowlist removal -> governance_mandate_cases FAILED; (b) non-Git relaxation revert -> authorized_non_git_... FAILED; (c) project binding switch refusal -> Codex upgrade_legacy_chat_and_reopen_with_two_projects FAILED; (d) binding-refresh call neuter -> commit_binding_refresh_is_wired... FAILED.
 - Notes: attach_project active-workflow refusal + Build-only write guard lack direct test (low risk, follow-up); chat_pin_workspace_for_turn dead-code shim; scripts/ant195-release/test-continuity.mjs stale host pin (5906dc97 vs live 76254593) non-blocking follow-up; test-security-config 43/44 (no built exe); 10 pre-existing warnings.
 - RC26 dual-lane build launched 11:39 ET on rev 799787a (code identical to c1ce450; docs commit after). Watch armed.
+
+
+## AGENT IDENTITY CHECK-IN (Agent Identity & Activity Accountability Standard, Dec 31 2026)
+- Agent name: OpenCode (overall engineering/release lead)
+- Permanent Agent ID: PAIGE-AP-LEAD-BCFAD6AE-1D99-41F7-8419-0328762068B7
+- Current execution ID: EXEC-20261231T164454Z-b210c6a2 (session ses_d4785c003ffdTuSgBB6O9Wqeij)
+- Current date/time: 2026-12-31 11:44:54 ET / 16:44:54Z
+- Current activity status: ACTIVE - RC26 dual-lane build (release+test) compiling from composed candidate 799787a (code c1ce450); identity registration + check-in
+- Current assignment: delivery catch-up / sole coordinated installer (governance r6); backlog composition + qualification + installation of next eligible release
+- Last completed action and timestamp: verifier SAFE verdict recorded + RC26 build launched - 11:39 ET / 16:39Z (commit d3e93ce)
+- Evidence or revision: composed c1ce450 (independent verification 483 passed/0 failed/2 ignored; 4/4 break-experiments); build rev 799787a; guard promote.ps1 76254593..., continuity.mjs 35754F89...; governing r6 48A7222F...4FED; registry custody/AGENT-IDENTITY-REGISTRY.md + docs/AGENT-IDENTITY-REGISTRY.md
+- Outstanding dependencies: RC26 build completion; unified continuity gate JSON + evidence artifacts + independent review report hash; Codex handback comment lag; non-blocking follow-ups (attach-refusal test, host-pin test refresh, chat_pin shim); storage 29.4 GiB; WDI wiring backlog
+- Next authorized action: on build completion capture both lanes' evidence -> stage RC26 in Z2 custody -> write rung-labeled release record + unified PREINSTALL-CONTINUITY-GATE.json -> owner promote command -> post-install probe + PAIGE-authored acceptance
+- Next expected checkpoint: RC26 build completion (~17:05-17:25Z) or 60-min active checkpoint 17:44Z, whichever first
