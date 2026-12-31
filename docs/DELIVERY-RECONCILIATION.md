@@ -141,3 +141,35 @@ Reconciliation result (verified file:line at 3f868b7/40c6951):
 - Owner INSTALLATION HOLD (ANT-195 00:50:33Z): RC24 (0ec1087) predates the folder-selection/multi-project correction (Coordinator triage 00:14:50Z; workspace90/Receiving 90 composition 89e63b3c review-only). The earlier RC24 'SAFE TO PROMOTE' verdict is WITHDRAWN AS AN INSTALLATION DISPOSITION; narrower delta-verification credit retained.
 - promote.ps1 ARMED: hash 4DCC1D22... (was A110F9AB...): fail-closed refusal on INSTALLATION-HOLD.txt or missing/mismatched PREINSTALL-CONTINUITY-GATE.json (exact staged artifact digest, PASS, pack, cases, independent review). Contract: ops/INSTALLATION-GUARD.md. Hold marker: custody/ZONES/RC24/INSTALLATION-HOLD.txt.
 - RC24 stage row: RC24 = HELD candidate (built, not installed) — installation requires the corrected candidate + exact-candidate continuity gate PASS + owner promote.
+
+
+## Update 2026-12-31 ~03:5xZ — Codex remediation staging (RC25/25b/25c), custody handover checklist, guard coordination
+
+- INVENTORY: Codex end-to-end remediation/installation lane staged RC25 (340ADF84…, 01:50Z), RC25b
+  (3E32D7E1…, 02:13Z), RC25c (4CB54117…, 02:56Z) into Z2 custody (ledger stage entries only).
+  Mainline remains RC23 (860CDF42…); nothing promoted yet. Receiving-90 packet:
+  workspace-a21cc6886ccb.patch (supersedes 89e63b3c/596e7fa6) + after-workspace-197.patch +
+  guard-4b6e5b54ae6e.patch; intake README in Codex docs/receiving90.
+- GUARD STATE: ops/promote.ps1 = 5906DC97 (my evidence-verification gate: hold, continuity-gate JSON,
+  governing revision, instruction reconciliation, evidence artifacts, required_checks, independent
+  review report hash). RC25/25b/25c carry no PREINSTALL-CONTINUITY-GATE.json → promote would REFUSE.
+  Coordination note posted on ANT-195: gate schema must be emitted by Codex's continuity/native
+  pack verifier and reconciled by the release custodian into the ONE promotion script (do not run
+  competing guards; do not let a candidate stall on a missing artifact).
+- CUSTODY HANDOVER CHECKLIST (Codex temporary remediation/installation delegation → OpenCode,
+  execute at handover):
+  1. Receiving 90/workspace90: verify SHA256SUMS; apply composition on a clean 0ec1087 base per
+     README (workspace-a21cc6886ccb once → after-workspace-197 once → guard-4b6e5b54ae6e once;
+     ask.rs LF digest 42003f3b…; reject 4063e5ba); run suites; merge into RC25 line.
+  2. promote.ps1 single-mechanism reconciliation: Codex Assert-Continuity (continuity.mjs sha-pinned,
+     native_pack_sha256) + 5906DC97 evidence gate → ONE script; preserve hold/packaging/approval/
+     backup/ledger/process/relay/credential controls.
+  3. Candidate identity: exact staged SHA, PACKAGING-EVIDENCE, gate JSON, independent review report
+     hash — all verified before any promotion.
+  4. Authority handover record in register + ANT-195: delegation ended; OpenCode resumes release
+     integration, qualification, installation and live verification.
+  5. Model Ops coordination: intelligence continuity through the update (relay/anchor/serving
+     unaffected; post-install health).
+  6. Post-install probe + PAIGE-authored operational outcomes (six-stage ledger updated).
+- My governance/application-code work continues in parallel: rev-gov-wt (G-1..G-5) and
+  rev-gov-harness (G-6) in flight → RC25+ line.
