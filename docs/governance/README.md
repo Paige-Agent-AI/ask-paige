@@ -1,8 +1,12 @@
 # Governing instructions source of truth (AskPAIGE)
 
-**Current Owner-approved governing revision: 2026-12-30 / governance reconciliation 1**
-- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2026-12-30-r1.md`
-- SHA-256: `4386FF6FE6F336686EBA312008947A7829E25135FB1CB9A0CC677AC5F93551E1`
+**Current Owner-approved governing revision: 2026-12-30 / governance reconciliation 2 (Replica-to-delivery)**
+- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2026-12-30-r2.md`
+- SHA-256: `DA3CCA1316ED7CD64EB08EC8FD85CF9E344E706611F1024DFB9CE9A943291650`
+- Prior revision preserved as historical evidence: `docs/governance/AGENTS-2026-12-30-r1.md`
+  (2026-12-30 / governance reconciliation 1, SHA-256 `4386FF6F…351E1`) — superseded, not active.
+- r2 adds the mandatory Replica benchmark-to-delivery loop (adopt/adapt/defer-with-disposition/reject
+  with evidence; measured benefit; six-stage + four-rung records; no separate queue).
 - Origin on this workstation: `C:\Users\tonig\OneDrive\Documents\ChatGPT\AskPAIGE\AGENTS.md`
 - Controlling record: "Ask PAIGE Product Engineering Instructions and Authority v11"
   (linear.app/paigeagentai/document/ask-paige-product-engineering-instructions-and-authority-v11-ccc8f1cf87cc)
