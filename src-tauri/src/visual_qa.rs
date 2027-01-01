@@ -423,7 +423,7 @@ fn retry_visual_test(app: &AppHandle, chat_id: &str, turn_id: &str) -> Result<()
         && event.tool == "run_command" && event.outcome == "awaiting_confirmation").count();
     let call_id = format!("visual-test-{turn_id}-{}", attempt + 1);
     let record = |kind: &str, tool: &str, outcome: &str, summary: &str, details: serde_json::Value| {
-        ChatsStore::record_workflow_decision(chat_id, turn_id, ExecutionEvent {
+        ChatsStore::record_workflow_decision(chat_id, turn_id, ExecutionEvent { attempt: None,
             timestamp: 0, kind: kind.into(), tool: tool.into(), outcome: outcome.into(), summary: summary.into(),
             details: details.to_string(), gateway: String::new(), model: String::new(),
             actor: "unknown".into(), turn_id: Some(turn_id.into()),
@@ -502,7 +502,7 @@ pub async fn workflow_compare_visual(
         if current_hash != hash { return Err("The CSS changed during the comparison.".into()); }
         let changed_pixels = compare(&before, &after)?;
         if after.meta.captured_window { save_capture(&chat_id, &turn_id, &after)?; }
-        ChatsStore::record_workflow_decision(&chat_id, &turn_id, ExecutionEvent {
+        ChatsStore::record_workflow_decision(&chat_id, &turn_id, ExecutionEvent { attempt: None,
             timestamp: 0, kind: "workflow".into(), tool: COMPARE.into(), outcome: "verified".into(),
             gateway: String::new(), model: String::new(),
             summary: "Recorded the Before and After screenshots and measured their pixel differences.".into(),
@@ -561,7 +561,7 @@ mod tests {
     #[test]
     fn retry_requires_the_matching_dispatch_and_a_proven_spawn_failure() {
         use serde_json::json;
-        let event = |kind: &str, outcome: &str, details: serde_json::Value| ExecutionEvent {
+        let event = |kind: &str, outcome: &str, details: serde_json::Value| ExecutionEvent { attempt: None,
             timestamp: 0, kind: kind.into(), tool: "run_command".into(),
             gateway: String::new(), model: String::new(), summary: String::new(),
             outcome: outcome.into(), details: details.to_string(), actor: "unknown".into(), turn_id: None,

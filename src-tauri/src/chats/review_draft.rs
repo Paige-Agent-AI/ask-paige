@@ -424,7 +424,7 @@ mod tests {
         revision: &str,
         event_turn: &str,
     ) -> Result<(String, String), String> {
-        let receipts = [crate::ask::AskReceipt {
+        let receipts = [crate::ask::AskReceipt { attempt: None,
             timestamp: 1001,
             turn_id: event_turn.into(),
             kind: "model_turn".into(),

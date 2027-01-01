@@ -193,7 +193,7 @@ pub(super) fn model_pages(c: &Chat, turn: &str, pos: usize) -> Result<Vec<Resolv
 }
 
 fn from_receipt(read: &ExecutionEvent, turn: &str, model_read: Option<ModelRead>) -> Result<ResolvedPage, String> {
-    let receipt = AskReceipt {
+    let receipt = AskReceipt { attempt: None,
         timestamp: read.timestamp,
         turn_id: turn.to_owned(),
         kind: read.kind.clone(),

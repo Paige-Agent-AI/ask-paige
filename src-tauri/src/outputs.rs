@@ -340,7 +340,7 @@ pub(crate) async fn workflow_reveal_output(
 
 fn decision_event(row: &Output, action: Action) -> ExecutionEvent {
     let outcome = match action { Action::Accept => "accepted", Action::Discard => "discarded" };
-    ExecutionEvent {
+    ExecutionEvent { attempt: None,
         timestamp: 0, turn_id: Some(row.turn_id.clone()), kind: "approval".into(), tool: DECISION.into(),
         gateway: String::new(), model: String::new(), actor: "unknown".into(), outcome: outcome.into(),
         summary: format!("Native dialog confirmed this output was {outcome}. The saved file was unchanged."),

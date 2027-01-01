@@ -662,12 +662,12 @@ pub(crate) fn run(app: &AppHandle, chat: Option<&str>, turn: &str, input: &str, 
             json!({"discovery":found,"elapsed_ms":elapsed_ms}), "ok"),
         Err(error) => (error.clone(), json!({"error":error,"elapsed_ms":elapsed_ms}), "error"),
     };
-    publish_receipt(app, chat, AskReceipt {
+    publish_receipt(app, chat, AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn.into(), kind: "tool".into(), tool: "skills_search".into(),
         gateway: ROUTE.into(), model: String::new(), summary: text.clone(),
         outcome: outcome.into(), details: details.to_string(), actor: default_actor(),
     }, None)?;
-    publish_receipt(app, chat, AskReceipt {
+    publish_receipt(app, chat, AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn.into(), kind: "connector_turn".into(), tool: "final_answer".into(),
         gateway: ROUTE.into(), model: String::new(), summary: text.clone(), outcome: "complete".into(),
         details: String::new(), actor: default_actor(),

@@ -150,7 +150,7 @@ pub(crate) fn run(
     let same_active_chat = || active() && ChatsStore::is_active(chat).unwrap_or(false);
     let mut generation_submitted = false;
     let record = |kind: &str, tool: &str, outcome: &str, text: &str, details: Value, message| {
-        publish_receipt(app, Some(chat), AskReceipt {
+        publish_receipt(app, Some(chat), AskReceipt { attempt: None,
             timestamp: now_ms(), turn_id: turn.into(), kind: kind.into(), tool: tool.into(), gateway: ROUTE.into(),
             model: String::new(), summary: text.into(), outcome: outcome.into(),
             details: details.to_string(), actor: default_actor(),

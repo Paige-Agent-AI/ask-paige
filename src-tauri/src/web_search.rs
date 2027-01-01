@@ -210,12 +210,12 @@ pub(crate) fn run(
     let result = search(query);
     if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
     let (text,details,outcome) = search_evidence(query,result,clock.elapsed().as_millis());
-    publish_receipt(app, chat_id, AskReceipt {
+    publish_receipt(app, chat_id, AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "tool".into(), tool: "web_search".into(),
         gateway: ROUTE.into(), model: String::new(), summary: text.clone(),
         outcome: outcome.into(), details: details.to_string(), actor: default_actor(),
     }, None)?;
-    publish_receipt(app, chat_id, AskReceipt {
+    publish_receipt(app, chat_id, AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "connector_turn".into(), tool: "final_answer".into(),
         gateway: ROUTE.into(), model: String::new(), summary: text.clone(), outcome: "complete".into(),
         details: String::new(), actor: default_actor(),
@@ -740,7 +740,7 @@ fn read_receipt(app: &tauri::AppHandle, chat_id: Option<&str>, turn_id: &str, _u
             if value["truncated"]==true { " (partial page)" } else { "" }), "ok", value.clone()),
         Err(error) => (error.clone(), "error", json!({"elapsed_ms":elapsed_ms})),
     };
-    publish_receipt(app, chat_id, AskReceipt {
+    publish_receipt(app, chat_id, AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "tool".into(), tool: READ_TOOL.into(),
         gateway: READ_ROUTE.into(), model: String::new(), summary: summary.clone(),
         outcome: outcome.into(), details: details.to_string(), actor: default_actor(),
@@ -762,7 +762,7 @@ pub(crate) fn run_read(app: &tauri::AppHandle, chat_id: Option<&str>, turn_id: &
         Err(e) => e.clone(),
     };
     // Don't inject untrusted page markup into assistant history.
-    publish_receipt(app, chat_id, AskReceipt {
+    publish_receipt(app, chat_id, AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id:turn_id.into(), kind:"connector_turn".into(),
         tool:"final_answer".into(), gateway:READ_ROUTE.into(), model:String::new(),
         summary:reply.clone(), outcome:"complete".into(), details:String::new(), actor:default_actor(),
@@ -786,7 +786,7 @@ mod read_tests {
     }
 
     fn saved_public_read(turn_id: &str, details: &Value) -> AskReceipt {
-        AskReceipt {
+        AskReceipt { attempt: None,
             timestamp: now_ms(),
             turn_id: turn_id.into(),
             kind: "tool".into(),

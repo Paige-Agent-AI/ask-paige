@@ -427,7 +427,7 @@ mod tests {
         assert!(crate::workbench_plan::source_memory(&altered).is_none());
         task.settle("pair",&proof.to_string()).unwrap();
         task.workbench_plan=Some(plan);
-        let event=AskReceipt {timestamp:crate::ask::now_ms(),turn_id:task.turn_id.clone(),
+        let event=AskReceipt { attempt: None,timestamp:crate::ask::now_ms(),turn_id:task.turn_id.clone(),
             kind:"plan".into(),tool:RESEARCH.into(),gateway:"test-harness".into(),model:"fixture".into(),
             summary:"Official sources read".into(),outcome:"ok".into(),details:proof.to_string(),actor:"agent".into()};
         ChatsStore::record_with_checkpoint(&chat,&event,None,Some(&task)).unwrap();
@@ -448,7 +448,7 @@ mod tests {
         use crate::{ask::AskReceipt,chats::{ChatsStore,ChatMessage}};
         use serde_json::json;
         use std::io::Read;
-        let event=AskReceipt {timestamp:crate::ask::now_ms(),turn_id:restored.turn_id.clone(),
+        let event=AskReceipt { attempt: None,timestamp:crate::ask::now_ms(),turn_id:restored.turn_id.clone(),
             kind:"workflow".into(),tool:"final_answer".into(),gateway:"test-harness".into(),model:"fixture".into(),
             summary:"Fictional report checked".into(),outcome:"complete".into(),details:"{}".into(),actor:"agent".into()};
         assert!(restored.begin_round(json!({}),&["pair".into()]).is_err());

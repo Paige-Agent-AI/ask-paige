@@ -205,6 +205,10 @@ pub struct ExecutionEvent {
     pub actor: String,   // "human" | "agent" | "unknown"
     #[serde(default)]
     pub turn_id: Option<String>,
+    /// Producing execution attempt recorded at the original emitter.
+    /// Legacy rows stay `None`; display must never infer an attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
 }
 
 // Historical ownership is a half-open message interval. It never authorizes
@@ -658,6 +662,7 @@ impl ChatsStore {
                 details: r.details.clone(),
                 actor: r.actor.clone(),
                 turn_id: Some(r.turn_id.clone()),
+                attempt: r.attempt.clone(),
             });
             let terminal = message.is_some() || matches!(r.outcome.as_str(), "cancelled" | "failed") && r.tool == "turn_ended";
             if let Some(message) = message {
@@ -1855,7 +1860,7 @@ mod tests {
     fn verified_issue_title_never_overwrites_a_manual_title() {
         let mut store = fresh_store();
         let id = store.active_id.clone().unwrap();
-        let receipt = AskReceipt {
+        let receipt = AskReceipt { attempt: None,
             timestamp: 1, turn_id: "linear-turn".into(), kind: "tool".into(),
             tool: "linear_get_issue".into(), gateway: "linear-mcp".into(),
             model: String::new(), summary: "Linear returned ANT-174".into(), outcome: "ok".into(),
@@ -1883,6 +1888,38 @@ mod tests {
         assert_eq!(a.id != b.id, true);
         assert_eq!(s.active_id.as_deref(), Some(b.id.as_str()));
         s
+    }
+
+    #[test]
+    fn receipt_producer_attempt_is_persisted_without_inferring_for_legacy_rows() {
+        let mut store = fresh_store();
+        let id = store.active_id.clone().unwrap();
+        let receipt = |attempt: Option<&str>, turn: &str, timestamp: u64| AskReceipt {
+            timestamp, turn_id: turn.into(), kind: "model_turn".into(),
+            tool: "model_round".into(), gateway: "fixture".into(), model: "fixture".into(),
+            summary: String::new(), outcome: "answered".into(), details: "{}".into(),
+            actor: "agent".into(), attempt: attempt.map(str::to_string),
+        };
+        ChatsStore::record_locked(&mut store, &id, &receipt(Some("attempt-one"), "turn-a", 1), None, None).unwrap();
+        ChatsStore::record_locked(&mut store, &id, &receipt(Some("attempt-two"), "turn-a", 2), None, None).unwrap();
+        let attempts: Vec<_> = store.find(&id).unwrap().execution.iter()
+            .map(|event| event.attempt.as_deref().map(str::to_string)).collect();
+        assert_eq!(attempts, vec![Some("attempt-one".into()), Some("attempt-two".into())]);
+        let stamped = serde_json::to_string(&store.find(&id).unwrap().execution[0]).unwrap();
+        assert!(stamped.contains("\"attempt\":\"attempt-one\""));
+
+        // A legacy row and receipt carry no producer attempt and none is inferred.
+        ChatsStore::record_locked(&mut store, &id, &receipt(None, "turn-legacy", 3), None, None).unwrap();
+        let legacy = store.find(&id).unwrap().execution.last().unwrap().clone();
+        assert_eq!(legacy.attempt, None);
+        let serialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized.contains("\"attempt\""));
+        let old: ExecutionEvent = serde_json::from_str(
+            r#"{"timestamp":1,"kind":"model_turn","tool":"final_answer","gateway":"g","model":"m","summary":"s","outcome":"complete","details":"{}","actor":"agent","turn_id":"t"}"#,
+        ).unwrap();
+        assert_eq!(old.attempt, None);
+        let reopened: ExecutionEvent = serde_json::from_str(&stamped).unwrap();
+        assert_eq!(reopened.attempt.as_deref(), Some("attempt-one"));
     }
 
 
@@ -2058,7 +2095,7 @@ mod tests {
         assert!(store.detach_project(&id,root).is_err());
         assert!(store.checkpoints.remove(&id).is_some());
         let mut chat = store.find(&id).unwrap().clone();
-        chat.execution.push(ExecutionEvent {
+        chat.execution.push(ExecutionEvent { attempt: None,
             timestamp:1,kind:"model_turn".into(),tool:"final_answer".into(),gateway:"sovereign".into(),
             model:"test".into(),summary:"Done".into(),outcome:"complete".into(),details:String::new(),
             actor:"agent".into(),turn_id:Some("t".into()),
@@ -2125,7 +2162,7 @@ mod tests {
                 role: "user".into(), text: text.into(), tool_events: vec![],
                 model_label: None, model: None, gateway: None, turn_id: Some("task".into()),
             });
-            chat.execution.push(ExecutionEvent {
+            chat.execution.push(ExecutionEvent { attempt: None,
                 timestamp: 1, kind: "tool".into(), tool: "run_command".into(),
                 gateway: "test".into(), model: String::new(), summary: "Test".into(),
                 outcome: "ok".into(), details: serde_json::json!({
@@ -2141,7 +2178,7 @@ mod tests {
             role: "user".into(), text: "Thanks for the fix.".into(), tool_events: vec![],
             model_label: None, model: None, gateway: None, turn_id: Some("thanks".into()),
         });
-        source_chat.execution.push(ExecutionEvent {
+        source_chat.execution.push(ExecutionEvent { attempt: None,
             timestamp: 2, kind: "model_turn".into(), tool: "final_answer".into(),
             gateway: "test".into(), model: String::new(), summary: "Done".into(),
             outcome: "complete".into(), details: "{}".into(), actor: "agent".into(), turn_id: Some("thanks".into()),
@@ -2193,7 +2230,7 @@ mod tests {
             reasoning_supported: false, reasoning_levels: Vec::new(), vision_supported: false,
         }, Some("C:\\repo".into()), vec![]);
         saved.workspace_access = (true, true);
-        let selected = ExecutionEvent {
+        let selected = ExecutionEvent { attempt: None,
             timestamp: 1, kind: "model_turn".into(), tool: "select_model".into(),
             gateway: saved.model.gateway.clone(), model: saved.model.id.clone(),
             outcome: "selected".into(), summary: "Selected".into(), actor: "agent".into(),
@@ -2201,15 +2238,15 @@ mod tests {
         };
         chat.execution.push(selected.clone());
         assert!(!can_retry_openrouter_free(chat, &saved));
-        let paused = ExecutionEvent {
+        let paused = ExecutionEvent { attempt: None,
             tool: "task_paused".into(), outcome: "paused".into(), summary: crate::ask::GATEWAY_STREAM_ERROR.into(),
             ..selected.clone()
         };
-        chat.execution.push(ExecutionEvent { turn_id: Some("other turn".into()), ..paused.clone() });
+        chat.execution.push(ExecutionEvent { attempt: None, turn_id: Some("other turn".into()), ..paused.clone() });
         assert!(!can_retry_openrouter_free(chat, &saved));
         chat.execution.push(paused.clone());
         assert!(can_retry_openrouter_free(chat, &saved));
-        chat.execution.insert(1, ExecutionEvent {
+        chat.execution.insert(1, ExecutionEvent { attempt: None,
             kind: "context".into(), tool: "project_memory".into(), outcome: "applied".into(),
             ..selected.clone()
         });
@@ -2221,7 +2258,7 @@ mod tests {
         saved.verified_effects.insert("verified".into());
         assert!(!can_retry_openrouter_free(chat, &saved));
         saved.verified_effects.clear();
-        chat.execution.insert(1, ExecutionEvent { kind: "tool".into(), ..paused });
+        chat.execution.insert(1, ExecutionEvent { attempt: None, kind: "tool".into(), ..paused });
         assert!(!can_retry_openrouter_free(chat, &saved));
     }
 
@@ -2236,14 +2273,14 @@ mod tests {
         });
         let issue = serde_json::json!({ "id": "ANT-171", "title": "A verified issue", "status": "In Progress" });
         let result = serde_json::json!({ "content": [{ "type": "text", "text": issue.to_string() }] });
-        let received = ExecutionEvent {
+        let received = ExecutionEvent { attempt: None,
             timestamp: 1, kind: "tool".into(), tool: "linear_get_issue".into(), gateway: "openrouter-direct".into(),
             model: String::new(), summary: "Linear read".into(), outcome: "ok".into(),
             details: result.to_string(), actor: "agent".into(), turn_id: Some("turn".into()),
         };
         chat.execution.push(received.clone());
         assert_eq!(store.list_sorted()[0].messages.len(), 1);
-        store.find_mut(&id).unwrap().execution.push(ExecutionEvent {
+        store.find_mut(&id).unwrap().execution.push(ExecutionEvent { attempt: None,
             tool: "turn_ended".into(), outcome: "failed".into(), kind: "model_turn".into(), ..received
         });
         let visible = store.list_sorted();

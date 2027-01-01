@@ -525,7 +525,7 @@ pub async fn workflow_accept_artifact(app: AppHandle, chat_id: String, turn_id: 
         if accepted {
             verify_artifact(&app, &run, &artifact)?;
         }
-        ChatsStore::record_workflow_decision(&chat_id, &turn_id, ExecutionEvent {
+        ChatsStore::record_workflow_decision(&chat_id, &turn_id, ExecutionEvent { attempt: None,
             timestamp: 0,
             kind: "approval".into(),
             tool: "workflow_acceptance".into(),
@@ -602,7 +602,7 @@ mod tests {
     }
 
     fn event(turn: &str, tool: &str, outcome: &str, details: serde_json::Value) -> ExecutionEvent {
-        ExecutionEvent {
+        ExecutionEvent { attempt: None,
             timestamp: 0, kind: "tool".into(), tool: tool.into(), gateway: String::new(),
             model: String::new(), summary: String::new(), outcome: outcome.into(), details: details.to_string(),
             actor: "agent".into(), turn_id: Some(turn.into()),

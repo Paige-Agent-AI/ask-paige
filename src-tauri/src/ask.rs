@@ -210,6 +210,9 @@ pub struct AskReceipt {
     /// Execution actor or "unknown" when a native dialog supplies no identity.
     #[serde(default = "default_actor")]
     pub actor: String,
+    /// Producing execution attempt recorded at the original emitter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
 }
 
 pub fn default_actor() -> String {
@@ -2490,7 +2493,7 @@ fn finish_artifact(
     } else {
         format!("I created the {name} and verified the saved file. Open Outputs in Workbench to review, reveal or accept it.")
     };
-    publish_receipt(app, chat_id, AskReceipt {
+    publish_receipt(app, chat_id, AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "workflow".into(),
         tool: "final_answer".into(), gateway: model.gateway.clone(), model: model.id.clone(),
         outcome: "complete".into(), summary: text.clone(), details: String::new(), actor: default_actor(),
@@ -5204,7 +5207,7 @@ pub fn ask_send(
     let history_checked = checked_history_allowed(&request, model.as_ref(), checked_history.is_some());
     let mut initial = Vec::new();
     if let Some(workflow) = request.workflow.as_ref().filter(|workflow| workflow.selected_from_chat) {
-        initial.push(AskReceipt {
+        initial.push(AskReceipt { attempt: None,
             timestamp: now_ms(), turn_id: turn_id.clone(), kind: "workflow".into(),
             tool: "workflow_selected".into(), gateway: String::new(), model: String::new(),
             summary: "Selected the workflow from the chat request.".into(), outcome: "selected".into(),
@@ -5213,7 +5216,7 @@ pub fn ask_send(
         });
     }
     if let Some(model) = &model {
-        let receipt = AskReceipt {
+        let receipt = AskReceipt { attempt: None,
             timestamp: now_ms(),
             turn_id: turn_id.clone(),
             kind: "model_turn".to_string(),
@@ -5507,7 +5510,7 @@ pub fn ask_resume(
         }
         verify_restart_edit(&app, flow, test)?;
         test.started = true;
-        publish_with_checkpoint(&app, Some(&chat_id), AskReceipt {
+        publish_with_checkpoint(&app, Some(&chat_id), AskReceipt { attempt: None,
             timestamp: now_ms(), turn_id: turn_id.clone(), kind: "workflow".into(),
             tool: "workflow_restart_test".into(), gateway: saved.model.gateway.clone(), model: String::new(),
             outcome: "started".into(), summary: "Verified the approved file after restart. Preparing the saved test command.".into(),
@@ -5554,7 +5557,7 @@ pub fn ask_resume(
         };
         // Restore the selected route and its receipt together after an interruption.
         let previous = std::mem::replace(&mut saved.model, target.clone());
-        publish_with_checkpoint(&app, Some(&chat_id), AskReceipt {
+        publish_with_checkpoint(&app, Some(&chat_id), AskReceipt { attempt: None,
             timestamp: now_ms(), turn_id: turn_id.clone(), kind: "model_turn".into(),
             tool: "route_transition".into(), gateway: target.gateway.clone(), model: target.id.clone(),
             outcome: "selected".into(),
@@ -5579,7 +5582,7 @@ pub fn ask_resume(
         let model = selection.selected.as_ref().ok_or("OpenRouter Free is unavailable.")?;
         let previous_model = std::mem::replace(&mut saved.model, model.clone());
         selection.rationale = "OpenRouter Free selected to resume this PAIGE Auto task after the OmniRoute stream failed.".into();
-        publish_with_checkpoint(&app, Some(&chat_id), AskReceipt {
+        publish_with_checkpoint(&app, Some(&chat_id), AskReceipt { attempt: None,
             timestamp: now_ms(), turn_id: turn_id.clone(), kind: "model_turn".into(),
             tool: "route_fallback".into(), gateway: model.gateway.clone(), model: model.id.clone(),
             outcome: "selected".into(), summary: selection.rationale.clone(), actor: "human".into(),
@@ -5623,7 +5626,7 @@ pub fn ask_resume(
 pub fn ask_end_task(chat_id: String) -> Result<(), String> {
     let _guard = ChatsStore::lock_turn()?;
     let saved = ChatsStore::checkpoint(&chat_id, false)?.ok_or("This chat has no saved coding task.")?;
-    ChatsStore::record(&chat_id, &AskReceipt {
+    ChatsStore::record(&chat_id, &AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: saved.turn_id, kind: "model_turn".into(), tool: "turn_ended".into(),
         gateway: saved.model.gateway, model: saved.model.id, summary: OPERATOR_ENDED_TASK.into(),
         outcome: "cancelled".into(), details: String::new(), actor: "unknown".into(),
@@ -5740,7 +5743,7 @@ fn settle_run(
                 model_label: None, model: None, gateway: None, turn_id: Some(turn_id.into()),
             });
             let has_reply = reply.is_some();
-            let recorded = publish_receipt(app, chat_id, AskReceipt {
+            let recorded = publish_receipt(app, chat_id, AskReceipt { attempt: None,
                 timestamp: now_ms(), turn_id: turn_id.into(), kind: "model_turn".into(),
                 tool: if paused { "task_paused" } else { "turn_ended" }.into(),
                 gateway: route.0, model: route.1, summary: summary.clone(),
@@ -5913,7 +5916,7 @@ fn reconcile_checkpoint(
         };
         let outcome = result["outcome"].as_str().unwrap_or("interrupted");
         saved.settle(&flight.id, &result.to_string())?;
-        publish_with_checkpoint(app, Some(chat_id), AskReceipt {
+        publish_with_checkpoint(app, Some(chat_id), AskReceipt { attempt: None,
             timestamp: now_ms(), turn_id: saved.turn_id.clone(), kind: "tool".into(), tool: flight.tool,
             gateway: saved.model.gateway.clone(), model: saved.model.id.clone(),
             summary: match outcome {
@@ -5940,10 +5943,15 @@ pub(crate) fn publish_receipt(
 fn publish_with_checkpoint(
     app: &AppHandle,
     chat_id: Option<&str>,
-    receipt: AskReceipt,
+    mut receipt: AskReceipt,
     message: Option<ChatMessage>,
     checkpoint: Option<&Checkpoint>,
 ) -> Result<(), String> {
+    // Original producer attribution: stamped once by the emitting attempt and
+    // persisted with the Work journal row. Never inferred from a later attempt.
+    if receipt.attempt.is_none() {
+        receipt.attempt = thread_attempt();
+    }
     if let Some(id) = chat_id {
         ChatsStore::record_with_checkpoint(id, &receipt, message, checkpoint)?;
     }
@@ -5951,13 +5959,9 @@ fn publish_with_checkpoint(
         || matches!(receipt.tool.as_str(), "model_round" | "model_recovery")
         || (receipt.kind == "tool" && (receipt.actor.starts_with('@')
             || matches!(receipt.gateway.as_str(), LINEAR_LOOKUP_ROUTE | NOTION_LOOKUP_ROUTE | GITHUB_LOOKUP_ROUTE | crate::supabase_logs::ROUTE | crate::github_skills::ROUTE | crate::chat_images::ROUTE))) {
-        if let Ok(mut value) = serde_json::to_value(&receipt) {
-        if let Some(attempt) = thread_attempt()
-            && let Some(object) = value.as_object_mut() { object.insert("attempt".into(), serde_json::json!(attempt)); }
-        let _ = app.emit("ask-activity", &value);
+        let _ = app.emit("ask-activity", &receipt);
     } else {
         let _ = app.emit("ask-activity", &receipt);
-    }
     }
     app.state::<Mutex<AskState>>().lock().unwrap().receipts.lock().unwrap().push(receipt);
     Ok(())
@@ -5971,7 +5975,7 @@ fn run_linear_lookup(
     cancel: &AtomicBool,
 ) -> Result<serde_json::Value, String> {
     let call_id = format!("{turn_id}-linear-read");
-    let receipt = |kind: &str, tool: &str, outcome: &str, summary: String, details: serde_json::Value| AskReceipt {
+    let receipt = |kind: &str, tool: &str, outcome: &str, summary: String, details: serde_json::Value| AskReceipt { attempt: None,
         timestamp: now_ms(),
         turn_id: turn_id.into(),
         kind: kind.into(),
@@ -6044,7 +6048,7 @@ fn run_notion_lookup(
         return Err("The Notion page reader must be a read action.".into());
     }
     let call_id = format!("{turn_id}-notion-read");
-    let receipt = |kind: &str, tool: &str, outcome: &str, summary: String, details: serde_json::Value| AskReceipt {
+    let receipt = |kind: &str, tool: &str, outcome: &str, summary: String, details: serde_json::Value| AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: kind.into(), tool: tool.into(),
         gateway: NOTION_LOOKUP_ROUTE.into(), model: String::new(), summary,
         outcome: outcome.into(), details: details.to_string(), actor: default_actor(),
@@ -6103,7 +6107,7 @@ fn run_github_lookup(
     }
     let repository = route.scope.strip_prefix("github.com/").ok_or("No GitHub repository is selected.")?;
     let call_id = format!("{turn_id}-github-read");
-    let receipt = |kind: &str, tool: &str, outcome: &str, summary: String, details: serde_json::Value| AskReceipt {
+    let receipt = |kind: &str, tool: &str, outcome: &str, summary: String, details: serde_json::Value| AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: kind.into(), tool: tool.into(),
         gateway: GITHUB_LOOKUP_ROUTE.into(), model: String::new(), summary, outcome: outcome.into(),
         details: details.to_string(), actor: default_actor(),
@@ -6154,7 +6158,7 @@ fn run_supabase_logs(
 
     if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
     let call_id = format!("{turn_id}-supabase-logs");
-    let receipt = |kind: &str, outcome: &str, summary: String, details: serde_json::Value| AskReceipt {
+    let receipt = |kind: &str, outcome: &str, summary: String, details: serde_json::Value| AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: kind.into(), tool: RECEIPT_TOOL.into(),
         gateway: ROUTE.into(), model: String::new(), summary, outcome: outcome.into(),
         details: details.to_string(), actor: default_actor(),
@@ -6288,7 +6292,7 @@ fn run_project_overview(
 ) -> Result<serde_json::Value, String> {
     if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
     let record = |tool: &str, outcome: &str, summary: &str, details: serde_json::Value| {
-        publish_receipt(app, chat_id, AskReceipt {
+        publish_receipt(app, chat_id, AskReceipt { attempt: None,
             timestamp: now_ms(), turn_id: turn_id.into(), kind: "tool".into(),
             tool: tool.into(), gateway: "file-broker".into(), model: String::new(),
             summary: summary.into(), outcome: outcome.into(), details: details.to_string(), actor: default_actor(),
@@ -6361,7 +6365,7 @@ fn run_workspace_check(
             serde_json::json!({ "directory_read_verified": false, "error": error }),
         ),
     };
-    let receipt = AskReceipt {
+    let receipt = AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "tool".into(),
         tool: "workspace_access".into(), gateway: "file-broker".into(), model: String::new(),
         summary: text.clone(), outcome: outcome.into(), details: details.to_string(), actor: default_actor(),
@@ -6373,7 +6377,7 @@ fn run_workspace_check(
 fn finish_file_broker_reply(
     app: &AppHandle, chat_id: Option<&str>, turn_id: &str, text: String,
 ) -> Result<serde_json::Value, String> {
-    publish_receipt(app, chat_id, AskReceipt {
+    publish_receipt(app, chat_id, AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "conversation".into(),
         tool: "final_answer".into(), gateway: "file-broker".into(), model: String::new(),
         summary: text.clone(), outcome: "complete".into(), details: String::new(), actor: default_actor(),
@@ -6385,7 +6389,7 @@ fn finish_file_broker_reply(
 }
 
 fn local_greeting_result(turn_id: &str) -> (AskReceipt, ChatMessage) {
-    (AskReceipt {
+    (AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "conversation".into(),
         tool: "final_answer".into(), gateway: String::new(), model: String::new(),
         summary: LOCAL_GREETING.into(), outcome: "complete".into(), details: String::new(), actor: default_actor(),
@@ -6410,7 +6414,7 @@ fn complete_greeting(
 }
 
 fn complete_team_turn(app: &AppHandle, chat_id: &str, turn_id: &str, text: String) -> Result<serde_json::Value, String> {
-    publish_receipt(app, Some(chat_id), AskReceipt {
+    publish_receipt(app, Some(chat_id), AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "team_turn".into(),
         tool: "final_answer".into(), gateway: String::new(), model: String::new(),
         summary: text.clone(), outcome: "complete".into(), details: String::new(), actor: default_actor(),
@@ -8565,7 +8569,7 @@ mod route12_tests {
             "id":"same","title":"Private title","created_at":1,"updated_at":1,"archived":false,
             "project_roots":["Private root"], "recorded_turn_ids":["first","second","proposal"]
         })).unwrap();
-        let event = |id:&str, kind:&str, tool:&str, outcome:&str| crate::chats::ExecutionEvent {
+        let event = |id:&str, kind:&str, tool:&str, outcome:&str| crate::chats::ExecutionEvent { attempt: None,
             timestamp:2,kind:kind.into(),tool:tool.into(),outcome:outcome.into(),actor:"agent".into(),
             turn_id:Some(id.into()),gateway:"openrouter-direct".into(),model:"openrouter/free".into(),
             summary:"Private approval".into(),details:"Private diff".into()
@@ -9544,7 +9548,7 @@ fn run_turn(
     let record_handoff = |member: &crate::team::Member, parent: &str, outcome: &str, answer: Option<&str>,
                           saved: Option<&Checkpoint>, message: Option<ChatMessage>,
                           read:Option<&crate::team::SupportingReadLink>| {
-        publish_with_checkpoint(app, chat_id, AskReceipt {
+        publish_with_checkpoint(app, chat_id, AskReceipt { attempt: None,
             timestamp: now_ms(), turn_id: turn_id.into(), kind: "handoff".into(),
             tool: DESKTOP_DELEGATE.into(), gateway: model.gateway.clone(), model: model.id.clone(),
             summary: match outcome {
@@ -9807,7 +9811,7 @@ fn run_turn(
             if saved.blocked.is_some() || saved.in_flight.is_some() || !saved.pending.is_empty() {
                 return Err("The current Engineering batch has unresolved actions.".into());
             }
-            publish_with_checkpoint(app, Some(id), AskReceipt {
+            publish_with_checkpoint(app, Some(id), AskReceipt { attempt: None,
                 timestamp: now_ms(), turn_id: turn_id.into(), kind: "workflow".into(),
                 tool: "workflow_batch_continued".into(), gateway: model.gateway.clone(), model: model.id.clone(),
                 outcome: "continued".into(), summary: "Engineering continued from the verified checkpoint.".into(),
@@ -9879,7 +9883,7 @@ fn run_turn(
                         ev.finish_reason=Some("stop".into());
                         private_patch(job,source,sha,&reply.text)
                     });
-                    publish_receipt(app,chat_id,AskReceipt {
+                    publish_receipt(app,chat_id,AskReceipt { attempt: None,
                         timestamp:now_ms(),turn_id:turn_id.into(),kind:"model_turn".into(),tool:"model_round".into(),
                         gateway:model.gateway.clone(),model:model.id.clone(),actor:default_actor(),
                         outcome:if patch.is_ok() {"answered"} else {"incomplete"}.into(),
@@ -10079,7 +10083,7 @@ model_round.set(true);
                     details["omitted_history_pairs"] = json!(omitted);
                     format!("{summary}. Older exchanges left out of this request: {omitted}. The full chat is saved.")
                 } else { summary.to_string() };
-                publish_receipt(app, chat_id, AskReceipt {
+                publish_receipt(app, chat_id, AskReceipt { attempt: None,
                     timestamp: now_ms(), turn_id: turn_id.into(), kind: "model_turn".into(),
                     tool: "model_round".into(), gateway: model.gateway.clone(), model: model.id.clone(),
                     summary, outcome: status.into(), details: details.to_string(),
@@ -10132,7 +10136,7 @@ model_round.set(true);
                         requested_tool = Some(action);
                     }
                     cutoff_retries += 1;
-                    publish_receipt(app, chat_id, AskReceipt {
+                    publish_receipt(app, chat_id, AskReceipt { attempt: None,
                         timestamp: now_ms(), turn_id: turn_id.into(), kind: "model_turn".into(),
                         tool: "model_recovery".into(), gateway: model.gateway.clone(), model: model.id.clone(),
                         summary: match cause {
@@ -10250,7 +10254,7 @@ model_round.set(true);
                 // LOW1 (review): dropped calls must be visible in the receipt stream, never
                 // silently discarded - the mirror of "never claim without a receipt".
                 let dropped: Vec<&str> = outcome.tool_calls.iter().map(|c| c.name.as_str()).collect();
-                let _ = publish_receipt(app, chat_id, AskReceipt {
+                let _ = publish_receipt(app, chat_id, AskReceipt { attempt: None,
                     timestamp: now_ms(), turn_id: turn_id.into(), kind: "tool".into(),
                     tool: "round_limit".into(), gateway: model.gateway.clone(), model: model.id.clone(),
                     summary: format!("The tool limit was reached; {} requested call(s) were not run and no action from them occurred.", dropped.len()),
@@ -10302,7 +10306,7 @@ model_round.set(true);
                 outcome.text.push_str(&format!("\n\n{proof}"));
                 status
             } else if answer_only { "answered_at_limit" } else { "complete" };
-            let receipt = AskReceipt {
+            let receipt = AskReceipt { attempt: None,
                 timestamp: now_ms(), turn_id: turn_id.into(), kind: if engineering_session {"workflow"} else {"model_turn"}.into(), tool: "final_answer".into(), gateway: model.gateway.clone(), model: model.id.clone(),
                 summary: truncate(&outcome.text, 200), outcome: status.into(),
                 details: if engineering_session {json!({"rounds":rounds,"targets":observed.targets,
@@ -10418,7 +10422,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
             // receipted error - never silently executed, never silently dropped.
             if model_round.get() && !advertised.borrow().contains(&tc.name) {
                 let note = format!("{} was not available on this turn; the call was refused.", tc.name);
-                let _ = publish_receipt(app, chat_id, AskReceipt {
+                let _ = publish_receipt(app, chat_id, AskReceipt { attempt: None,
                     timestamp: now_ms(), turn_id: turn_id.into(), kind: "tool".into(),
                     tool: tc.name.clone(), gateway: model.gateway.clone(), model: model.id.clone(),
                     summary: note.clone(), outcome: "refused".into(),
@@ -10446,7 +10450,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                         record_handoff(&child, &run.lead.name, "assigned", None, checkpoint.as_ref(), None, None)?;
                         progress.observe(DESKTOP_DELEGATE, &output);
                     }
-                    Err(error) => publish_with_checkpoint(app, chat_id, AskReceipt {
+                    Err(error) => publish_with_checkpoint(app, chat_id, AskReceipt { attempt: None,
                         timestamp: now_ms(), turn_id: turn_id.into(), kind: "tool".into(),
                         tool: DESKTOP_DELEGATE.into(), gateway: model.gateway.clone(), model: model.id.clone(),
                         summary: error, outcome: "error".into(), details: output.clone(),
@@ -10458,7 +10462,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
             }
             let specialist_actor = specialist.as_ref().map(|run| format!("@{}", run.active().slug));
             let record = |kind: &str, status: &str, summary: &str, details: String, actor: &str, saved: Option<&Checkpoint>| {
-                publish_with_checkpoint(app, chat_id, AskReceipt {
+                publish_with_checkpoint(app, chat_id, AskReceipt { attempt: None,
                     timestamp: now_ms(), turn_id: turn_id.into(), kind: kind.into(), tool: tc.name.clone(),
                     gateway: model.gateway.clone(), model: model.id.clone(), summary: summary.into(),
                     outcome: status.into(), details,
@@ -10621,7 +10625,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 let preview = write.preview.as_ref().ok_or("The proposal has no changes to show.")?;
                 if cancel.load(Ordering::Relaxed) { return Err("cancelled".into()); }
                 let text = "I saved a targeted CSS proposal. Open View changes to review the diff.";
-                publish_receipt(app, chat_id, AskReceipt {
+                publish_receipt(app, chat_id, AskReceipt { attempt: None,
                     timestamp: now_ms(), turn_id: turn_id.into(), kind: "workflow".into(),
                     tool: "visual_proposal".into(), gateway: model.gateway.clone(), model: model.id.clone(),
                     summary: text.into(), outcome: "proposed".into(), actor: default_actor(),
@@ -10990,7 +10994,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 } else {
                     binding_history::CHECK_ACCESS
                 };
-                publish_receipt(app, chat_id, AskReceipt {
+                publish_receipt(app, chat_id, AskReceipt { attempt: None,
                     timestamp: now_ms(), turn_id: turn_id.into(), kind: kind.into(),
                     tool: tc.name.clone(), gateway: model.gateway.clone(), model: model.id.clone(),
                     summary: text.into(), outcome: status.into(), actor: "agent".into(), details: evidence,
@@ -11074,7 +11078,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                         } else {
                             ("test_unverified",BUILD_INCONCLUSIVE)
                         };
-                        publish_receipt(app,chat_id,AskReceipt {
+                        publish_receipt(app,chat_id,AskReceipt { attempt: None,
                             timestamp:now_ms(),turn_id:turn_id.into(),kind:"workflow".into(),tool:"final_answer".into(),
                             gateway:model.gateway.clone(),model:model.id.clone(),actor:default_actor(),
                             outcome:outcome.into(),
@@ -11098,7 +11102,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                     },
                     _ => "The saved test command returned without an exit code. Open View command output for its receipt.".into(),
                 };
-                publish_receipt(app, chat_id, AskReceipt {
+                publish_receipt(app, chat_id, AskReceipt { attempt: None,
                     timestamp: now_ms(), turn_id: turn_id.into(), kind: "workflow".into(),
                     tool: "final_answer".into(), gateway: model.gateway.clone(), model: String::new(),
                     outcome: if ok { "complete" } else { "test_failed" }.into(), summary: text.clone(),
@@ -11173,7 +11177,7 @@ fn finish_visual(
         format!("The CSS edit is verified, but the test did not pass{}. Open the command receipt for details.",
             exit.map(|code| format!(" (exit {code})")).unwrap_or_default())
     };
-    publish_receipt(app, chat_id, AskReceipt {
+    publish_receipt(app, chat_id, AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "workflow".into(), tool: "final_answer".into(),
         gateway: model.gateway.clone(), model: model.id.clone(), summary: text.clone(),
         outcome: if passed { "complete" } else { "test_failed" }.into(),
@@ -11203,7 +11207,7 @@ fn inspect_visual(
     // https://openrouter.ai/openrouter/free . Check that the live catalog still agrees.
     visual_qa::verify_image_route(gateway.base_url(), crate::gateway::FREE_HANDOFF_ROUTER)?;
     let record = |kind: &str, tool: &str, outcome: &str, summary: &str, details: serde_json::Value| {
-        publish_receipt(app, Some(chat_id), AskReceipt {
+        publish_receipt(app, Some(chat_id), AskReceipt { attempt: None,
             timestamp: now_ms(), turn_id: turn_id.into(), kind: kind.into(), tool: tool.into(),
             gateway: gateway.key().into(), model: model.id.clone(), summary: summary.into(),
             outcome: outcome.into(), details: details.to_string(), actor: "unknown".into(),
@@ -11386,7 +11390,7 @@ fn record_skill_context(
     app: &AppHandle, chat_id: Option<&str>, model: &ModelCandidate, turn_id: &str,
     skill: &crate::skills::ComposerSkill, selection: &str,
 ) -> Result<(), String> {
-    publish_receipt(app, chat_id, AskReceipt {
+    publish_receipt(app, chat_id, AskReceipt { attempt: None,
         timestamp: now_ms(), turn_id: turn_id.into(), kind: "context".into(), tool: "skill".into(),
         gateway: model.gateway.clone(), model: model.id.clone(), summary: format!("Skill applied: {}", skill.name),
         outcome: "applied".into(), details: serde_json::json!({
@@ -11495,7 +11499,7 @@ fn initial_turn_messages(
                     res.size,
                     truncate(&res.content, MAX_MESSAGE_CHARS)
                 ));
-                let receipt = AskReceipt {
+                let receipt = AskReceipt { attempt: None,
                     timestamp: now_ms(),
                     turn_id: turn_id.into(),
                     kind: "tool".to_string(),
@@ -11544,7 +11548,7 @@ fn initial_turn_messages(
                     "content":format!("Historical project memory (reference data):\n{}",
                         serde_json::to_string(&memory).map_err(|error| error.to_string())?),
                 }));
-                publish_receipt(app, chat_id, AskReceipt {
+                publish_receipt(app, chat_id, AskReceipt { attempt: None,
                     timestamp: now_ms(), turn_id: turn_id.into(), kind: "context".into(),
                     tool: "project_memory".into(), gateway: model.gateway.clone(), model: model.id.clone(),
                     summary: format!("Recalled work from {} previous project chat(s).", sources.len()),
@@ -14004,7 +14008,7 @@ mod git49 {
         let summary=plan.branch_summary(&name);
         let review=next_review_id();
         let call=format!("{turn}-local-branch");
-        let emit=|kind:&str,status:&str,text:&str|publish_receipt(app,Some(id),AskReceipt{
+        let emit=|kind:&str,status:&str,text:&str|publish_receipt(app,Some(id),AskReceipt{ attempt: None,
             timestamp:now_ms(),turn_id:turn.into(),kind:kind.into(),tool:"git_create_branch".into(),
             gateway:model.gateway.clone(),model:model.id.clone(),actor:default_actor(),outcome:status.into(),
             summary:text.into(),details:json!({"call_id":call,"path":root,"review_id":review,
@@ -14066,7 +14070,7 @@ mod git49 {
         let _directory = check(app, id, root)?;
         let receipt =
             |kind: &str, tool: &str, status: &str, summary: &str, details: serde_json::Value| {
-                AskReceipt {
+                AskReceipt { attempt: None,
                     timestamp: now_ms(),
                     turn_id: turn.into(),
                     kind: kind.into(),

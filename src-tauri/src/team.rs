@@ -576,7 +576,7 @@ pub(crate) fn run(
             publish_receipt(
                 app,
                 Some(chat_id),
-                AskReceipt {
+                AskReceipt { attempt: None,
                     timestamp: crate::ask::now_ms(),
                     turn_id: turn_id.into(),
                     kind: kind.into(),
