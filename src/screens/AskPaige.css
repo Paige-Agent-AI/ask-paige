@@ -2060,6 +2060,35 @@
 }
 .ask-return-run strong { margin-inline-start: auto; color: var(--pd-text); flex-shrink: 0; max-width: 66%; }
 .ask-return-run:hover span { text-decoration: underline; }
+.ask-reading-draft {
+  min-width: 0;
+  max-height: 52vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.ask-folder-review {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  margin-bottom: 8px;
+  color: var(--pd-text-muted);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.ask-folder-review bdi { color: var(--pd-text); }
+.ask-folder-review > div { display: flex; flex-wrap: wrap; gap: 4px; }
+.ask-folder-review select {
+  display: block;
+  width: 100%;
+  min-height: 36px;
+  padding: 4px 8px;
+  background: var(--pd-bg-elevated);
+  color: var(--pd-text);
+  font: inherit;
+  border: 1px solid var(--pd-border);
+  border-radius: 8px;
+}
 .ask-reading-draft textarea {
   box-sizing: border-box; display: block; width: 100%; margin-bottom: 6px;
   background: var(--pd-bg-elevated); color: var(--pd-text); font: inherit;

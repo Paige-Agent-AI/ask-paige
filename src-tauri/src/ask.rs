@@ -1679,16 +1679,19 @@ const LOCAL_MODEL_BUSY: &str = "The local model is busy. Try again later. No hos
 
 // None is cancellation. Retry only an explicit pre-stream local overload.
 // A 409 needs attention, and a transport failure has an unknown delivery state.
-fn send_with_capacity_policy(
+fn send_with_capacity_policy<A>(
     local: bool,
     cancel: &AtomicBool,
-    mut send: impl FnMut() -> Result<ureq::Response, ureq::Error>,
+    mut authorize: impl FnMut() -> Result<A, String>,
+    mut send: impl FnMut(A) -> Result<ureq::Response, ureq::Error>,
     mut sleep: impl FnMut(Duration),
-) -> Option<Result<ureq::Response, ureq::Error>> {
+) -> Result<Option<Result<ureq::Response, ureq::Error>>, String> {
     let mut retries = 0;
     loop {
-        if cancel.load(Ordering::Relaxed) { return None; }
-        match send() {
+        if cancel.load(Ordering::Relaxed) { return Ok(None); }
+        let admitted = authorize()?;
+        if cancel.load(Ordering::Acquire) { return Ok(None); }
+        match send(admitted) {
             Err(ureq::Error::Status(503, response)) if local && retries < 2 => {
                 drop(response);
                 // Preserve the existing 20 s / 30 s allowances, but honor Stop during either wait.
@@ -1696,11 +1699,11 @@ fn send_with_capacity_policy(
                 retries += 1;
                 let tick = Duration::from_millis(50);
                 for _ in 0..delay.as_millis() / tick.as_millis() {
-                    if cancel.load(Ordering::Relaxed) { return None; }
+                    if cancel.load(Ordering::Relaxed) { return Ok(None); }
                     sleep(tick);
                 }
             }
-            result => return Some(result),
+            result => return Ok(Some(result)),
         }
     }
 }
@@ -1712,7 +1715,7 @@ mod capacity_policy {
     fn run(local: bool, codes: &[u16], stop: Option<usize>) -> (Option<u16>, usize, usize) {
         let cancel = AtomicBool::new(stop == Some(0));
         let (mut calls, mut ticks) = (0, 0);
-        let result = send_with_capacity_policy(local, &cancel, || {
+        let result = send_with_capacity_policy(local, &cancel, || Ok(()), |()| {
             let code = codes[calls];
             calls += 1;
             let response = ureq::Response::new(code, "fixture", "").unwrap();
@@ -1721,7 +1724,7 @@ mod capacity_policy {
             assert_eq!(duration, Duration::from_millis(50));
             ticks += 1;
             if stop == Some(ticks) { cancel.store(true, Ordering::Relaxed); }
-        });
+        }).expect("legacy requests do not need the Office authorization check");
         (result.map(|r| match r {
             Ok(response) => response.status(),
             Err(ureq::Error::Status(code, _)) => code,
@@ -1739,6 +1742,45 @@ mod capacity_policy {
         }
         assert_eq!(failure_reply("Gateway request failed with HTTP 409."), generic);
         assert_eq!(failure_reply("Gateway request failed with HTTP 503."), generic);
+    }
+
+    #[test]
+    fn authorization_failure_after_overload_is_not_another_send() {
+        let cancel = AtomicBool::new(false);
+        let mut authorization_checks = 0;
+        let mut sends = 0;
+        let result = send_with_capacity_policy(true, &cancel, || {
+            authorization_checks += 1;
+            match authorization_checks {
+                1 => Ok("first-admission"),
+                _ => Err("Work permission changed".into()),
+            }
+        }, |admitted| {
+            assert_eq!(admitted, "first-admission");
+            sends += 1;
+            Err(ureq::Error::Status(503, ureq::Response::new(503, "fixture", "").unwrap()))
+        }, |_| {});
+        assert!(matches!(result, Err(ref error) if error == "Work permission changed"));
+        assert_eq!((authorization_checks, sends), (2, 1));
+    }
+
+    #[test]
+    fn authorization_failure_never_sends() {
+        let cancel = AtomicBool::new(false);
+        let result = send_with_capacity_policy(false, &cancel, || {
+            Err::<(), _>("Evidence changed".into())
+        }, |()| panic!("a refused request reached transport"), |_| panic!("refusal was retried"));
+        assert!(matches!(result, Err(ref error) if error == "Evidence changed"));
+    }
+
+    #[test]
+    fn stop_during_authorization_never_sends() {
+        let cancel = AtomicBool::new(false);
+        let result = send_with_capacity_policy(false, &cancel, || {
+            cancel.store(true, Ordering::Release);
+            Ok(())
+        }, |()| panic!("a cancelled request reached transport"), |_| panic!("cancellation was retried"));
+        assert!(matches!(result, Ok(None)));
     }
 
     #[test]
@@ -1946,9 +1988,25 @@ fn chat_request(
     request
 }
 
+// Only populated after authorization for the concrete recipient and source.
+struct OfficeSources<'scope, 'work> {
+    app: &'scope AppHandle,
+    binding: &'scope crate::outputs::authoring::Binding<'work>,
+    prompt: &'scope [serde_json::Value],
+}
+
+struct OfficeDispatch<'scope, 'work> {
+    chat: &'scope str,
+    turn: &'scope str,
+    root: &'scope str,
+    recheck: &'scope dyn Fn() -> Result<(), String>,
+    selected: Option<OfficeSources<'scope, 'work>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_chat(
     engineering_session: bool,
+    sovereign_office: bool,
     gateway: &GatewayId,
     sovereign_endpoint: Option<&str>,
     api_key: Option<&str>,
@@ -1966,6 +2024,7 @@ fn stream_chat(
     reasoning_supported: bool,
     capacity: Option<&crate::capacity::SharedCapacity>,
     transport_verify: Option<&dyn Fn(&serde_json::Value, &str) -> Result<serde_json::Value, String>>,
+    office_dispatch: Option<OfficeDispatch<'_, '_>>,
 ) -> Result<StreamOutcome, String> {
     if isolated_harness() && !gateway.is_test_only() {
         return Err("This test run can use only the local fixture.".into());
@@ -2030,39 +2089,45 @@ fn stream_chat(
         ));
     }
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(600)).build();
-    // Recheck on every round and retry, including a turn begun before closing.
-    if gateway.is_sovereign() {
-        let cfg = GatewayConfig::load();
-        if cfg.sovereign_base_url.as_deref() != sovereign_endpoint {
-            return Err("The Sovereign endpoint changed after selection. Refresh and try again.".into());
+    let authorize_route = || -> Result<Option<&str>, String> {
+        // Recheck on every round and retry, including a turn begun before closing.
+        if gateway.is_sovereign() {
+            let cfg = GatewayConfig::load();
+            if cfg.sovereign_base_url.as_deref() != sovereign_endpoint {
+                return Err("The Sovereign endpoint changed after selection. Refresh and try again.".into());
+            }
+            #[cfg(windows)]
+            founder_session::require(sovereign_endpoint.unwrap_or_default().trim())?;
+            // Read-surface/awareness sends are authorized by the SAME predicate dispatch uses
+            // (review N1 unification); the legacy single-read shape stays valid via the OR arm.
+            // Round-4 MEDIUM-2 note: unlock=true stays HERE deliberately - this send-time
+            // classifier runs inside stream_chat, which has no lane context, and unlock-lane
+            // ReadSurface arrays legitimately carry provision_worktree. The authoritative gates
+            // are the ones that DO know the lane: retain (read_surface_advertises, real unlock),
+            // per-attempt validation (real unlock) and the per-attempt advertised-set check, plus
+            // the handler's own mode=build requirement and native owner confirmation. Passing
+            // false here would refuse legitimate provisioning sends - a correctness break, not a
+            // safety gain - and the hardcoded value no longer widens anything because the layers
+            // above it now thread the real fact.
+            let scoped_read = sovereign_send_surface_ok(model, tools, required_tool, true)
+                || project_tool_spec(tools, required_tool);
+            if engineering_session && !engineering_offer(model,tools,required_tool) {
+                return Err(PRIVATE_WORK_BLOCKED.into());
+            }
+            if sovereign_office && !sovereign_office_offer(tools, required_tool) {
+                return Err(PRIVATE_WORK_BLOCKED.into());
+            }
+            check_sovereign_send(sovereign_open(&cfg), model,
+                !engineering_session && !sovereign_office && !scoped_read
+                    && (!tools.is_empty() || required_tool.is_some()))?;
         }
-        #[cfg(windows)]
-        founder_session::require(sovereign_endpoint.unwrap_or_default().trim())?;
-        // Read-surface/awareness sends are authorized by the SAME predicate dispatch uses
-        // (review N1 unification); the legacy single-read shape stays valid via the OR arm.
-        // Round-4 MEDIUM-2 note: unlock=true stays HERE deliberately - this send-time
-        // classifier runs inside stream_chat, which has no lane context, and unlock-lane
-        // ReadSurface arrays legitimately carry provision_worktree. The authoritative gates
-        // are the ones that DO know the lane: retain (read_surface_advertises, real unlock),
-        // per-attempt validation (real unlock) and the per-attempt advertised-set check, plus
-        // the handler's own mode=build requirement and native owner confirmation. Passing
-        // false here would refuse legitimate provisioning sends - a correctness break, not a
-        // safety gain - and the hardcoded value no longer widens anything because the layers
-        // above it now thread the real fact.
-        let scoped_read = sovereign_send_surface_ok(model, tools, required_tool, true)
-            || project_tool_spec(tools, required_tool);
-        if engineering_session && !engineering_offer(model,tools,required_tool) {
-            return Err(PRIVATE_WORK_BLOCKED.into());
+        // Connection, Work and project authority may change during the live quota check.
+        if let Some((scope, work)) = go_scope {
+            (scope.authorize)(work)?;
+            Ok(Some(scope.session))
+        } else {
+            Ok(None)
         }
-        check_sovereign_send(sovereign_open(&cfg), model,
-            !engineering_session && !scoped_read && (!tools.is_empty() || required_tool.is_some()))?;
-    }
-    // Connection, Work and project authority may change during the live quota check.
-    let go_session = if let Some((scope, work)) = go_scope {
-        (scope.authorize)(work)?;
-        Some(scope.session)
-    } else {
-        None
     };
     // Native S4 capacity admission occurs after all fit/rewrite checks and
     // immediately before the actual network dispatch. The model execution span
@@ -2097,21 +2162,40 @@ fn stream_chat(
             }
         }
     }
-    if let Some(verify) = transport_verify {
-        let body_value: serde_json::Value = serde_json::from_str(&body)
-            .map_err(|_| "The authoring request could not be verified before sending.".to_string())?;
-        let receipt = verify(&body_value, &body)?;
-        evidence.transport_receipt = Some(receipt);
-    }
-    evidence.execution_started_ms = Some(now_ms() as i64);
+    let mut transport_receipt: Option<serde_json::Value> = None;
     let response = send_with_capacity_policy(
         matches!(gateway, GatewayId::Magnitude),
         cancel,
         || {
+            let mut selected_inputs = None;
+            if let Some(scope) = office_dispatch.as_ref() {
+                if let Some(sources) = scope.selected.as_ref() {
+                    if !sources.binding.matches_work(scope.chat, scope.turn, scope.root) {
+                        return Err("The selected sources do not match this Work.".into());
+                    }
+                    let prepared = sources.binding.prepare(sources.app, sources.prompt)?;
+                    selected_inputs = Some(sources.binding.verify_transport(
+                        &prepared, &body, gateway.key(), context_bytes,
+                    )?);
+                }
+                (scope.recheck)()?;
+            }
+            if let Some(verify) = transport_verify {
+                let body_value: serde_json::Value = serde_json::from_str(&body)
+                    .map_err(|_| "The authoring request could not be verified before sending.".to_string())?;
+                transport_receipt = Some(verify(&body_value, &body)?);
+            }
+            // The Office and source checks can block. Recheck the destination last.
+            Ok((selected_inputs, authorize_route()?))
+        },
+        |(selected_inputs, go_session)| {
+            evidence.selected_inputs = selected_inputs;
+            evidence.execution_started_ms = Some(now_ms() as i64);
             chat_request(&agent, &url, api_key, go_session).send_string(&body)
         },
         std::thread::sleep,
-    ).ok_or_else(|| "cancelled".to_string())?;
+    )?.ok_or_else(|| "cancelled".to_string())?;
+    evidence.transport_receipt = transport_receipt;
     let resp = response.map_err(|error| {
         if let ureq::Error::Status(code, response) = error {
             evidence.read_headers(&response, matches!(gateway, GatewayId::Omniroute));
@@ -4524,6 +4608,37 @@ fn begin_saved_turn(request: &mut AskSendRequest, turn_id: &str, may_send_while_
     Ok(revision)
 }
 
+const SOVEREIGN_OFFICE_PROMPT: &str = "You are PAIGE. Use the user's supplied facts to create the requested local Word, Excel or PDF artifact. Call just the requested artifact tool as the only action in its round. Check the arithmetic, keep missing values blank and use numeric Excel cells for numbers. Ask for missing facts instead of inventing sources. Choose a fresh relative filename. The native preview asks the owner to approve the write. No public research, external service, or publishing is available in this workflow.";
+
+fn sovereign_office_request(request: &AskSendRequest, bound: bool, handoff: bool) -> bool {
+    bound && !handoff && request.mode == "build" && !request.no_project && request.chat_id.is_some()
+        && request.attachments.is_empty() && request.context_refs.is_empty()
+        && request.skill_id.is_none() && request.specialist_handle.is_none()
+        && request.workflow.as_ref().is_some_and(|flow| {
+            flow.word_report() && !flow.workspace_root.is_empty() && flow.visual.is_none()
+                && !flow.restart_before_tests && flow.file_scope.is_none()
+                && request.pinned_workspace.as_deref() == Some(flow.workspace_root.as_str())
+        })
+}
+
+fn sovereign_office_checkpoint(saved: &Checkpoint) -> bool {
+    saved.model.gateway == GatewayId::Sovereign.key()
+        && saved.messages.first().is_some_and(|message| {
+            message["role"] == "system" && message["content"] == SOVEREIGN_OFFICE_PROMPT
+        })
+}
+
+fn sovereign_office_tool(name: &str) -> bool {
+    matches!(name, CREATE_WORD | CREATE_XLSX | CREATE_PDF)
+}
+
+fn sovereign_office_offer(tools: &[serde_json::Value], required: Option<&str>) -> bool {
+    !tools.is_empty()
+        && tools.iter().all(|tool| tool["type"] == "function"
+            && tool["function"]["name"].as_str().is_some_and(sovereign_office_tool))
+        && required.is_none_or(|name| tools.iter().any(|tool| tool["function"]["name"] == name))
+}
+
 fn private_or_auto(pin: Option<&str>) -> bool {
     pin.is_none() || probe_scope(pin) == ProbeScope::Sovereign
 }
@@ -4636,13 +4751,14 @@ fn select_ask_model(request: &AskSendRequest, handoff: bool, has_root: bool, cfg
     if !include_test && protected {
         if private_pin && !sovereign_open(cfg) { return unavailable(SOVEREIGN_CLOSED); }
         let build = task.mode == "build";
+        let office = sovereign_office_request(request, has_root, handoff);
         let job=private_build(request,&task.mode,has_root,handoff);
         let session=engineering_scope(request,has_root,handoff)
             && (job.is_none() || request.workflow.as_ref().is_some_and(|flow| flow.selected_from_chat));
         if !session && job.is_none() && request.workflow.as_ref().is_some_and(|w| w.template==crate::workflows::WorkflowTemplate::EngineeringV1 && w.worktree.is_some()) {
             return unavailable(BUILD_EXAMPLE);
         }
-        if session || job.is_some() || (project_question(request, &task.mode, has_root, handoff) && request.history.is_empty()) {
+        if office || session || job.is_some() || (project_question(request, &task.mode, has_root, handoff) && request.history.is_empty()) {
             if !matches!(ChatsStore::checkpoint(request.chat_id.as_deref().unwrap(), true), Ok(None)) {
                 return unavailable("Open the saved task in Workbench and resume or end it before continuing.");
             }
@@ -4664,6 +4780,15 @@ fn select_ask_model(request: &AskSendRequest, handoff: bool, has_root: bool, cfg
             let Some(model)=chosen.selected.as_mut() else {
                 return unavailable("This project needs the connected Qwen 3.8 model. No other model was used.");
             };
+            if office {
+                if crate::gateway::sovereign_tool_provenance(&model.id, cfg).is_none() {
+                    return unavailable("This Office task needs the qualified Sovereign tool route.");
+                }
+                *checked_history = Some(Vec::new());
+                model.tools = true;
+                chosen.rationale = "PAIGE Sovereign ? local Office authoring".into();
+                return chosen;
+            }
             if session {
                 // A new assignment sees its own message and scoped project receipts only.
                 // Never replay raw chat or connected-service history to this route.
@@ -5157,10 +5282,11 @@ pub fn ask_send(
     // between the connected-command guard and model selection.
     let cfg = GatewayConfig::load();
     let pin = effective_pin(request.model_choice.as_deref(), &cfg);
-    let connected = web_query.is_some() || read_url.is_some() || image_request.is_some()
+    let connected_service = web_query.is_some() || read_url.is_some() || image_request.is_some()
         || linear_issue.is_some() || notion_lookup || github_issue.is_some()
         || supabase_logs.is_some() || skill_query.is_some() || team.is_some() || specialist.is_some()
-        || request.workflow.as_ref().is_some_and(|flow| flow.word_report() || flow.visual.is_some());
+        || request.workflow.as_ref().is_some_and(|flow| flow.visual.is_some());
+    let connected = connected_service || request.workflow.as_ref().is_some_and(WorkflowRequest::word_report);
     if connected && probe_scope(pin)==ProbeScope::Go {return Err(GO_SCOPE.into());}
     // Explicit connection lookups use the existing service handlers. They do
     // not select another inference provider or send the conversation to it.
@@ -5169,13 +5295,15 @@ pub fn ask_send(
         && request.context_refs.is_empty() && request.attachments.is_empty() && request.workflow.is_none()
         && (linear_issue.is_some() || notion_lookup || github_issue.is_some() || supabase_logs.is_some())
         && web_query.is_none() && read_url.is_none() && image_request.is_none() && skill_query.is_none();
-    if connected && !lookup && private_or_auto(pin) && !isolated_harness() {
+    let has_root = crate::broker::broker_status(app.state::<Mutex<BrokerState>>()).root.is_some();
+    let local_office = !connected_service && !addressed && git_action.is_none()
+        && sovereign_office_request(&request, has_root, false);
+    if connected && !local_office && !lookup && private_or_auto(pin) && !isolated_harness() {
         return Err("Connected commands and handoffs require an explicit approved provider. No service was called.".into());
     }
     if connected && native_pin(pin) {
         return Err("PAIGE Native cannot use connected services, image requests or specialist handoffs. Choose a hosted model to continue with this request.".into());
     }
-    let has_root = crate::broker::broker_status(app.state::<Mutex<BrokerState>>()).root.is_some();
     let mut checked_history = None;
     if cancel_flag.load(Ordering::Acquire){return Err("Cancelled before sending. Your draft is still here.".into())}
     let (targets, selection) = if message_only {
@@ -5522,6 +5650,16 @@ pub fn ask_resume(
     let guard = ChatsStore::lock_conversation_turn(&chat_id)?;
     let _broker_context = crate::broker::ChatContextGuard::enter(Some(&chat_id));
     let mut saved = ChatsStore::checkpoint(&chat_id, true)?.ok_or("This chat has no saved coding task.")?;
+    let office_checkpoint = sovereign_office_checkpoint(&saved);
+    let to_model = if office_checkpoint {
+        let pinned = format!("{}::{}", saved.model.gateway, saved.model.id);
+        if use_openrouter_free == Some(true)
+            || to_model.as_deref().is_some_and(|target| target.trim() != pinned.as_str())
+        {
+            return Err("Resume this local Office task with its saved Sovereign model and project.".into());
+        }
+        None
+    } else { to_model };
     let explicit_target = to_model.as_deref().map(str::trim).filter(|target| !target.is_empty());
     let after_restart = after_restart.unwrap_or(false);
     if after_restart && (!ChatsStore::is_active(&chat_id)? || saved.restart_test.is_none()) {
@@ -5548,7 +5686,7 @@ pub fn ask_resume(
         let cfg=GatewayConfig::load();
         if !project_model(&saved.model) || !saved.model.tools
             || crate::gateway::sovereign_tool_provenance(&saved.model.id, &cfg).is_none()
-            || !engineering_checkpoint(&saved)
+            || !(engineering_checkpoint(&saved) || office_checkpoint)
             || workspace_root.is_some() || use_openrouter_free==Some(true)
             || !ChatsStore::is_active(&chat_id)?
             || !saved.provider_registrations.is_empty() || saved.needs_workspace() {
@@ -5615,10 +5753,15 @@ pub fn ask_resume(
     if let Some(workflow) = &workflow {
         require_workflow_binding(&app, workflow)?;
     }
-    if resume_endpoint.is_some() && (no_project || !workflow.as_ref().is_some_and(|w|
-        w.template==crate::workflows::WorkflowTemplate::EngineeringV1
-        && !w.restart_before_tests && w.file_scope.is_none() && w.visual.is_none() && !w.word_report
-        && Some(&w.workspace_root)==pinned_workspace.as_ref() && pinned_workspace==saved.root)) {
+    if resume_endpoint.is_some() && (no_project || !workflow.as_ref().is_some_and(|w| {
+        let kind_ok = if office_checkpoint {
+            w.word_report()
+        } else {
+            w.template == crate::workflows::WorkflowTemplate::EngineeringV1 && !w.word_report
+        };
+        kind_ok && !w.restart_before_tests && w.file_scope.is_none() && w.visual.is_none()
+            && Some(&w.workspace_root) == pinned_workspace.as_ref() && pinned_workspace == saved.root
+    })) {
         return Err(PRIVATE_WORK_BLOCKED.into());
     }
     if let Some(test) = saved.restart_test.as_mut() {
@@ -8993,6 +9136,22 @@ mod route12_tests {
     }
 
     #[test]
+    fn sovereign_office_offer_cannot_advertise_or_force_public_or_generic_file_tools() {
+        let tool = |name: &str| serde_json::json!({"type": "function", "function": {"name": name}});
+        let office = [tool(CREATE_WORD), tool(CREATE_XLSX), tool(CREATE_PDF)];
+        assert!(sovereign_office_offer(&office, Some(CREATE_XLSX)));
+        assert!(!sovereign_office_offer(&office, Some(crate::workbench_plan::RESEARCH)));
+        assert!(!sovereign_office_offer(&office[..1], Some(CREATE_XLSX)));
+        for name in [crate::workbench_plan::RESEARCH, crate::workbench_plan::SUBMIT,
+            "search_public_web", "read_public_url",
+            "read_file", "write_file", "delegate_specialist", "git_push"] {
+            assert!(!sovereign_office_offer(&[tool(CREATE_XLSX), tool(name)], None), "{name}");
+        }
+        assert!(!sovereign_office_offer(&[], None));
+        assert!(!sovereign_office_offer(&[serde_json::json!({"type":"other","function":{"name":CREATE_XLSX}})], None));
+    }
+
+    #[test]
     fn private_and_auto_cannot_bypass_policy_with_connected_commands_or_stale_capabilities() {
         assert!(private_or_auto(None));
         assert!(private_or_auto(Some("sovereign::model")));
@@ -9441,6 +9600,22 @@ fn reconcile_resumed_specialists(app: &AppHandle, chat_id: &str, saved: &mut Che
         let now = now_ms() as i64;
         let old_binding = registry.specialist_attempt(chat_id, &old.attempt_id)
             .cloned().unwrap_or_else(|_| old.clone());
+        // Validate and rehydrate the original producer before allocating any
+        // successor. A missing verified effect/handback is refused fail-closed.
+        match old_binding.status {
+            crate::execution::SpecialistAttemptStatus::EffectStarted
+            | crate::execution::SpecialistAttemptStatus::HandedBack => {
+                if old_binding.verified_effect_receipts.is_empty() {
+                    return Err("Original specialist attempt has no verified effect to reconcile; no successor was allocated.".into());
+                }
+                if registry.specialist_attempt(chat_id, &old_binding.attempt_id).is_err() {
+                    registry.restore_specialist_attempt(old_binding.clone())?;
+                }
+            }
+            crate::execution::SpecialistAttemptStatus::Registered
+            | crate::execution::SpecialistAttemptStatus::Dispatched => {}
+            _ => continue,
+        }
         let mut nonce = [0u8; 16];
         crate::broker::os_random_bytes(&mut nonce)?;
         let attempt_id = format!("specialist-recovery-{}", hex::encode(nonce));
@@ -9480,9 +9655,6 @@ fn reconcile_resumed_specialists(app: &AppHandle, chat_id: &str, saved: &mut Che
         match old_binding.status {
             crate::execution::SpecialistAttemptStatus::EffectStarted
             | crate::execution::SpecialistAttemptStatus::HandedBack => {
-                if registry.specialist_attempt(chat_id, &old_binding.attempt_id).is_err() {
-                    registry.restore_specialist_attempt(old_binding.clone())?;
-                }
                 let reconciled = registry.reconcile_specialist_recovery(
                     chat_id, &token.attempt_id, &old_binding.attempt_id, now)?;
                 saved.mirror_specialist_attempt(&reconciled)?;
@@ -9759,7 +9931,19 @@ fn run_turn(
     let engineering_session = project_qualified(&model) && plan_enabled
         && grant.read && grant.write && grant.root==request.pinned_workspace
         && engineering_scope(&request,true,specialist.is_some());
-    let private_job = if !engineering_session && gateway.is_sovereign() && request.workflow.is_some() {
+    let sovereign_office = gateway.is_sovereign() && word_flow.is_some();
+    if sovereign_office {
+        if !sovereign_office_request(&request, grant.root.is_some(), specialist.is_some())
+            || !grant.read || !grant.write || grant.root != request.pinned_workspace
+            || !model.tools || crate::gateway::sovereign_tool_provenance(&model.id, &GatewayConfig::for_decisions()).is_none()
+            || checkpoint.as_ref().is_some_and(|saved| {
+                saved.model.id != model.id || !sovereign_office_checkpoint(saved)
+            })
+        {
+            return Err("This local Office task requires the qualified Sovereign model and its bound read and write authorization.".into());
+        }
+    }
+    let private_job = if !sovereign_office && !engineering_session && gateway.is_sovereign() && request.workflow.is_some() {
         if !project_model(&model) || checkpoint.is_some() || !grant.read || !grant.write || !plan_enabled {
             return Err("Build needs a fresh turn and read and write access to this project or worktree.".into());
         }
@@ -9792,7 +9976,7 @@ fn run_turn(
             }
         }
         saved.messages.clone()
-    } else if project {
+    } else if project && !sovereign_office {
         chat_only=!model.tools;   // registry decides, not the message grammar (plan B2)
         let mut messages = project_messages(&request,&named, model.tools);
         if model.tools {
@@ -9805,7 +9989,9 @@ fn run_turn(
             return Err("The workflow workspace authorization changed before the task started.".into());
         }
         let text_route = (gateway.is_sovereign() && !sovereign_reads) || (!model.tools && !gateway.is_local_only() && !gateway.is_test_only());
-        let skills = if engineering_session || private_job.is_some() { Vec::new() } else if text_route {
+        let skills = if sovereign_office || engineering_session || private_job.is_some() {
+            Vec::new()
+        } else if text_route {
             // No automatic skill resolution on an admitted text turn. Recheck
             // the structural boundary before constructing any model context.
             let allowed = if gateway.is_sovereign() {
@@ -9824,7 +10010,10 @@ fn run_turn(
         chat_only = !engineering_session && private_job.is_none() && !sovereign_reads && text_route || skills.is_empty() && native_chat_only(&request, &mode,
             matches!(gateway, GatewayId::Magnitude), grant.root.is_some(),
             checkpoint.is_some(), specialist.is_some());
-        let mut messages = if engineering_session {
+        let mut messages = if sovereign_office {
+            chat_only = false;
+            vec![json!({"role":"system","content":SOVEREIGN_OFFICE_PROMPT}), user_turn_message(&request.message)]
+        } else if engineering_session {
             vec![json!({"role":"system","content":ENGINEERING_SYSTEM}),
                  json!({"role":"user","content":request.message})]
         } else if private_job.is_some() {
@@ -9842,10 +10031,11 @@ fn run_turn(
         }
         // Context assembly only, after route and chat classification. Save guidance
         // with the existing checkpoint. Resume reuses it without another receipt.
-        if model.tools && !chat_only && private_job.is_none() && !starting_specialist {
+        if !sovereign_office && model.tools && !chat_only && private_job.is_none() && !starting_specialist {
             apply_work_guidance(app, &request, &model, turn_id, engineering_session, &mut messages)?;
         }
-        if let Some(id) = chat_id.filter(|_| mode == "build" && (!gateway.is_sovereign() || engineering_session || private_job.is_some())) {
+        if let Some(id) = chat_id.filter(|_| mode == "build"
+            && (sovereign_office || !gateway.is_sovereign() || engineering_session || private_job.is_some())) {
             let mut saved = Checkpoint::new(turn_id, model.clone(), grant.root.clone(), messages.clone());
             if engineering_session {
                 let project=app.state::<Mutex<crate::project::ProjectState>>();
@@ -9877,7 +10067,7 @@ fn run_turn(
     let context = system["content"].as_str().ok_or("The conversation system context is invalid.")?;
     let planning = plan_enabled && (read_only_plan.is_some()
         || checkpoint.as_ref().is_some_and(|saved| saved.workbench_plan.is_some()));
-    let revision = if word_flow.is_some() {
+    let revision = if word_flow.is_some() && !sovereign_office {
         chat_id.map(|id| crate::workflows::word_revision_context(id, turn_id)).unwrap_or_default()
     } else { String::new() };
     let mut guidance = if planning && !engineering_session { workbench_plan::GUIDANCE } else { "" }.to_string() + &revision;
@@ -9957,8 +10147,11 @@ fn run_turn(
         params["properties"]["replacements"]["minItems"] = json!(1);
     }
     if word_flow.is_some() {
-        let [read_source, _] = workbench_plan::tools();
-        tools.extend([read_source, word_report::definition(), spreadsheet::definition(), pdf_report::definition()]);
+        if !sovereign_office {
+            let [read_source, _] = workbench_plan::tools();
+            tools.push(read_source);
+        }
+        tools.extend([word_report::definition(), spreadsheet::definition(), pdf_report::definition()]);
     }
     if planning {
         let [read_source, submit] = workbench_plan::tools();
@@ -10016,7 +10209,10 @@ fn run_turn(
             crate::gateway::sovereign_tool_provenance(&model.id, &GatewayConfig::for_decisions()).is_some(),
             request.pinned_workspace.is_some(), chat_only)
     } else { SovereignLane::Plain };
-    if engineering_session {
+    if sovereign_office {
+        tools.retain(|tool| tool["function"]["name"].as_str().is_some_and(sovereign_office_tool));
+        if !sovereign_office_offer(&tools, None) { return Err(PRIVATE_WORK_BLOCKED.into()); }
+    } else if engineering_session {
         tools.retain(|t| t["function"]["name"].as_str().is_some_and(engineering_tool));
         if !engineering_offer(&model.id,&tools,None) {return Err(PRIVATE_WORK_BLOCKED.into())}
     } else if matches!(sovereign_lane_now, SovereignLane::ReadSurface) {
@@ -10223,7 +10419,7 @@ fn run_turn(
                     let mut ev=crate::route_evidence::RoundEvidence::default();
                     emit_turn_phase(app,turn_id,"File read. Requesting an edit from PAIGE Sovereign…");
                     let mut receiving=false;
-                    let response=stream_chat(false, &gateway,request.sovereign_endpoint.as_deref(),api_key.as_deref(),
+                    let response=stream_chat(false, false, &gateway,request.sovereign_endpoint.as_deref(),api_key.as_deref(),
                         None,&model.id,&prompt,&[],None,cancel,&mut |_|{
                             if !receiving {
                                 receiving=true;
@@ -10231,7 +10427,7 @@ fn run_turn(
                             }
                         },started,&mut ev,model.context_bytes,
                         resolve_reasoning(&model).0.as_deref(),resolve_reasoning(&model).1,
-                        shared_capacity.as_ref().map(|state| state.inner()), None);
+                        shared_capacity.as_ref().map(|state| state.inner()), None, None);
                     ev.elapsed_ms=started.elapsed().as_millis();
                     if ev.execution_started_ms.is_some() { ev.execution_finished_ms = Some(now_ms() as i64); }
                     let patch=response.and_then(|reply| {
@@ -10408,7 +10604,8 @@ fn run_turn(
                 *advertised.borrow_mut() = tools.iter()
                     .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
                     .collect::<std::collections::HashSet<String>>();
-                                let _document_workspace = if let Some(flow) = word_flow {
+                let check_document = || -> Result<Option<std::fs::File>, String> {
+                    let Some(flow) = word_flow else { return Ok(None); };
                     if request.pinned_workspace.as_deref() != Some(flow.workspace_root.as_str()) {
                         return Err("Reopen this document's saved project before continuing.".into());
                     }
@@ -10418,8 +10615,17 @@ fn run_turn(
                         || crate::broker::broker_status(app.state::<Mutex<BrokerState>>()),
                     )?;
                     if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
-                    Some(binding)
-                } else { None };
+                    Ok(Some(binding))
+                };
+                let _document_workspace = check_document()?;
+                let recheck = || check_document().map(drop);
+                let office_dispatch = word_flow.zip(chat_id).map(|(flow, chat)| OfficeDispatch {
+                    chat,
+                    turn: turn_id,
+                    root: &flow.workspace_root,
+                    recheck: &recheck,
+                    selected: None,
+                });
 model_round.set(true);
                 let verify_send = |body: &serde_json::Value, serialized: &str| -> Result<serde_json::Value, String> {
                     if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
@@ -10438,11 +10644,32 @@ model_round.set(true);
                     }
                     if let Some(broker_state) = app.try_state::<Mutex<BrokerState>>() {
                         let expected_root = authoring_root.as_deref()
-                            .ok_or("Authorize this chat?s pinned project before authoring a file.")?;
+                            .ok_or("Authorize this chat's pinned project before authoring a file.")?;
                         let current = crate::broker::broker_status(broker_state);
-                        if !current.read || current.root.as_deref() != Some(expected_root) {
+                        if !current.read || current.root.as_deref() != Some(expected_root)
+                            || (sovereign_office && (!current.granted || current.scope_unverifiable
+                                || !current.write || current.session_id != grant.session_id)) {
                             return Err("The project authorization changed before the authoring send. Nothing was sent.".into());
                         }
+                    }
+                    if sovereign_office {
+                        // Capacity admission may have waited. Revalidate the existing
+                        // Sovereign and workspace authority before the fitted body can leave.
+                        let cfg = GatewayConfig::load();
+                        let pinned = request.sovereign_endpoint.as_deref().ok_or(LINK_DOWN)?;
+                        if cfg.sovereign_base_url.as_deref() != Some(pinned)
+                            || crate::gateway::sovereign_tool_provenance(&model.id, &cfg).is_none()
+                        {
+                            return Err(PRIVATE_WORK_BLOCKED.into());
+                        }
+                        check_sovereign_send(sovereign_open(&cfg), &model.id, false)?;
+                        #[cfg(windows)]
+                        founder_session::require(pinned.trim())?;
+                        let flow = word_flow.ok_or(PRIVATE_WORK_BLOCKED)?;
+                        let _workspace = require_workflow_binding(app, flow)?;
+                        crate::outputs::authoring::verify_attempt(id, turn_id, &flow.workspace_root, &grant,
+                            || crate::broker::broker_status(app.state::<Mutex<BrokerState>>()))?;
+                        if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
                     }
                     let root = authoring_root.as_deref().unwrap_or_default();
                     let binding = crate::outputs::authoring::LiveSendBinding {
@@ -10454,10 +10681,11 @@ model_round.set(true);
                 let transport_verify: Option<&dyn Fn(&serde_json::Value, &str) -> Result<serde_json::Value, String>> =
                     if word_flow.is_some() { Some(&verify_send) } else { None };
                 let span_started = now_ms() as i64;
-                let result = stream_chat(engineering_session, &gateway, request.sovereign_endpoint.as_deref(), api_key.as_deref(),
+                let result = stream_chat(engineering_session, sovereign_office, &gateway,
+                    request.sovereign_endpoint.as_deref(), api_key.as_deref(),
                      go_round_scope, &model.id, outbound, tools,
                     required_tool, cancel, on_delta, started, &mut evidence, model.context_bytes, effort.as_deref(), reasoning,
-                    shared_capacity.as_ref().map(|state| state.inner()), transport_verify);
+                    shared_capacity.as_ref().map(|state| state.inner()), transport_verify, office_dispatch);
                 let span_finished = now_ms() as i64;
                 evidence.elapsed_ms = started.elapsed().as_millis();
                 let (status, summary) = match &result {
@@ -10593,6 +10821,9 @@ model_round.set(true);
             }
 
             if word_flow.is_some() && outcome.tool_calls.is_empty() && outcome.finish_reason == "stop" {
+                if sovereign_office {
+                    return Err("The model did not propose a local Office artifact. No file was written.".into());
+                }
                 if answer_only { return Err("The Word report was not created. Review the recorded actions.".into()); }
                 let tool = if checkpoint.as_ref().and_then(|saved| saved.workbench_plan.as_ref())
                     .is_some_and(|plan| !plan.sources().is_empty()) { CREATE_WORD } else { READ_SOURCE };
@@ -10770,6 +11001,15 @@ model_round.set(true);
                 return Err("The requested action was not offered for this assignment. Nothing further ran.".into())
             }
             observed.check(app,engineering_owned.as_ref().ok_or(PRIVATE_WORK_BLOCKED)?)?;
+        } else if sovereign_office {
+            let [call] = outcome.tool_calls.as_slice() else {
+                return Err("Review one local Office artifact at a time. No action ran.".into());
+            };
+            if answer_only || outcome.finish_reason != "tool_calls"
+                || !sovereign_office_offer(&tools, Some(&call.name)) {
+                return Err("Only the offered local Office artifact action may run. No action ran.".into());
+            }
+            require_active_chat_project(app, request.pinned_workspace.as_deref())?;
         } else if gateway.is_sovereign() {
             // Dispatch mirrors the RETAIN decision through the same lane model (review N1/N3):
             // awareness turns run awareness calls, read turns run read calls, anything else is
@@ -10980,8 +11220,9 @@ above are being answered now; re-issue {name} if it is still needed.")));
                     }
                     crate::project::verify_pinned_git_root(root)
                 });
-            let planning_tool = (planning && matches!(tc.name.as_str(), SUBMIT_PLAN | READ_SOURCE))
-                || (word_flow.is_some() && tc.name == READ_SOURCE);
+            let planning_tool = !sovereign_office
+                && ((planning && matches!(tc.name.as_str(), SUBMIT_PLAN | READ_SOURCE))
+                    || (word_flow.is_some() && tc.name == READ_SOURCE));
             let writes_file = matches!(tc.name.as_str(), "write_file" | CREATE_WORD | CREATE_XLSX | CREATE_PDF);
             let workflow_scope = git_scope.and_then(|_| {
                 if mixed_plan_round {
@@ -11749,9 +11990,9 @@ fn inspect_visual(
     let started = std::time::Instant::now();
     let mut evidence = crate::route_evidence::RoundEvidence::default();
     let shared_capacity = app.try_state::<crate::capacity::SharedCapacity>();
-    let response = stream_chat(false, &gateway, None, Some(key), None, &model.id, &messages, &[], None, cancel,
+    let response = stream_chat(false, false, &gateway, None, Some(key), None, &model.id, &messages, &[], None, cancel,
         &mut |_| {}, started, &mut evidence, 0, None, false,
-        shared_capacity.as_ref().map(|state| state.inner()), None);
+        shared_capacity.as_ref().map(|state| state.inner()), None, None);
     evidence.elapsed_ms = started.elapsed().as_millis();
     if evidence.execution_started_ms.is_some() { evidence.execution_finished_ms = Some(now_ms() as i64); }
     if let Ok(response) = &response {
@@ -12793,8 +13034,8 @@ mod tests {
         assert!(all > window, "fixture must exceed the window before compaction");
         let mut evidence = crate::route_evidence::RoundEvidence::default();
         let outcome = stream_chat(
-            false, &GatewayId::TestHarness, None, None, None, "harness-test", &convo, &[], None, &cancel,
-            &mut |_| {}, std::time::Instant::now(), &mut evidence, window, None, false, None, None,
+            false, false, &GatewayId::TestHarness, None, None, None, "harness-test", &convo, &[], None, &cancel,
+            &mut |_| {}, std::time::Instant::now(), &mut evidence, window, None, false, None, None, None,
         );
         match outcome {
             Err(error) => assert!(
@@ -12817,8 +13058,8 @@ mod tests {
         let big = vec![serde_json::json!({"role": "user", "content": "x".repeat(70_000)})];
         let mut evidence = crate::route_evidence::RoundEvidence::default();
         let outcome = stream_chat(
-            false, &GatewayId::TestHarness, None, None, None, "harness-test", &big, &[], None, &cancel,
-            &mut |_| {}, std::time::Instant::now(), &mut evidence, 32_768, None, false, None, None,
+            false, false, &GatewayId::TestHarness, None, None, None, "harness-test", &big, &[], None, &cancel,
+            &mut |_| {}, std::time::Instant::now(), &mut evidence, 32_768, None, false, None, None, None,
         );
         let error = match outcome {
             Err(error) => error,
@@ -12831,8 +13072,8 @@ mod tests {
         let small = vec![serde_json::json!({"role": "user", "content": "hi"})];
         let mut evidence2 = crate::route_evidence::RoundEvidence::default();
         let outcome2 = stream_chat(
-            false, &GatewayId::TestHarness, None, None, None, "harness-test", &small, &[], None, &cancel,
-            &mut |_| {}, std::time::Instant::now(), &mut evidence2, 32_768, None, false, None, None,
+            false, false, &GatewayId::TestHarness, None, None, None, "harness-test", &small, &[], None, &cancel,
+            &mut |_| {}, std::time::Instant::now(), &mut evidence2, 32_768, None, false, None, None, None,
         );
         match outcome2 {
             Err(error2) => assert!(!error2.starts_with("context-overflow"), "fit request passed the guard: {error2}"),

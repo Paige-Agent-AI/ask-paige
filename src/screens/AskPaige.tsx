@@ -190,6 +190,8 @@ function needsDraftReview(draft?: ChatDraft) {
 
 function plainReadingDraft(input: string, previous?: ChatDraft): ChatDraft {
   return {
+    // Choice metadata only. restoreDraft applies it to New chat alone.
+    pendingRoot: previous?.pendingRoot ?? null, explicitModel: previous?.explicitModel ?? null,
     input, filesStaged: false, mode: previous?.mode ?? "plan", temporary: previous?.temporary ?? false,
     skillId: null, attachments: [], contextRefs: [], workflowDraft: null, workflowIntentText: null,
     workflowChoices: [], skipIntentText: previous?.skipIntentText === input.trim() ? input.trim() : null,
@@ -973,6 +975,26 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const reading = readingNew ? { id: "", title: "New chat", archived: false, temporary: false, messages: [] }
     : !hosted && readingId && readingId !== activeChatId
       ? chats.find(chat => chat.id === readingId) : undefined;
+  // A reader can prepare a choice. Only the destination's ordinary composer
+  // can request access or change a binding, after explicit confirmation.
+  const [folderReview, setFolderReview] = useState<{scope: string; root: string} | null>(null);
+  const destination = reading ? chats.find(c => c.id === reading.id) : activeChat;
+  const destinationRoot = readingNew ? drafts.current.get("")?.pendingRoot ?? null
+    : reading ? destination?.project_roots[0] ?? null : selectedRoot;
+  const destinationId = reading?.id ?? activeChatId;
+  const reviewScope = !hosted && visible && !destination?.archived && (!destinationId || destination)
+    ? JSON.stringify([owner?.ownerAccount, destinationId || null, destination?.created_at,
+        destinationRoot, !!destination?.no_project, !!destination?.temporary]) : null;
+  const reviewChoices = reviewScope && (reading || folderReview)
+    ? folderChoices(destination?.project_connections ?? [], projects.map(row => row.root),
+        bookmarks, broker.status?.remembered_roots ?? [])
+        .filter(root => !isProjectHome(root, projectHome)
+          && (!destinationRoot || folderKey(root) !== folderKey(destinationRoot))) : [];
+  const proposedFolder = folderReview && folderReview.scope === reviewScope && reviewChoices.includes(folderReview.root)
+    ? folderReview.root : null;
+  useEffect(() => {
+    if (folderReview && (!proposedFolder || (!reading && running) || selectionFailed)) setFolderReview(null);
+  }, [folderReview, proposedFolder, reading, running, selectionFailed]);
   const readingPane = useRef<HTMLDivElement>(null);
   const readingInput = useRef<HTMLTextAreaElement>(null);
   const activatingChat = !!reading && !running;
@@ -3244,7 +3266,19 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               </div>)}
             </div>
           </div>}
-          {!reading.archived && <label className="ask-reading-draft">
+          {!reading.archived && <div className="ask-reading-draft">
+            {reviewScope && <div className="ask-folder-review">
+              <span>Current folder: <bdi>{destinationRoot ?? "No project"}</bdi></span>
+              {!!reviewChoices.length && <label>Folder to review
+                <select disabled={chatPending || activatingChat || selectionFailed} value={proposedFolder ?? ""}
+                  onChange={event => setFolderReview(event.target.value
+                    ? { scope: reviewScope, root: event.target.value } : null)}>
+                  <option value="">Keep current folder</option>
+                  {reviewChoices.map(root => <option key={root} value={root}>{root}</option>)}
+                </select>
+              </label>}
+              {proposedFolder && <span role="status">Review <bdi>{proposedFolder}</bdi> when this chat opens. No access has changed.</span>}
+            </div>}
             <textarea ref={readingInput} aria-label={readingNew ? "Draft a new message" : "Draft a reply"}
               placeholder={readingNew ? "What would you like to work on?" : "Draft a reply…"}
               rows={readingNew ? 6 : 2}
@@ -3258,13 +3292,17 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 drafts.current.set(reading.id, plainReadingDraft(text, draft));
                 void desktopDrafts.change(reading.id || null, text, reading.temporary);
               }} />
-            {desktopDrafts.error(reading.id || null) ? <span role="alert">{desktopDrafts.error(reading.id || null)}</span>
+            {desktopDrafts.error(reading.id || null) ? <span role="alert">{desktopDrafts.error(reading.id || null)}
+              {desktopDrafts.retryable(reading.id || null) && <button type="button" className="ask-edit-unsent"
+                disabled={chatPending || activatingChat}
+                onClick={() => void desktopDrafts.open(reading.id || null, reading.temporary)}>Retry draft</button>}
+            </span>
               : !readingReady ? "Opening draft…"
               : pendingDraft && savingDraft ? "Saving draft…"
               : reviewReadingDraft ? "Review this draft’s files or actions in the full composer when the current request finishes."
               : readingNew ? "Draft only. Choose a project or send when the current request finishes."
               : "You can send this draft when the current request finishes."}
-          </label>}
+          </div>}
         </section>}
         {switchingChat && <div className="ask-main" role="status">Opening conversation…</div>}
         <section hidden={!!reading || switchingChat} className="ask-main" aria-label="Conversation" inert={switchingChat || (compact && rightOpen && !teamPicker) || (!focusMode && compactHistory && leftOpen)}>
@@ -3538,6 +3576,15 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 <span>{desktopDrafts.error(activeChatId)}</span>
                 {desktopDrafts.retryable(activeChatId) && <button type="button" className="ask-edit-unsent"
                   onClick={() => void desktopDrafts.open(activeChatId, activeChat?.temporary)}>Retry</button>}
+              </div>}
+            {proposedFolder && !reading && !running && !selectionFailed && !projectPicker && !switchingChat &&
+              <div className="ask-folder-review" role="group" aria-label="Review folder change">
+                <span>Sending to: <bdi>{selectedRoot ?? "No project"}</bdi></span>
+                <span>Switch folder to <bdi>{proposedFolder}</bdi>?</span>
+                <div>
+                  <Button size="sm" disabled={projectChangeBlocked} onClick={() => openProject(proposedFolder)}>Use folder</Button>
+                  <Button size="sm" variant="ghost" onClick={() => setFolderReview(null)}>Keep current folder</Button>
+                </div>
               </div>}
             {held && !!input.trim() && <div className="ask-hosted-status" role="status">Follow-up held. Review your draft before sending.</div>}
             {followUp ? <div className="ask-hosted-status" role="status">

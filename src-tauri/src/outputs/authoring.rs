@@ -1397,6 +1397,10 @@ impl<'a> Binding<'a> {
         Ok(ready)
     }
 
+    pub(crate) fn matches_work(&self, chat: &str, turn: &str, root: &str) -> bool {
+        (self.target.chat, self.target.turn, self.target.root) == (chat, turn, root)
+    }
+
     fn matches_selection(&self, receipt: &Value) -> bool {
         ["references", "source_sha256", "request_sha256"]
             .iter()

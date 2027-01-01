@@ -330,6 +330,37 @@ impl Checkpoint {
         {
             return Err("Specialist attempt binding belongs to another saved Work.".into());
         }
+
+        use crate::execution::SpecialistAttemptStatus::*;
+
+        if target == binding {
+            return Ok(());
+        }
+
+        let mut expected_identity = target.clone();
+        expected_identity.status = binding.status;
+        expected_identity.effect_intents.clone_from(&binding.effect_intents);
+        expected_identity.verified_effect_receipts.clone_from(&binding.verified_effect_receipts);
+        expected_identity.handback_receipt.clone_from(&binding.handback_receipt);
+        expected_identity.ended_at_ms = binding.ended_at_ms;
+        if &expected_identity != binding {
+            return Err("Specialist attempt identity changed during checkpoint update.".into());
+        }
+
+        let advances = matches!((target.status, binding.status),
+            (Registered, Registered | Dispatched | EffectStarted | HandedBack | Reconciled | Failed | Cancelled)
+                | (Dispatched, Dispatched | EffectStarted | HandedBack | Reconciled | Failed | Cancelled)
+                | (EffectStarted, EffectStarted | HandedBack | Reconciled | Failed | Cancelled)
+                | (HandedBack, Reconciled | Retired)
+                | (Reconciled, Retired));
+        if !advances
+            || !binding.effect_intents.starts_with(&target.effect_intents)
+            || !binding.verified_effect_receipts.starts_with(&target.verified_effect_receipts)
+            || (target.handback_receipt.is_some() && binding.handback_receipt != target.handback_receipt)
+            || binding.ended_at_ms < target.ended_at_ms
+        {
+            return Err("Specialist attempt update would reopen an attempt or rewrite saved evidence.".into());
+        }
         *target = binding.clone();
         Ok(())
     }
@@ -345,11 +376,13 @@ impl Checkpoint {
             .ok_or("This specialist attempt is not bound in this Work.")?;
         if binding.handback_receipt.is_some()
             || !matches!(binding.status,
-                crate::execution::SpecialistAttemptStatus::Registered
-                    | crate::execution::SpecialistAttemptStatus::Dispatched
+                crate::execution::SpecialistAttemptStatus::Dispatched
                     | crate::execution::SpecialistAttemptStatus::EffectStarted)
         {
             return Err("A specialist handback is accepted only once after dispatch.".into());
+        }
+        if binding.verified_effect_receipts.len() < binding.effect_intents.len() {
+            return Err("Specialist handback requires every planned effect intent to have a verified receipt.".into());
         }
         binding.handback_receipt = Some(receipt.to_string());
         binding.status = crate::execution::SpecialistAttemptStatus::HandedBack;
@@ -365,6 +398,9 @@ impl Checkpoint {
                 | crate::execution::SpecialistAttemptStatus::Reconciled)
         {
             return Err("Only a handed-back or reconciled specialist can be retired.".into());
+        }
+        if binding.verified_effect_receipts.len() < binding.effect_intents.len() {
+            return Err("A specialist with unverified planned effects cannot be retired.".into());
         }
         binding.status = crate::execution::SpecialistAttemptStatus::Retired;
         binding.ended_at_ms = Some(now_ms);
@@ -749,6 +785,10 @@ mod r9_checkpoint_specialist_attempts {
     fn specialist_handback_and_retirement_persist_without_creating_a_second_attempt() {
         let mut saved = checkpoint();
         saved.record_specialist_attempt(binding("child-1", "work-turn")).unwrap();
+        assert!(saved.mark_specialist_handback("child-1", "premature").is_err());
+        let mut dispatched = binding("child-1", "work-turn");
+        dispatched.status = crate::execution::SpecialistAttemptStatus::Dispatched;
+        saved.mirror_specialist_attempt(&dispatched).unwrap();
         saved.mark_specialist_handback("child-1", "handback:receipt-1").unwrap();
         let handed = saved.specialist_attempt("child-1").unwrap();
         assert_eq!(handed.status, crate::execution::SpecialistAttemptStatus::HandedBack);
@@ -763,25 +803,30 @@ mod r9_checkpoint_specialist_attempts {
         // The registry's authoritative status can be mirrored into the same binding.
         let mut dispatched = binding("child-1", "work-turn");
         dispatched.status = crate::execution::SpecialistAttemptStatus::Dispatched;
-        saved.mirror_specialist_attempt(&dispatched).unwrap();
+        assert!(saved.mirror_specialist_attempt(&dispatched).is_err());
         assert_eq!(saved.specialist_attempt("child-1").unwrap().status,
-            crate::execution::SpecialistAttemptStatus::Dispatched);
+            crate::execution::SpecialistAttemptStatus::Retired);
         let mut foreign = binding("child-1", "other-turn");
         foreign.work_id = "work:other:other-turn".into();
         assert!(saved.mirror_specialist_attempt(&foreign).is_err());
         let mut reconciled = binding("child-1", "work-turn");
         reconciled.status = crate::execution::SpecialistAttemptStatus::Reconciled;
         reconciled.ended_at_ms = Some(7_000);
-        saved.mirror_specialist_attempt(&reconciled).unwrap();
-        assert!(saved.retire_specialist_handback("child-1", 8_000).is_ok());
-        assert_eq!(saved.specialist_attempt("child-1").unwrap().status,
-            crate::execution::SpecialistAttemptStatus::Retired);
+        assert!(saved.mirror_specialist_attempt(&reconciled).is_err());
         let mut fresh = checkpoint();
         fresh.record_specialist_attempt(binding("child-9", "work-turn")).unwrap();
         fresh.supersede_specialist_attempt("child-9", 9_000).unwrap();
         assert_eq!(fresh.specialist_attempt("child-9").unwrap().status,
             crate::execution::SpecialistAttemptStatus::Cancelled);
         assert!(fresh.supersede_specialist_attempt("child-9", 9_001).is_err());
+        let mut planned = checkpoint();
+        planned.record_specialist_attempt(binding("child-10", "work-turn")).unwrap();
+        let mut stale = binding("child-10", "work-turn");
+        stale.status = crate::execution::SpecialistAttemptStatus::Dispatched;
+        stale.effect_intents = vec![DIGEST.into()];
+        planned.mirror_specialist_attempt(&stale).unwrap();
+        assert!(planned.mark_specialist_handback("child-10", "answer-only").is_err());
+        assert!(planned.retire_specialist_handback("child-10", 9_500).is_err());
     }
 }
 

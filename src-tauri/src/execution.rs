@@ -450,8 +450,8 @@ impl ExecutionRegistry {
         if !matches!(record.binding.status, SpecialistAttemptStatus::Dispatched | SpecialistAttemptStatus::EffectStarted) {
             return Err("A specialist handback is accepted only once after dispatch.".into());
         }
-        if !record.binding.effect_intents.is_empty() && record.binding.verified_effect_receipts.is_empty() {
-            return Err("Specialist handback requires a verified effect receipt.".into());
+        if record.binding.verified_effect_receipts.len() < record.binding.effect_intents.len() {
+            return Err("Specialist handback requires every planned effect intent to have a verified receipt.".into());
         }
         record.binding.handback_receipt = Some(receipt.to_string());
         record.binding.status = SpecialistAttemptStatus::HandedBack;

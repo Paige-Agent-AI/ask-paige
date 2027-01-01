@@ -5,6 +5,8 @@ use std::time::Instant;
 #[derive(Default, Serialize)]
 pub(crate) struct RoundEvidence {
     pub request_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_inputs: Option<Value>,
     pub elapsed_ms: u128,
     pub first_output_ms: Option<u128>,
     pub http_status: Option<u16>,

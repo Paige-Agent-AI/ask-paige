@@ -402,7 +402,7 @@ pub(crate) fn definition() -> serde_json::Value {
             "path":{"type":"string","description":"New .xlsx filename relative to the pinned project"},
             "title":{"type":"string","description":"Short workbook title"},
             "sheets":{"type":"array","minItems":1,"maxItems":8,"description":"Sheets: [{name, rows:[[number|string|boolean,...],...]}]","items":{"type":"object","required":["name","rows"],"additionalProperties":false,"properties":{
-                "name":{"type":"string","description":"Excel-legal sheet name, unique"},
+                "name":{"type":"string","minLength":1,"maxLength":31,"description":"Unique Excel worksheet name of 1 to 31 characters"},
                 "rows":{"type":"array","maxItems":500,"items":{"type":"array","maxItems":26,"items":{}}}}}
             }}}
     }})
