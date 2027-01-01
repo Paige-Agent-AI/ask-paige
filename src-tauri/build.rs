@@ -73,6 +73,7 @@ fn main() {
         "ask_resume",
         "ask_provider_writes",
         "ask_set_provider_writes",
+        "ask_set_provider_writes_reviewed",
         "ask_project_routes",
         "ask_sovereign_roster",
         "ask_set_sovereign_roster",

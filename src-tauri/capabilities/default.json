@@ -45,6 +45,8 @@
     "allow-ask-send",
     "allow-ask-resume",
     "allow-ask-end-task",
+    "allow-ask-provider-writes",
+    "allow-ask-set-provider-writes-reviewed",
     "allow-workflow-accept-artifact",
     "allow-workflow-outputs",
     "allow-workflow-read-output",

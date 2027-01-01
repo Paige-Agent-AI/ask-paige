@@ -110,6 +110,8 @@ const allowed = new Set([
   "allow-ask-send",
   "allow-ask-resume",
   "allow-ask-end-task",
+  "allow-ask-provider-writes",
+  "allow-ask-set-provider-writes-reviewed",
   "allow-workflow-accept-artifact",
   "allow-workflow-outputs",
   "allow-workflow-read-output",
@@ -194,6 +196,13 @@ check("provider picker and settings tickets use local native handlers",
     perms.includes("allow-" + command.replaceAll("_", "-")) && manifest.includes(`"${command}"`) &&
     handlers.includes(`ask::${command},`) && caps.remote === undefined && caps.local !== false &&
     JSON.stringify(caps.windows) === '["main"]' && caps.webviews === undefined));
+check("Sovereign connector permission read and reviewed save use local native handlers",
+  ["ask_provider_writes", "ask_set_provider_writes_reviewed"].every((command) =>
+    perms.includes("allow-" + command.replaceAll("_", "-")) && manifest.includes(`"${command}"`) &&
+    handlers.includes(`ask::${command},`) && caps.remote === undefined && caps.local !== false &&
+    JSON.stringify(caps.windows) === '["main"]' && caps.webviews === undefined));
+check("legacy single-vector connector permission setter is not exposed to the main window",
+  !perms.includes("allow-ask-set-provider-writes"));
 const chatPermissions = [...allowed].filter((permission) => permission.startsWith("allow-chat-"));
 check("chat capabilities match the native manifest and registered handlers", chatPermissions.every((permission) => {
   const command = permission.slice("allow-".length).replaceAll("-", "_");
