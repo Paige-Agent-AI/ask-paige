@@ -491,3 +491,8 @@ Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Ado
 - WDI rc31-model-source-native/model-source-and-transport.patch SHA-256 8c7a99f9e2aab9e2fb3299bc8dc32943b890dff546503011adef3212d4140c83 (27,842 B) received into custody/WDI-RC32-MODEL-SOURCE; base/postimage verification and RC32 integration pending.
 - Coordination ACKs posted: ANT-195 afca5b9b...; ANT-196 a1a74a1d...; ANT-197 1deb7024....
 - RC31 remains staged Z2 not eligible/installed (37/59 pre-cutoff); mainline RC30 remains live; post-cutoff explicit OpenRouter probe scheduled 03:20Z (22:20 ET).
+
+
+## WDI model-source-and-transport integrated on RC32 line (2027-01-01T02:52:37Z)
+- Verified custody/WDI-RC32-MODEL-SOURCE patch 8c7a99f9... base blobs outputs/authoring.rs 83526e86... and outputs/public_read.rs 92a969d0... matched; git apply --check --whitespace=error clean; applied; postimages 61143dfb.../e3d14bc0... matched LF. cargo test --offline --locked --lib: 498 passed / 0 failed / 2 ignored. RC32 line integration commit follows RC31 frozen line e15564c; not integrated into frozen RC31.
+- WDI model-source-and-transport six stages: 1 implemented PASS (WDI), 2 independently reviewed/qualified PASS (WDI specialist receipt), 3 received PASS (OpenCode receipt/verification), 4 integrated PASS (RC32 line), 5 installed pending next eligible candidate, 6 PAIGE exercised pending.

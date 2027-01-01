@@ -606,7 +606,8 @@ fn select<'a>(chat: &Chat, t: &Target, inputs: &'a [Input]) -> Result<Vec<Select
         match input {
             Input::Public(page) => {
                 let data = page.verify(chat, pos)?;
-                if !seen.insert(("public", data["url"].as_str().ok_or(UNAVAILABLE)?.to_owned())) {
+                let url = data["url"].as_str().ok_or(UNAVAILABLE)?;
+                if !seen.insert(("public", page.selection_key(url))) {
                     return Err(UNAVAILABLE.into());
                 }
                 set.push(Selected::Public(page, data));
@@ -682,11 +683,18 @@ fn select<'a>(chat: &Chat, t: &Target, inputs: &'a [Input]) -> Result<Vec<Select
     }
     let mut turns = HashSet::from([t.turn]);
     for item in &set {
-        turns.insert(match item {
-            Selected::Public(page, _) => page.turn.as_str(),
-            Selected::File(id, ..) | Selected::Recheck(id, ..) => *id,
-            Selected::Document(row) => row.turn_id.as_str(),
-        });
+        match item {
+            // The original public publisher record has its own verified
+            // acquisition identity. The current destination is approved and
+            // checked separately before sending this selected record.
+            Selected::Public(..) => {}
+            Selected::File(id, ..) | Selected::Recheck(id, ..) => {
+                turns.insert(*id);
+            }
+            Selected::Document(row) => {
+                turns.insert(row.turn_id.as_str());
+            }
+        }
     }
     // Observed routing is corroboration only. The dispatcher must authorize
     // an actual destination BEFORE disclosure, including when it can rotate.
@@ -717,8 +725,14 @@ fn select<'a>(chat: &Chat, t: &Target, inputs: &'a [Input]) -> Result<Vec<Select
 // Never stored in Work, in a tool argument or in a checkpoint. Only this
 // request-local copy may be sent. The receipt describes inputs, not reliance.
 pub(crate) struct Prepared {
-    pub(crate) messages: Vec<Value>,
-    pub(crate) receipt: Value,
+    messages: Vec<Value>,
+    receipt: Value,
+}
+
+impl Prepared {
+    pub(crate) fn messages(&self) -> &[Value] {
+        &self.messages
+    }
 }
 
 fn assemble(
@@ -927,10 +941,26 @@ fn suggest(chat: &Chat, t: &Target) -> Result<Vec<(Input, String)>, String> {
                 // A failed or legacy read does not license a jump to an older copy.
                 break;
             };
-            let key = format!("public:{}",data["url"].as_str().ok_or(UNAVAILABLE)?);
+            let url = data["url"].as_str().ok_or(UNAVAILABLE)?;
+            let key = format!("public:{}", page.selection_key(url));
             if offered.insert(key) {
                 all.push((Input::Public(page), label));
                 if all.len() > 32 { return Err(SIZE.into()); }
+            }
+            pos -= 2;
+            continue;
+        }
+        let pages = public_read::model_pages(chat, turn, pos)?;
+        if !pages.is_empty() {
+            for (page, label, data) in pages {
+                let url = data["url"].as_str().ok_or(UNAVAILABLE)?;
+                let key = format!("public:{}", page.selection_key(url));
+                if offered.insert(key) {
+                    all.push((Input::Public(page), label));
+                    if all.len() > 32 {
+                        return Err(SIZE.into());
+                    }
+                }
             }
             pos -= 2;
             continue;
@@ -1198,7 +1228,7 @@ fn file_id(t: &Target, turn: &str, path: &str, hash: &str) -> Result<String, Str
 pub(crate) struct Binding<'a> {
     target: Target<'a>,
     inputs: Vec<Input>,
-    fingerprint: Value,
+    approved: Value,
 }
 
 impl<'a> Binding<'a> {
@@ -1218,13 +1248,16 @@ impl<'a> Binding<'a> {
         }
         let recovered = ChatsStore::read_outputs(t.chat, |chat| recover(chat, &t, messages))?;
         if let Some((inputs, fingerprint)) = recovered {
-            let binding = Self {
+            let incomplete = "The interrupted document step has incomplete evidence. Verify its last result and reselect those sources before continuing. No action was replayed.";
+            let ready = materialize(app, &t, &inputs, messages).map_err(|_| incomplete)?;
+            if ready.receipt["source_sha256"] != fingerprint {
+                return Err(incomplete.into());
+            }
+            Ok(Some(Self {
                 target: t,
                 inputs,
-                fingerprint,
-            };
-            binding.prepare(app, messages).map_err(|_|"The interrupted document step has incomplete evidence. Verify its last result and reselect those sources before continuing. No action was replayed.")?;
-            Ok(Some(binding))
+                approved: ready.receipt,
+            }))
         } else {
             Ok(None)
         }
@@ -1261,16 +1294,53 @@ impl<'a> Binding<'a> {
         Ok(Some(Self {
             target: t,
             inputs,
-            fingerprint: first.receipt["source_sha256"].clone(),
+            approved: first.receipt,
         }))
     }
     pub(crate) fn prepare(&self, app: &AppHandle, prompt: &[Value]) -> Result<Prepared, String> {
         let ready = materialize(app, &self.target, &self.inputs, prompt)?;
-        if ready.receipt["source_sha256"] != self.fingerprint {
+        if ready.receipt["source_sha256"] != self.approved["source_sha256"] {
             return Err(CHANGED.into());
+        }
+        if !self.matches_selection(&ready.receipt) {
+            return Err(UNAVAILABLE.into());
         }
         Ok(ready)
     }
+
+    fn matches_selection(&self, receipt: &Value) -> bool {
+        ["references", "source_sha256", "request_sha256"]
+            .iter()
+            .all(|key| receipt[*key] == self.approved[*key])
+    }
+
+    /// Check the exact string passed to transport, after all fit/rewrite steps.
+    /// The caller still rechecks live Work, destination authorization and
+    /// cancellation immediately before each dispatch. Return the receipt for
+    /// that attempt only. Do not persist the serialized body.
+    pub(crate) fn verify_transport(
+        &self,
+        ready: &Prepared,
+        serialized: &str,
+        gateway: &str,
+        capacity: u64,
+    ) -> Result<Value, String> {
+        if gateway != self.target.gateway || !self.matches_selection(&ready.receipt) {
+            return Err(UNAVAILABLE.into());
+        }
+        if capacity > 0 && serialized.len() as u64 > capacity {
+            return Err(format!("context-overflow: {SIZE}"));
+        }
+        let body: Value = serde_json::from_str(serialized).map_err(|_| UNAVAILABLE)?;
+        if body["model"].as_str() != Some(self.target.model) {
+            return Err(UNAVAILABLE.into());
+        }
+        verify_body(&body, &ready.receipt, 0)?;
+        let mut receipt = ready.receipt.clone();
+        receipt["wire_body_sha256"] = json!(hex::encode(Sha256::digest(serialized.as_bytes())));
+        Ok(receipt)
+    }
+
     pub(crate) fn before_write(&self, app: &AppHandle, path: &str) -> Result<(), String> {
         ChatsStore::read_outputs(self.target.chat, |chat| {
             let sources = select(chat, &self.target, &self.inputs)?;
