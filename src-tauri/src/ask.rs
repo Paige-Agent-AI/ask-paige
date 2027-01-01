@@ -2871,18 +2871,23 @@ pub fn ask_set_third_party_intelligence(enabled: bool) -> Result<bool, String> {
     Ok(enabled)
 }
 
-/// The permission inventory most recently displayed in Models & Connections.
-/// The setter compares the strict saved state against this exact reviewed
-/// vector before prompting, so a change committed after display but before the
-/// setter starts can never be overwritten.
-static PROVIDER_WRITES_REVIEWED: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+/// The permission inventory most recently displayed in Models & Connections,
+/// plus whether any read observed a different saved inventory without an
+/// intervening confirmed write. A later read must never validate an older
+/// client's stale proposal (Codex second_read_cannot_validate_older_client).
+static PROVIDER_WRITES_REVIEWED: std::sync::Mutex<Option<(Vec<String>, bool)>> = std::sync::Mutex::new(None);
 
 /// What the owner has currently permitted for connector writes on Sovereign.
 #[tauri::command]
 pub fn ask_provider_writes() -> Result<Vec<String>, String> {
     GatewayConfig::load_strict().map(|cfg| {
         let list = cfg.provider_write_allowlist;
-        if let Ok(mut reviewed) = PROVIDER_WRITES_REVIEWED.lock() { *reviewed = Some(list.clone()); }
+        if let Ok(mut reviewed) = PROVIDER_WRITES_REVIEWED.lock() {
+            let ambiguous = reviewed.as_ref()
+                .map(|(previous, ambiguous)| *ambiguous || *previous != list)
+                .unwrap_or(false);
+            *reviewed = Some((list.clone(), ambiguous));
+        }
         list
     }).map_err(|error| {
         if let Ok(mut reviewed) = PROVIDER_WRITES_REVIEWED.lock() { *reviewed = None; }
@@ -2910,9 +2915,15 @@ pub fn ask_set_provider_writes(entries: Vec<String>) -> Result<Vec<String>, Stri
     }
     // Compare the inventory actually displayed in the UI with the strict
     // saved state BEFORE any native prompt so a change made after display but
-    // before this setter starts can never be overwritten.
-    let reviewed = PROVIDER_WRITES_REVIEWED.lock().ok().and_then(|slot| slot.clone())
+    // before this setter starts can never be overwritten. If a read observed a
+    // changed inventory without an intervening confirmed write, a single-vector
+    // proposal cannot prove which display it came from; refuse and require an
+    // explicit reviewed inventory instead of guessing.
+    let (reviewed, ambiguous) = PROVIDER_WRITES_REVIEWED.lock().ok().and_then(|slot| slot.clone())
         .ok_or("Reopen Models & Connections and review connector permissions again. Nothing was changed.")?;
+    if ambiguous {
+        return Err("Saved connector permissions changed after a list was displayed. Nothing was changed. Reopen Models & Connections and review them again.".into());
+    }
     let current = GatewayConfig::load_strict()?.provider_write_allowlist;
     if current != reviewed {
         return Err("Saved connector permissions changed since this list was displayed. Nothing was changed. Reopen Models & Connections and review them again.".into());
@@ -2925,7 +2936,42 @@ pub fn ask_set_provider_writes(entries: Vec<String>) -> Result<Vec<String>, Stri
         "Ask PAIGE - Sovereign connector write permissions");
     if !approved { return Err("Permission was not changed.".into()); }
     let saved = GatewayConfig::update_provider_writes_if_unchanged(&reviewed, cleaned)?;
-    if let Ok(mut slot) = PROVIDER_WRITES_REVIEWED.lock() { *slot = Some(saved.clone()); }
+    if let Ok(mut slot) = PROVIDER_WRITES_REVIEWED.lock() { *slot = Some((saved.clone(), false)); }
+    Ok(saved)
+}
+
+/// Explicit reviewed-inventory setter used by Models & Connections. The UI
+/// passes the exact saved inventory it displayed with this edit; both the
+/// pre-prompt check and the locked write compare that vector, so a later read
+/// by another surface can never validate an older proposal.
+#[tauri::command]
+pub fn ask_set_provider_writes_reviewed(entries: Vec<String>, reviewed: Vec<String>) -> Result<Vec<String>, String> {
+    const ROUTES: [&str; 4] = ["github", "linear", "supabase", "notion"];
+    let mut cleaned: Vec<String> = Vec::new();
+    for item in &entries {
+        let e = item.trim();
+        let Some((route, tool)) = e.split_once("::") else {
+            return Err("List connector tools as route::tool.".into());
+        };
+        if !ROUTES.contains(&route) || tool.is_empty()
+            || !tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err("That connector tool name is not recognized.".into());
+        }
+        if !cleaned.iter().any(|existing| existing == e) { cleaned.push(e.to_string()); }
+    }
+    let current = GatewayConfig::load_strict()?.provider_write_allowlist;
+    if current != reviewed {
+        return Err("Saved connector permissions changed since this list was displayed. Nothing was changed. Reopen Models & Connections and review them again.".into());
+    }
+    let summary = if cleaned.is_empty() {
+        "(none - every connector write tool stays hidden from her own route)".to_string()
+    } else { cleaned.join("\n") };
+    let approved = crate::broker::uses_test_confirmation() || crate::broker::native_confirm(
+        &format!("Allow PAIGE's own Sovereign route to use these connector write tools?\n\n{summary}\n\nEach use still requires Build mode and its own native confirmation, and every change is receipted with the repository or project it lands in. Read-only grounding is unaffected.\n\nThis changes permissions; it does not run anything."),
+        "Ask PAIGE - Sovereign connector write permissions");
+    if !approved { return Err("Permission was not changed.".into()); }
+    let saved = GatewayConfig::update_provider_writes_if_unchanged(&reviewed, cleaned)?;
+    if let Ok(mut slot) = PROVIDER_WRITES_REVIEWED.lock() { *slot = Some((saved.clone(), false)); }
     Ok(saved)
 }
 
@@ -15772,6 +15818,48 @@ mod r12_retirement_tests {
         assert_eq!(GatewayConfig::load_strict().unwrap().provider_write_allowlist,
             vec!["github::issue_write".to_string(), "notion::update_page".to_string()],
             "the intervening grant must be preserved");
+    }
+
+    #[test]
+    fn second_inventory_read_cannot_validate_older_client_proposal() {
+        use crate::secrets::scope_test_config_dir;
+        let _scope = scope_test_config_dir("provider_writes_second_read");
+        let mut cfg = GatewayConfig::default();
+        cfg.provider_write_allowlist = vec!["linear::save_issue".into()];
+        cfg.save().unwrap();
+        let stale = ask_provider_writes().unwrap();
+        let mut other = GatewayConfig::load_strict().unwrap();
+        other.provider_write_allowlist.push("notion::update_page".into());
+        other.save().unwrap();
+        let newer = ask_provider_writes().unwrap();
+        assert!(newer.contains(&"notion::update_page".to_string()));
+        let mut proposed = stale;
+        proposed.push("github::issue_write".into());
+        let err = ask_set_provider_writes(proposed).unwrap_err();
+        assert!(err.contains("changed after a list was displayed"), "{err}");
+        assert_eq!(GatewayConfig::load_strict().unwrap().provider_write_allowlist, newer,
+            "a later read must never validate an older proposal over a newer grant");
+    }
+
+    #[test]
+    fn reviewed_setter_requires_exact_displayed_inventory_and_preserves_newer_grant() {
+        use crate::secrets::scope_test_config_dir;
+        let _scope = scope_test_config_dir("provider_writes_reviewed");
+        let mut cfg = GatewayConfig::default();
+        cfg.provider_write_allowlist = vec!["linear::save_issue".into()];
+        cfg.save().unwrap();
+        let displayed = ask_provider_writes().unwrap();
+        let mut other = GatewayConfig::load_strict().unwrap();
+        other.provider_write_allowlist.push("notion::update_page".into());
+        other.save().unwrap();
+        let newer = ask_provider_writes().unwrap();
+        let err = ask_set_provider_writes_reviewed(
+            vec!["linear::save_issue".into(), "github::issue_write".into()], displayed).unwrap_err();
+        assert!(err.contains("changed since this list was displayed"), "{err}");
+        assert_eq!(GatewayConfig::load_strict().unwrap().provider_write_allowlist, newer);
+        let saved = ask_set_provider_writes_reviewed(
+            vec!["linear::save_issue".into(), "notion::update_page".into(), "github::issue_write".into()], newer).unwrap();
+        assert_eq!(saved, vec!["linear::save_issue".to_string(), "notion::update_page".to_string(), "github::issue_write".to_string()]);
     }
 
     #[test]

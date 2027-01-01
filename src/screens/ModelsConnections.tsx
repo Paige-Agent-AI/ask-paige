@@ -611,16 +611,15 @@ function NativeModelsConnections() {
   const [rosterProblem, setRosterProblem] = useState("");
   useEffect(() => {
     if (open !== "sovereign") return;
-    invoke<string[]>("ask_provider_writes")
-      .then((saved) => { setWrites(saved); setWriteProblem(""); })
-      .catch((error) => { setWrites([]); setWriteProblem(String(error instanceof Error ? error.message : error)); });
     invoke<{ models: string[]; tool_models: string[] }>("ask_sovereign_roster")
       .then((value) => { setRoster(value.models ?? []); setToolRoster(value.tool_models ?? []); })
       .catch(() => { setRoster([]); setToolRoster([]); });
   }, [open]);
   // A pull request needs a connected repository, so the choices state that instead
   // of accepting a grant that could never run.
-  const githubReady = mcp.servers.some((server) => server.state === "ready" && serverPreset(server)?.id === "github");
+  const github = mcp.servers.filter((server) => server.state === "ready" && server.oauth_provider === "github");
+  const githubReady = !mcp.error && github.length === 1;
+  const offers = (name: string) => githubReady && github[0].capabilities.tools.some((tool) => tool.name === name);
   const withWrite = (entry: string, on: boolean) => on
     ? Array.from(new Set([...writes, entry]))
     : writes.filter((existing) => existing !== entry);
@@ -648,13 +647,50 @@ function NativeModelsConnections() {
     } catch (error) { setGoWorkProblem(String(error instanceof Error ? error.message : error)); }
     finally { setGoWorkSaving(false); }
   };
+  const [readState, setReadState] = useState<"loading" | "ready" | "failed">("loading");
+  const [revision, refreshPermissions] = useState(0);
+  useEffect(() => {
+    if (open !== "sovereign") {
+      setWriteProblem("");
+      setReadState("loading");
+      return;
+    }
+    if (writeSaving) return;
+    let current = true;
+    setReadState("loading");
+    invoke<string[]>("ask_provider_writes").then((saved) => {
+      if (!current) return;
+      if (!Array.isArray(saved) || !saved.every((item) => typeof item === "string" && item.trim())) {
+        setReadState("failed");
+        return;
+      }
+      setWrites(saved);
+      setReadState("ready");
+    }).catch(() => { if (current) setReadState("failed"); });
+    return () => { current = false; };
+  }, [open, revision, writeSaving]);
+  const savingPermission = useRef(false);
   const saveWrites = async (next: string[]) => {
+    if (open !== "sovereign" || readState !== "ready" || savingPermission.current) return;
+    savingPermission.current = true;
     setWriteSaving(true);
     setWriteProblem("");
-    try { setWrites(await invoke<string[]>("ask_set_provider_writes", { entries: next })); }
-    catch (error) { setWriteProblem(String(error instanceof Error ? error.message : error)); }
-    finally { setWriteSaving(false); }
+    try {
+      // A later read by another client cannot stand in for this edit's inventory.
+      await invoke<string[]>("ask_set_provider_writes_reviewed", { entries: next, reviewed: writes });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setWriteProblem(message === "Permission was not changed." ? "Permission change cancelled."
+        : message.startsWith("Saved connector permissions changed") ? "Permissions changed elsewhere. Review the saved choices and try again."
+        : "Couldn’t confirm the change. Review the saved permissions before trying again.");
+    } finally {
+      savingPermission.current = false;
+      setReadState("loading");
+      setWriteSaving(false);
+      refreshPermissions((n) => n + 1);
+    }
   };
+  const savedGitHub = writes.filter((entry) => Object.prototype.hasOwnProperty.call(WRITE_LABELS, entry)).map((entry) => WRITE_LABELS[entry]);
   const saveRoster = async (models: string[], toolModels: string[]) => {
     setRosterSaving(true);
     setRosterProblem("");
@@ -703,6 +739,7 @@ function NativeModelsConnections() {
       (displayModel(model) + " " + model.id + " " + gatewayName(model.gateway)).toLowerCase().includes(term)));
   const defaultModel = ask.status?.selection === "manual" ? ask.status.manual_pin : ask.status ? "auto" : null;
   const refresh = async () => {
+    if (open === "sovereign") refreshPermissions((n) => n + 1);
     setChecking(true);
     try { await Promise.all([ask.refresh(true), mcp.refresh()]); }
     finally { setChecking(false); }
@@ -795,31 +832,44 @@ function NativeModelsConnections() {
                       {checkingPrivate ? "Checking private chat…" : privateChat.help}
                     </p>
                     <div className="connection-permissions" role="group" aria-labelledby="sovereign-writes-title">
-                      <p className="connection-permissions-title" id="sovereign-writes-title">Connector writes she may use</p>
+                      <p className="connection-permissions-title" id="sovereign-writes-title">GitHub permissions for Sovereign</p>
                       <p className="connection-help">
-                        Her own route reads from connected apps by default. A write tool is
-                        offered only when you name it here and the chat is in Build mode, and it
-                        still asks you on Windows before anything changes.
+                        Choose which GitHub actions PAIGE may request in Build. Windows asks you to confirm
+                        each change. Permissions for other connections stay the same.
                       </p>
                       <label className="connection-permission-row">
                         <span>Open pull requests<small>The branch must already be pushed to the connected repository.</small></span>
-                        <input type="checkbox" checked={writes.includes("github::create_pull_request")}
-                          disabled={writeSaving || !githubReady}
+                        <input type="checkbox" checked={readState === "ready" && writes.includes("github::create_pull_request")}
+                          disabled={writeSaving || readState !== "ready" || ((checking || mcp.refreshing || !offers("create_pull_request")) && !writes.includes("github::create_pull_request"))}
                           onChange={(event) => void saveWrites(withWrite("github::create_pull_request", event.target.checked))} />
                       </label>
                       <label className="connection-permission-row">
                         <span>Create or update issues<small>Applies to the repository connected under GitHub.</small></span>
-                        <input type="checkbox" checked={writes.includes("github::issue_write")}
-                          disabled={writeSaving || !githubReady}
+                        <input type="checkbox" checked={readState === "ready" && writes.includes("github::issue_write")}
+                          disabled={writeSaving || readState !== "ready" || ((checking || mcp.refreshing || !offers("issue_write")) && !writes.includes("github::issue_write"))}
                           onChange={(event) => void saveWrites(withWrite("github::issue_write", event.target.checked))} />
                       </label>
                       <p className="connection-permissions-state" role="status">
-                        {writeSaving ? "Saving…" : !githubReady
-                          ? "Connect GitHub first — until then every connector write stays hidden from her own route."
-                          : writes.length
-                            ? `Allowed on her route: ${writes.map((entry) => WRITE_LABELS[entry] ?? entry).join(", ")}.`
-                            : "No connector writes allowed — her own route is read-only."}
+                        {writeSaving ? "Confirming the change…" : readState === "failed"
+                          ? "Couldn’t read saved permissions. Retry before making changes."
+                          : readState === "loading" ? "Checking saved permissions…"
+                          : checking || mcp.refreshing ? "Checking available GitHub actions…"
+                          : mcp.error ? "Refresh status before enabling GitHub actions."
+                          : github.length > 1 ? "Choose one GitHub connection before enabling new actions."
+                          : !githubReady ? "Connect GitHub to allow new actions. You can still remove permissions."
+                          : savedGitHub.length
+                            ? "Current GitHub permissions: " + savedGitHub.join(", ") + "."
+                            : "No GitHub changes are enabled for Sovereign."}
                       </p>
+                      {readState === "ready" && githubReady && (!offers("issue_write") || !offers("create_pull_request")) && (
+                        <p className="connection-help">
+                          {!offers("issue_write") && "This connection doesn’t offer issue changes. "}
+                          {!offers("create_pull_request") && "This connection doesn’t offer pull requests."}
+                        </p>
+                      )}
+                      {readState === "failed" && !writeSaving && (
+                        <Button type="button" size="sm" onClick={() => refreshPermissions((n) => n + 1)}>Retry permissions</Button>
+                      )}
                       {writeProblem && <p className="connection-error" role="alert">{writeProblem}</p>}
                     </div>
                     <div className="connection-permissions" role="group" aria-labelledby="roster-title">
