@@ -13,7 +13,7 @@ Recorded 2027-01-01 by OpenCode `PAIGE-AP-LEAD-BCFAD6AE-1D99-41F7-8419-032876206
 
 `src-tauri/src/execution.rs` (from Codex Receiving 102 over OpenCode's `ExecutionRegistry`):
 
-- `ScopeIdentity { chat, turn, workspace, grant_epoch, mode, selection, provider, model, session }` — immutable context description. **PICIA contract adds `attempt: String`** for fresh execution-attempt identity (see below).
+- `ScopeIdentity { chat, turn, workspace, grant_epoch, mode, selection, provider, model, session }` — immutable context description. `ScopeIdentity` now carries **`attempt: String`** (fresh immutable native attempt identity distinct from saved `turn` and durable Work ID); registry keys use the attempt, same-chat exclusivity holds while an attempt is active, and resume of the same saved turn uses a new attempt while old-attempt controls/watches remain terminal.
 - `CancellationWatch` — cloneable read-only cancellation observation; only the registry can request cancellation; a worker cannot reset or fabricate a cancellation flag.
 - `ExecutionSpan { kind: model|tool, name, started_ms, finished_ms }` and `has_overlapping_execution(a, b)` — positive time intersection across two distinct conversation contexts only; UI overlap, queue wait or failed calls are not evidence.
 - `ApprovalTicket { chat, turn, request, effect_digest }` with `register_approval`/`open_approval`; `live_control` rejects controls on stopped/cancelled/non-active contexts; same-conversation admission stays exclusive; receipts and spans are keyed to a context.

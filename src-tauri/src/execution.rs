@@ -14,7 +14,10 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ScopeIdentity {
     pub chat: String,
+    /// Saved conversation turn / Work continuity identity.
     pub turn: String,
+    /// Fresh immutable native execution attempt; distinct from `turn` on resume.
+    pub attempt: String,
     pub workspace: String,
     pub grant_epoch: String,
     pub mode: String,
@@ -81,18 +84,18 @@ pub(crate) struct ExecutionRegistry {
 
 impl ExecutionRegistry {
     pub(crate) fn begin(&mut self, scope: ScopeIdentity) -> Result<CancellationWatch, String> {
-        if scope.chat.trim().is_empty() || scope.turn.trim().is_empty() {
-            return Err("Conversation and turn identities are required.".into());
+        if scope.chat.trim().is_empty() || scope.turn.trim().is_empty() || scope.attempt.trim().is_empty() {
+            return Err("Conversation, turn and attempt identities are required.".into());
         }
-        if let Some(active_turn) = self.active.get(&scope.chat) {
-            return Err(format!("Conversation already has an active turn ({active_turn})."));
+        if let Some(active_attempt) = self.active.get(&scope.chat) {
+            return Err(format!("Conversation already has an active attempt ({active_attempt})."));
         }
-        if self.contexts.contains_key(&(scope.chat.clone(), scope.turn.clone())) {
-            return Err("This turn identity was already used.".into());
+        if self.contexts.contains_key(&(scope.chat.clone(), scope.attempt.clone())) {
+            return Err("This execution attempt identity was already used.".into());
         }
-        self.active.insert(scope.chat.clone(), scope.turn.clone());
+        self.active.insert(scope.chat.clone(), scope.attempt.clone());
         let cancel = Arc::new(AtomicBool::new(false));
-        self.contexts.insert((scope.chat.clone(), scope.turn.clone()), Context {
+        self.contexts.insert((scope.chat.clone(), scope.attempt.clone()), Context {
             scope, cancel: cancel.clone(), spans: Vec::new(), receipts: Vec::new(),
         });
         Ok(CancellationWatch(cancel))
@@ -223,7 +226,7 @@ mod tests {
 
     fn scope(chat: &str, turn: &str, root: &str, provider: &str, model: &str) -> ScopeIdentity {
         ScopeIdentity {
-            chat: chat.into(), turn: turn.into(), workspace: root.into(), grant_epoch: "g1".into(),
+            chat: chat.into(), turn: turn.into(), attempt: turn.into(), workspace: root.into(), grant_epoch: "g1".into(),
             mode: "build".into(), selection: "explicit".into(), provider: provider.into(),
             model: model.into(), session: format!("ses-{chat}"),
         }
@@ -299,7 +302,7 @@ mod continuity_102 {
 
     fn begin(r: &mut ExecutionRegistry, chat: &str, turn: &str) -> impl Fn() -> bool + use<> {
         let watch = r.begin(ScopeIdentity {
-            chat: chat.into(), turn: turn.into(), workspace: format!("workspace-{chat}"),
+            chat: chat.into(), turn: turn.into(), attempt: turn.into(), workspace: format!("workspace-{chat}"),
             grant_epoch: format!("grant-{turn}"), mode: "build".into(), selection: "explicit".into(),
             provider: "fixture".into(), model: "fixture".into(), session: format!("session-{chat}"),
         }).unwrap();
@@ -400,6 +403,39 @@ mod continuity_102 {
                 started_ms,finished_ms}).unwrap();
         }
         r.has_overlapping_execution(("a","1"),("b","1")).unwrap()
+    }
+
+    #[test]
+    fn fresh_attempt_allows_same_saved_turn_resume_and_rejects_old_attempt_controls() {
+        let mut r = ExecutionRegistry::default();
+        let first = r.begin(ScopeIdentity {
+            chat: "a".into(), turn: "saved-turn-9".into(), attempt: "attempt-1".into(),
+            workspace: "C:/a".into(), grant_epoch: "g1".into(), mode: "build".into(),
+            selection: "explicit".into(), provider: "sovereign".into(), model: "qwen".into(),
+            session: "ses-a".into(),
+        }).unwrap();
+        r.cancel("a", "attempt-1").unwrap();
+        assert!(first.load(Ordering::SeqCst));
+        r.finish("a", "attempt-1").unwrap();
+        let second = r.begin(ScopeIdentity {
+            chat: "a".into(), turn: "saved-turn-9".into(), attempt: "attempt-2".into(),
+            workspace: "C:/a".into(), grant_epoch: "g1".into(), mode: "build".into(),
+            selection: "explicit".into(), provider: "sovereign".into(), model: "qwen".into(),
+            session: "ses-a".into(),
+        }).unwrap();
+        assert!(!second.load(Ordering::SeqCst));
+        assert_eq!(r.active_turn("a"), Some("attempt-2"));
+        assert!(r.cancel("a", "attempt-1").is_err());
+        assert!(r.is_cancelled("a", "attempt-1").unwrap());
+        assert!(!r.is_cancelled("a", "attempt-2").unwrap());
+        assert_eq!(r.scope("a", "attempt-1").unwrap().turn, "saved-turn-9");
+        assert_eq!(r.scope("a", "attempt-2").unwrap().attempt, "attempt-2");
+        assert!(r.begin(ScopeIdentity {
+            chat: "a".into(), turn: "saved-turn-9".into(), attempt: "attempt-3".into(),
+            workspace: "C:/a".into(), grant_epoch: "g1".into(), mode: "build".into(),
+            selection: "explicit".into(), provider: "sovereign".into(), model: "qwen".into(),
+            session: "ses-a".into(),
+        }).is_err(), "same conversation stays exclusive while attempt-2 active");
     }
 
     #[test]
