@@ -31,6 +31,9 @@ pub(crate) struct PermitRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Permit {
+    /// Unique admission round token; a terminal from an earlier round with the
+    /// same attempt id must never release a later round.
+    pub token: u64,
     pub pool: String,
     pub attempt: String,
     pub conversation: String,
@@ -50,17 +53,21 @@ pub(crate) struct CapacityArbiter {
     active: HashMap<String, Vec<Permit>>,
     waiting: VecDeque<Waiting>,
     next_sequence: u64,
+    next_permit: u64,
     background_cursor: HashMap<String, usize>,
 }
 
 impl CapacityArbiter {
-    /// Initial envelope setting: one active round per route pool.
+    /// Initial envelope setting: one active round per eligible route pool.
+    /// OpenCode Go is held (allowance / prepaid proof) and unknown pools are
+    /// unqualified; both are refused without queueing.
     pub(crate) fn initial() -> Self {
         let mut limits = HashMap::new();
-        for pool in ["sovereign", "openrouter-direct", "opencode-go", "native"] {
+        for pool in ["sovereign", "openrouter-direct", "native"] {
             limits.insert(pool.to_string(), 1);
         }
-        Self { limits, active: HashMap::new(), waiting: VecDeque::new(), next_sequence: 1, background_cursor: HashMap::new() }
+        limits.insert("opencode-go".to_string(), 0);
+        Self { limits, active: HashMap::new(), waiting: VecDeque::new(), next_sequence: 1, next_permit: 1, background_cursor: HashMap::new() }
     }
 
     /// Shared pool identity: aliases, keys and pinned free candidates never
@@ -76,8 +83,9 @@ impl CapacityArbiter {
         }
     }
 
+    /// Eligible active-round limit; 0 means held or unqualified (refuse).
     pub(crate) fn limit(&self, pool: &str) -> u32 {
-        self.limits.get(pool).copied().unwrap_or(1).min(1)
+        self.limits.get(pool).copied().unwrap_or(0).min(1)
     }
 
     fn active_count(&self, pool: &str) -> usize {
@@ -97,9 +105,15 @@ impl CapacityArbiter {
             return (AdmissionState::Refused { reason: "attempt already admitted or waiting".into() }, None);
         }
         let limit = self.limit(&request.pool);
+        if limit == 0 {
+            return (AdmissionState::Refused { reason: "route pool is held or unqualified".into() }, None);
+        }
         // Foreground work outranks queued background within the same pool;
         // FIFO holds within a conversation; background rotates by Work/occurrence.
+        let same_conversation_waiting = self.waiting.iter().any(|w|
+            w.request.pool == request.pool && w.request.conversation == request.conversation);
         let must_wait = self.active_count(&request.pool) as u32 >= limit
+            || same_conversation_waiting
             || self.waiting.iter().any(|w| w.request.pool == request.pool && (w.request.foreground || !request.foreground));
         if must_wait {
             let reason = if self.active_count(&request.pool) as u32 >= limit { "capacity wait" } else { "fairness queue" };
@@ -113,7 +127,10 @@ impl CapacityArbiter {
     }
 
     fn grant(&mut self, request: &PermitRequest) -> Permit {
+        let token = self.next_permit;
+        self.next_permit += 1;
         let permit = Permit {
+            token,
             pool: request.pool.clone(), attempt: request.attempt.clone(),
             conversation: request.conversation.clone(), work: request.work.clone(),
             occurrence: request.occurrence.clone(),
@@ -124,36 +141,53 @@ impl CapacityArbiter {
 
     fn pop_next(&mut self, pool: &str, now_ms: u64) -> Option<PermitRequest> {
         self.waiting.retain(|w| w.request.deadline_ms > now_ms);
-        let index = self.waiting.iter().position(|w| w.request.pool == pool && w.request.foreground)
-            .or_else(|| {
-                let pool_wait: Vec<usize> = self.waiting.iter().enumerate()
-                    .filter(|(_, w)| w.request.pool == pool && !w.request.foreground)
-                    .map(|(i, _)| i).collect();
-                if pool_wait.is_empty() { return None; }
-                let mut seen: Vec<String> = Vec::new();
-                for &i in &pool_wait {
-                    let key = format!("{}:{}", self.waiting[i].request.work, self.waiting[i].request.occurrence);
-                    if !seen.contains(&key) { seen.push(key); }
-                }
-                let cursor = *self.background_cursor.get(pool).unwrap_or(&0) % seen.len();
-                let target = &seen[cursor];
-                let chosen = pool_wait.iter().copied().find(|&i| {
-                    format!("{}:{}", self.waiting[i].request.work, self.waiting[i].request.occurrence) == *target
-                });
-                self.background_cursor.insert(pool.to_string(), cursor + 1);
-                chosen
+        // Same-conversation FIFO: only the earliest queued request of each
+        // conversation is eligible; a later foreground request in that
+        // conversation cannot overtake its earlier head.
+        let mut heads: HashMap<String, u64> = HashMap::new();
+        for w in self.waiting.iter().filter(|w| w.request.pool == pool) {
+            let entry = heads.entry(w.request.conversation.clone()).or_insert(w.sequence);
+            if w.sequence < *entry { *entry = w.sequence; }
+        }
+        let eligible: Vec<usize> = self.waiting.iter().enumerate()
+            .filter(|(_, w)| w.request.pool == pool
+                && heads.get(&w.request.conversation) == Some(&w.sequence))
+            .map(|(i, _)| i).collect();
+        if eligible.is_empty() { return None; }
+        let foreground = eligible.iter().copied()
+            .filter(|&i| self.waiting[i].request.foreground)
+            .min_by_key(|&i| self.waiting[i].sequence);
+        let index = if let Some(i) = foreground {
+            i
+        } else {
+            let mut seen: Vec<String> = Vec::new();
+            for &i in &eligible {
+                let key = format!("{}:{}", self.waiting[i].request.work, self.waiting[i].request.occurrence);
+                if !seen.contains(&key) { seen.push(key); }
+            }
+            let cursor = *self.background_cursor.get(pool).unwrap_or(&0) % seen.len();
+            let target = &seen[cursor];
+            let chosen = eligible.iter().copied().find(|&i| {
+                format!("{}:{}", self.waiting[i].request.work, self.waiting[i].request.occurrence) == *target
             });
-        let index = index?;
+            self.background_cursor.insert(pool.to_string(), cursor + 1);
+            chosen?
+        };
         Some(self.waiting.remove(index).unwrap().request)
     }
 
-    /// Release an ended/cancelled proven-finished round permit and return any
-    /// next admitted request for that pool.
-    pub(crate) fn release(&mut self, attempt: &str, now_ms: u64) -> Option<Permit> {
-        let pool = self.active.iter().find_map(|(pool, list)| list.iter().any(|p| p.attempt == attempt).then(|| pool.clone()))?;
-        if let Some(list) = self.active.get_mut(&pool) {
-            list.retain(|p| p.attempt != attempt);
-        }
+    /// Release the exact permit of an ended/cancelled proven-finished round and
+    /// return any next admitted request for that pool. A duplicate or stale
+    /// terminal for an earlier round (even with the same attempt id) is a no-op.
+    pub(crate) fn release(&mut self, permit: &Permit, now_ms: u64) -> Option<Permit> {
+        let pool = permit.pool.clone();
+        let empty = {
+            let list = self.active.get_mut(&pool)?;
+            let index = list.iter().position(|p| p.token == permit.token && p.attempt == permit.attempt)?;
+            list.remove(index);
+            list.is_empty()
+        };
+        if empty { self.active.remove(&pool); }
         let next = self.pop_next(&pool, now_ms)?;
         Some(self.grant(&next))
     }
@@ -186,7 +220,11 @@ pub(crate) struct SharedExposure {
 impl SharedExposure {
     pub(crate) fn admit(&mut self, attempt: &str, actor: &str, bound: i64, balance: i64) -> Result<(), String> {
         if self.attempts.contains_key(attempt) { return Err("duplicate attempt round".into()); }
-        if bound <= 0 || self.committed + self.held + bound > balance { return Err("shared exposure exceeded".into()); }
+        if bound <= 0 || balance < 0 { return Err("shared exposure exceeded".into()); }
+        let Some(total) = self.committed.checked_add(self.held).and_then(|value| value.checked_add(bound)) else {
+            return Err("shared exposure exceeded".into());
+        };
+        if total > balance { return Err("shared exposure exceeded".into()); }
         self.attempts.insert(attempt.to_string(), (actor.to_string(), bound, false, false));
         self.held += bound;
         Ok(())
@@ -264,9 +302,11 @@ mod tests {
         arbiter.admit(request("sovereign", "bg", false), 1);
         arbiter.admit(request("sovereign", "fg", true), 1);
         assert_eq!(arbiter.waiting_attempts("sovereign"), vec!["bg".to_string(), "fg".to_string()]);
-        let next = arbiter.release("active", 2).expect("next permit");
+        let first = arbiter.active["sovereign"][0].clone();
+        let next = arbiter.release(&first, 2).expect("next permit");
         assert_eq!(next.attempt, "fg");
-        let next = arbiter.release("fg", 3).expect("background next");
+        let second = arbiter.active["sovereign"][0].clone();
+        let next = arbiter.release(&second, 3).expect("background next");
         assert_eq!(next.attempt, "bg");
     }
 
@@ -296,5 +336,91 @@ mod tests {
         exposure.admit("b", "paige", 4_000_000, 8_320_000).unwrap();
         assert_eq!(exposure.totals(), (4_000_000, 1_230_000));
         assert!(exposure.send("a", "opencode", true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ant197_s4_premount_probes {
+    use super::{AdmissionState, CapacityArbiter, PermitRequest, SharedExposure};
+
+    fn request(pool: &str, attempt: &str, conversation: &str, foreground: bool) -> PermitRequest {
+        PermitRequest {
+            pool: pool.into(),
+            attempt: attempt.into(),
+            conversation: conversation.into(),
+            work: format!("work-{conversation}"),
+            occurrence: "occurrence-1".into(),
+            foreground,
+            deadline_ms: 10_000,
+        }
+    }
+
+    #[test]
+    fn held_go_pool_is_refused_without_queueing() {
+        let mut arbiter = CapacityArbiter::initial();
+        let pool = "opencode-go";
+        let (state, permit) = arbiter.admit(request(pool, "go-held", "held-chat", false), 1_000);
+        assert!(matches!(state, AdmissionState::Refused { .. }));
+        assert!(permit.is_none());
+        assert!(arbiter.waiting_attempts(pool).is_empty());
+    }
+
+    #[test]
+    fn unknown_pool_is_refused_without_queueing() {
+        let mut arbiter = CapacityArbiter::initial();
+        let pool = "unqualified-pool";
+        let (state, permit) = arbiter.admit(request(pool, "unknown-route", "unknown-chat", false), 1_000);
+        assert!(matches!(state, AdmissionState::Refused { .. }));
+        assert!(permit.is_none());
+        assert!(arbiter.waiting_attempts(pool).is_empty());
+    }
+
+    #[test]
+    fn available_known_fixture_pool_admits_one_round() {
+        let mut arbiter = CapacityArbiter::initial();
+        let (state, permit) =
+            arbiter.admit(request("sovereign", "allowed", "authorized-chat", true), 1_001);
+        assert_eq!(state, AdmissionState::Admitted);
+        assert!(permit.is_some());
+    }
+
+    #[test]
+    fn duplicate_terminal_from_old_round_leaves_successor_round_and_waiter_intact() {
+        let pool = "sovereign";
+        let mut arbiter = CapacityArbiter::initial();
+        let first = arbiter.admit(request(pool, "same-attempt", "chat-a", true), 1_000).1.unwrap();
+        assert!(arbiter.release(&first, 1_100).is_none());
+        let second = arbiter.admit(request(pool, "same-attempt", "chat-a", true), 1_200).1.unwrap();
+        assert_eq!(second.attempt, first.attempt);
+        let (wait, _) = arbiter.admit(request(pool, "waiter", "chat-b", true), 1_300);
+        assert!(matches!(wait, AdmissionState::Queued { .. }));
+        let promoted = arbiter.release(&first, 1_400);
+        assert!(promoted.is_none(), "old terminal promoted a waiter");
+        assert_eq!(arbiter.active_attempts(pool), vec!["same-attempt"]);
+        assert_eq!(arbiter.waiting_attempts(pool), vec!["waiter"]);
+    }
+
+    #[test]
+    fn foreground_waiter_cannot_overtake_earlier_request_in_same_chat() {
+        let pool = "sovereign";
+        let mut arbiter = CapacityArbiter::initial();
+        let (state, active) = arbiter.admit(request(pool, "busy", "chat-active", true), 1_000);
+        assert_eq!(state, AdmissionState::Admitted);
+        let active = active.unwrap();
+        let (state, _) = arbiter.admit(request(pool, "older", "chat-b", false), 1_100);
+        assert!(matches!(state, AdmissionState::Queued { .. }));
+        let (state, _) = arbiter.admit(request(pool, "later", "chat-b", true), 1_200);
+        assert!(matches!(state, AdmissionState::Queued { .. }));
+        let next = arbiter.release(&active, 1_300).unwrap();
+        assert_eq!(next.attempt, "older");
+        assert_eq!(arbiter.waiting_attempts(pool), vec!["later"]);
+    }
+
+    #[test]
+    fn exposure_above_integer_range_is_refused_without_changing_existing_hold() {
+        let mut exposure = SharedExposure::default();
+        exposure.admit("one", "paige", i64::MAX - 1, i64::MAX).unwrap();
+        assert!(exposure.admit("two", "opencode", 2, i64::MAX).is_err());
+        assert_eq!(exposure.totals(), (i64::MAX - 1, 0));
     }
 }

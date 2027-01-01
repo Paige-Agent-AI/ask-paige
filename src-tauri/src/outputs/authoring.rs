@@ -107,6 +107,11 @@ fn scope(chat: &Chat, t: &Target) -> Result<usize, String> {
     {
         return Err(UNAVAILABLE.into());
     }
+    let turn_events: Vec<&ExecutionEvent> = chat.execution.iter()
+        .filter(|e| e.turn_id.as_deref() == Some(t.turn)).collect();
+    if !crate::continuation::same_producer_attempt(&turn_events) {
+        return Err(UNAVAILABLE.into());
+    }
     let mut selected = false;
     for e in chat
         .execution

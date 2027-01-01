@@ -94,6 +94,7 @@ pub(super) fn resolve(c: &Chat, turn: &str, pos: usize) -> Result<(Page, String,
     let read = events.next().ok_or(REREAD)?;
     let end = events.next().ok_or(REREAD)?;
     if events.next().is_some()
+        || !crate::continuation::same_producer_attempt(&[read, end])
         || read.timestamp == 0
         || end.timestamp < read.timestamp
         || [read, end].iter().any(|e| {
@@ -193,7 +194,7 @@ pub(super) fn model_pages(c: &Chat, turn: &str, pos: usize) -> Result<Vec<Resolv
 }
 
 fn from_receipt(read: &ExecutionEvent, turn: &str, model_read: Option<ModelRead>) -> Result<ResolvedPage, String> {
-    let receipt = AskReceipt { attempt: None,
+    let receipt = AskReceipt { attempt: read.attempt.clone(),
         timestamp: read.timestamp,
         turn_id: turn.to_owned(),
         kind: read.kind.clone(),

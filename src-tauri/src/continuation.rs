@@ -44,6 +44,29 @@ pub(crate) fn model_web_exchange(
     checked_read_exchange(events, model, &[], "", true)
 }
 
+/// A fresh exchange's receipts must all share one producing execution attempt.
+/// Legacy rows (no attempt anywhere) retain historical validation; mixed or
+/// multiple attempts are refused so a source exchange cannot be assembled
+/// across different attempts of the same saved turn.
+pub(crate) fn same_producer_attempt(events: &[&crate::chats::ExecutionEvent]) -> bool {
+    let mut producer: Option<&str> = None;
+    let mut legacy = false;
+    for event in events {
+        match event.attempt.as_deref() {
+            Some(attempt) => {
+                if legacy || attempt.trim().is_empty() || attempt != attempt.trim() { return false; }
+                if producer.is_some_and(|prior| prior != attempt) { return false; }
+                producer = Some(attempt);
+            }
+            None => {
+                if producer.is_some() { return false; }
+                legacy = true;
+            }
+        }
+    }
+    true
+}
+
 fn checked_read_exchange(
     events: &[&crate::chats::ExecutionEvent],
     model: &ModelCandidate,
@@ -52,6 +75,9 @@ fn checked_read_exchange(
     web_only: bool,
 ) -> bool {
     let [first, middle @ .., last] = events else { return false };
+    if !same_producer_attempt(events) {
+        return false;
+    }
     if first.kind != "model_turn" || first.tool != "select_model" || first.outcome != "selected"
         || first.actor != "agent" || events.iter().any(|e| e.gateway != model.gateway || e.model != model.id) {
         return false;
@@ -641,5 +667,38 @@ mod r9_checkpoint_specialist_attempts {
         let old: Checkpoint = serde_json::from_value(legacy).unwrap();
         assert!(old.specialist_attempts.is_empty());
         assert!(old.specialist_attempt("child-1").is_none());
+    }
+}
+
+#[cfg(test)]
+mod r9_producer_attempt_exchange {
+    use super::*;
+
+    fn event(attempt: Option<&str>) -> crate::chats::ExecutionEvent {
+        crate::chats::ExecutionEvent {
+            timestamp: 1, kind: "model_turn".into(), tool: "model_round".into(),
+            gateway: "fixture".into(), model: "fixture".into(), summary: String::new(),
+            outcome: "answered".into(), details: "{}".into(), actor: "agent".into(),
+            turn_id: Some("saved-turn".into()), attempt: attempt.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn fresh_exchange_requires_one_producer_attempt_while_legacy_stays_valid() {
+        let same = [event(Some("attempt-1")), event(Some("attempt-1"))];
+        let refs: Vec<_> = same.iter().collect();
+        assert!(same_producer_attempt(&refs));
+        let mixed = [event(Some("attempt-1")), event(Some("attempt-2"))];
+        let refs: Vec<_> = mixed.iter().collect();
+        assert!(!same_producer_attempt(&refs));
+        let partial = [event(Some("attempt-1")), event(None)];
+        let refs: Vec<_> = partial.iter().collect();
+        assert!(!same_producer_attempt(&refs));
+        let legacy = [event(None), event(None)];
+        let refs: Vec<_> = legacy.iter().collect();
+        assert!(same_producer_attempt(&refs));
+        let blank = [event(Some(" ")), event(Some(" "))];
+        let refs: Vec<_> = blank.iter().collect();
+        assert!(!same_producer_attempt(&refs));
     }
 }
