@@ -431,7 +431,7 @@ export function waitingForRoute(
     return { tone: "warning", text: `${label}${model} is taking unusually long (${Math.floor(seconds / 60)} min). The node may be waking or queued. You can keep waiting, stop, or choose another model above — nothing has been lost.` };
   if (seconds >= 15)
     return { tone: "neutral", text: `${label}${model} is still starting or thinking. Sovereign nodes can take a minute to warm up. You can keep waiting or choose another model above.` };
-  return { tone: "neutral", text: `${label}${model} is being asked.` };
+  return { tone: "neutral", text: `Waiting for ${label}${model}…` };
 }
 
 function TurnElapsed({ since }: { since: number }) {
@@ -1052,9 +1052,23 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     && !activeChat?.recorded_turn_ids.includes(ask.settledTurn);
   const canDraftNext = !hosted && runVisible && showLiveReply && !preparingTurn && !chatPending;
   const lastActivity = ask.liveActivity[ask.liveActivity.length - 1];
-  const pendingApproval = runVisible && ask.busy && lastActivity?.kind === "approval"
-    && ["awaiting_review", "awaiting_confirmation"].includes(lastActivity.outcome) ? lastActivity : null;
+  // useAsk admits only events for the current attempt. A specialist progress
+  // report does not settle its parent's outstanding review. Never look past
+  // an approval decision, tool result or a change in the active turn.
+  const pendingApproval = useMemo(() => {
+    if (!runVisible || !ask.busy || ask.stopping || !ask.activeTurnId) return null;
+    for (let i = ask.liveActivity.length - 1; i >= 0; i--) {
+      const event = ask.liveActivity[i];
+      if (event.turn_id !== ask.activeTurnId) return null;
+      if (event.kind === "handoff" || event.kind === "progress") continue;
+      return event.kind === "approval" && ["awaiting_review", "awaiting_confirmation"].includes(event.outcome)
+        ? event : null;
+    }
+    return null;
+  }, [runVisible, ask.busy, ask.stopping, ask.activeTurnId, ask.liveActivity]);
   const requestId = pendingApproval ? readReceipt(pendingApproval).review_id : undefined;
+  const readerCanReview = pendingApproval?.outcome === "awaiting_review"
+    && typeof requestId === "string" && !!requestId && openingApproval !== requestId;
   const lastTool = ask.toolEvents[ask.toolEvents.length - 1];
   const currentTool = lastTool?.stage === "start" ? lastTool.tool
     : !lastTool && lastActivity?.kind === "tool_start" && lastActivity.turn_id === ask.activeTurnId ? lastActivity.tool : undefined;
@@ -3245,10 +3259,13 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
           aria-label="Conversation" inert={!focusMode && compactHistory && leftOpen}>
           <button type="button" className="ask-return-run" disabled={activatingChat} onClick={() => {
             setReadingId(null);
-            requestAnimationFrame(() => transcriptRef.current?.focus({preventScroll:true}));
+            if (readerCanReview) reviewApproval();
+            else requestAnimationFrame(() => transcriptRef.current?.focus({preventScroll:true}));
           }}>
             <span>{activeChat?.title ? "Return to " + activeChat.title : "Return to request"}</span>
-            <strong role="status">{activatingChat ? "Opening conversation…" : pendingApproval ? "Needs approval"
+            <strong role="status">{activatingChat ? "Opening conversation…" : readerCanReview ? "Review request"
+              : pendingApproval?.outcome === "awaiting_confirmation" ? "Confirm in Windows"
+              : pendingApproval ? "Needs approval"
               : ask.liveText && !ask.stopping && !phase && !activeStep && !refreshingReply ? "Replying…" : inlineStatus}</strong>
           </button>
           {!readingNew && <div className="ask-transcript-shell">
@@ -3579,7 +3596,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
               </div>}
             {proposedFolder && !reading && !running && !selectionFailed && !projectPicker && !switchingChat &&
               <div className="ask-folder-review" role="group" aria-label="Review folder change">
-                <span>Sending to: <bdi>{selectedRoot ?? "No project"}</bdi></span>
+                <span>Current folder: <bdi>{selectedRoot ?? "No project"}</bdi></span>
                 <span>Switch folder to <bdi>{proposedFolder}</bdi>?</span>
                 <div>
                   <Button size="sm" disabled={projectChangeBlocked} onClick={() => openProject(proposedFolder)}>Use folder</Button>

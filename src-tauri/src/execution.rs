@@ -472,8 +472,14 @@ impl ExecutionRegistry {
         if !matches!(original.status, SpecialistAttemptStatus::EffectStarted | SpecialistAttemptStatus::HandedBack) {
             return Err("Original specialist attempt has no verified effect to reconcile.".into());
         }
-        if original.verified_effect_receipts.is_empty() {
+        if original.verified_effect_receipts.len() < original.effect_intents.len() {
+            return Err("Original specialist planned effects are incomplete; reconciliation refused.".into());
+        }
+        if original.status == SpecialistAttemptStatus::EffectStarted && original.verified_effect_receipts.is_empty() {
             return Err("Original specialist attempt has no verified effect receipt.".into());
+        }
+        if original.status == SpecialistAttemptStatus::HandedBack && original.handback_receipt.is_none() {
+            return Err("Original specialist handback receipt is missing.".into());
         }
         // Recovery must claim a fresh registered child attempt bound to the same
         // explicit parent Work; an unbound successor label is never accepted.
@@ -557,8 +563,13 @@ impl ExecutionRegistry {
         }
         if !matches!(binding.status,
             SpecialistAttemptStatus::EffectStarted | SpecialistAttemptStatus::HandedBack)
-            || binding.verified_effect_receipts.is_empty()
         {
+            return Err("Only a verified-effect specialist attempt or handed-back advisory can be restored for recovery.".into());
+        }
+        if binding.verified_effect_receipts.len() < binding.effect_intents.len() {
+            return Err("Restored specialist attempt has planned effects without verified receipts.".into());
+        }
+        if binding.status == SpecialistAttemptStatus::EffectStarted && binding.verified_effect_receipts.is_empty() {
             return Err("Only a verified-effect specialist attempt can be restored for recovery.".into());
         }
         if binding.status == SpecialistAttemptStatus::HandedBack && binding.handback_receipt.is_none() {
@@ -1104,6 +1115,46 @@ mod r9_specialist_binding {
         registry.retire_specialist_attempt("work-chat", "child-1", "recovered", 3_100).unwrap();
         assert_eq!(registry.specialist_attempt("work-chat", "child-1").unwrap().status,
             SpecialistAttemptStatus::Retired);
+    }
+
+    #[test]
+    fn restart_restores_effect_free_read_only_handback_and_rejects_incomplete_effects() {
+        let (mut read_only, _) = started("work-chat", "child-1");
+        read_only.child_handback("work-chat", "child-1", "handback:analysis").unwrap();
+        let advisory = read_only.specialist_attempt("work-chat", "child-1").unwrap().clone();
+        let mut cold = ExecutionRegistry::default();
+        cold.restore_specialist_attempt(advisory)
+            .expect("read-only handback restores without re-running the specialist");
+        let (mut with_effect, _) = started("work-chat", "child-1");
+        with_effect.record_specialist_effect(
+            "work-chat", "child-1", DIGEST_A, "verified-read", &verified(&[DIGEST_A])).unwrap();
+        with_effect.child_handback("work-chat", "child-1", "handback:analysis").unwrap();
+        let saved = with_effect.specialist_attempt("work-chat", "child-1").unwrap().clone();
+        let mut cold = ExecutionRegistry::default();
+        cold.restore_specialist_attempt(saved.clone()).unwrap();
+        let next = parent_scope("work-chat", "parent-2");
+        cold.begin(next.clone()).unwrap();
+        cold.register_specialist_attempt(&next, binding(&next, "successor"), 3_500).unwrap();
+        cold.bind_specialist_checkpoint("work-chat", "successor", "work-work-chat", DIGEST_C).unwrap();
+        let done = cold.reconcile_specialist_recovery("work-chat", "successor", "child-1", 3_600).unwrap();
+        assert_eq!(done.verified_effect_receipts, vec!["verified-read".to_string()]);
+        cold.child_handback("work-chat", "successor", done.handback_receipt.as_ref().unwrap()).unwrap();
+        let after = cold.specialist_attempt("work-chat", "successor").unwrap().clone();
+        let mut cold2 = ExecutionRegistry::default();
+        cold2.restore_specialist_attempt(after).expect("successor remains recoverable after verified recovery");
+        let mut incomplete = saved;
+        incomplete.effect_intents.push(DIGEST_B.into());
+        let mut cold3 = ExecutionRegistry::default();
+        if cold3.restore_specialist_attempt(incomplete.clone()).is_ok() {
+            let next = parent_scope("work-chat", "parent-3");
+            cold3.begin(next.clone()).unwrap();
+            cold3.register_specialist_attempt(&next, binding(&next, "successor-2"), 3_700).unwrap();
+            cold3.bind_specialist_checkpoint("work-chat", "successor-2", "work-work-chat", DIGEST_C).unwrap();
+            assert!(cold3.reconcile_specialist_recovery("work-chat", "successor-2", "child-1", 3_800).is_err(),
+                "1 of 2 planned effects cannot become reconciled");
+        } else {
+            assert!(incomplete.effect_intents.len() > incomplete.verified_effect_receipts.len());
+        }
     }
 
     #[test]

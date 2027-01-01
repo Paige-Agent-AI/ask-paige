@@ -4,6 +4,8 @@ import {build} from 'vite';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 const {chromium}=createRequire(import.meta.url)(process.env.PW_CORE);
+const readerOnly=process.argv[4]==='--reader';
+const readerCases=['reply','park','edit','approval'];
 const breakRecovery=process.argv[4]==='--break-recovery';
 const continuityOnly=process.argv[4]==='--continuity'||breakRecovery;
 const responsesOnly=process.argv[4]==='--responses';
@@ -15,7 +17,7 @@ if(!referencesOnly)fs.mkdirSync(path,{recursive:true});
 // Inject the historical defect into the isolated bundle only. This mode must fail.
 const breakPicker=process.argv[4]==='--break-bound-picker';
 let mutations=0;
-const {output}=await build({root:process.argv[3] || '.',...(referencesOnly||navigationOnly||responsesOnly||continuityOnly?{configLoader:'native'}:{}),logLevel:'error',plugins:breakRecovery?[{name:'remove-message-only',enforce:'pre',transform(input,id){if(id.endsWith('/src/hooks/useAsk.ts')){assert.ok(input.includes('{ messageOnly: true }'));mutations++;return input.replace('{ messageOnly: true }','{}');}}}]:breakPicker?[{
+const {output}=await build({root:process.argv[3] || '.',...(readerOnly||referencesOnly||navigationOnly||responsesOnly||continuityOnly?{configLoader:'native'}:{}),logLevel:'error',plugins:breakRecovery?[{name:'remove-message-only',enforce:'pre',transform(input,id){if(id.endsWith('/src/hooks/useAsk.ts')){assert.ok(input.includes('{ messageOnly: true }'));mutations++;return input.replace('{ messageOnly: true }','{}');}}}]:breakPicker?[{
  name:'ant195-removed-bound-destinations',enforce:'pre',
  transform(input,id){
   if(!id.replaceAll('\\','/').endsWith('/src/screens/AskPaige.tsx'))return;
@@ -29,12 +31,13 @@ assert.equal(mutations,breakPicker||breakRecovery?1:0);
 const browser=await chromium.launch({executablePath:process.env.PW_BIN,headless:true,chromiumSandbox:true,args:['--disable-background-networking']});
 try {
 const referenceCases=['home','continue','restore','review','unstage','team','workflow','back','teamBack','draftBack','draftRetry','draftExpired','plainFolder','plainModel','plainDetach'];
-const viewports=[[1366,820,'light'],[640,720,'dark'],[980,535,'light']];
-const selected=(referencesOnly||navigationOnly||responsesOnly||continuityOnly)&&process.argv[5]?viewports.filter(([width])=>width===Number(process.argv[5])):viewports;
+const viewports=[[1366,820,'light'],[readerOnly?384:640,720,'dark'],[980,535,'light']];
+const selected=(readerOnly||referencesOnly||navigationOnly||responsesOnly||continuityOnly)&&process.argv[5]?viewports.filter(([width])=>width===Number(process.argv[5])):viewports;
 assert.ok(selected.length,'Unknown renderer test width');
 for (const [width,height,theme] of selected)
-for (const scenario of (continuityOnly ? ['continuity'] : responsesOnly ? ['responses'] : navigationOnly ? navigationCases : referencesOnly ? referenceCases : breakPicker ? [null] : [null,...referenceCases,...navigationCases,'responses','continuity'])){
-const referenceCase=scenario==='responses'||scenario==='continuity'?null:scenario;
+for (const scenario of (readerOnly ? readerCases : continuityOnly ? ['continuity'] : responsesOnly ? ['responses'] : navigationOnly ? navigationCases : referencesOnly ? referenceCases : breakPicker ? [null] : [null,...referenceCases,...navigationCases,'responses','continuity',...readerCases])){
+const journey=readerCases.includes(scenario)?scenario:null;
+const referenceCase=journey||scenario==='responses'||scenario==='continuity'?null:scenario;
 const page=await browser.newPage({viewport:{width,height},reducedMotion:'reduce',serviceWorkers:'block'});
 const navigationCase=navigationCases.includes(referenceCase);
 const workbookOnly=true,index=0,errs=[],calls=[];
@@ -49,11 +52,13 @@ await page.route('**/*',route=>{
 await page.exposeFunction('checkpoint',async()=>({revision:'0'.repeat(64),draft:null,retained:null}));
 // Simulated native store survives a reload. Keep fictional draft text out of
 // browser storage so this fixture cannot pass by restoring from the WebView.
+let failOnce=journey==='reply';
 const drafts=new Map();
+if(failOnce)drafts.set('demo-2',{revision:'a'.repeat(64),body:'Saved instructions'});
 let revision=0;
 const firstRead=Promise.withResolvers();
 await page.exposeFunction('composerDraft',({chatId,request})=>{
- const prior=drafts.get(chatId)??{revision:'a'.repeat(64),body:''};
+ if(chatId==='demo-2' && request.kind==='read' && failOnce){failOnce=false;throw Error('Fixture read interrupted');} const prior=drafts.get(chatId)??{revision:'a'.repeat(64),body:''};
  if(request.kind==='read')return firstRead.promise.then(()=>prior);
  if(request.kind!=='save'||request.revision!==prior.revision)throw Error('Stale draft revision');
  const next={revision:(++revision).toString(16).padStart(64,'0'),body:request.body};
@@ -69,7 +74,7 @@ await page.exposeFunction('acceptDraft',request=>{
 });
 await page.exposeFunction('selectFixture',async()=>{calls.push("switch")});
 const sibling=scenario==='responses'?(await import('./ant195-responses.mjs')).sibling:null;
-await page.addInitScript(({theme,width,workbookOnly,index,referenceCase,sibling})=>{
+await page.addInitScript(({theme,width,workbookOnly,index,referenceCase,sibling,journey})=>{
    if(window!==window.top)return;
    localStorage.setItem('paige.startup','instant');localStorage.setItem('paige.appearance',theme);
    window.isTauri=true;
@@ -122,6 +127,10 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase,sibling}
        if(args.expectedRoot!==f.projectOpened)throw Error('Wrong listing root');
        return Object.entries(f.files[f.projectOpened]).map(([rel_path,body])=>({rel_path,size:body.length}));
      }
+     if(journey && cmd==='project_open_folder' && !referenceCase && args.root===folder){
+       f.calls.push([cmd,args.root,!!args.reuseOnly]);f.projectOpened=args.root;
+       return {granted:true,read:true,write:false,root:args.root};
+     }
      if(cmd==='project_open_folder' && f.inProjects){
        if(f.outside===args.root)throw Error("This folder needs access. Choose the folder in your chat to review permissions.");
        if(args.root!==f.projectPath)throw Error('Unexpected workspace');
@@ -136,7 +145,11 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase,sibling}
      }
      if(cmd==='chat_pin_workspace'){
        f.calls.push([cmd,args.id,args.root,args.expectedRoot]);
-       if(referenceCase && args.id===null){
+       if(journey==='reply' && args.id==='demo-2' && args.expectedRoot===folder && f.selected===args.id && args.root==='C:/Fictional/Other/Studio'){
+          if(!f.declined){f.declined=true;throw Error('Access declined in fixture');}
+          f.otherRoot=args.root;return {...chat,id:args.id,project_roots:[args.root],no_project:false};
+        }
+        if(referenceCase && args.id===null){
          if(args.expectedRoot!==null || args.root!==f.projectOpened || f.pinned)throw Error('Unexpected new chat pin');
          f.pinned={...chat,id:'pinned-new',messages:[],recorded_turn_ids:[],project_roots:[args.root],project_connections:[args.root],no_project:false};
          return f.pinned;
@@ -165,6 +178,8 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase,sibling}
        if(args.request.kind==='save' && args.chatId===null)f.draftAcknowledged=true;
        return snapshot;
      }
+     if(journey==='approval' && cmd==='ask_open_confirmation'){f.opened=true;throw Error('Unexpected approval');}
+     if(journey==='approval' && cmd==='ask_cancel'){f.stopTarget=[args.turnId,args.attemptId];return {cancelled:true};}
      if(cmd==='ask_cancel' && sibling){f.cancelled=args.turnId;return {cancelled:true};}
      if(cmd==='ask_send'){f.expected=args.request.expected_project_roots;f.sentCount=(f.sentCount||0)+1;
        if(f.admission){
@@ -185,11 +200,11 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase,sibling}
          return {turn_id:'fixture-2',chat_id,composer_revision};
        }
        if(f.fail)throw Error('The private connection could not be restored. Your draft is here. Nothing was sent.');f.sent=true;
-       return {turn_id:f.admission?'fixture-'+f.sentCount:'fixture-2',chat_id:chat.id,composer_revision:await window.acceptDraft(args.request)};
+       return {...(journey==='approval'?{attempt:'attempt-a'}:{}),turn_id:f.admission?'fixture-'+f.sentCount:'fixture-2',chat_id:chat.id,composer_revision:await window.acceptDraft(args.request)};
      }
      if(cmd==='chat_select' && args.id)f.calls.push([cmd,args.id]);
      const delayed=['review','back','draftBack','draftRetry','draftExpired'].includes(referenceCase);
-     const other={...chat,...(sibling?{messages:[{role:'assistant',text:sibling}]}:{}),title:"Other conversation",id:index?"demo-1":"demo-2",
+     const other={...chat,...(journey?{messages:[{role:'assistant',text:'Second conversation history'}],execution:[],recorded_turn_ids:[],project_roots:[f.otherRoot??folder],no_project:false}:{}),...(sibling?{messages:[{role:'assistant',text:sibling}]}:{}),title:"Other conversation",id:index?"demo-1":"demo-2",
        ...(delayed?{no_project:false,project_roots:['C:/Fictional/Other/Studio']}: {})};
      if(cmd==='chat_select'){
        const id=args.id??f.selected??chat.id;
@@ -225,7 +240,7 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase,sibling}
      if(cmd.startsWith('plugin:event|'))return 1;
      throw new Error("Not connected in fixture");
     }};
- },{theme,width,workbookOnly,index,referenceCase,sibling});
+ },{theme,width,workbookOnly,index,referenceCase,sibling,journey});
 try{
 await page.goto('https://fixture.invalid/');
 const box=page.getByRole('textbox',{name:'Message Ask PAIGE'});
@@ -345,6 +360,18 @@ if(scenario==='continuity'){
  assert.equal(await page.evaluate(()=>window.fixture.sentCount),4);
  assert.deepEqual(errs,[]);
  console.log(width,'Same chat, retained failed draft, explicit keyboard recovery, no silent retry, approval queue, withdrawal, edit, success and interruption.');
+ await page.close();
+ continue;
+}
+if(journey==='approval'){
+ const {approvalJourney}=await import('./ant195-approval.mjs');
+ await approvalJourney({page,box,width,drafts,errs});
+ await page.close();
+ continue;
+}
+if(journey){
+ const {readerJourney}=await import('./ant195-reader.mjs');
+ await readerJourney({page,box,theme,width,errs,drafts,journey,open,choose,menu});
  await page.close();
  continue;
 }

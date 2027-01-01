@@ -214,13 +214,39 @@ impl CapacityArbiter {
         next
     }
 
-    pub(crate) fn claim_promoted(&mut self, attempt: &str) -> Option<Permit> {
-        self.promoted.remove(attempt)
+    fn permit_matches_request(permit: &Permit, request: &PermitRequest) -> bool {
+        permit.pool == request.pool && permit.attempt == request.attempt
+            && permit.conversation == request.conversation && permit.work == request.work
+            && permit.occurrence == request.occurrence
+    }
+
+    /// Claim a promoted permit only for the exact pool and Work/conversation
+    /// context that queued it. A reused round id in another context is refused.
+    pub(crate) fn claim_promoted(&mut self, request: &PermitRequest) -> Option<Permit> {
+        let matches = self.promoted.get(&request.attempt)
+            .is_some_and(|permit| Self::permit_matches_request(permit, request));
+        if matches { self.promoted.remove(&request.attempt) } else { None }
     }
 
     pub(crate) fn cancel_wait_or_promoted(&mut self, attempt: &str, now_ms: u64) {
         self.waiting.retain(|waiting| waiting.request.attempt != attempt);
         if let Some(permit) = self.promoted.remove(attempt) {
+            if let Some(next) = self.release_inner(&permit, now_ms) {
+                self.promoted.insert(next.attempt.clone(), next);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_request(&mut self, request: &PermitRequest, now_ms: u64) {
+        self.waiting.retain(|waiting| !(waiting.request.attempt == request.attempt
+            && Self::permit_matches_request(&Permit {
+                token: 0, pool: waiting.request.pool.clone(), attempt: waiting.request.attempt.clone(),
+                conversation: waiting.request.conversation.clone(), work: waiting.request.work.clone(),
+                occurrence: waiting.request.occurrence.clone(),
+            }, request)));
+        let matches = self.promoted.get(&request.attempt)
+            .is_some_and(|permit| Self::permit_matches_request(permit, request));
+        if matches && let Some(permit) = self.promoted.remove(&request.attempt) {
             if let Some(next) = self.release_inner(&permit, now_ms) {
                 self.promoted.insert(next.attempt.clone(), next);
             }
@@ -260,11 +286,11 @@ impl SharedCapacity {
         let mut arbiter = self.arbiter.lock().unwrap_or_else(|error| error.into_inner());
         loop {
             if cancel.load(Ordering::Acquire) {
-                if queued { arbiter.cancel_wait_or_promoted(&request.attempt, epoch_ms()); }
+                if queued { arbiter.cancel_request(&request, epoch_ms()); }
                 self.available.notify_all();
                 return Err("cancelled".into());
             }
-            if let Some(permit) = arbiter.claim_promoted(&request.attempt) {
+            if let Some(permit) = arbiter.claim_promoted(&request) {
                 return Ok(permit);
             }
             if !queued {
@@ -281,7 +307,7 @@ impl SharedCapacity {
             }
             let now = epoch_ms();
             if now >= request.deadline_ms {
-                arbiter.cancel_wait_or_promoted(&request.attempt, now);
+                arbiter.cancel_request(&request, now);
                 self.available.notify_all();
                 return Err("Route capacity wait deadline exceeded.".into());
             }
@@ -425,6 +451,30 @@ mod tests {
         missing.attempt.clear();
         assert!(matches!(arbiter.admit(missing, 2).0, AdmissionState::Refused { .. }));
         assert!(arbiter.cancel_waiting("not-there") == false);
+    }
+
+    #[test]
+    fn promoted_ticket_requires_same_pool_and_context() {
+        let shared = SharedCapacity::new();
+        let request = |id: &str, pool: &str| PermitRequest {
+            pool: pool.into(), attempt: id.into(), conversation: format!("chat-{id}"),
+            work: format!("work-{id}"), occurrence: "model-round".into(), foreground: true,
+            deadline_ms: epoch_ms() + 2_000,
+        };
+        let mut arbiter = shared.arbiter.lock().unwrap();
+        let owner = arbiter.admit(request("owner", "sovereign"), epoch_ms()).1.unwrap();
+        arbiter.admit(request("queued", "sovereign"), epoch_ms());
+        arbiter.release_round(&owner, epoch_ms()).unwrap();
+        drop(arbiter);
+        let mut unrelated = request("queued", "openrouter-direct");
+        unrelated.conversation = "other".into();
+        unrelated.work = "unrelated".into();
+        assert!(shared.acquire(unrelated, &AtomicBool::new(false)).is_err(),
+            "unrelated context must not accept the promoted permit for a reused round id");
+        // The original exact context can still claim its promoted permit.
+        let claimed = shared.acquire(request("queued", "sovereign"), &AtomicBool::new(false)).unwrap();
+        assert_eq!(claimed.attempt, "queued");
+        shared.release(claimed);
     }
 
     #[test]

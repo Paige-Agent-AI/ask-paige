@@ -5058,8 +5058,10 @@ pub fn ask_send(
 
     // Existing conversations take only their own turn lock so independent
     // conversations can execute concurrently. A brand-new conversation keeps
-    // the global admission lock until its durable identity exists.
-    let guard = match request.chat_id.as_deref() {
+    // the global admission lock until its durable identity exists, then swaps
+    // to that conversation's lock and releases global admission.
+    let initial_chat = request.chat_id.clone();
+    let mut guard = match request.chat_id.as_deref() {
         Some(chat) => ChatsStore::lock_conversation_turn(chat)?,
         None => ChatsStore::lock_turn()?,
     };
@@ -5498,6 +5500,15 @@ pub fn ask_send(
         }
     } else { None };
     if let Some(history) = manual_history { request.history = history; }
+    if request.chat_id.as_deref() != initial_chat.as_deref()
+        && let Some(new_chat) = request.chat_id.as_deref()
+    {
+        // Acquire the durable conversation lock before releasing global
+        // admission: same-chat stays exclusive, another new/durable chat can enter.
+        let conversation = ChatsStore::lock_conversation_turn(new_chat)?;
+        drop(guard);
+        guard = conversation;
+    }
     // A first turn that just received its durable chat identity needs its own
     // turn grant for the worker thread; earlier selection ran before the id existed.
     if let (Some(id), Some(root)) = (request.chat_id.as_deref(), request.pinned_workspace.as_deref())
@@ -9605,8 +9616,13 @@ fn reconcile_resumed_specialists(app: &AppHandle, chat_id: &str, saved: &mut Che
         match old_binding.status {
             crate::execution::SpecialistAttemptStatus::EffectStarted
             | crate::execution::SpecialistAttemptStatus::HandedBack => {
-                if old_binding.verified_effect_receipts.is_empty() {
-                    return Err("Original specialist attempt has no verified effect to reconcile; no successor was allocated.".into());
+                if old_binding.verified_effect_receipts.len() < old_binding.effect_intents.len()
+                    || (old_binding.status == crate::execution::SpecialistAttemptStatus::EffectStarted
+                        && old_binding.verified_effect_receipts.is_empty())
+                    || (old_binding.status == crate::execution::SpecialistAttemptStatus::HandedBack
+                        && old_binding.handback_receipt.is_none())
+                {
+                    return Err("Original specialist attempt cannot be reconciled; no successor was allocated.".into());
                 }
                 if registry.specialist_attempt(chat_id, &old_binding.attempt_id).is_err() {
                     registry.restore_specialist_attempt(old_binding.clone())?;
