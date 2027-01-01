@@ -10524,7 +10524,15 @@ above are being answered now; re-issue {name} if it is still needed.")));
                     // Persist the child specialist attempt binding before any child
                     // model round; failed persistence leaves zero child rounds.
                     if let (Ok(child), Some(id), Some(parent_attempt)) = (&result, chat_id, thread_attempt()) {
-                        let root = saved.root.clone().or_else(|| request.pinned_workspace.clone())
+                        let execution = app.try_state::<crate::execution::SharedExecution>();
+                        let parent_scope = match &execution {
+                            Some(state) => Some(state.lock().scope(id, &parent_attempt)
+                                .map_err(|_| "The parent execution context is not active for this specialist handoff.".to_string())?
+                                .clone()),
+                            None => None,
+                        };
+                        let root = parent_scope.as_ref().map(|scope| scope.workspace.clone())
+                            .or_else(|| saved.root.clone()).or_else(|| request.pinned_workspace.clone())
                             .ok_or("A supporting specialist needs an authorized project root.")?;
                         let created = now_ms() as i64;
                         let mut nonce = [0u8; 16];
@@ -10535,11 +10543,12 @@ above are being answered now; re-issue {name} if it is still needed.")));
                         let tenant = app.state::<crate::account_identity::AccountIdentityState>()
                             .active_account().map(|account| account.id)
                             .unwrap_or_else(|_| crate::account_identity::BUILTIN_ID.to_string());
+                        let fallback_session = if grant.session_id.trim().is_empty() { format!("session-{id}") } else { grant.session_id.clone() };
                         let binding = crate::execution::SpecialistAttemptBinding {
                             attempt_id: attempt_id.clone(),
                             parent_attempt_id: Some(parent_attempt.clone()),
-                            parent_turn_id: turn_id.into(),
-                            parent_chat_id: id.into(),
+                            parent_turn_id: parent_scope.as_ref().map(|scope| scope.turn.clone()).unwrap_or_else(|| turn_id.into()),
+                            parent_chat_id: parent_scope.as_ref().map(|scope| scope.chat.clone()).unwrap_or_else(|| id.into()),
                             work_id: format!("work:{id}:{turn_id}"),
                             root,
                             tenant,
@@ -10549,10 +10558,11 @@ above are being answered now; re-issue {name} if it is still needed.")));
                             objective_digest: hex::encode(sha2::Sha256::digest(objective.as_bytes())),
                             lease_id: format!("lease:{attempt_id}"),
                             lease_expires_at_ms: created + 3_600_000,
-                            grant_epoch: grant.session_id.clone(),
-                            provider: model.gateway.clone(),
-                            model: model.id.clone(),
-                            session: format!("session:{attempt_id}"),
+                            grant_epoch: parent_scope.as_ref().map(|scope| scope.grant_epoch.clone())
+                                .unwrap_or_else(|| if grant.session_id.trim().is_empty() { "none".into() } else { grant.session_id.clone() }),
+                            provider: parent_scope.as_ref().map(|scope| scope.provider.clone()).unwrap_or_else(|| model.gateway.clone()),
+                            model: parent_scope.as_ref().map(|scope| scope.model.clone()).unwrap_or_else(|| model.id.clone()),
+                            session: parent_scope.as_ref().map(|scope| scope.session.clone()).unwrap_or(fallback_session),
                             status: crate::execution::SpecialistAttemptStatus::Registered,
                             effect_intents: Vec::new(),
                             verified_effect_receipts: Vec::new(),
@@ -10561,12 +10571,9 @@ above are being answered now; re-issue {name} if it is still needed.")));
                             ended_at_ms: None,
                         };
                         saved.record_specialist_attempt(binding.clone())?;
-                        if let Some(execution) = app.try_state::<crate::execution::SharedExecution>() {
+                        if let (Some(execution), Some(parent_scope)) = (&execution, &parent_scope) {
                             let mut registry = execution.lock();
-                            let parent_scope = registry.scope(id, &parent_attempt)
-                                .map_err(|_| "The parent execution context is not active for this specialist handoff.".to_string())?
-                                .clone();
-                            let token = registry.register_specialist_attempt(&parent_scope, binding.clone(), created)?;
+                            let token = registry.register_specialist_attempt(parent_scope, binding.clone(), created)?;
                             let checkpoint_digest = hex::encode(sha2::Sha256::digest(
                                 serde_json::to_vec(&*saved).map_err(|error| error.to_string())?));
                             registry.bind_specialist_checkpoint(id, &token.attempt_id, &binding.work_id, &checkpoint_digest)?;

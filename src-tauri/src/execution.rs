@@ -93,8 +93,10 @@ impl ExecutionRegistry {
         if let Some(active_attempt) = self.active.get(&scope.chat) {
             return Err(format!("Conversation already has an active attempt ({active_attempt})."));
         }
-        if self.contexts.contains_key(&(scope.chat.clone(), scope.attempt.clone())) {
-            return Err("This execution attempt identity was already used.".into());
+        if self.contexts.contains_key(&(scope.chat.clone(), scope.attempt.clone()))
+            || self.contexts.values().any(|context| context.scope.attempt == scope.attempt)
+        {
+            return Err("This execution attempt identity was already used across active or historical executions.".into());
         }
         if self.specialists.values().any(|record|
             record.binding.attempt_id == scope.attempt
@@ -633,7 +635,7 @@ mod continuity_102 {
 
     fn begin(r: &mut ExecutionRegistry, chat: &str, turn: &str) -> impl Fn() -> bool + use<> {
         let watch = r.begin(ScopeIdentity {
-            chat: chat.into(), turn: turn.into(), attempt: turn.into(), workspace: format!("workspace-{chat}"),
+            chat: chat.into(), turn: turn.into(), attempt: format!("{chat}-{turn}").into(), workspace: format!("workspace-{chat}"),
             grant_epoch: format!("grant-{turn}"), mode: "build".into(), selection: "explicit".into(),
             provider: "fixture".into(), model: "fixture".into(), session: format!("session-{chat}"),
         }).unwrap();
@@ -642,7 +644,7 @@ mod continuity_102 {
 
     fn ticket(chat: &str, turn: &str, id: &str) -> ApprovalTicket {
         ApprovalTicket { chat: chat.into(), turn: turn.into(), request: id.into(),
-            effect_digest: format!("action-{chat}-{turn}") }
+            effect_digest: format!("action-{chat}-{}", turn.strip_prefix(&format!("{chat}-")).unwrap_or(turn)) }
     }
 
     #[test]
@@ -650,9 +652,9 @@ mod continuity_102 {
         let mut r = ExecutionRegistry::default();
         let watch = begin(&mut r,"a","1");
         assert!(!watch());
-        r.cancel("a","1").unwrap();
-        r.cancel("a","1").unwrap();
-        r.finish("a","1").unwrap();
+        r.cancel("a","a-1").unwrap();
+        r.cancel("a","a-1").unwrap();
+        r.finish("a","a-1").unwrap();
         let next = begin(&mut r,"a","2");
         assert!(watch());
         assert!(!next());
@@ -662,7 +664,7 @@ mod continuity_102 {
         let mut r = ExecutionRegistry::default();
         for chat in ["a","b"] {
             let _ = begin(&mut r,chat,"1");
-            r.register_approval(ticket(chat,"1","req")).unwrap();
+            r.register_approval(ticket(chat, &format!("{chat}-1"), "req")).unwrap();
         }
         r
     }
@@ -670,70 +672,70 @@ mod continuity_102 {
     #[test]
     fn cancelled_cannot_reopen_but_neighbor_can() {
         let mut r = pair();
-        r.cancel("a","1").unwrap();
-        assert!(r.open_approval("a","1","req","action-a-1").is_err());
-        r.open_approval("b","1","req","action-b-1").unwrap();
+        r.cancel("a","a-1").unwrap();
+        assert!(r.open_approval("a","a-1","req","action-a-1").is_err());
+        r.open_approval("b","b-1","req","action-b-1").unwrap();
     }
 
     #[test]
     fn stopped_worker_cannot_request_another_approval() {
         let mut r = ExecutionRegistry::default();
         let stopped = begin(&mut r,"a","1");
-        r.cancel("a","1").unwrap();
+        r.cancel("a","a-1").unwrap();
         assert!(stopped());
-        assert!(r.register_approval(ticket("a","1","late")).is_err());
+        assert!(r.register_approval(ticket("a","a-1","late")).is_err());
     }
 
     #[test]
     fn finished_cannot_request_approval() {
         let mut r = pair();
-        r.finish("a","1").unwrap();
-        assert!(r.register_approval(ticket("a","1","late")).is_err());
+        r.finish("a","a-1").unwrap();
+        assert!(r.register_approval(ticket("a","a-1","late")).is_err());
     }
 
     #[test]
     fn finished_cannot_reopen_after_successor_starts() {
         let mut r = pair();
-        r.finish("a","1").unwrap();
+        r.finish("a","a-1").unwrap();
         let _ = begin(&mut r,"a","2");
-        r.register_approval(ticket("a","2","req")).unwrap();
-        assert!(r.open_approval("a","1","req","action-a-1").is_err());
-        assert!(r.open_approval("a","2","req","action-a-1").is_err());
-        r.open_approval("a","2","req","action-a-2").unwrap();
+        r.register_approval(ticket("a","a-2","req")).unwrap();
+        assert!(r.open_approval("a","a-1","req","action-a-1").is_err());
+        assert!(r.open_approval("a","a-2","req","action-a-1").is_err());
+        r.open_approval("a","a-2","req","action-a-2").unwrap();
     }
 
     #[test]
     fn old_cancel_is_rejected_after_handoff() {
         let mut r = pair();
-        r.finish("a","1").unwrap();
+        r.finish("a","a-1").unwrap();
         let next = begin(&mut r,"a","2");
-        assert!(r.cancel("a","1").is_err());
-        assert!(!r.is_cancelled("a","1").unwrap());
+        assert!(r.cancel("a","a-1").is_err());
+        assert!(!r.is_cancelled("a","a-1").unwrap());
         assert!(!next());
-        assert_eq!(r.active_turn("a"),Some("2"));
+        assert_eq!(r.active_turn("a"),Some("a-2"));
     }
 
     #[test]
     fn preserve_scoped_history_during_cancellation_and_recovery() {
         let mut r = pair();
-        r.cancel("a","1").unwrap();
-        r.record_receipt("a","1",Receipt {chat:"a".into(),turn:"1".into(),attempt:"1".into(),route:"fixture".into(),
+        r.cancel("a","a-1").unwrap();
+        r.record_receipt("a","a-1",Receipt {chat:"a".into(),turn:"1".into(),attempt:"a-1".into(),route:"fixture".into(),
             tool:"read".into(),outcome:"stopped".into()}).unwrap();
-        r.finish("a","1").unwrap();
+        r.finish("a","a-1").unwrap();
         let _ = begin(&mut r,"a","2");
-        assert_eq!(r.receipts("a","1").unwrap()[0].outcome,"stopped");
-        assert!(r.receipts("a","2").unwrap().is_empty());
-        assert!(r.receipts("b","1").unwrap().is_empty());
-        assert_ne!(r.scope("a","1").unwrap().grant_epoch,r.scope("a","2").unwrap().grant_epoch);
+        assert_eq!(r.receipts("a","a-1").unwrap()[0].outcome,"stopped");
+        assert!(r.receipts("a","a-2").unwrap().is_empty());
+        assert!(r.receipts("b","b-1").unwrap().is_empty());
+        assert_ne!(r.scope("a","a-1").unwrap().grant_epoch,r.scope("a","a-2").unwrap().grant_epoch);
     }
 
     fn intersects(a:(i64,i64), b:(i64,i64)) -> bool {
         let mut r = pair();
         for (chat,(started_ms,finished_ms)) in [("a",a),("b",b)] {
-            r.record_span(chat,"1",ExecutionSpan{kind:"model".into(),name:"fixture".into(),
+            r.record_span(chat, &format!("{chat}-1"), ExecutionSpan{kind:"model".into(),name:"fixture".into(),
                 started_ms,finished_ms}).unwrap();
         }
-        r.has_overlapping_execution(("a","1"),("b","1")).unwrap()
+        r.has_overlapping_execution(("a","a-1"),("b","b-1")).unwrap()
     }
 
     #[test]
@@ -1148,4 +1150,31 @@ mod r9_specialist_binding {
         assert!(r.begin(parent_scope("different", "parent-1")).is_err());
     }
 
+}
+
+#[cfg(test)]
+mod r9_global_attempt_identity {
+    use super::*;
+
+    fn scope(chat: &str, attempt: &str) -> ScopeIdentity {
+        ScopeIdentity {
+            chat: chat.into(), turn: "saved-turn".into(), attempt: attempt.into(),
+            workspace: "C:/fixture".into(), grant_epoch: "g".into(), mode: "build".into(),
+            selection: "explicit".into(), provider: "f".into(), model: "f".into(), session: "s".into(),
+        }
+    }
+
+    #[test]
+    fn independent_parents_cannot_share_attempt_identity_before_specialist_registration() {
+        let mut registry = ExecutionRegistry::default();
+        registry.begin(scope("chat-a", "shared-attempt")).unwrap();
+        assert!(registry.begin(scope("chat-b", "shared-attempt")).is_err(),
+            "two independent parents cannot claim the same attempt identity");
+        assert_eq!(registry.active_turn("chat-a"), Some("shared-attempt"));
+        assert_eq!(registry.active_turn("chat-b"), None);
+        // After the first attempt finishes, its identity remains used history.
+        registry.finish("chat-a", "shared-attempt").unwrap();
+        assert!(registry.begin(scope("chat-b", "shared-attempt")).is_err());
+        assert!(registry.begin(scope("chat-b", "fresh-attempt")).is_ok());
+    }
 }
