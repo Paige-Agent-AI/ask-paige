@@ -3,6 +3,7 @@ mod ask;
 mod account_identity;
 mod attachments;
 mod continuation;
+mod execution;
 mod conversation_commands;
 mod linear_lookup;
 mod notion_lookup;

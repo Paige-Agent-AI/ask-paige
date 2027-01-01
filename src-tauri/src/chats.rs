@@ -323,63 +323,100 @@ pub(crate) struct ProjectMemoryEntry {
 #[derive(Debug)]
 pub(crate) struct TurnLock {
     file: Option<fs::File>,
+    key: Option<String>,
+    owns_entry: bool,
 }
 
 enum TurnLockOwner { Idle, Held(std::thread::ThreadId), HandingOff }
 
-static TURN_LOCK_OWNER: Mutex<TurnLockOwner> = Mutex::new(TurnLockOwner::Idle);
+static TURN_LOCK_OWNERS: std::sync::OnceLock<Mutex<HashMap<String, TurnLockOwner>>> = std::sync::OnceLock::new();
+
+fn turn_lock_owners() -> &'static Mutex<HashMap<String, TurnLockOwner>> {
+    TURN_LOCK_OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 impl TurnLock {
+    fn set_owner(&self, owner: TurnLockOwner) {
+        if self.owns_entry {
+            if let Some(key) = &self.key {
+                turn_lock_owners().lock().unwrap_or_else(|error| error.into_inner()).insert(key.clone(), owner);
+            }
+        }
+    }
+
     /// Called on the command thread immediately before the guard moves to the turn
     /// thread. While handed off, no thread may re-enter, so a second concurrent send
     /// cannot ride along on the in-flight lock.
     pub(crate) fn handoff(&self) {
         if self.file.is_some() {
-            *TURN_LOCK_OWNER.lock().unwrap_or_else(|error| error.into_inner()) = TurnLockOwner::HandingOff;
+            self.set_owner(TurnLockOwner::HandingOff);
         }
     }
 
     /// Called as the turn thread's first action. Tools dispatched from there
-    /// (attach_project → chat pin / broker grant) then re-enter their own turn lock.
+    /// (attach_project -> chat pin / broker grant) then re-enter their own turn lock.
     pub(crate) fn adopt(&self) {
         if self.file.is_some() {
-            *TURN_LOCK_OWNER.lock().unwrap_or_else(|error| error.into_inner())
-                = TurnLockOwner::Held(std::thread::current().id());
+            self.set_owner(TurnLockOwner::Held(std::thread::current().id()));
+        }
+    }
+
+    fn acquire(file_name: &str, key: &str) -> Result<TurnLock, String> {
+        let lock = OpenOptions::new().create(true).read(true).write(true).truncate(false)
+            .open(config_dir()?.join(file_name))
+            .map_err(|e| format!("Could not open the active turn lock: {e}"))?;
+        let me = std::thread::current().id();
+        match lock.try_lock() {
+            Ok(()) => {
+                turn_lock_owners().lock().unwrap_or_else(|error| error.into_inner())
+                    .insert(key.to_string(), TurnLockOwner::Held(me));
+                Ok(TurnLock { file: Some(lock), key: Some(key.to_string()), owns_entry: true })
+            }
+            Err(error) => {
+                let reentrant = matches!(turn_lock_owners().lock().unwrap_or_else(|e| e.into_inner()).get(key),
+                    Some(TurnLockOwner::Held(owner)) if *owner == me);
+                if reentrant {
+                    // This handle closes unlocked; the real guard keeps holding the OS lock.
+                    Ok(TurnLock { file: None, key: None, owns_entry: false })
+                } else {
+                    Err(format!("Could not acquire the active turn lock: {error}"))
+                }
+            }
         }
     }
 }
 
 impl Drop for TurnLock {
     fn drop(&mut self) {
-        if self.file.is_some() {
-            *TURN_LOCK_OWNER.lock().unwrap_or_else(|error| error.into_inner()) = TurnLockOwner::Idle;
+        if self.owns_entry
+            && let Some(key) = &self.key {
+            turn_lock_owners().lock().unwrap_or_else(|error| error.into_inner()).remove(key);
         }
     }
 }
 
 impl ChatsStore {
     pub fn lock_turn() -> Result<TurnLock, String> {
-        let lock = OpenOptions::new().create(true).read(true).write(true).truncate(false)
-            .open(config_dir()?.join("chats-turn.lock"))
-            .map_err(|e| format!("Could not open the active turn lock: {e}"))?;
-        let me = std::thread::current().id();
-        match lock.try_lock() {
-            Ok(()) => {
-                *TURN_LOCK_OWNER.lock().unwrap_or_else(|error| error.into_inner())
-                    = TurnLockOwner::Held(me);
-                Ok(TurnLock { file: Some(lock) })
-            }
-            Err(error) => {
-                let reentrant = matches!(&*TURN_LOCK_OWNER.lock().unwrap_or_else(|e| e.into_inner()),
-                    TurnLockOwner::Held(owner) if *owner == me);
-                if reentrant {
-                    // This handle closes unlocked; the real guard keeps holding the OS lock.
-                    Ok(TurnLock { file: None })
-                } else {
-                    Err(format!("Could not acquire the active turn lock: {error}"))
-                }
-            }
+        TurnLock::acquire("chats-turn.lock", "global")
+    }
+
+    /// Per-conversation turn guard for independently executed conversations.
+    /// The global `lock_turn` remains the short store/serialization guard; a turn
+    /// holds only its own conversation key so a different conversation can execute.
+    #[allow(dead_code)]
+    pub(crate) fn lock_conversation_turn(chat_id: &str) -> Result<TurnLock, String> {
+        if chat_id.trim().is_empty() {
+            return Err("Conversation identity is required for the turn lock.".into());
         }
+        let digest = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(b"paige/chat-turn-lock/v1\0");
+            h.update(chat_id.as_bytes());
+            hex::encode(h.finalize())
+        };
+        let short = &digest[..16];
+        TurnLock::acquire(&format!("chats-turn-{short}.lock"), &format!("chat:{digest}"))
     }
 
     fn load(path: &Path) -> Result<Self, String> {
@@ -1787,6 +1824,21 @@ mod tests {
             again.unwrap_err());
         drop(again);
         drop(held);
+    }
+
+    #[test]
+    fn conversation_locks_allow_different_chats_and_keep_same_chat_reentrant() {
+        let _scope = crate::secrets::scope_test_config_dir("concurrent_turns");
+        let global = super::ChatsStore::lock_turn().expect("brief store guard");
+        let a = super::ChatsStore::lock_conversation_turn("test-concurrent-chat-a").expect("first chat lock");
+        let b = super::ChatsStore::lock_conversation_turn("test-concurrent-chat-b").expect("second chat lock must overlap");
+        let a_again = super::ChatsStore::lock_conversation_turn("test-concurrent-chat-a").expect("same-thread tool re-entry");
+        drop(a_again);
+        drop(b);
+        drop(a);
+        let again = super::ChatsStore::lock_conversation_turn("test-concurrent-chat-a").expect("released lock reacquires");
+        drop(again);
+        drop(global);
     }
 
     use super::*;
