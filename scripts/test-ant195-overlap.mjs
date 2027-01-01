@@ -135,3 +135,10 @@ test('unknown cost or a missing provider receipt does not admit overlaps',()=>{
  assert.throws(()=>run((a,b,c)=>{during(a,b,c);delete c.spans[1].additional_cost_micros}))
  assert.throws(()=>run((a,b,c)=>{during(a,b,c);delete c.spans[1].provider_request}))
 })
+
+test('distinct chats cannot share a live attempt even if expected also aliases',()=> {
+ assert.throws(()=>run((a,b,c,d,e)=>{
+   b.scope.attempt=e.cases.B.scope.attempt=a.scope.attempt
+   for(const p of b.spans)p.scope.attempt=a.scope.attempt
+ }),/repeated identity/)
+})

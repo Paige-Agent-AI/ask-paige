@@ -255,26 +255,35 @@ export function useAsk(): UseAskResult {
     let mounted = true;
     const observed = notificationWindow();
     const subs: UnlistenFn[] = [];
-    async function subscribe<T extends { turn_id: string; attempt?: string }>(name: string, accept: (payload: T) => void) {
+    async function subscribe<T extends { turn_id: string; attempt?: string }>(name: string, accept: (payload: T, current: boolean) => void, terminal = false) {
       const unsubscribe = await listen<T>(name, ({ payload }) => {
         if (!mounted) return;
         if (!payload?.turn_id) return;
-        const matches = () => {
-          if (payload.attempt !== undefined) {
-            const owned = activeAttempts.current.get(payload.attempt);
-            if (owned && owned.turnId === payload.turn_id) return true;
-            return attemptRef.current === payload.attempt && turnRef.current === payload.turn_id;
-          }
+        const isCurrent = () => {
+          const pending = pendingSend.current;
+          if (pending && !pending.started) return false;
+          if (payload.attempt !== undefined) return attemptRef.current === payload.attempt && turnRef.current === payload.turn_id;
           return attemptRef.current === null && turnRef.current === payload.turn_id;
         };
-        if (matches()) accept(payload);
-        else earlyEvents.current?.push(() => { if (matches()) accept(payload); });
+        const isOwned = () => {
+          if (isCurrent()) return true;
+          if (payload.attempt !== undefined) {
+            const entry = activeAttempts.current.get(payload.attempt);
+            return entry?.turnId === payload.turn_id;
+          }
+          return false;
+        };
+        const deliver = () => {
+          if (terminal ? isOwned() : isCurrent()) accept(payload, isCurrent());
+        };
+        if (terminal ? isOwned() : isCurrent()) deliver();
+        else if (!terminal && isOwned()) { /* background event of an existing owner: never shown in the current response */ }
+        else earlyEvents.current?.push(() => { if (terminal ? isOwned() : isCurrent()) accept(payload, isCurrent()); });
       });
       if (mounted) subs.push(unsubscribe);
       else unsubscribe();
     }
     const settle = (id: string, attempt?: string) => {
-      observed.clear();
       const mapKey = attempt ?? id;
       const entry = activeAttempts.current.get(mapKey);
       const ownsTurn = entry?.turnId === id;
@@ -283,6 +292,7 @@ export function useAsk(): UseAskResult {
         : attemptRef.current === null && turnRef.current === id;
       // Only an active owned attempt/turn or the currently displayed one may settle.
       if (!ownsTurn && !current) return;
+      if (current) observed.clear();
       if (entry && ownsTurn) {
         activeAttempts.current.delete(mapKey);
         const keyStillActive = Array.from(activeAttempts.current.values()).some(other => other.key === entry.key);
@@ -355,14 +365,11 @@ export function useAsk(): UseAskResult {
         subscribe<{turn_id:string; summary:string}>("ask-progress", payload => {
           if (typeof payload.summary === "string" && payload.summary.length <= 120) setPhase(payload);
         }),
-        subscribe<{ turn_id: string; attempt?: string }>("ask-done", (payload) => settle(payload.turn_id, payload.attempt)),
-        subscribe<{ turn_id: string; attempt?: string; message: string; reply_saved?: boolean }>("ask-error", (payload) => {
-          const current = payload.attempt !== undefined
-            ? attemptRef.current === payload.attempt && turnRef.current === payload.turn_id
-            : attemptRef.current === null && turnRef.current === payload.turn_id;
+        subscribe<{ turn_id: string; attempt?: string }>("ask-done", (payload) => settle(payload.turn_id, payload.attempt), true),
+        subscribe<{ turn_id: string; attempt?: string; message: string; reply_saved?: boolean }>("ask-error", (payload, current) => {
           if (current) setError(payload.reply_saved ? null : payload.message);
           settle(payload.turn_id, payload.attempt);
-        }),
+        }, true),
       );
     } else {
       subscriptions.push(subscribe<HostedConversationEvent>(HOSTED_CONVERSATION_EVENT, (payload) => {

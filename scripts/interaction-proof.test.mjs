@@ -49,3 +49,10 @@ const cases={
  'duplicate approval':x=>x.askB.target=x.askA.target,'wrong recovery':x=>x.done.scope.attempt='tryA',
  'missing order':x=>x.stoppedB.utc_ms=x.cancelB.utc_ms}
 for(const [k,f] of Object.entries(cases))test('reject '+k,()=>assert.throws(()=>synthetic(f)))
+
+test('saved turn cannot be substituted across recovery even if expected is wrong',()=>{
+ assert.throws(()=>synthetic((x,d,p)=>{
+   p.keys.R.turn_id='unrelated'
+   for(const e of d.events)if(e.scope.attempt==='tryR')e.scope.turn_id='unrelated'
+ }),/unbound recovery/)
+})

@@ -16,7 +16,7 @@ export function inspectIsolation(raw,pin){
   const {A,B,R}=pin.keys
   for (const k of [A,B,R])require(fields.every(f=>nonempty(k[f]))&&(k.pin==='auto'?k.route==='sovereign':k.pin===k.route+'::'+k.model),'pin')
   require(same(A,B,['tenant','actor'])&&['chat_id','turn_id','work_id','workspace','grant','session'].every(f=>A[f]!==B[f]),'non-independent keys')
-  require(same(A,R,['actor','tenant','chat_id','work_id','workspace','mode','pin','route','model'])&&A.attempt!==R.attempt&&R.grant!==B.grant&&R.session!==B.session&&R.turn_id!==B.turn_id&&R.attempt!==B.attempt&&A.attempt!==B.attempt,'unbound recovery')
+  require(same(A,R,['actor','tenant','chat_id','turn_id','work_id','workspace','mode','pin','route','model'])&&A.attempt!==R.attempt&&R.grant!==B.grant&&R.session!==B.session&&R.turn_id!==B.turn_id&&R.attempt!==B.attempt&&A.attempt!==B.attempt,'unbound recovery')
   require([pin.process,pin.restarted,pin.ticketA,pin.ticketB,pin.effect,pin.remaining,pin.cancelB,pin.checkpoint].every(nonempty)
     && pin.process!==pin.restarted&&pin.effect!==pin.remaining&&pin.ticketA!==pin.ticketB&&sha(pin.draft),'missing controls')
   const specs={

@@ -96,8 +96,11 @@ impl ExecutionRegistry {
         if self.contexts.contains_key(&(scope.chat.clone(), scope.attempt.clone())) {
             return Err("This execution attempt identity was already used.".into());
         }
-        if self.specialists.values().any(|record| record.binding.attempt_id == scope.attempt) {
-            return Err("This execution attempt identity was already used by a specialist child.".into());
+        if self.specialists.values().any(|record|
+            record.binding.attempt_id == scope.attempt
+                || record.binding.parent_attempt_id.as_deref() == Some(scope.attempt.as_str()))
+        {
+            return Err("This execution attempt identity is already bound to a specialist attempt or its parent.".into());
         }
         self.active.insert(scope.chat.clone(), scope.attempt.clone());
         let cancel = Arc::new(AtomicBool::new(false));
@@ -490,6 +493,12 @@ impl ExecutionRegistry {
             || new_binding.root != original.root || new_binding.tenant != original.tenant
         {
             return Err("Recovery attempt is not bound to the original parent Work.".into());
+        }
+        if new_binding.objective_digest != original.objective_digest {
+            return Err("Recovery attempt objective differs from the original authorized objective; explicit reassignment is required.".into());
+        }
+        if new_binding.lease_expires_at_ms <= now_ms {
+            return Err("Recovery attempt lease has expired.".into());
         }
         let parent = new_binding.parent_attempt_id.clone()
             .ok_or("Recovery attempt has no explicit live parent context.")?;
@@ -1088,4 +1097,55 @@ mod r9_specialist_binding {
         assert!(registry.specialist_attempt("work-chat", "child-1").unwrap().handback_receipt.is_none());
         assert!(registry.child_handback("work-chat", "child-2", "fresh-handback").is_ok());
     }
+
+    #[test]
+    fn ant195_different_siblings_need_distinct_recovery_attempts() {
+        let (mut r, p) = started("work-chat", "child-1");
+        r.register_specialist_attempt(&p, binding(&p, "child-2"), 1150).unwrap();
+        r.bind_specialist_checkpoint("work-chat", "child-2", "work-work-chat", DIGEST_C).unwrap();
+        r.record_specialist_effect("work-chat", "child-1", DIGEST_A, "read-1", &verified(&[DIGEST_A])).unwrap();
+        r.record_specialist_effect("work-chat", "child-2", DIGEST_B, "read-2", &verified(&[DIGEST_B])).unwrap();
+        r.register_specialist_attempt(&p, binding(&p, "fresh-1"), 1200).unwrap();
+        r.reconcile_specialist_recovery("work-chat", "fresh-1", "child-1", 2000).unwrap();
+        assert!(r.reconcile_specialist_recovery("work-chat", "fresh-1", "child-2", 2001).is_err(), "same recovery identity acknowledged twice");
+    }
+
+    #[test]
+    fn ant195_prior_child_attempt_cannot_become_parent_attempt() {
+        let (mut r, p) = started("work-chat", "child-1");
+        r.finish("work-chat", &p.attempt).unwrap();
+        let alias = parent_scope("work-chat", "child-1");
+        assert!(r.begin(alias).is_err(), "reused specialist identity admitted as parent in the same chat");
+    }
+
+    #[test]
+    fn ant195_cancelled_parent_keeps_original_effect_but_denies_handback() {
+        let (mut r, p) = started("work-chat", "child-1");
+        r.record_specialist_effect("work-chat", "child-1", DIGEST_A, "read-1", &verified(&[DIGEST_A])).unwrap();
+        r.cancel("work-chat", &p.attempt).unwrap();
+        assert!(r.child_handback("work-chat", "child-1", "late").is_err());
+        assert_eq!(r.specialist_attempt("work-chat", "child-1").unwrap().verified_effect_receipts, vec!["read-1".to_string()]);
+    }
+
+    fn ant195_bound(scope: &str, time: i64) -> bool {
+        let (mut r, p) = started("work-chat", "child-1");
+        r.record_specialist_effect("work-chat", "child-1", DIGEST_A, "read-1", &verified(&[DIGEST_A])).unwrap();
+        let mut b = binding(&p, "fresh-2");
+        if scope == "other-objective" { b.objective_digest = DIGEST_B.into(); }
+        if scope == "other-work" { b.work_id = "work-2".into(); }
+        if scope == "short" { b.lease_expires_at_ms = 1800; }
+        r.register_specialist_attempt(&p, b, 1200).unwrap();
+        let accepted = r.reconcile_specialist_recovery("work-chat", "fresh-2", "child-1", time).is_ok();
+        assert_eq!(r.specialist_attempt("work-chat", "child-1").unwrap().verified_effect_receipts, vec!["read-1".to_string()]);
+        accepted
+    }
+    #[test] fn ant195_valid_fresh_claim(){assert!(ant195_bound("same",1700));}
+    #[test] fn ant195_other_work_cannot_claim(){assert!(!ant195_bound("other-work",1700));}
+    #[test] fn ant195_expired_successor_cannot_claim(){assert!(!ant195_bound("short",1900));}
+    #[test] fn ant195_other_objective_requires_explicit_reassignment(){assert!(!ant195_bound("other-objective",1700));}
+    #[test] fn ant195_other_chat_cannot_reuse_active_parent_attempt(){
+        let (mut r, _) = started("work-chat", "child-1");
+        assert!(r.begin(parent_scope("different", "parent-1")).is_err());
+    }
+
 }

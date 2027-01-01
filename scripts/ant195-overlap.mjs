@@ -41,12 +41,12 @@ export function observe(bytes,expected){
     && digest(d.subject) && fields.every(k=>id(d[k])&&d[k]===expected[k]),'wrong observation')
   check(Number.isSafeInteger(d.error_ms) && d.error_ms>=0 && d.error_ms===expected.error_ms,'unbounded clock')
   check(Array.isArray(d.turns)&&d.turns.length===3 && same(Object.keys(expected.cases).sort(),['A','B','C']),'missing journey')
-  const work=new Set(), turns={}, ids=new Set(), journal=new Set(), sessions=new Set(), chats=new Set(), spans=new Map()
+  const work=new Set(), attempts=new Set(), turns={}, ids=new Set(), journal=new Set(), sessions=new Set(), chats=new Set(), spans=new Map()
   for(const t of d.turns){
     check(['A','B','C'].includes(t.case)&& !turns[t.case],'unknown or repeated case')
     const contract=expected.cases[t.case], s=t.scope
     check(same(contract.scope,s)&&required.every(k=>id(s[k])) && digest(s.inputs_digest),'wrong context')
-    unique(work,s.work);unique(chats,s.chat);unique(ids,s.turn);unique(sessions,s.session);unique(journal,t.final)
+    unique(work,s.work);unique(attempts,s.attempt);unique(chats,s.chat);unique(ids,s.turn);unique(sessions,s.session);unique(journal,t.final)
     check(s.tenant===expected.cases.A.scope.tenant && s.actor===expected.cases.A.scope.actor,'foreign principal')
     check(s.selection==='auto'?s.provider==='sovereign':s.selection===s.provider+'::'+s.model,'unauthorized route')
     check(millis(contract.opens_ms)&&millis(contract.closes_ms)&&contract.opens_ms<=t.sent && t.ended<=contract.closes_ms && contract.authorized===true,'outside approved envelope')
