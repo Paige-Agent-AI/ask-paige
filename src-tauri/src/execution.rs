@@ -96,6 +96,9 @@ impl ExecutionRegistry {
         if self.contexts.contains_key(&(scope.chat.clone(), scope.attempt.clone())) {
             return Err("This execution attempt identity was already used.".into());
         }
+        if self.specialists.values().any(|record| record.binding.attempt_id == scope.attempt) {
+            return Err("This execution attempt identity was already used by a specialist child.".into());
+        }
         self.active.insert(scope.chat.clone(), scope.attempt.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         self.contexts.insert((scope.chat.clone(), scope.attempt.clone()), Context {
@@ -278,6 +281,8 @@ pub(crate) struct AttemptToken {
 struct SpecialistRecord {
     binding: SpecialistAttemptBinding,
     checkpoint_digest: Option<String>,
+    effect_records: Vec<(String, String)>, // verified effect digest -> receipt id
+    recovered_from: Option<String>,
 }
 
 fn token(value: &str, field: &str) -> Result<(), String> {
@@ -352,13 +357,16 @@ impl ExecutionRegistry {
             return Err("Specialist lease has expired.".into());
         }
         let key = (parent.chat.clone(), binding.attempt_id.clone());
-        if self.contexts.contains_key(&key) || self.specialists.contains_key(&key)
+        if self.contexts.values().any(|context| context.scope.attempt == binding.attempt_id)
+            || self.specialists.contains_key(&key)
             || self.specialists.values().any(|r| r.binding.attempt_id == binding.attempt_id)
         {
             return Err("This specialist attempt identity was already used.".into());
         }
         let attempt_id = binding.attempt_id.clone();
-        self.specialists.insert(key, SpecialistRecord { binding, checkpoint_digest: None });
+        self.specialists.insert(key, SpecialistRecord {
+            binding, checkpoint_digest: None, effect_records: Vec::new(), recovered_from: None,
+        });
         Ok(AttemptToken { attempt_id })
     }
 
@@ -408,8 +416,13 @@ impl ExecutionRegistry {
         if !matches!(record.binding.status, SpecialistAttemptStatus::Dispatched | SpecialistAttemptStatus::EffectStarted) {
             return Err("Specialist effect can only start after dispatch and before handback.".into());
         }
-        if record.binding.verified_effect_receipts.iter().any(|r| r == receipt) {
+        if record.binding.verified_effect_receipts.iter().any(|r| r == receipt)
+            || record.effect_records.iter().any(|(_, existing)| existing == receipt)
+        {
             return Err("This specialist effect receipt was already recorded.".into());
+        }
+        if record.effect_records.iter().any(|(digest, _)| digest == effect_digest) {
+            return Err("This verified specialist effect was already recorded under another receipt.".into());
         }
         if !verified_effects.contains(effect_digest) && !verified_effects.contains(receipt) {
             return Err("Specialist effect has no verified checkpoint effect or target readback.".into());
@@ -418,6 +431,7 @@ impl ExecutionRegistry {
             record.binding.effect_intents.push(effect_digest.to_string());
         }
         record.binding.verified_effect_receipts.push(receipt.to_string());
+        record.effect_records.push((effect_digest.to_string(), receipt.to_string()));
         record.binding.status = SpecialistAttemptStatus::EffectStarted;
         Ok(())
     }
@@ -449,11 +463,6 @@ impl ExecutionRegistry {
         if new_attempt == original_attempt {
             return Err("Recovery requires a fresh attempt identity.".into());
         }
-        if self.specialists.contains_key(&(chat.to_string(), new_attempt.to_string()))
-            || self.contexts.contains_key(&(chat.to_string(), new_attempt.to_string()))
-        {
-            return Err("Recovery target attempt identity was already used.".into());
-        }
         let original = self.specialist(chat, original_attempt)?.clone();
         if !matches!(original.status, SpecialistAttemptStatus::EffectStarted | SpecialistAttemptStatus::HandedBack) {
             return Err("Original specialist attempt has no verified effect to reconcile.".into());
@@ -461,7 +470,39 @@ impl ExecutionRegistry {
         if original.verified_effect_receipts.is_empty() {
             return Err("Original specialist attempt has no verified effect receipt.".into());
         }
-        let record = self.specialist_mut(chat, original_attempt)?;
+        // Recovery must claim a fresh registered child attempt bound to the same
+        // explicit parent Work; an unbound successor label is never accepted.
+        let new_record = self.specialists.get(&(chat.to_string(), new_attempt.to_string()))
+            .ok_or("Recovery requires a fresh registered specialist attempt bound to this Work.")?;
+        if new_record.recovered_from.is_some() {
+            return Err("This recovery attempt identity was already used for another child.".into());
+        }
+        let new_binding = new_record.binding.clone();
+        if !matches!(new_binding.status, SpecialistAttemptStatus::Registered | SpecialistAttemptStatus::Dispatched)
+            || !new_binding.verified_effect_receipts.is_empty()
+            || new_binding.handback_receipt.is_some() || new_binding.ended_at_ms.is_some()
+        {
+            return Err("Recovery target must be a fresh, unconsumed child attempt.".into());
+        }
+        if new_binding.parent_chat_id != original.parent_chat_id
+            || new_binding.parent_turn_id != original.parent_turn_id
+            || new_binding.work_id != original.work_id
+            || new_binding.root != original.root || new_binding.tenant != original.tenant
+        {
+            return Err("Recovery attempt is not bound to the original parent Work.".into());
+        }
+        let parent = new_binding.parent_attempt_id.clone()
+            .ok_or("Recovery attempt has no explicit live parent context.")?;
+        if parent == original_attempt {
+            return Err("Recovery attempt cannot be its own parent.".into());
+        }
+        self.live_control(chat, &parent)?;
+        // Consume the fresh attempt and terminalize the original effect owner.
+        let new_mut = self.specialists.get_mut(&(chat.to_string(), new_attempt.to_string()))
+            .ok_or("Unknown recovery attempt.")?;
+        new_mut.recovered_from = Some(original_attempt.to_string());
+        let record = self.specialists.get_mut(&(chat.to_string(), original_attempt.to_string()))
+            .ok_or("Unknown original specialist attempt.")?;
         record.binding.status = SpecialistAttemptStatus::Reconciled;
         record.binding.ended_at_ms = Some(now_ms);
         Ok(record.binding.clone())
@@ -958,9 +999,10 @@ mod r9_specialist_binding {
 
     #[test]
     fn interrupted_child_reconciles_original_effect_without_replay_or_late_control() {
-        let (mut registry, _parent) = started("work-chat", "child-1");
+        let (mut registry, parent) = started("work-chat", "child-1");
         registry.record_specialist_effect(
             "work-chat", "child-1", DIGEST_A, "effect-receipt-1", &verified(&[DIGEST_A])).unwrap();
+        registry.register_specialist_attempt(&parent, binding(&parent, "child-fresh"), 1_100).unwrap();
         let reconciled = registry.reconcile_specialist_recovery(
             "work-chat", "child-fresh", "child-1", 3_000).unwrap();
         assert_eq!(reconciled.status, SpecialistAttemptStatus::Reconciled);
@@ -978,6 +1020,51 @@ mod r9_specialist_binding {
         registry.retire_specialist_attempt("work-chat", "child-1", "recovered", 3_100).unwrap();
         assert_eq!(registry.specialist_attempt("work-chat", "child-1").unwrap().status,
             SpecialistAttemptStatus::Retired);
+    }
+
+    #[test]
+    fn same_verified_effect_cannot_be_recorded_twice_under_new_receipt_and_unbound_successor_refused() {
+        let (mut registry, _parent) = started("work-chat", "child-1");
+        let verified_set = verified(&[DIGEST_A]);
+        registry.record_specialist_effect(
+            "work-chat", "child-1", DIGEST_A, "original-receipt", &verified_set).unwrap();
+        assert!(registry.record_specialist_effect(
+            "work-chat", "child-1", DIGEST_A, "second-receipt", &verified_set).is_err());
+        let child = registry.specialist_attempt("work-chat", "child-1").unwrap();
+        assert_eq!(child.verified_effect_receipts, vec!["original-receipt".to_string()]);
+        // Unbound successor label cannot terminalize a live specialist.
+        assert!(registry.reconcile_specialist_recovery(
+            "work-chat", "unbound-successor", "child-1", 2_000).is_err());
+        assert_eq!(registry.specialist_attempt("work-chat", "child-1").unwrap().status,
+            SpecialistAttemptStatus::EffectStarted);
+    }
+
+    #[test]
+    fn recovery_attempt_claims_once_and_former_child_identity_cannot_be_reused_by_parent() {
+        let (mut registry, parent) = started("work-chat", "child-1");
+        registry.record_specialist_effect(
+            "work-chat", "child-1", DIGEST_A, "effect-receipt-1", &verified(&[DIGEST_A])).unwrap();
+        // A bound fresh child under the same parent Work reconciles once.
+        registry.register_specialist_attempt(&parent, binding(&parent, "child-2"), 1_100).unwrap();
+        registry.reconcile_specialist_recovery("work-chat", "child-2", "child-1", 2_000).unwrap();
+        // The consumed recovery label cannot reconcile another original child.
+        registry.register_specialist_attempt(&parent, binding(&parent, "child-3"), 1_100).unwrap();
+        registry.bind_specialist_checkpoint("work-chat", "child-3", "work-work-chat", DIGEST_C).unwrap();
+        registry.record_specialist_effect(
+            "work-chat", "child-3", DIGEST_B, "effect-receipt-3", &verified(&[DIGEST_B])).unwrap();
+        assert!(registry.reconcile_specialist_recovery(
+            "work-chat", "child-2", "child-3", 2_100).is_err());
+        assert_eq!(registry.specialist_attempt("work-chat", "child-3").unwrap().status,
+            SpecialistAttemptStatus::EffectStarted);
+        // A later parent attempt cannot reuse a former child's identity.
+        registry.finish("work-chat", "parent-1").unwrap();
+        let mut reused = parent_scope("work-chat", "child-1");
+        reused.turn = "work-turn".into();
+        assert!(registry.begin(reused).is_err());
+        let next = parent_scope("work-chat", "parent-2");
+        registry.begin(next.clone()).unwrap();
+        assert!(registry.register_specialist_attempt(
+            &next, binding(&next, "child-1"), 3_000).is_err());
     }
 
     #[test]
