@@ -9266,6 +9266,23 @@ fn begin_execution_context(
     Ok(())
 }
 
+fn record_model_round_context(
+    app: &AppHandle, chat_id: Option<&str>, turn: &str, gateway: &str, model: &str,
+    started_ms: i64, finished_ms: i64, outcome: &str,
+) {
+    let (Some(chat), Some(attempt)) = (chat_id, thread_attempt()) else { return };
+    let Some(execution) = app.try_state::<crate::execution::SharedExecution>() else { return };
+    let mut registry = execution.lock();
+    let _ = registry.record_span(chat, &attempt, crate::execution::ExecutionSpan {
+        kind: "model".into(), name: "model_round".into(),
+        started_ms, finished_ms: finished_ms.max(started_ms),
+    });
+    let _ = registry.record_receipt(chat, &attempt, crate::execution::Receipt {
+        chat: chat.into(), turn: turn.into(), attempt: attempt.clone(),
+        route: gateway.into(), tool: "model_round".into(), outcome: outcome.into(),
+    });
+}
+
 fn run_turn(
     app: &AppHandle,
     mode: String,
@@ -10090,9 +10107,11 @@ fn run_turn(
                     Some(binding)
                 } else { None };
 model_round.set(true);
+                let span_started = now_ms() as i64;
                 let result = stream_chat(engineering_session, &gateway, request.sovereign_endpoint.as_deref(), api_key.as_deref(),
                      go_round_scope, &model.id, outbound, tools,
                     required_tool, cancel, on_delta, started, &mut evidence, model.context_bytes, effort.as_deref(), reasoning);
+                let span_finished = now_ms() as i64;
                 evidence.elapsed_ms = started.elapsed().as_millis();
                 let (status, summary) = match &result {
                     Ok(response) => {
@@ -10114,6 +10133,8 @@ model_round.set(true);
                     Err(error) if error == "cancelled" => ("cancelled", "Model request cancelled"),
                     Err(_) => ("error", "Model request failed"),
                 };
+                record_model_round_context(app, chat_id, turn_id, model.gateway.as_str(), model.id.as_str(),
+                    span_started, span_finished, status);
                 let mut details = json!(evidence);
                 let summary = if let Some((_, omitted)) = fitted {
                     details["omitted_history_pairs"] = json!(omitted);

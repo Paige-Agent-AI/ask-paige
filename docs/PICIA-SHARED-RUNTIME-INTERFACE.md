@@ -162,3 +162,9 @@ Codex `rc32-admission.test.cjs` (pins matched previous UI files) found 12 failin
 - `lib.rs` now manages `execution::SharedExecution`. `ask_send` / `ask_resume` background turn threads call `begin_execution_context` before `run_turn` (ScopeIdentity from chat/turn/fresh attempt/workspace/grant session/route/model); `settle_run` finishes the attempt for that chat/attempt on every outcome. State extraction uses `try_state` so isolated tests without the managed state keep legacy behavior. No per-conversation lock flip yet: global turn serialization remains until broker context isolation is ready, so spans cannot overlap by construction.
 - `delegate_specialist` dispatch now also registers the child binding in the mounted `ExecutionRegistry` against the live parent scope and binds the saved checkpoint digest before child dispatch; registration/bind failure aborts dispatch and no child round runs. Checkpoint persistence remains authoritative for restart.
 - Cargo lib 557 passed / 0 failed / 2 ignored. Restore/reconcile caller on reopen, effect/handback/retire transitions, per-attempt journal entries, and span/overlap recording remain next.
+
+
+## Native model-round span + execution receipt recording (2027-01-01T06:2xZ)
+
+- Each streamed model round in `run_turn` now records an `ExecutionSpan{kind:"model",name:"model_round",started_ms,finished_ms}` and a producing-attempt `Receipt` into the mounted `ExecutionRegistry` for the active attempt/chat (ignored when the state is not mounted or context is not active). Result outcomes match the saved model_round status (answered/tools_returned/incomplete/cancelled/error). Global turn serialization remains, so spans do not overlap yet; this wires the native producer path for overlap evidence once per-conversation locks and broker context isolation are enabled.
+- Cargo lib 557 passed / 0 failed / 2 ignored.

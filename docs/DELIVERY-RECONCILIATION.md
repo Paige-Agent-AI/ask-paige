@@ -578,3 +578,7 @@ Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Ado
 
 ## Native SharedExecution mount + specialist register/bind (2027-01-01T05:59:56Z)
 - lib.rs manages execution::SharedExecution; ask_send/ask_resume threads begin ScopeIdentity before run_turn; settle_run finishes attempt. try_state keeps unmounted tests legacy. Global turn lock unchanged (no concurrency flip yet). delegate_specialist registers binding in live registry against parent scope + binds checkpoint digest before dispatch; any error aborts before child round. Cargo lib 557/0/2. Remaining: restore/reconcile caller, effect/handback/retire, journal entries, spans, per-conversation lock/broker isolation. Capacity ~33.6 GiB.
+
+
+## Native model-round span + receipt recording (2027-01-01T06:04:44Z)
+- run_turn stream_round records ExecutionSpan model/model_round and producing-attempt Receipt into mounted ExecutionRegistry (active context optional; errors ignored). Global lock remains -> no overlap yet; prerequisite for native overlap evidence. Cargo lib 557/0/2. Capacity ~33.55 GiB.
