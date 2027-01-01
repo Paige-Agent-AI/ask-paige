@@ -1066,9 +1066,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     : "Access needed";
 
   const refreshChats = async (preferredId = activeChatId, expected?: HostedReply): Promise<ChatListResult> => {
-    const request = ++historyRead.current;
+    const stamp = ++historyRead.current;
     const res = await readChatList(preferredId, expected).finally(recheckActiveWebsiteDraft);
-    if (!hosted || request === historyRead.current) {
+    if (stamp === historyRead.current) {
       // The original read hydrates exactly one conversation. Keep the other
       // visible conversations’ previously read messages on this session.
       setChats((prior) => hosted ? res.chats.map((chat) => chat.id === res.active_id || chat.message_count === undefined
@@ -1226,13 +1226,14 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   useEffect(() => {
     if (!ask.settledTurn) return;
     let mounted = true;
+    const stamp = hosted ? undefined : ++historyRead.current;
     const load = hosted ? refreshSettledChats(ask.hostedReply) : readChatList().then(async ({ chats }) => {
       // The native selection restores the current local workspace after a turn.
       if (mounted) {
         await invoke("chat_select");
         await broker.refreshStatus();
       }
-      if (mounted) setChats(chats);
+      if (mounted && stamp === historyRead.current) setChats(chats);
     });
     void load.then(() => {
       if (mounted) {

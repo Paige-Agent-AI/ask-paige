@@ -53,6 +53,8 @@ pub(crate) struct ApprovalTicket {
 pub(crate) struct Receipt {
     pub chat: String,
     pub turn: String,
+    /// Producing execution attempt; must match the registry context at ingestion.
+    pub attempt: String,
     pub route: String,
     pub tool: String,
     pub outcome: String,
@@ -118,13 +120,16 @@ impl ExecutionRegistry {
         if span.kind != "model" && span.kind != "tool" {
             return Err("Unsupported execution span kind.".into());
         }
+        self.active_control(chat, turn)?;
         self.find_mut(chat, turn)?.spans.push(span);
         Ok(())
     }
 
     pub(crate) fn record_receipt(&mut self, chat: &str, turn: &str, receipt: Receipt) -> Result<(), String> {
-        if receipt.chat != chat || receipt.turn != turn {
-            return Err("Receipt does not belong to this execution context.".into());
+        // The address is the fresh attempt key; the receipt carries the durable Work turn.
+        let expected_turn = self.active_control(chat, turn)?.scope.turn.clone();
+        if receipt.chat != chat || receipt.turn != expected_turn || receipt.attempt != turn {
+            return Err("Receipt does not belong to this execution context, durable turn and producing attempt.".into());
         }
         self.find_mut(chat, turn)?.receipts.push(receipt);
         Ok(())
@@ -139,6 +144,16 @@ impl ExecutionRegistry {
         let context = self.find(chat, turn)?;
         if self.active_turn(chat) != Some(turn) || context.cancel.load(Ordering::SeqCst) {
             return Err("This turn has stopped or is no longer active.".into());
+        }
+        Ok(context)
+    }
+
+    // Live ingestion may still drain a cancelled attempt, but a finished/retired
+    // attempt is immutable; late authoritative reconciliation must use a distinct path.
+    fn active_control(&self, chat: &str, attempt: &str) -> Result<&Context, String> {
+        let context = self.find(chat, attempt)?;
+        if self.active_turn(chat) != Some(attempt) {
+            return Err("This attempt has stopped or is no longer active.".into());
         }
         Ok(context)
     }
@@ -277,8 +292,8 @@ mod tests {
         registry.cancel("chat-a", "turn-a").unwrap();
         assert!(registry.is_cancelled("chat-a", "turn-a").unwrap());
         assert!(!registry.is_cancelled("chat-b", "turn-b").unwrap());
-        let receipt_a = Receipt { chat: "chat-a".into(), turn: "turn-a".into(), route: "sovereign".into(), tool: "read_file".into(), outcome: "ok".into() };
-        let receipt_b = Receipt { chat: "chat-b".into(), turn: "turn-b".into(), route: "openrouter-direct".into(), tool: "none".into(), outcome: "ok".into() };
+        let receipt_a = Receipt { chat: "chat-a".into(), turn: "turn-a".into(), attempt: "turn-a".into(), route: "sovereign".into(), tool: "read_file".into(), outcome: "ok".into() };
+        let receipt_b = Receipt { chat: "chat-b".into(), turn: "turn-b".into(), attempt: "turn-b".into(), route: "openrouter-direct".into(), tool: "none".into(), outcome: "ok".into() };
         registry.record_receipt("chat-a", "turn-a", receipt_a.clone()).unwrap();
         registry.record_receipt("chat-b", "turn-b", receipt_b.clone()).unwrap();
         assert!(registry.record_receipt("chat-a", "turn-a", Receipt { chat: "chat-b".into(), ..receipt_b }).is_err());
@@ -386,7 +401,7 @@ mod continuity_102 {
     fn preserve_scoped_history_during_cancellation_and_recovery() {
         let mut r = pair();
         r.cancel("a","1").unwrap();
-        r.record_receipt("a","1",Receipt {chat:"a".into(),turn:"1".into(),route:"fixture".into(),
+        r.record_receipt("a","1",Receipt {chat:"a".into(),turn:"1".into(),attempt:"1".into(),route:"fixture".into(),
             tool:"read".into(),outcome:"stopped".into()}).unwrap();
         r.finish("a","1").unwrap();
         let _ = begin(&mut r,"a","2");
@@ -451,5 +466,117 @@ mod continuity_102 {
         assert!(intersects((0,3),(2,6)));
         assert!(intersects((0,8),(2,6)));
         assert!(intersects((0,8),(0,8)));
+    }
+}
+
+
+#[cfg(test)]
+mod r9_attempt_receipts {
+    use super::*;
+
+    fn worker() -> ExecutionRegistry {
+        let mut registry = ExecutionRegistry::default();
+        registry.begin(ScopeIdentity {
+            chat: "work-chat".into(), turn: "persistent-turn".into(), attempt: "fresh-attempt".into(),
+            workspace: "C:/fixture".into(), grant_epoch: "scope".into(), mode: "build".into(),
+            selection: "explicit".into(), provider: "fixture".into(), model: "fixture".into(), session: "fixture".into(),
+        }).unwrap();
+        registry
+    }
+
+    fn receipt(turn: &str) -> Receipt {
+        Receipt { chat: "work-chat".into(), turn: turn.into(), attempt: "fresh-attempt".into(), route: "fixture".into(),
+            tool: "read_file".into(), outcome: "ok".into() }
+    }
+
+    #[test]
+    fn live_receipt_retains_saved_turn_and_addresses_fresh_attempt() {
+        let mut r = worker();
+        let saved = r.scope("work-chat", "fresh-attempt").unwrap().turn.clone();
+        assert_eq!(saved, "persistent-turn");
+        assert!(r.record_receipt("work-chat", "fresh-attempt", receipt(&saved)).is_ok());
+        assert_eq!(r.receipts("work-chat", "fresh-attempt").unwrap()[0].turn, saved);
+    }
+
+    #[test]
+    fn retired_attempt_rejects_late_receipt() {
+        let mut r = worker();
+        r.finish("work-chat", "fresh-attempt").unwrap();
+        assert!(r.record_receipt("work-chat", "fresh-attempt", receipt("persistent-turn")).is_err());
+        assert!(r.receipts("work-chat", "fresh-attempt").unwrap().is_empty());
+    }
+
+    #[test]
+    fn retired_attempt_rejects_late_span() {
+        let mut r = worker();
+        r.finish("work-chat", "fresh-attempt").unwrap();
+        let span = ExecutionSpan { kind: "tool".into(), name: "read_file".into(), started_ms: 5, finished_ms: 10 };
+        assert!(r.record_span("work-chat", "fresh-attempt", span).is_err());
+    }
+
+    #[test]
+    fn wrong_saved_turn_receipt_is_refused() {
+        let mut r = worker();
+        assert!(r.record_receipt("work-chat", "fresh-attempt", receipt("other-turn")).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod picia_terminal_integration_followup {
+    use super::*;
+
+    fn open(r: &mut ExecutionRegistry, attempt: &str) -> CancellationWatch {
+        r.begin(ScopeIdentity {
+            chat: "work-chat".into(), turn: "persistent-turn".into(), attempt: attempt.into(),
+            workspace: "C:/fixture".into(), grant_epoch: "scope".into(), mode: "build".into(),
+            selection: "explicit".into(), provider: "fixture".into(), model: "fixture".into(), session: "fixture".into(),
+        }).unwrap()
+    }
+
+    fn receipt(attempt: &str, tool: &str) -> Receipt {
+        Receipt { chat: "work-chat".into(), turn: "persistent-turn".into(), attempt: attempt.into(),
+            route: "fixture".into(), tool: tool.into(), outcome: "ok".into() }
+    }
+
+    #[test]
+    fn completed_receipt_remains_readable_while_successor_cannot_modify_it() {
+        let mut r = ExecutionRegistry::default();
+        let _original = open(&mut r, "attempt-one");
+        let original = receipt("attempt-one", "read_file");
+        r.record_receipt("work-chat", "attempt-one", original.clone()).unwrap();
+        r.finish("work-chat", "attempt-one").unwrap();
+        let successor = open(&mut r, "attempt-two");
+        assert_eq!(r.receipts("work-chat", "attempt-one").unwrap(), &[original]);
+        assert!(r.record_receipt("work-chat", "attempt-one", receipt("attempt-one", "late-old-event")).is_err());
+        assert!(r.cancel("work-chat", "attempt-one").is_err());
+        assert!(!successor.load(Ordering::SeqCst));
+        assert!(r.receipts("work-chat", "attempt-two").unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancelled_worker_can_drain_until_finish() {
+        let mut r = ExecutionRegistry::default();
+        let watch = open(&mut r, "attempt-one");
+        r.cancel("work-chat", "attempt-one").unwrap();
+        assert!(watch.load(Ordering::SeqCst));
+        let terminal = receipt("attempt-one", "terminal-readback");
+        r.record_receipt("work-chat", "attempt-one", terminal.clone()).unwrap();
+        r.finish("work-chat", "attempt-one").unwrap();
+        assert_eq!(r.receipts("work-chat", "attempt-one").unwrap(), &[terminal]);
+        assert!(r.record_receipt("work-chat", "attempt-one", receipt("attempt-one", "late-after-finish")).is_err());
+    }
+
+    #[test]
+    fn successor_rejects_predecessor_produced_receipt_even_if_routed_to_active_attempt() {
+        let mut r = ExecutionRegistry::default();
+        let _original = open(&mut r, "attempt-one");
+        let predecessor_produced = receipt("attempt-one", "read_file");
+        r.record_receipt("work-chat", "attempt-one", predecessor_produced.clone()).unwrap();
+        r.finish("work-chat", "attempt-one").unwrap();
+        let _successor = open(&mut r, "attempt-two");
+        assert!(r.record_receipt("work-chat", "attempt-two", predecessor_produced).is_err(),
+            "receipt does not carry its original execution attempt; accepting the lookup address alone relabels it");
+        assert!(r.receipts("work-chat", "attempt-two").unwrap().is_empty());
     }
 }

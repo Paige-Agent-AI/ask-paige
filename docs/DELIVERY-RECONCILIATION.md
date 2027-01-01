@@ -529,3 +529,12 @@ Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Ado
 ## RC32 fresh execution-attempt identity implemented in shared runtime primitives (2027-01-01T04:25:55Z)
 - src-tauri/src/execution.rs ScopeIdentity extended with immutable attempt identity distinct from saved turn/Work; ExecutionRegistry context keys/active-exclusivity/controls/receipts/spans operate on attempt; resume of same saved turn after finish accepted with fresh attempt while old attempt controls rejected and cancellation watch preserved. New regression fresh_attempt_allows_same_saved_turn_resume_and_rejects_old_attempt_controls; execution tests 13/13 pass (full suite 517 passed earlier; cargo test target removed; capacity 25.13 GiB).
 - PICIA interface doc updated to reflect attempt implementation; named writer/interfaces at current RC32 line commit below.
+
+
+## R9 checkpoint reconciliation + PICIA receipt/attempt/team fixes integrated (pending commit) (2027-01-01T04:48:32Z)
+- Governance R9 a0c1f1ce... adopted (repo docs/governance/AGENTS-2026-12-31-r9.md + ops/GOVERNING-REVISION.txt); PICIA three workforce forms acknowledged.
+- PICIA latest regressions: Receipt now carries producing attempt and record_receipt validates chat + durable saved turn + producing attempt + live attempt; retired attempts reject late receipts/spans; cancelled drain allowed; follow-up probes 3/3 included. Team specialist instance patch DA320020 applied (team preimage 8deabfab -> postimage 8a5df0e7). PICIA offline/specialist tests 142/142 node (incl 9 specialist-recovery), execution + team + ask tests in cargo 529/0/2 earlier; current re-verification below.
+- AskState fresh attempt per Send/Resume; cancel_attempt structured result (effective vs stale/ambiguous); review map multi-conversation + random per-process review ids; UI useAsk attempt-scoped events/per-chat active sends/attempt cancel; AskPaige settlement generation guard. tsc exit 0.
+- Model Ops capacity envelope 29c6a383... received custody/MODELOPS-CAPACITY-ENVELOPE; 60/60 overlap + 10/10 Finance confirmed (shared-exposure test 10/10 local). nvidia-excel-preflight 8/8 local; WDI Excel-first acceptance & final-request requirements recorded in interface doc.
+- Codex updated R9 probes noted (continuity generation/attempt filtering fixed; activity projection attempt-body compatibility pending native snapshot wiring).
+- Capacity ~24.76 GiB; no heavy build; RC31 frozen untouched; RC30 installed mainline unchanged; morning 10:10 ET automation active.

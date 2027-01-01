@@ -110,6 +110,8 @@ pub(crate) enum SupportingRead { Required, RetrySent, Verified }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct SupportingReadLink {
     actor: String,
+    #[serde(skip)]
+    specialist_instance_id: Option<String>,
     sha256: String,
     total_bytes: u64,
     call_id_sha256: String,
@@ -120,6 +122,12 @@ pub(crate) struct DesktopHandoff {
     pub(crate) lead: Member,
     pub(crate) assistant: Option<Member>,
     pub(crate) assistant_used: bool,
+    // One local specialist registration for this handoff. The native runtime
+    // assigns a distinct identity to each admitted execution attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    specialist_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supporting_read_instance_id: Option<String>,
     #[serde(default)]
     pub(crate) handoff_retry_sent: bool,
     #[serde(default)]
@@ -141,7 +149,8 @@ pub(crate) struct DesktopHandoff {
 
 impl DesktopHandoff {
     pub(crate) fn new(lead: Member, handoff_requested: bool) -> Self {
-        Self { lead, assistant: None, assistant_used: false, handoff_retry_sent: false,
+        Self { lead, assistant: None, assistant_used: false, specialist_instance_id: None,
+            supporting_read_instance_id: None, handoff_retry_sent: false,
             handoff_requested, supporting_read: None, supporting_read_path: None, supporting_progress: None,
             coverage_version: None, lead_progress: None, supporting_read_link: None }
     }
@@ -151,7 +160,10 @@ impl DesktopHandoff {
     }
 
     pub(crate) fn read_verified(&self) -> bool {
-        self.supporting_read == Some(SupportingRead::Verified) && self.coverage_version == Some(1)
+        self.supporting_read == Some(SupportingRead::Verified)
+            && self.coverage_version == Some(1)
+            && self.supporting_read_instance_id == self.specialist_instance_id
+            && (self.specialist_instance_id.is_none() || self.supporting_read_link.is_some())
     }
 
     pub(crate) fn matches_supporting_read_path(&self, workspace: Option<&str>, actual: &str) -> bool {
@@ -177,6 +189,7 @@ impl DesktopHandoff {
         }
         Some(SupportingReadLink {
             actor:format!("@{}",self.assistant.as_ref()?.slug),
+            specialist_instance_id: self.specialist_instance_id.clone(),
             sha256:value["sha256"].as_str()?.to_owned(),
             total_bytes:value["total_bytes"].as_u64()?,
             call_id_sha256:hex::encode(Sha256::digest(call_id.as_bytes())),
@@ -184,9 +197,13 @@ impl DesktopHandoff {
     }
 
     pub(crate) fn confirm_supporting_read(&mut self, link:SupportingReadLink) {
-        if !self.requires_supporting_read() || link.actor.strip_prefix('@')!=Some(self.active().slug.as_str()) {
+        if !self.requires_supporting_read()
+            || link.actor.strip_prefix('@') != Some(self.active().slug.as_str())
+            || link.specialist_instance_id != self.specialist_instance_id
+        {
             return;
         }
+        self.supporting_read_instance_id = link.specialist_instance_id.clone();
         self.supporting_read_link=Some(link);
         self.supporting_read=Some(SupportingRead::Verified);
         self.coverage_version=Some(1);
@@ -219,6 +236,9 @@ impl DesktopHandoff {
         if member.slug == self.lead.slug {
             return Err("Give the supporting specialist a different name.".into());
         }
+        let mut instance = [0u8; 16];
+        crate::broker::os_random_bytes(&mut instance)?;
+        self.specialist_instance_id = Some(hex::encode(instance));
         self.assistant_used = true;
         self.assistant = Some(member.clone());
         Ok(member)
@@ -860,10 +880,101 @@ mod tests {
         assert!(!link.to_string().contains("last-page") && link.get("content").is_none());
         let mut legacy=serde_json::to_value(&saved).unwrap();
         legacy.as_object_mut().unwrap().remove("supporting_read_link");
+        legacy.as_object_mut().unwrap().remove("specialist_instance_id");
+        legacy.as_object_mut().unwrap().remove("supporting_read_instance_id");
         let old:DesktopHandoff=serde_json::from_value(legacy).unwrap();
         assert!(old.read_verified() && old.read_link(&child).is_none());
         assert!(saved.finish_support("Second result").unwrap().is_none());
         assert_eq!(saved.active().slug,"sam");
+    }
+
+
+    fn specialist_with_required_read() -> DesktopHandoff {
+        let lead = named_member("Reviewer", "Verify the source").unwrap();
+        let mut run = DesktopHandoff::new(lead, true);
+        run.assign(json!({"name": "Verifier", "assignment": "Read title.txt"}))
+            .unwrap();
+        run.supporting_read = Some(SupportingRead::Required);
+        run.supporting_read_path = Some("title.txt".into());
+        run
+    }
+
+    fn completed_title_read() -> Value {
+        json!({
+            "path": "title.txt", "sha256": "a".repeat(64), "content": "test",
+            "offset_bytes": 0, "size": 4, "total_bytes": 4, "delivered_bytes": 4,
+            "next_offset_bytes": null, "complete": true
+        })
+    }
+
+    #[test]
+    fn supporting_evidence_does_not_cross_same_named_specialists() {
+        let root = r"C:\work";
+        let mut first = specialist_with_required_read();
+        let mut second = specialist_with_required_read();
+        let link = first
+            .record_coverage(root, &mut completed_title_read(), "first-read")
+            .unwrap();
+        second.confirm_supporting_read(link);
+        assert!(!second.read_verified(), "another specialist confirmed the read");
+        assert!(second.finish_support("wrong specialist").is_err());
+        let link = second
+            .record_coverage(root, &mut completed_title_read(), "second-read")
+            .unwrap();
+        second.confirm_supporting_read(link);
+        assert!(second.read_verified());
+        assert!(second.finish_support("read title.txt").unwrap().is_some());
+    }
+
+    #[test]
+    fn specialist_identity_round_trips_without_changing_handback_json() {
+        let run = specialist_with_required_read();
+        let checkpoint = serde_json::to_value(run).unwrap();
+        let instance = checkpoint["specialist_instance_id"].as_str()
+            .expect("assigned specialist has an instance ID");
+        assert_eq!(instance.len(), 32);
+        assert!(instance.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+        let mut restored: DesktopHandoff = serde_json::from_value(checkpoint.clone()).unwrap();
+        assert!(restored.assign(json!({"name": "Other", "assignment": "Read"})).is_err());
+        let link = restored.record_coverage(
+            r"C:\work", &mut completed_title_read(), "assigned-read",
+        ).unwrap();
+        restored.confirm_supporting_read(link);
+        let child = restored.finish_support("read title.txt").unwrap().unwrap();
+        let receipt = serde_json::to_value(restored.read_link(&child).unwrap()).unwrap();
+        use sha2::{Digest, Sha256};
+        assert_eq!(receipt, json!({
+            "actor": "@verifier", "sha256": "a".repeat(64), "total_bytes": 4,
+            "call_id_sha256": hex::encode(Sha256::digest(b"assigned-read")),
+        }));
+        let completed = serde_json::to_value(restored).unwrap();
+        assert_eq!(completed["specialist_instance_id"], instance);
+        assert_eq!(completed["supporting_read_instance_id"], instance);
+        let reopened: DesktopHandoff = serde_json::from_value(completed).unwrap();
+        assert!(reopened.read_verified());
+        assert_eq!(serde_json::to_value(reopened.read_link(&child).unwrap()).unwrap(), receipt);
+    }
+
+    #[test]
+    fn legacy_supporting_checkpoint_preserves_its_written_evidence() {
+        let mut run = specialist_with_required_read();
+        let link = run.record_coverage(
+            r"C:\work", &mut completed_title_read(), "legacy-read",
+        ).unwrap();
+        run.confirm_supporting_read(link);
+        let mut legacy = serde_json::to_value(run).unwrap();
+        legacy.as_object_mut().unwrap().remove("specialist_instance_id");
+
+        let inconsistent: DesktopHandoff = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!inconsistent.read_verified(), "restored link has mismatched identity");
+
+        legacy.as_object_mut().unwrap().remove("supporting_read_instance_id");
+        let mut restored: DesktopHandoff = serde_json::from_value(legacy).unwrap();
+        assert!(restored.read_verified());
+        let child = restored.finish_support("read title.txt").unwrap().unwrap();
+        let receipt = serde_json::to_value(restored.read_link(&child).unwrap()).unwrap();
+        assert!(receipt.get("specialist_instance_id").is_none());
     }
 
     #[test]

@@ -106,16 +106,19 @@ export function useAsk(): UseAskResult {
   const [hostedReply, setHostedReply] = useState<HostedReply | null>(null);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const turnRef = useRef<string | null>(null);
+  const attemptRef = useRef<string | null>(null);
+  const activeChats = useRef<Set<string>>(new Set());
+  const activeAttempts = useRef<Map<string, string>>(new Map());
   const [phase, setPhase] = useState<UseAskResult["phase"]>(null);
   const [stopping, setStopping] = useState(false);
-  const pendingSend = useRef<{request: string; preparing?: string; stop: boolean; signalled?: string} | null>(null);
-  const signalStop = useCallback(async (id: string) => {
+  const pendingSend = useRef<{request: string; preparing?: string; attempt?: string; stop: boolean; signalled?: string} | null>(null);
+  const signalStop = useCallback(async (id: string, attempt?: string | null) => {
     const pending = pendingSend.current;
     if (pending?.signalled === id) return;
     if (pending) pending.signalled = id;
-    const current = () => pending ? pendingSend.current === pending : turnRef.current === id;
+    const current = () => pending ? pendingSend.current === pending : (turnRef.current === id && (!attempt || attemptRef.current === attempt));
     try {
-      const result = await invoke<{cancelled?: boolean}>("ask_cancel", {turnId: id});
+      const result = await invoke<{cancelled?: boolean}>("ask_cancel", {turnId: id, attemptId: attempt ?? attemptRef.current ?? null});
       if (current() && result?.cancelled === false) {
         setStopping(false);
         setCancelNotice("The reply already finished.");
@@ -124,7 +127,7 @@ export function useAsk(): UseAskResult {
       if (current()) {
         if (pending) pending.signalled = undefined;
         setStopping(false);
-        setCancelNotice("Couldn’t confirm cancellation. You can try again.");
+        setCancelNotice("Couldn\u2019t confirm cancellation. You can try again.");
       }
     }
   }, []);
@@ -251,34 +254,43 @@ export function useAsk(): UseAskResult {
     let mounted = true;
     const observed = notificationWindow();
     const subs: UnlistenFn[] = [];
-    async function subscribe<T extends { turn_id: string }>(name: string, accept: (payload: T) => void) {
+    async function subscribe<T extends { turn_id: string; attempt?: string }>(name: string, accept: (payload: T) => void) {
       const unsubscribe = await listen<T>(name, ({ payload }) => {
         if (!mounted) return;
         if (!payload?.turn_id) return;
-        if (payload.turn_id === turnRef.current) accept(payload);
-        else earlyEvents.current?.push((turnId) => {
-          if (turnRef.current === turnId && payload.turn_id === turnId) accept(payload);
-        });
+        const matches = () => payload.attempt !== undefined ? attemptRef.current === payload.attempt : turnRef.current === payload.turn_id;
+        if (matches()) accept(payload);
+        else earlyEvents.current?.push(() => { if (matches()) accept(payload); });
       });
       if (mounted) subs.push(unsubscribe);
       else unsubscribe();
     }
-    const settle = (id: string) => {
+    const settle = (id: string, attempt?: string) => {
       observed.clear();
+      if (attempt) {
+        const chatKey = activeAttempts.current.get(attempt);
+        if (chatKey) {
+          activeChats.current.delete(chatKey);
+          activeAttempts.current.delete(attempt);
+        }
+        if (attemptRef.current && attempt !== attemptRef.current) return;
+      }
       setSettledTurn(id);
       pendingSend.current = null;
       setPhase(null);
       setStopping(false);
       setBusy(false);
       turnRef.current = null;
+      attemptRef.current = null;
       setActiveTurnId(null);
     };
     async function registerPreparation() {
-      const off = await listen<{request_id:string; turn_id:string}>("ask-preparing", ({payload}) => {
+      const off = await listen<{request_id:string; turn_id:string; attempt?:string}>("ask-preparing", ({payload}) => {
         const pending = pendingSend.current;
-        if (!mounted || !pending || turnRef.current || pending.request !== payload?.request_id || !payload.turn_id) return;
+        if (!mounted || !pending || pending.request !== payload?.request_id || !payload.turn_id) return;
         pending.preparing = payload.turn_id;
-        if (pending.stop) void signalStop(payload.turn_id);
+        pending.attempt = payload.attempt;
+        if (pending.stop) void signalStop(payload.turn_id, payload.attempt ?? null);
       });
       if (mounted) subs.push(off); else off();
     }
@@ -319,10 +331,10 @@ export function useAsk(): UseAskResult {
         subscribe<{turn_id:string; summary:string}>("ask-progress", payload => {
           if (typeof payload.summary === "string" && payload.summary.length <= 120) setPhase(payload);
         }),
-        subscribe<{ turn_id: string }>("ask-done", (payload) => settle(payload.turn_id)),
-        subscribe<{ turn_id: string; message: string; reply_saved?: boolean }>("ask-error", (payload) => {
-          setError(payload.reply_saved ? null : payload.message);
-          settle(payload.turn_id);
+        subscribe<{ turn_id: string; attempt?: string }>("ask-done", (payload) => settle(payload.turn_id, payload.attempt)),
+        subscribe<{ turn_id: string; attempt?: string; message: string; reply_saved?: boolean }>("ask-error", (payload) => {
+          if (payload.attempt === undefined || attemptRef.current === payload.attempt) setError(payload.reply_saved ? null : payload.message);
+          settle(payload.turn_id, payload.attempt);
         }),
       );
     } else {
@@ -361,8 +373,9 @@ export function useAsk(): UseAskResult {
   }, [status, refresh]);
 
   const start = useCallback(
-    async (invokeTurn: (requestId: string) => Promise<AskTurnStarted>): Promise<AskTurnStarted | null> => {
-      if (turnRef.current || earlyEvents.current) return null;
+    async (invokeTurn: (requestId: string) => Promise<AskTurnStarted>, contextKey?: string): Promise<AskTurnStarted | null> => {
+      const key = contextKey ?? (hostAdapter.isNative ? `new:${crypto.randomUUID()}` : "hosted");
+      if (activeChats.current.has(key) || earlyEvents.current || (!hostAdapter.isNative && turnRef.current)) return null;
       const pending = {request: hostAdapter.isNative ? crypto.randomUUID() : "", stop: false};
       pendingSend.current = pending;
       earlyEvents.current = [];
@@ -383,13 +396,17 @@ export function useAsk(): UseAskResult {
         if (!hostAdapter.isNative && started.chat_id) {
           guardHostedReply({ chat_id: started.chat_id, turn_id: started.turn_id });
         }
+        activeChats.current.add(key);
+        if (started.attempt) activeAttempts.current.set(started.attempt, key);
         turnRef.current = started.turn_id;
+        attemptRef.current = started.attempt ?? null;
         setActiveTurnId(started.turn_id);
         setSelection(started.selection ?? null);
         earlyEvents.current.forEach((replay) => replay(started.turn_id));
-        if (pending.stop && turnRef.current === started.turn_id) void signalStop(started.turn_id);
+        if (pending.stop && turnRef.current === started.turn_id) void signalStop(started.turn_id, started.attempt ?? null);
         return started;
       } catch (e) {
+        activeChats.current.delete(key);
         pendingSend.current = null;
         setPhase(null);
         setStopping(false);
@@ -423,13 +440,13 @@ export function useAsk(): UseAskResult {
         throw Error("Couldn’t confirm which conversation received your message. Check the conversation before sending again.");
       }
       return started;
-    })),
+    }), chatId ?? "new-chat"),
     [start],
   );
 
   const resume = useCallback(
     (chatId: string, workspaceRoot?: string, useOpenrouterFree?: boolean, afterRestart?: boolean, toModel?: string) => start(() =>
-      invoke<AskTurnStarted>("ask_resume", { chatId, workspaceRoot, useOpenrouterFree, afterRestart, toModel: toModel ?? null })),
+      invoke<AskTurnStarted>("ask_resume", { chatId, workspaceRoot, useOpenrouterFree, afterRestart, toModel: toModel ?? null }), chatId),
     [start],
   );
 
@@ -440,7 +457,8 @@ export function useAsk(): UseAskResult {
     setStopping(true);
     setCancelNotice(null);
     const id = turnRef.current ?? pending?.preparing;
-    if (id) await signalStop(id);
+    const attempt = turnRef.current ? attemptRef.current : pending?.attempt;
+    if (id) await signalStop(id, attempt ?? null);
   }, [signalStop]);
 
   const observeHostedReply = useCallback((turn: AcceptedTurn) => {

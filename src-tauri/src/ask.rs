@@ -69,38 +69,76 @@ const GITHUB_LOOKUP_TOOL: &str = "github_issue_read";
 
 pub struct AskState {
     next_turn: u64,
-    cancel_flags: Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>,
+    next_attempt: u64,
+    cancel_flags: Mutex<std::collections::HashMap<String, CancelEntry>>,
     receipts: Mutex<Vec<AskReceipt>>,
-    review: Mutex<Option<PendingReview>>,
+    review: Mutex<std::collections::HashMap<String, PendingReview>>,
+}
+
+struct CancelEntry {
+    turn_id: String,
+    flag: Arc<AtomicBool>,
 }
 
 impl AskState {
     pub fn new() -> Self {
         Self {
             next_turn: 1,
+            next_attempt: 1,
             cancel_flags: Mutex::new(std::collections::HashMap::new()),
             receipts: Mutex::new(Vec::new()),
-            review: Mutex::new(None),
+            review: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
-    fn register_turn(&mut self, id: String) -> Arc<AtomicBool> {
+    /// Allocate a fresh immutable native execution attempt for a saved Work turn.
+    fn register_attempt(&mut self, turn_id: String) -> (String, Arc<AtomicBool>) {
+        let instant = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos();
+        let attempt = format!("attempt-{instant:x}-{}-{}", std::process::id(), self.next_attempt);
+        self.next_attempt += 1;
         let flag = Arc::new(AtomicBool::new(false));
-        self.cancel_flags
-            .lock()
-            .unwrap()
-            .insert(id, flag.clone());
-        flag
+        self.cancel_flags.lock().unwrap().insert(attempt.clone(), CancelEntry { turn_id, flag: flag.clone() });
+        (attempt, flag)
     }
 
-    fn unregister_turn(&self, id: &str) {
-        self.cancel_flags.lock().unwrap().remove(id);
+    fn unregister_attempt(&self, attempt: &str) {
+        self.cancel_flags.lock().unwrap().remove(attempt);
     }
+}
+
+thread_local! {
+    static CURRENT_ATTEMPT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn set_thread_attempt(attempt: &str) {
+    CURRENT_ATTEMPT.with(|slot| *slot.borrow_mut() = Some(attempt.to_string()));
+}
+
+fn thread_attempt() -> Option<String> {
+    CURRENT_ATTEMPT.with(|slot| slot.borrow().clone())
+}
+
+fn with_attempt(mut value: serde_json::Value) -> serde_json::Value {
+    if let Some(attempt) = thread_attempt()
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("attempt".into(), serde_json::Value::String(attempt));
+    }
+    value
 }
 
 pub(crate) fn next_review_id() -> String {
     static NEXT_REVIEW: AtomicU64 = AtomicU64::new(1);
-    format!("review-{}", NEXT_REVIEW.fetch_add(1, Ordering::Relaxed))
+    let mut nonce = [0u8; 8];
+    let suffix = NEXT_REVIEW.fetch_add(1, Ordering::Relaxed);
+    if crate::broker::os_random_bytes(&mut nonce).is_ok() {
+        format!("review-{}-{}", hex::encode(nonce), suffix)
+    } else {
+        let instant = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos();
+        format!("review-{instant:x}-{}-{}", std::process::id(), suffix)
+    }
 }
 
 struct PendingReview {
@@ -109,17 +147,26 @@ struct PendingReview {
     open: std::sync::mpsc::SyncSender<()>,
 }
 
+fn review_key(turn_id: &str, request_id: &str) -> String {
+    let mut key = String::with_capacity(turn_id.len() + 1 + request_id.len());
+    key.push_str(turn_id);
+    key.push('\0');
+    key.push_str(request_id);
+    key
+}
+
 pub(crate) fn await_review(
     app: &AppHandle, turn_id: &str, request_id: &str, cancel: &AtomicBool,
     publish: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let state = app.state::<Mutex<AskState>>();
     let (open, ready) = std::sync::mpsc::sync_channel(1);
+    let key = review_key(turn_id, request_id);
     {
         let state = state.lock().unwrap();
         let mut pending = state.review.lock().unwrap();
-        if pending.is_some() { return Err("Another action is awaiting review.".into()); }
-        *pending = Some(PendingReview { turn_id: turn_id.into(), request_id: request_id.into(), open });
+        if pending.contains_key(&key) { return Err("This action is already awaiting review.".into()); }
+        pending.insert(key.clone(), PendingReview { turn_id: turn_id.into(), request_id: request_id.into(), open });
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(240);
     let result = publish().and_then(|_| loop {
@@ -133,7 +180,7 @@ pub(crate) fn await_review(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
     });
-    state.lock().unwrap().review.lock().unwrap().take();
+    state.lock().unwrap().review.lock().unwrap().remove(&key);
     result
 }
 
@@ -143,7 +190,8 @@ pub fn ask_open_confirmation(
 ) -> Result<(), String> {
     let state = state.lock().unwrap();
     let pending = state.review.lock().unwrap();
-    let ticket = pending.as_ref().filter(|ticket| ticket.turn_id == turn_id && ticket.request_id == request_id)
+    let ticket = pending.get(&review_key(&turn_id, &request_id))
+        .filter(|ticket| ticket.turn_id == turn_id && ticket.request_id == request_id)
         .ok_or("This action is no longer awaiting review.")?;
     ticket.open.try_send(()).map_err(|_| "This confirmation is already opening.".into())
 }
@@ -3849,6 +3897,7 @@ pub fn ask_set_model_selection(
 #[derive(Clone, Serialize)]
 pub struct AskTurnStarted {
     pub turn_id: String,
+    pub attempt: String,
     pub chat_id: Option<String>,
     pub selection: ModelSelection,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4715,16 +4764,16 @@ fn needs_idle_park(request: &AskSendRequest) -> bool {
 // survives a failed preparation. The client correlation never identifies a turn.
 struct PreparingTurn<'a> {
     state: &'a Mutex<AskState>,
-    id: String,
+    attempt: String,
     transferred: bool,
 }
 impl Drop for PreparingTurn<'_> {
     fn drop(&mut self) {
-        if !self.transferred && let Ok(state)=self.state.lock(){state.unregister_turn(&self.id)}
+        if !self.transferred && let Ok(state)=self.state.lock(){state.unregister_attempt(&self.attempt)}
     }
 }
 pub(crate) fn emit_turn_phase(app:&AppHandle,turn:&str,summary:&str) {
-    let _ = app.emit("ask-progress", &serde_json::json!({"turn_id":turn,"summary":summary}));
+    let _ = app.emit("ask-progress", with_attempt(serde_json::json!({"turn_id":turn,"summary":summary})));
 }
 
 
@@ -4807,10 +4856,10 @@ pub fn ask_send(
         s.next_turn += 1;
         id
     };
-    let cancel_flag=state.lock().unwrap().register_turn(turn_id.clone());
-    let mut preparation=PreparingTurn{state:state.inner(),id:turn_id.clone(),transferred:false};
+    let (attempt, cancel_flag)=state.lock().unwrap().register_attempt(turn_id.clone());
+    let mut preparation=PreparingTurn{state:state.inner(),attempt:attempt.clone(),transferred:false};
     if let Some(client)=request.request_id.as_deref().filter(|s|s.len()==36 && s.bytes().all(|c|c.is_ascii_hexdigit() || c==b'-')){
-        let _=app.emit("ask-preparing",&serde_json::json!({"request_id":client,"turn_id":turn_id}));
+        let _=app.emit("ask-preparing",&serde_json::json!({"request_id":client,"turn_id":turn_id,"attempt":attempt.clone()}));
     }
     // Compare the real chat/root above, even for a context-free side turn.
     // Detach the request only. Never park the user's actual workspace.
@@ -5217,7 +5266,7 @@ pub fn ask_send(
     for receipt in initial {
         if receipt.tool == "select_model" {
             let _ = app.emit("ask-model-selected", &serde_json::json!({
-                "turn_id": turn_id, "selection": selection, "gateway_label": receipt.gateway,
+                "turn_id": turn_id, "attempt": attempt.clone(), "selection": selection, "gateway_label": receipt.gateway,
             }));
         }
         // The tagged send saved these receipts with the exact submitted
@@ -5230,6 +5279,7 @@ pub fn ask_send(
     // Run the conversation loop in a background thread.
     let app2 = app.clone();
     let turn_id2 = turn_id.clone();
+    let attempt2 = attempt.clone();
     let chat_id = request.chat_id.clone();
     // F-1 (RC22c): the turn lock transfers to the conversation thread; until adopted
     // there, no thread may re-enter it. From adoption on, tools dispatched inside this
@@ -5237,6 +5287,7 @@ pub fn ask_send(
     // instead of self-contending it - the class fixed for provision_worktree in project.rs.
     guard.handoff();
     std::thread::spawn(move || {
+        set_thread_attempt(&attempt2);
         guard.adopt();
         let ask_state = app2.state::<Mutex<AskState>>();
         let chat_id = request.chat_id.clone();
@@ -5297,11 +5348,12 @@ pub fn ask_send(
         } else {
             Err("No execution route was selected.".into())
         };
-        settle_run(&app2, &ask_state, &turn_id2, chat_id.as_deref(), route, Some(guard), result);
+        settle_run(&app2, &ask_state, &turn_id2, &attempt2, chat_id.as_deref(), route, Some(guard), result);
     });
 
     Ok(AskTurnStarted {
         turn_id,
+        attempt,
         chat_id,
         selection,
         composer_revision,
@@ -5547,10 +5599,11 @@ pub fn ask_resume(
         }
     };
     let model = saved.model.clone();
-    let flag = state.lock().unwrap().register_turn(turn_id.clone());
-    let started = AskTurnStarted { turn_id: turn_id.clone(), chat_id: Some(chat_id.clone()), selection, composer_revision:None };
+    let (attempt, flag) = state.lock().unwrap().register_attempt(turn_id.clone());
+    let started = AskTurnStarted { turn_id: turn_id.clone(), attempt: attempt.clone(), chat_id: Some(chat_id.clone()), selection, composer_revision:None };
     guard.handoff();
     std::thread::spawn(move || {
+        set_thread_attempt(&attempt);
         guard.adopt();
         let ask_state = app.state::<Mutex<AskState>>();
         let request = AskSendRequest {
@@ -5561,7 +5614,7 @@ pub fn ask_resume(
         };
         let route = (model.gateway.clone(), model.id.clone());
         let result = run_turn(&app, "build".into(), request, model, &flag, &turn_id, Some(saved), None, false, false);
-        settle_run(&app, &ask_state, &turn_id, Some(&chat_id), route, Some(guard), result);
+        settle_run(&app, &ask_state, &turn_id, &attempt, Some(&chat_id), route, Some(guard), result);
     });
     Ok(started)
 }
@@ -5639,21 +5692,25 @@ fn settle_run(
     app: &AppHandle,
     state: &Mutex<AskState>,
     turn_id: &str,
+    attempt: &str,
     chat_id: Option<&str>,
     route: (String, String),
     guard: Option<crate::chats::TurnLock>,
     result: Result<serde_json::Value, String>,
 ) {
-    state.lock().unwrap().unregister_turn(turn_id);
+    state.lock().unwrap().unregister_attempt(attempt);
     if result.as_ref().is_err_and(|error| error == crate::chats::REVIEW_CHANGED) {
         drop(guard);
         let _ = app.emit("ask-error", serde_json::json!({
-            "turn_id": turn_id, "message": crate::chats::REVIEW_CHANGED, "reply_saved": false
+            "turn_id": turn_id, "attempt": attempt, "message": crate::chats::REVIEW_CHANGED, "reply_saved": false
         }));
         return;
     }
     match result {
-        Ok(done) => {
+        Ok(mut done) => {
+            if let Some(object) = done.as_object_mut() {
+                object.insert("attempt".into(), serde_json::json!(attempt));
+            }
             drop(guard);
             let _ = app.emit("ask-done", done);
         }
@@ -5672,7 +5729,7 @@ fn settle_run(
                 Ok(saved) => saved.flatten().is_some_and(|saved| saved.turn_id == turn_id),
                 Err(read_error) => {
                     drop(guard);
-                    let _ = app.emit("ask-error", serde_json::json!({ "turn_id": turn_id, "message": read_error }));
+                    let _ = app.emit("ask-error", serde_json::json!({ "turn_id": turn_id, "attempt": attempt, "message": read_error }));
                     return;
                 }
             };
@@ -5694,16 +5751,15 @@ fn settle_run(
             drop(guard);
             if cancelled && recorded.is_ok() {
                 let _ = app.emit("ask-done", serde_json::json!({
-                    "turn_id": turn_id, "status": if paused { "paused" } else { "cancelled" }, "text": "",
+                    "turn_id": turn_id, "attempt": attempt, "status": if paused { "paused" } else { "cancelled" }, "text": "",
                 }));
             } else {
                 let message = recorded.err().unwrap_or(summary);
-                let _ = app.emit("ask-error", serde_json::json!({ "turn_id": turn_id, "message": message, "reply_saved": reply_saved }));
+                let _ = app.emit("ask-error", serde_json::json!({ "turn_id": turn_id, "attempt": attempt, "message": message, "reply_saved": reply_saved }));
             }
         }
     }
 }
-
 fn require_workflow_workspace(app: &AppHandle, workflow: &WorkflowRequest) -> Result<std::fs::File, String> {
     let state = app.state::<Mutex<BrokerState>>();
     crate::broker::lock_workflow_root(state, &workflow.workspace_root, true)
@@ -5895,7 +5951,13 @@ fn publish_with_checkpoint(
         || matches!(receipt.tool.as_str(), "model_round" | "model_recovery")
         || (receipt.kind == "tool" && (receipt.actor.starts_with('@')
             || matches!(receipt.gateway.as_str(), LINEAR_LOOKUP_ROUTE | NOTION_LOOKUP_ROUTE | GITHUB_LOOKUP_ROUTE | crate::supabase_logs::ROUTE | crate::github_skills::ROUTE | crate::chat_images::ROUTE))) {
+        if let Ok(mut value) = serde_json::to_value(&receipt) {
+        if let Some(attempt) = thread_attempt()
+            && let Some(object) = value.as_object_mut() { object.insert("attempt".into(), serde_json::json!(attempt)); }
+        let _ = app.emit("ask-activity", &value);
+    } else {
         let _ = app.emit("ask-activity", &receipt);
+    }
     }
     app.state::<Mutex<AskState>>().lock().unwrap().receipts.lock().unwrap().push(receipt);
     Ok(())
@@ -9915,7 +9977,7 @@ fn run_turn(
             let working_in_child = specialist.as_ref().is_some_and(|run| run.assistant.is_some());
             let mut on_delta = move |s: &str| {
                 if !working_in_child {
-                    let _ = app_delta.emit("ask-delta", &json!({ "turn_id": turn_delta, "text": s }));
+                    let _ = app_delta.emit("ask-delta", with_attempt(json!({ "turn_id": turn_delta, "text": s })));
                 }
             };
             let round_actor = specialist.as_ref().map(|run| format!("@{}", run.active().slug)).unwrap_or_else(default_actor);
@@ -10627,7 +10689,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                     || serde_json::json!({ "call_id": tc.id }).to_string(),
                     crate::web_search::ModelReadReceipt::start_details);
                 record("tool_start", "started", "Tool request recorded", details, "agent", checkpoint.as_ref())?;
-                let _ = app.emit("ask-tool-start", &serde_json::json!({ "turn_id": turn_id, "tool": tc.name, "call_id": tc.id }));
+                let _ = app.emit("ask-tool-start", with_attempt(serde_json::json!({ "turn_id": turn_id, "tool": tc.name, "call_id": tc.id })));
             }
             let review_preview = prepared_write.as_ref().ok().and_then(|write| write.as_ref())
                 .and_then(|write| write.preview.clone());
@@ -10942,7 +11004,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
             }
             // Verified artifacts and restart boundaries can end a turn right
             // here. Publish the persisted result once, before either return.
-            let _ = app.emit("ask-tool-result", &ToolResultEvent {
+            let result_event = ToolResultEvent {
                 turn_id: turn_id.into(), tool: tc.name.clone(), call_id: tc.id.clone(),
                 ok: ok && !uncertain && write_outcome != Some("declined"), summary: summary.clone(),
                 output: if wait_for_restart || matches!(tc.name.as_str(), READ_SOURCE | crate::web_search::READ_TOOL
@@ -10950,7 +11012,8 @@ above are being answered now; re-issue {name} if it is still needed.")));
                     | "read_file" | "list_files" | "search_files" | CREATE_WORD | CREATE_XLSX | CREATE_PDF) {
                     String::new()
                 } else { truncate(&output, 2000) },
-            });
+            };
+            let _ = app.emit("ask-tool-result", with_attempt(serde_json::to_value(&result_event).unwrap_or_default()));
             if let Some(text) = finish {
                 return Ok(json!({"turn_id":turn_id, "status":"complete", "text":text}));
             }
@@ -11508,15 +11571,33 @@ fn initial_turn_messages(
     Ok(messages)
 }
 
-#[tauri::command]
-pub fn ask_cancel(state: State<'_, Mutex<AskState>>, turn_id: String) -> Result<(), String> {
-    let s = state.lock().unwrap();
-    if let Some(flag) = s.cancel_flags.lock().unwrap().get(&turn_id) {
-        flag.store(true, Ordering::Relaxed);
-        Ok(())
-    } else {
-        Ok(()) // unknown/finished turn: no-op
+#[derive(Clone, Serialize)]
+pub struct AskCancelResult {
+    pub cancelled: bool,
+    pub turn_id: String,
+    pub attempt: Option<String>,
+}
+
+fn cancel_attempt(state: &AskState, turn_id: &str, attempt_id: Option<&str>) -> AskCancelResult {
+    let flags = state.cancel_flags.lock().unwrap();
+    if let Some(attempt) = attempt_id {
+        if let Some(entry) = flags.get(attempt).filter(|entry| entry.turn_id == turn_id) {
+            entry.flag.store(true, Ordering::SeqCst);
+            return AskCancelResult { cancelled: true, turn_id: turn_id.to_string(), attempt: Some(attempt.to_string()) };
+        }
+        return AskCancelResult { cancelled: false, turn_id: turn_id.to_string(), attempt: Some(attempt.to_string()) };
     }
+    // A saved turn id alone never identifies a fresh execution attempt; refuse stale/ambiguous stops.
+    AskCancelResult { cancelled: false, turn_id: turn_id.to_string(), attempt: None }
+}
+
+#[tauri::command]
+pub fn ask_cancel(
+    state: State<'_, Mutex<AskState>>,
+    turn_id: String,
+    attempt_id: Option<String>,
+) -> Result<AskCancelResult, String> {
+    Ok(cancel_attempt(&state.lock().unwrap(), &turn_id, attempt_id.as_deref()))
 }
 
 /// Test-support: exact function-body slice by a lexer-ish brace-depth walk (skips comments,
@@ -11726,16 +11807,37 @@ mod tests {
     #[test]
     fn preparation_releases_only_its_own_cancellation_flag() {
         let state=Mutex::new(AskState::new());
-        let other=state.lock().unwrap().register_turn("other".into());
+        let (other_attempt, other)=state.lock().unwrap().register_attempt("other".into());
+        let mut attempt = String::new();
         {
-            let pending=PreparingTurn{state:&state,id:"new".into(),transferred:false};
-            let flag=state.lock().unwrap().register_turn(pending.id.clone());
+            let (new_attempt, flag)=state.lock().unwrap().register_attempt("new".into());
+            attempt = new_attempt.clone();
+            let pending=PreparingTurn{state:&state,attempt:new_attempt,transferred:false};
             flag.store(true,Ordering::Release);
         }
         let locked=state.lock().unwrap();
         let flags=locked.cancel_flags.lock().unwrap();
-        assert!(flags.get("new").is_none());
-        assert!(Arc::ptr_eq(flags.get("other").unwrap(),&other) && !other.load(Ordering::Acquire));
+        assert!(flags.get(&attempt).is_none());
+        assert!(Arc::ptr_eq(&flags.get(&other_attempt).unwrap().flag,&other) && !other.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn fresh_attempt_cancel_is_isolated_and_stale_is_distinct() {
+        let mut state = AskState::new();
+        let (first, first_flag) = state.register_attempt("saved-turn".into());
+        let effective = cancel_attempt(&state, "saved-turn", Some(&first));
+        assert!(effective.cancelled && first_flag.load(Ordering::SeqCst));
+        let repeated = cancel_attempt(&state, "saved-turn", Some(&first));
+        assert!(repeated.cancelled);
+        state.unregister_attempt(&first);
+        let (second, second_flag) = state.register_attempt("saved-turn".into());
+        let stale = cancel_attempt(&state, "saved-turn", Some(&first));
+        assert!(!stale.cancelled && !second_flag.load(Ordering::SeqCst));
+        let ambiguous = cancel_attempt(&state, "saved-turn", None);
+        assert!(!ambiguous.cancelled && !second_flag.load(Ordering::SeqCst));
+        let next = cancel_attempt(&state, "saved-turn", Some(&second));
+        assert!(next.cancelled && second_flag.load(Ordering::SeqCst));
+        assert_ne!(first, second);
     }
 
     #[test]
