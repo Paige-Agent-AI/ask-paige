@@ -10444,6 +10444,48 @@ above are being answered now; re-issue {name} if it is still needed.")));
                 if let Some(saved) = checkpoint.as_mut() {
                     saved.settle(&tc.id, &output)?;
                     saved.specialist = Some(run.clone());
+                    // Persist the child specialist attempt binding before any child
+                    // model round; failed persistence leaves zero child rounds.
+                    if let (Ok(child), Some(id), Some(parent_attempt)) = (&result, chat_id, thread_attempt()) {
+                        let root = saved.root.clone().or_else(|| request.pinned_workspace.clone())
+                            .ok_or("A supporting specialist needs an authorized project root.")?;
+                        let created = now_ms() as i64;
+                        let mut nonce = [0u8; 16];
+                        crate::broker::os_random_bytes(&mut nonce)?;
+                        let attempt_id = format!("specialist-{}", hex::encode(nonce));
+                        let instance = run.specialist_instance_id().unwrap_or(child.slug.as_str());
+                        let objective = child.description.as_deref().unwrap_or_default();
+                        let tenant = app.state::<crate::account_identity::AccountIdentityState>()
+                            .active_account().map(|account| account.id)
+                            .unwrap_or_else(|_| crate::account_identity::BUILTIN_ID.to_string());
+                        let binding = crate::execution::SpecialistAttemptBinding {
+                            attempt_id: attempt_id.clone(),
+                            parent_attempt_id: Some(parent_attempt),
+                            parent_turn_id: turn_id.into(),
+                            parent_chat_id: id.into(),
+                            work_id: format!("work:{id}:{turn_id}"),
+                            root,
+                            tenant,
+                            child_agent_id: format!("{}:{instance}", child.slug),
+                            role_id: child.slug.clone(),
+                            role_version: "desktop-handoff-v1".into(),
+                            objective_digest: hex::encode(sha2::Sha256::digest(objective.as_bytes())),
+                            lease_id: format!("lease:{attempt_id}"),
+                            lease_expires_at_ms: created + 3_600_000,
+                            grant_epoch: grant.session_id.clone(),
+                            provider: model.gateway.clone(),
+                            model: model.id.clone(),
+                            session: format!("session:{attempt_id}"),
+                            status: crate::execution::SpecialistAttemptStatus::Registered,
+                            effect_intents: Vec::new(),
+                            verified_effect_receipts: Vec::new(),
+                            handback_receipt: None,
+                            created_at_ms: created,
+                            ended_at_ms: None,
+                        };
+                        saved.record_specialist_attempt(binding)?;
+                        ChatsStore::save_checkpoint(id, saved)?;
+                    }
                 }
                 match result {
                     Ok(child) => {

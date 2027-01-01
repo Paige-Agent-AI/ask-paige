@@ -301,7 +301,7 @@ fn digest(value: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_specialist_binding(binding: &SpecialistAttemptBinding) -> Result<(), String> {
+pub(crate) fn validate_specialist_binding(binding: &SpecialistAttemptBinding) -> Result<(), String> {
     for (value, field) in [
         (&binding.attempt_id, "attempt_id"), (&binding.parent_turn_id, "parent_turn_id"),
         (&binding.parent_chat_id, "parent_chat_id"), (&binding.work_id, "work_id"),

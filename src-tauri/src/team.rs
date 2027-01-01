@@ -225,6 +225,10 @@ impl DesktopHandoff {
         self.assistant.as_ref().unwrap_or(&self.lead)
     }
 
+    pub(crate) fn specialist_instance_id(&self) -> Option<&str> {
+        self.specialist_instance_id.as_deref()
+    }
+
     pub(crate) fn assign(&mut self, args: Value) -> Result<Member, String> {
         if self.assistant_used {
             return Err("This task has already used its one supporting specialist.".into());

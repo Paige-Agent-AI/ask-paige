@@ -246,6 +246,9 @@ pub(crate) struct Checkpoint {
     pub(crate) workbench_plan: Option<crate::workbench_plan::PlanState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) restart_test: Option<RestartTest>,
+    /// Durable specialist attempt bindings for this saved Work (S5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) specialist_attempts: Vec<crate::execution::SpecialistAttemptBinding>,
 }
 
 // Per-turn recovery metadata. The workspace, model and permissions are checked
@@ -265,7 +268,24 @@ impl Checkpoint {
             verified_edits: HashSet::new(), pending: Vec::new(), in_flight: None, blocked: None,
             provider_registrations: HashMap::new(), verified_effects: HashSet::new(), workspace_access: (false, false),
             waiting_for_workspace: false, specialist: None, workbench_plan: None, restart_test: None,
+            specialist_attempts: Vec::new(),
         }
+    }
+
+    pub(crate) fn record_specialist_attempt(&mut self, binding: crate::execution::SpecialistAttemptBinding) -> Result<(), String> {
+        crate::execution::validate_specialist_binding(&binding)?;
+        if binding.parent_turn_id != self.turn_id {
+            return Err("Specialist attempt binding belongs to another saved Work.".into());
+        }
+        if self.specialist_attempts.iter().any(|existing| existing.attempt_id == binding.attempt_id) {
+            return Err("This specialist attempt identity is already bound in this Work.".into());
+        }
+        self.specialist_attempts.push(binding);
+        Ok(())
+    }
+
+    pub(crate) fn specialist_attempt(&self, attempt_id: &str) -> Option<&crate::execution::SpecialistAttemptBinding> {
+        self.specialist_attempts.iter().find(|binding| binding.attempt_id == attempt_id)
     }
 
     pub(crate) fn begin_round(&mut self, assistant: Value, ids: &[String]) -> Result<(), String> {
@@ -572,5 +592,54 @@ mod tests {
         task.begin_round(serde_json::json!({ "role": "assistant" }), &["call-2".into()]).unwrap();
         assert_eq!(task.rounds, 2);
         assert_eq!(task.pending, vec!["call-2"]);
+    }
+}
+
+#[cfg(test)]
+mod r9_checkpoint_specialist_attempts {
+    use super::*;
+
+    const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn checkpoint() -> Checkpoint {
+        Checkpoint::new("work-turn", crate::gateway::ModelCandidate {
+            id: "qwen".into(), gateway: "sovereign".into(), coding_tier: 4, tools: true,
+            context_bytes: 128_000, reasoning_supported: false, reasoning_levels: Vec::new(),
+            vision_supported: false,
+        }, Some("C:/fixture".into()), vec![])
+    }
+
+    fn binding(attempt: &str, turn: &str) -> crate::execution::SpecialistAttemptBinding {
+        crate::execution::SpecialistAttemptBinding {
+            attempt_id: attempt.into(), parent_attempt_id: Some("parent-attempt".into()),
+            parent_turn_id: turn.into(), parent_chat_id: "work-chat".into(),
+            work_id: "work:work-chat:work-turn".into(), root: "C:/fixture".into(),
+            tenant: "local".into(), child_agent_id: "reviewer-instance-1".into(),
+            role_id: "reviewer".into(), role_version: "desktop-handoff-v1".into(),
+            objective_digest: DIGEST.into(), lease_id: format!("lease-{attempt}"),
+            lease_expires_at_ms: 4_000, grant_epoch: "grant-1".into(),
+            provider: "fixture".into(), model: "fixture".into(), session: "session-1".into(),
+            status: crate::execution::SpecialistAttemptStatus::Registered,
+            effect_intents: Vec::new(), verified_effect_receipts: Vec::new(),
+            handback_receipt: None, created_at_ms: 1_000, ended_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn specialist_binding_persists_before_dispatch_and_legacy_checkpoint_keeps_empty() {
+        let mut saved = checkpoint();
+        saved.record_specialist_attempt(binding("child-1", "work-turn")).unwrap();
+        assert_eq!(saved.specialist_attempt("child-1").unwrap().parent_turn_id, "work-turn");
+        assert!(saved.record_specialist_attempt(binding("child-1", "work-turn")).is_err());
+        assert!(saved.record_specialist_attempt(binding("child-2", "other-turn")).is_err());
+        let round: Checkpoint = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(round.specialist_attempts.len(), 1);
+        assert_eq!(round.specialist_attempt("child-1").unwrap().root, "C:/fixture");
+        // A legacy checkpoint without the field opens with no inferred bindings.
+        let mut legacy = serde_json::to_value(&saved).unwrap();
+        legacy.as_object_mut().unwrap().remove("specialist_attempts");
+        let old: Checkpoint = serde_json::from_value(legacy).unwrap();
+        assert!(old.specialist_attempts.is_empty());
+        assert!(old.specialist_attempt("child-1").is_none());
     }
 }

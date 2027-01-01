@@ -557,3 +557,8 @@ Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Ado
 
 ## PICIA binding probes + identity follow-up fixed (2027-01-01T05:32:10Z)
 - Fixed PICIA SPECIALIST-BINDING-RECOVERY-PROBES.rs two findings and Codex same-revision identity follow-up: duplicate verified effect rejected under new receipt id (effect_records digest tracking); recovery requires fresh bound specialist attempt with same parent Work/root/tenant and live parent context, consuming successor once (recovered_from) so one label cannot reconcile two children; unbound successor refused and original stays live; begin rejects former specialist child attempt id reused as parent; specialist registration rejects reuse of context/specialist ids. 3 new tests; cargo lib 541/0/2. PICIA probe saved custody/RECEIVING-PICIA-R9/SPECIALIST-BINDING-RECOVERY-PROBES.rs. Capacity ~24.78 GiB.
+
+
+## Native Checkpoint specialist-attempt binding before child dispatch (2027-01-01T05:39:01Z)
+- continuation::Checkpoint gains specialist_attempts Vec<SpecialistAttemptBinding> (serde default/skip empty; legacy no inference) + record_specialist_attempt/specialist_attempt validating shape, saved Work turn_id and unique attempt id; test covers roundtrip, duplicate/turn refusal, legacy empty.
+- ask.rs delegate_specialist now creates fresh child attempt binding from live parent attempt/chat/Work/root/grant/route + DesktopHandoff specialist_instance_id, records it and saves checkpoint before any child model round; failure aborts dispatch (zero child rounds). Objective digest = sha256(assignment); tenant = active local account id. Prior no-attempt turns keep legacy handoff. Cargo lib 542/0/2. Registry mount/transition/journal/reconcile remaining. Capacity ~24.78 GiB.
