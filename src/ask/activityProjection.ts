@@ -32,9 +32,12 @@ export function notificationWindow() {
     result(p: ToolResultEvent): Report | undefined {
       const k = key(p);
       const entry = k ? open.get(k) : undefined;
+      const keys = Object.keys(p);
       const strict = typeof p.ok === "boolean" && typeof p.summary === "string" && typeof p.output === "string"
-        && Object.keys(p).length === 6 && Object.keys(p).every(key =>
-          ["turn_id","tool","call_id","ok","summary","output"].includes(key));
+        && keys.filter(key => key !== "attempt").length === 6
+        && keys.every(key => ["turn_id","tool","call_id","ok","summary","output"].includes(key)
+          || (key === "attempt" && typeof (p as unknown as {attempt?: unknown}).attempt === "string"
+            && (p as unknown as {attempt?: string}).attempt!.length > 0));
       const pair = entry?.pair;
       if (entry && !strict) entry.ambiguous = true;
       const matched = entry && !entry.ambiguous && strict;

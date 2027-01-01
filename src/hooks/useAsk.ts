@@ -108,10 +108,11 @@ export function useAsk(): UseAskResult {
   const turnRef = useRef<string | null>(null);
   const attemptRef = useRef<string | null>(null);
   const activeChats = useRef<Set<string>>(new Set());
-  const activeAttempts = useRef<Map<string, string>>(new Map());
+  // attempt id (or turn id for untagged hosted turns) -> owning chat key and turn
+  const activeAttempts = useRef<Map<string, {key: string; turnId: string}>>(new Map());
   const [phase, setPhase] = useState<UseAskResult["phase"]>(null);
   const [stopping, setStopping] = useState(false);
-  const pendingSend = useRef<{request: string; preparing?: string; attempt?: string; stop: boolean; signalled?: string} | null>(null);
+  const pendingSend = useRef<{request: string; preparing?: string; attempt?: string; turn?: string; started?: boolean; stop: boolean; signalled?: string} | null>(null);
   const signalStop = useCallback(async (id: string, attempt?: string | null) => {
     const pending = pendingSend.current;
     if (pending?.signalled === id) return;
@@ -258,7 +259,14 @@ export function useAsk(): UseAskResult {
       const unsubscribe = await listen<T>(name, ({ payload }) => {
         if (!mounted) return;
         if (!payload?.turn_id) return;
-        const matches = () => payload.attempt !== undefined ? attemptRef.current === payload.attempt : turnRef.current === payload.turn_id;
+        const matches = () => {
+          if (payload.attempt !== undefined) {
+            const owned = activeAttempts.current.get(payload.attempt);
+            if (owned && owned.turnId === payload.turn_id) return true;
+            return attemptRef.current === payload.attempt && turnRef.current === payload.turn_id;
+          }
+          return attemptRef.current === null && turnRef.current === payload.turn_id;
+        };
         if (matches()) accept(payload);
         else earlyEvents.current?.push(() => { if (matches()) accept(payload); });
       });
@@ -267,21 +275,37 @@ export function useAsk(): UseAskResult {
     }
     const settle = (id: string, attempt?: string) => {
       observed.clear();
-      if (attempt) {
-        const chatKey = activeAttempts.current.get(attempt);
-        if (chatKey) {
-          activeChats.current.delete(chatKey);
-          activeAttempts.current.delete(attempt);
-        }
-        if (attemptRef.current && attempt !== attemptRef.current) return;
+      const mapKey = attempt ?? id;
+      const entry = activeAttempts.current.get(mapKey);
+      const ownsTurn = entry?.turnId === id;
+      const current = attempt !== undefined
+        ? attemptRef.current === attempt && turnRef.current === id
+        : attemptRef.current === null && turnRef.current === id;
+      // Only an active owned attempt/turn or the currently displayed one may settle.
+      if (!ownsTurn && !current) return;
+      if (entry && ownsTurn) {
+        activeAttempts.current.delete(mapKey);
+        const keyStillActive = Array.from(activeAttempts.current.values()).some(other => other.key === entry.key);
+        if (!keyStillActive) activeChats.current.delete(entry.key);
       }
+      const pending = pendingSend.current;
+      const pendingMatches = !!pending && (
+        attempt !== undefined
+          ? pending.attempt === attempt && (pending.turn === id || pending.preparing === id)
+          : pending.turn === id
+      );
+      if (pendingMatches) pendingSend.current = null;
+      const admissionPending = !!pending && !pendingMatches && !pending.started;
+      if (!current) return;
+      turnRef.current = null;
+      attemptRef.current = null;
+      // A terminal for the previous owner while a new request is still being
+      // admitted must not mark the new request idle or settled.
+      if (admissionPending) return;
       setSettledTurn(id);
-      pendingSend.current = null;
       setPhase(null);
       setStopping(false);
       setBusy(false);
-      turnRef.current = null;
-      attemptRef.current = null;
       setActiveTurnId(null);
     };
     async function registerPreparation() {
@@ -290,7 +314,7 @@ export function useAsk(): UseAskResult {
         if (!mounted || !pending || pending.request !== payload?.request_id || !payload.turn_id) return;
         pending.preparing = payload.turn_id;
         pending.attempt = payload.attempt;
-        if (pending.stop) void signalStop(payload.turn_id, payload.attempt ?? null);
+        if (pending.stop && payload.attempt) void signalStop(payload.turn_id, payload.attempt);
       });
       if (mounted) subs.push(off); else off();
     }
@@ -333,7 +357,10 @@ export function useAsk(): UseAskResult {
         }),
         subscribe<{ turn_id: string; attempt?: string }>("ask-done", (payload) => settle(payload.turn_id, payload.attempt)),
         subscribe<{ turn_id: string; attempt?: string; message: string; reply_saved?: boolean }>("ask-error", (payload) => {
-          if (payload.attempt === undefined || attemptRef.current === payload.attempt) setError(payload.reply_saved ? null : payload.message);
+          const current = payload.attempt !== undefined
+            ? attemptRef.current === payload.attempt && turnRef.current === payload.turn_id
+            : attemptRef.current === null && turnRef.current === payload.turn_id;
+          if (current) setError(payload.reply_saved ? null : payload.message);
           settle(payload.turn_id, payload.attempt);
         }),
       );
@@ -376,7 +403,7 @@ export function useAsk(): UseAskResult {
     async (invokeTurn: (requestId: string) => Promise<AskTurnStarted>, contextKey?: string): Promise<AskTurnStarted | null> => {
       const key = contextKey ?? (hostAdapter.isNative ? `new:${crypto.randomUUID()}` : "hosted");
       if (activeChats.current.has(key) || earlyEvents.current || (!hostAdapter.isNative && turnRef.current)) return null;
-      const pending = {request: hostAdapter.isNative ? crypto.randomUUID() : "", stop: false};
+      const pending: {request: string; preparing?: string; attempt?: string; turn?: string; started?: boolean; stop: boolean; signalled?: string} = {request: hostAdapter.isNative ? crypto.randomUUID() : "", stop: false};
       pendingSend.current = pending;
       earlyEvents.current = [];
       setPhase(null);
@@ -397,20 +424,23 @@ export function useAsk(): UseAskResult {
           guardHostedReply({ chat_id: started.chat_id, turn_id: started.turn_id });
         }
         activeChats.current.add(key);
-        if (started.attempt) activeAttempts.current.set(started.attempt, key);
+        activeAttempts.current.set(started.attempt ?? started.turn_id, {key, turnId: started.turn_id});
+        pending.started = true;
+        pending.turn = started.turn_id;
+        pending.attempt = started.attempt ?? pending.attempt;
         turnRef.current = started.turn_id;
         attemptRef.current = started.attempt ?? null;
         setActiveTurnId(started.turn_id);
         setSelection(started.selection ?? null);
         earlyEvents.current.forEach((replay) => replay(started.turn_id));
-        if (pending.stop && turnRef.current === started.turn_id) void signalStop(started.turn_id, started.attempt ?? null);
+        if (pending.stop) void signalStop(started.turn_id, started.attempt ?? null);
         return started;
       } catch (e) {
         activeChats.current.delete(key);
-        pendingSend.current = null;
+        if (pendingSend.current === pending) pendingSend.current = null;
         setPhase(null);
         setStopping(false);
-        setBusy(false);
+        if (activeAttempts.current.size === 0) setBusy(false);
         setError(String(e));
         return null;
       } finally {
@@ -456,6 +486,12 @@ export function useAsk(): UseAskResult {
     if (pending) pending.stop = true;
     setStopping(true);
     setCancelNotice(null);
+    // A new request still being admitted owns the Stop action; never cancel
+    // the previous conversation's live turn while the new one is pending.
+    if (pending && !pending.started) {
+      if (pending.preparing) await signalStop(pending.preparing, pending.attempt ?? null);
+      return;
+    }
     const id = turnRef.current ?? pending?.preparing;
     const attempt = turnRef.current ? attemptRef.current : pending?.attempt;
     if (id) await signalStop(id, attempt ?? null);
