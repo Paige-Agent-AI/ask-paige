@@ -532,6 +532,79 @@ impl ExecutionRegistry {
         Ok(())
     }
 
+    /// Rehydrate a durable historical specialist attempt after restart so the
+    /// authorized resumed parent can reconcile its verified effect and handback.
+    pub(crate) fn restore_specialist_attempt(&mut self, binding: SpecialistAttemptBinding) -> Result<(), String> {
+        for (value, field) in [
+            (&binding.attempt_id, "attempt_id"), (&binding.parent_turn_id, "parent_turn_id"),
+            (&binding.parent_chat_id, "parent_chat_id"), (&binding.work_id, "work_id"),
+            (&binding.root, "root"), (&binding.tenant, "tenant"),
+            (&binding.child_agent_id, "child_agent_id"), (&binding.role_id, "role_id"),
+            (&binding.role_version, "role_version"), (&binding.lease_id, "lease_id"),
+            (&binding.grant_epoch, "grant_epoch"), (&binding.provider, "provider"),
+            (&binding.model, "model"), (&binding.session, "session"),
+        ] {
+            token(value, field)?;
+        }
+        digest(&binding.objective_digest, "objective_digest")?;
+        if binding.lease_expires_at_ms <= binding.created_at_ms || binding.created_at_ms < 0 {
+            return Err("Specialist lease must expire after creation.".into());
+        }
+        if binding.parent_attempt_id.as_deref() == Some(binding.attempt_id.as_str())
+            || binding.parent_chat_id == binding.child_agent_id
+        {
+            return Err("Specialist attempt must be distinct from its parent and namespace.".into());
+        }
+        if !matches!(binding.status,
+            SpecialistAttemptStatus::EffectStarted | SpecialistAttemptStatus::HandedBack)
+            || binding.verified_effect_receipts.is_empty()
+        {
+            return Err("Only a verified-effect specialist attempt can be restored for recovery.".into());
+        }
+        if binding.status == SpecialistAttemptStatus::HandedBack && binding.handback_receipt.is_none() {
+            return Err("Restored handed-back specialist attempt has no handback receipt.".into());
+        }
+        let mut unique = std::collections::HashSet::new();
+        for effect in &binding.effect_intents {
+            token(effect, "effect_intent")?;
+            if !unique.insert(effect) { return Err("Duplicate specialist effect intent.".into()); }
+        }
+        let key = (binding.parent_chat_id.clone(), binding.attempt_id.clone());
+        if self.specialists.contains_key(&key)
+            || self.contexts.values().any(|context| context.scope.attempt == binding.attempt_id)
+            || self.specialists.values().any(|record| record.binding.attempt_id == binding.attempt_id)
+        {
+            return Err("This specialist attempt identity was already restored or used.".into());
+        }
+        self.specialists.insert(key, SpecialistRecord {
+            binding, checkpoint_digest: None, effect_records: Vec::new(), recovered_from: None,
+        });
+        Ok(())
+    }
+
+    /// Terminalize an effect-free child that belonged to a closed parent attempt
+    /// when a resumed Work admits a fresh native child attempt.
+    pub(crate) fn cancel_stale_specialist_attempt(
+        &mut self, chat: &str, attempt: &str, reason: &str, now_ms: i64,
+    ) -> Result<(), String> {
+        token(reason, "cancel_reason")?;
+        let record = self.specialist_mut(chat, attempt)?;
+        if record.binding.status == SpecialistAttemptStatus::Cancelled {
+            return Ok(());
+        }
+        if !matches!(record.binding.status,
+            SpecialistAttemptStatus::Registered | SpecialistAttemptStatus::Dispatched)
+            || !record.binding.verified_effect_receipts.is_empty()
+            || record.binding.handback_receipt.is_some()
+            || !record.effect_records.is_empty()
+        {
+            return Err("Only an effect-free undispatched specialist attempt can be cancelled on recovery.".into());
+        }
+        record.binding.status = SpecialistAttemptStatus::Cancelled;
+        record.binding.ended_at_ms = Some(now_ms);
+        Ok(())
+    }
+
     pub(crate) fn specialist_attempt(&self, chat: &str, attempt: &str) -> Result<&SpecialistAttemptBinding, String> {
         self.specialist(chat, attempt)
     }
@@ -1031,6 +1104,37 @@ mod r9_specialist_binding {
         registry.retire_specialist_attempt("work-chat", "child-1", "recovered", 3_100).unwrap();
         assert_eq!(registry.specialist_attempt("work-chat", "child-1").unwrap().status,
             SpecialistAttemptStatus::Retired);
+    }
+
+    #[test]
+    fn restart_rehydrates_handed_back_attempt_for_fresh_reconciliation() {
+        let (mut registry, _parent) = started("work-chat", "child-1");
+        registry.record_specialist_effect(
+            "work-chat", "child-1", DIGEST_A, "effect-receipt-1", &verified(&[DIGEST_A])).unwrap();
+        registry.child_handback("work-chat", "child-1", "handback-1").unwrap();
+        let old = registry.specialist_attempt("work-chat", "child-1").unwrap().clone();
+        registry.finish("work-chat", "parent-1").unwrap();
+        let mut restarted = ExecutionRegistry::default();
+        restarted.restore_specialist_attempt(old.clone()).unwrap();
+        assert!(restarted.restore_specialist_attempt(old).is_err());
+        let next = parent_scope("work-chat", "parent-2");
+        restarted.begin(next.clone()).unwrap();
+        restarted.register_specialist_attempt(&next, binding(&next, "recovery-1"), 3_500).unwrap();
+        restarted.bind_specialist_checkpoint("work-chat", "recovery-1", "work-work-chat", DIGEST_C).unwrap();
+        let reconciled = restarted.reconcile_specialist_recovery(
+            "work-chat", "recovery-1", "child-1", 4_000).unwrap();
+        assert_eq!(reconciled.status, SpecialistAttemptStatus::Reconciled);
+        assert_eq!(reconciled.handback_receipt.as_deref(), Some("handback-1"));
+        restarted.child_handback("work-chat", "recovery-1", "handback-1").unwrap();
+        assert_eq!(restarted.specialist_attempt("work-chat", "recovery-1").unwrap().status,
+            SpecialistAttemptStatus::HandedBack);
+        // An effect-free stale child from a closed parent can be cancelled once.
+        restarted.register_specialist_attempt(&next, binding(&next, "stale-dispatch"), 3_600).unwrap();
+        restarted.cancel_stale_specialist_attempt("work-chat", "stale-dispatch", "parent-superseded", 4_100).unwrap();
+        assert_eq!(restarted.specialist_attempt("work-chat", "stale-dispatch").unwrap().status,
+            SpecialistAttemptStatus::Cancelled);
+        assert!(restarted.cancel_stale_specialist_attempt(
+            "work-chat", "recovery-1", "not-effect-free", 4_101).is_err());
     }
 
     #[test]

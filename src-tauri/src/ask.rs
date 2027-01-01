@@ -109,6 +109,7 @@ impl AskState {
 
 thread_local! {
     static CURRENT_ATTEMPT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static CURRENT_CHAT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 fn set_thread_attempt(attempt: &str) {
@@ -117,6 +118,29 @@ fn set_thread_attempt(attempt: &str) {
 
 fn thread_attempt() -> Option<String> {
     CURRENT_ATTEMPT.with(|slot| slot.borrow().clone())
+}
+
+fn set_thread_chat(chat: Option<&str>) {
+    CURRENT_CHAT.with(|slot| *slot.borrow_mut() = chat.filter(|id| !id.trim().is_empty()).map(str::to_owned));
+}
+
+fn thread_chat() -> Option<String> {
+    CURRENT_CHAT.with(|slot| slot.borrow().clone())
+}
+
+static CAPACITY_ROUND_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct CapacityRoundGuard<'a> {
+    capacity: &'a crate::capacity::SharedCapacity,
+    permit: Option<crate::capacity::Permit>,
+}
+
+impl Drop for CapacityRoundGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.capacity.release(permit);
+        }
+    }
 }
 
 fn with_attempt(mut value: serde_json::Value) -> serde_json::Value {
@@ -1744,7 +1768,7 @@ mod capacity_policy {
 /// Pinned zero-price public route policy: exact upstream, no fallback, zero
 /// price ceiling. Applied when the body is rebuilt so fitting keeps it in the
 /// byte limit and final wire digest.
-fn pinned_provider_policy(model: &str) -> Option<serde_json::Value> {
+pub(crate) fn pinned_provider_policy(model: &str) -> Option<serde_json::Value> {
     match model {
         "nvidia/nemotron-3.5-lightning:free" => Some(serde_json::json!({
             "only": ["nvidia/nvfp4"],
@@ -1780,9 +1804,8 @@ fn build_chat_body(
     if matches!(gateway, GatewayId::OpenrouterDirect | GatewayId::OpencodeGo) {
         body["stream_options"] = serde_json::json!({"include_usage": true});
     }
-    if matches!(gateway, GatewayId::OpenrouterDirect)
-        && let Some(provider) = pinned_provider_policy(model)
-    {
+    let pinned_openrouter = matches!(gateway, GatewayId::OpenrouterDirect) && pinned_provider_policy(model).is_some();
+    if pinned_openrouter && let Some(provider) = pinned_provider_policy(model) {
         body["provider"] = provider;
     }
     if matches!(gateway, GatewayId::OpencodeGo) {
@@ -1799,7 +1822,7 @@ fn build_chat_body(
         }
     } else if gateway.is_local_only() {
         body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
-    } else if reasoning_supported {
+    } else if reasoning_supported && !pinned_openrouter {
         // Model-aware completion budget: a quarter of the served token window,
         // clamped so neither tiny windows nor huge windows produce silly caps.
         let ctx_tokens = if context_bytes > 0 { context_bytes / 4 } else { 32_768 };
@@ -1941,6 +1964,8 @@ fn stream_chat(
     context_bytes: u64,
     reasoning_effort: Option<&str>,
     reasoning_supported: bool,
+    capacity: Option<&crate::capacity::SharedCapacity>,
+    transport_verify: Option<&dyn Fn(&serde_json::Value, &str) -> Result<serde_json::Value, String>>,
 ) -> Result<StreamOutcome, String> {
     if isolated_harness() && !gateway.is_test_only() {
         return Err("This test run can use only the local fixture.".into());
@@ -2039,6 +2064,46 @@ fn stream_chat(
     } else {
         None
     };
+    // Native S4 capacity admission occurs after all fit/rewrite checks and
+    // immediately before the actual network dispatch. The model execution span
+    // begins only after a permit is admitted so queued time cannot claim overlap.
+    let mut _capacity_round: Option<CapacityRoundGuard<'_>> = None;
+    if let Some(shared) = capacity.filter(|_| !gateway.is_test_only()) {
+        let pool = crate::capacity::CapacityArbiter::pool_for(gateway.key(), model).to_string();
+        let chat = thread_chat().unwrap_or_else(|| "detached".to_string());
+        let round = format!("{}#capacity-{}", thread_attempt().unwrap_or_else(|| "detached".into()),
+            CAPACITY_ROUND_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let now = now_ms() as u64;
+        let request = crate::capacity::PermitRequest {
+            pool: pool.clone(), attempt: round, conversation: chat.clone(),
+            work: format!("work:{chat}"), occurrence: "model-round".into(),
+            foreground: ChatsStore::is_active(&chat).unwrap_or(true),
+            deadline_ms: now.saturating_add(120_000),
+        };
+        let wait_started = std::time::Instant::now();
+        match shared.acquire(request, cancel) {
+            Ok(permit) => {
+                evidence.capacity_pool = Some(pool);
+                evidence.capacity_admission = Some("admitted".into());
+                evidence.capacity_wait_ms = Some(wait_started.elapsed().as_millis());
+                evidence.capacity_permit = Some(permit.token);
+                _capacity_round = Some(CapacityRoundGuard { capacity: shared, permit: Some(permit) });
+            }
+            Err(error) => {
+                evidence.capacity_pool = Some(pool);
+                evidence.capacity_admission = Some("refused".into());
+                evidence.capacity_wait_ms = Some(wait_started.elapsed().as_millis());
+                return Err(error);
+            }
+        }
+    }
+    if let Some(verify) = transport_verify {
+        let body_value: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|_| "The authoring request could not be verified before sending.".to_string())?;
+        let receipt = verify(&body_value, &body)?;
+        evidence.transport_receipt = Some(receipt);
+    }
+    evidence.execution_started_ms = Some(now_ms() as i64);
     let response = send_with_capacity_policy(
         matches!(gateway, GatewayId::Magnitude),
         cancel,
@@ -4866,7 +4931,14 @@ pub fn ask_send(
         _ => return Err("mode must be plan or build".to_string()),
     };
 
-    let guard = ChatsStore::lock_turn()?;
+    // Existing conversations take only their own turn lock so independent
+    // conversations can execute concurrently. A brand-new conversation keeps
+    // the global admission lock until its durable identity exists.
+    let guard = match request.chat_id.as_deref() {
+        Some(chat) => ChatsStore::lock_conversation_turn(chat)?,
+        None => ChatsStore::lock_turn()?,
+    };
+    let _broker_context = crate::broker::ChatContextGuard::enter(request.chat_id.as_deref());
     let binding = request.chat_id.as_deref().map(ChatsStore::workspace).transpose()?.unwrap_or_default();
     if !matches_project_selection(request.expected_project_roots.as_deref(), binding.0.as_deref(), request.request_id.is_some()) {
         return Err("This conversation’s folder changed. Check the active folder before sending. Your draft was not sent.".into());
@@ -4899,12 +4971,24 @@ pub fn ask_send(
         (request.pinned_workspace, request.no_project) = binding;
     }
     if !message_only && request.no_project {
-        crate::broker::suspend_session_project(app.state::<Mutex<BrokerState>>())?;
+        if let Some(chat) = request.chat_id.as_deref() {
+            crate::broker::suspend_turn_project(&app, chat)?;
+        } else {
+            crate::broker::suspend_session_project(app.state::<Mutex<BrokerState>>())?;
+        }
     } else if !message_only && needs_idle_park(&request) {
-        crate::broker::park_idle_project(app.state::<Mutex<BrokerState>>().inner())?;
+        if let Some(chat) = request.chat_id.as_deref() {
+            crate::broker::suspend_turn_project(&app, chat)?;
+        } else {
+            crate::broker::park_idle_project(app.state::<Mutex<BrokerState>>().inner())?;
+        }
     }
     let pin_available = if let Some(root) = &request.pinned_workspace {
-        crate::broker::select_session_project(&app, app.state::<Mutex<BrokerState>>(), root, false)?
+        if let Some(chat) = request.chat_id.as_deref() {
+            crate::broker::select_turn_project(&app, chat, root, false)?
+        } else {
+            crate::broker::select_session_project(&app, app.state::<Mutex<BrokerState>>(), root, false)?
+        }
     } else {
         true
     };
@@ -5286,6 +5370,13 @@ pub fn ask_send(
         }
     } else { None };
     if let Some(history) = manual_history { request.history = history; }
+    // A first turn that just received its durable chat identity needs its own
+    // turn grant for the worker thread; earlier selection ran before the id existed.
+    if let (Some(id), Some(root)) = (request.chat_id.as_deref(), request.pinned_workspace.as_deref())
+        && !crate::broker::has_turn_project_grant(&app, id)
+    {
+        let _ = crate::broker::select_turn_project(&app, id, root, false)?;
+    }
     for receipt in initial {
         if receipt.tool == "select_model" {
             let _ = app.emit("ask-model-selected", &serde_json::json!({
@@ -5314,6 +5405,8 @@ pub fn ask_send(
         guard.adopt();
         let ask_state = app2.state::<Mutex<AskState>>();
         let chat_id = request.chat_id.clone();
+        set_thread_chat(chat_id.as_deref());
+        let _broker_context = crate::broker::ChatContextGuard::enter(chat_id.as_deref());
         let route = if git_action.is_some() {
             (git49::ROUTE.into(),String::new())
         } else if image_request.is_some() {
@@ -5426,7 +5519,8 @@ pub fn ask_resume(
     after_restart: Option<bool>,
     to_model: Option<String>,
 ) -> Result<AskTurnStarted, String> {
-    let guard = ChatsStore::lock_turn()?;
+    let guard = ChatsStore::lock_conversation_turn(&chat_id)?;
+    let _broker_context = crate::broker::ChatContextGuard::enter(Some(&chat_id));
     let mut saved = ChatsStore::checkpoint(&chat_id, true)?.ok_or("This chat has no saved coding task.")?;
     let explicit_target = to_model.as_deref().map(str::trim).filter(|target| !target.is_empty());
     let after_restart = after_restart.unwrap_or(false);
@@ -5494,10 +5588,10 @@ pub fn ask_resume(
         return Err("Reopen the original project for this saved Work. The checkpoint and receipts are saved.".into());
     }
     if no_project {
-        crate::broker::suspend_session_project(app.state::<Mutex<BrokerState>>())?;
+        crate::broker::suspend_turn_project(&app, &chat_id)?;
     }
     if let Some(root) = saved.root.as_deref().or(pinned_workspace.as_deref()) {
-        crate::broker::select_session_project(&app, app.state::<Mutex<BrokerState>>(), root, false)?;
+        crate::broker::select_turn_project(&app, &chat_id, root, false)?;
     }
     let choosing_workspace = saved.needs_workspace();
     if choosing_workspace {
@@ -5636,7 +5730,9 @@ pub fn ask_resume(
     guard.handoff();
     std::thread::spawn(move || {
         set_thread_attempt(&attempt);
+        set_thread_chat(Some(&chat_id));
         guard.adopt();
+        let _broker_context = crate::broker::ChatContextGuard::enter(Some(&chat_id));
         let ask_state = app.state::<Mutex<AskState>>();
         let request = AskSendRequest {
             composer_revision:None, expected_project_roots:None, request_id:None, explicit_build:false, message: String::new(), mode: "build".into(), attachments: Vec::new(), context_refs: Vec::new(),
@@ -9319,6 +9415,100 @@ fn specialist_attempt_for_child(
         .map(|binding| binding.attempt_id.clone())
 }
 
+/// Create a fresh child attempt for a resumed parent, reconcile any verified
+/// effect/handback from the durable prior attempt, and persist the new native
+/// binding before the child can continue or the parent can accept a result.
+fn reconcile_resumed_specialists(app: &AppHandle, chat_id: &str, saved: &mut Checkpoint) -> Result<bool, String> {
+    let Some(parent_attempt) = thread_attempt() else { return Ok(false); };
+    if saved.specialist_attempts.is_empty() { return Ok(false); }
+    let Some(execution) = app.try_state::<crate::execution::SharedExecution>() else { return Ok(false); };
+    let mut registry = execution.lock();
+    let parent_scope = match registry.scope(chat_id, &parent_attempt) {
+        Ok(scope) => scope.clone(),
+        Err(_) => return Ok(false),
+    };
+    let prior: Vec<crate::execution::SpecialistAttemptBinding> = saved.specialist_attempts.iter()
+        .filter(|binding| binding.parent_chat_id == chat_id
+            && binding.parent_attempt_id.as_deref() != Some(parent_attempt.as_str())
+            && !matches!(binding.status,
+                crate::execution::SpecialistAttemptStatus::Retired
+                    | crate::execution::SpecialistAttemptStatus::Failed
+                    | crate::execution::SpecialistAttemptStatus::Cancelled
+                    | crate::execution::SpecialistAttemptStatus::Reconciled))
+        .cloned().collect();
+    let mut changed = false;
+    for old in prior {
+        let now = now_ms() as i64;
+        let old_binding = registry.specialist_attempt(chat_id, &old.attempt_id)
+            .cloned().unwrap_or_else(|_| old.clone());
+        let mut nonce = [0u8; 16];
+        crate::broker::os_random_bytes(&mut nonce)?;
+        let attempt_id = format!("specialist-recovery-{}", hex::encode(nonce));
+        let new_binding = crate::execution::SpecialistAttemptBinding {
+            attempt_id: attempt_id.clone(),
+            parent_attempt_id: Some(parent_scope.attempt.clone()),
+            parent_turn_id: parent_scope.turn.clone(),
+            parent_chat_id: parent_scope.chat.clone(),
+            work_id: old_binding.work_id.clone(),
+            root: old_binding.root.clone(),
+            tenant: old_binding.tenant.clone(),
+            child_agent_id: old_binding.child_agent_id.clone(),
+            role_id: old_binding.role_id.clone(),
+            role_version: old_binding.role_version.clone(),
+            objective_digest: old_binding.objective_digest.clone(),
+            lease_id: format!("lease:{attempt_id}"),
+            lease_expires_at_ms: now + 3_600_000,
+            grant_epoch: parent_scope.grant_epoch.clone(),
+            provider: parent_scope.provider.clone(),
+            model: parent_scope.model.clone(),
+            session: parent_scope.session.clone(),
+            status: crate::execution::SpecialistAttemptStatus::Registered,
+            effect_intents: Vec::new(),
+            verified_effect_receipts: Vec::new(),
+            handback_receipt: None,
+            created_at_ms: now,
+            ended_at_ms: None,
+        };
+        saved.record_specialist_attempt(new_binding.clone())?;
+        let checkpoint_digest = hex::encode(sha2::Sha256::digest(
+            serde_json::to_vec(&*saved).map_err(|error| error.to_string())?));
+        let token = registry.register_specialist_attempt(&parent_scope, new_binding.clone(), now)?;
+        registry.bind_specialist_checkpoint(chat_id, &token.attempt_id, &new_binding.work_id, &checkpoint_digest)?;
+        let dispatched = registry.specialist_attempt(chat_id, &token.attempt_id)?.clone();
+        saved.mirror_specialist_attempt(&dispatched)?;
+        changed = true;
+        match old_binding.status {
+            crate::execution::SpecialistAttemptStatus::EffectStarted
+            | crate::execution::SpecialistAttemptStatus::HandedBack => {
+                if registry.specialist_attempt(chat_id, &old_binding.attempt_id).is_err() {
+                    registry.restore_specialist_attempt(old_binding.clone())?;
+                }
+                let reconciled = registry.reconcile_specialist_recovery(
+                    chat_id, &token.attempt_id, &old_binding.attempt_id, now)?;
+                saved.mirror_specialist_attempt(&reconciled)?;
+                if let Some(receipt) = reconciled.handback_receipt.clone() {
+                    registry.child_handback(chat_id, &token.attempt_id, &receipt)?;
+                }
+                let successor = registry.specialist_attempt(chat_id, &token.attempt_id)?.clone();
+                saved.mirror_specialist_attempt(&successor)?;
+            }
+            crate::execution::SpecialistAttemptStatus::Registered
+            | crate::execution::SpecialistAttemptStatus::Dispatched => {
+                if registry.specialist_attempt(chat_id, &old_binding.attempt_id).is_ok() {
+                    registry.cancel_stale_specialist_attempt(
+                        chat_id, &old_binding.attempt_id, "parent-attempt-superseded", now)?;
+                    let cancelled = registry.specialist_attempt(chat_id, &old_binding.attempt_id)?.clone();
+                    saved.mirror_specialist_attempt(&cancelled)?;
+                } else {
+                    saved.supersede_specialist_attempt(&old_binding.attempt_id, now)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(changed)
+}
+
 /// Record the child's returned result as a verified handback on the exact
 /// specialist attempt, in the live registry and the durable Work checkpoint.
 fn record_specialist_handback(
@@ -9344,8 +9534,10 @@ fn retire_consumed_specialists(app: &AppHandle, chat_id: Option<&str>, saved: &m
     let Some(chat) = chat_id else { return Ok(()); };
     let handed_back: Vec<String> = saved.specialist_attempts.iter()
         .filter(|binding| binding.parent_chat_id == chat
-            && binding.status == crate::execution::SpecialistAttemptStatus::HandedBack
-            && binding.ended_at_ms.is_none())
+            && (binding.status == crate::execution::SpecialistAttemptStatus::HandedBack
+                || binding.status == crate::execution::SpecialistAttemptStatus::Reconciled))
+        .filter(|binding| binding.status == crate::execution::SpecialistAttemptStatus::Reconciled
+            || binding.ended_at_ms.is_none())
         .map(|binding| binding.attempt_id.clone())
         .collect();
     if handed_back.is_empty() { return Ok(()); }
@@ -9395,6 +9587,7 @@ fn run_turn(
  ) -> Result<serde_json::Value, String> {
     use crate::team::{DESKTOP_DELEGATE, SupportingRead};
     use crate::workbench_plan::{self, PlanState, RESEARCH as READ_SOURCE, SUBMIT as SUBMIT_PLAN};
+    let shared_capacity = app.try_state::<crate::capacity::SharedCapacity>();
 
     // Session-property unlock (Owner directive 2026-12-28; PAIGE review
     // incorporated): Sovereign Build turns resolve their tool surface from the
@@ -9585,6 +9778,9 @@ fn run_turn(
         require_saved_workspace(app, saved)?;
         providers.retain(|name, route| saved.provider_registrations.get(*name).is_some_and(|id| id == route.registration()));
         reconcile_checkpoint(app, id, saved, request.workflow.as_ref())?;
+        if reconcile_resumed_specialists(app, id, saved)? {
+            ChatsStore::save_checkpoint(id, saved)?;
+        }
         if word_flow.is_some() && !saved.verified_edits.is_empty() {
             let tool = crate::outputs::authoring::recovery::recheck_saved_document(app, id, saved)?;
             return finish_artifact(app, chat_id, turn_id, &model, &tool, true);
@@ -10034,8 +10230,10 @@ fn run_turn(
                                 emit_turn_phase(app,turn_id,"Receiving the proposed edit…");
                             }
                         },started,&mut ev,model.context_bytes,
-                        resolve_reasoning(&model).0.as_deref(),resolve_reasoning(&model).1);
+                        resolve_reasoning(&model).0.as_deref(),resolve_reasoning(&model).1,
+                        shared_capacity.as_ref().map(|state| state.inner()), None);
                     ev.elapsed_ms=started.elapsed().as_millis();
+                    if ev.execution_started_ms.is_some() { ev.execution_finished_ms = Some(now_ms() as i64); }
                     let patch=response.and_then(|reply| {
                         emit_turn_phase(app,turn_id,"Checking the proposal against the source…");
                         ev.returned_tool_calls=Some(reply.tool_calls.len());
@@ -10166,6 +10364,13 @@ fn run_turn(
                     response.missed_engineering_action(action, required_tool == Some(*action))
                 ).map(|_| "missing_required_tool"))
             };
+            let authoring_root = checkpoint.as_ref().and_then(|saved| saved.root.clone())
+                .or_else(|| request.pinned_workspace.clone());
+            let authoring_references: Vec<serde_json::Value> = checkpoint.as_ref()
+                .and_then(|saved| saved.workbench_plan.as_ref())
+                .map(|plan| plan.sources().iter().map(|(id, source)| serde_json::json!({
+                    "source_id": id, "title": source.title, "url": source.url, "sha256": source.sha256,
+                })).collect()).unwrap_or_default();
             let stream_round = |prompt: &[serde_json::Value], tools: &[serde_json::Value],
                                 required_tool: Option<&'static str>, engineering_action: Option<&'static str>,
                                 on_delta: &mut dyn FnMut(&str)| {
@@ -10216,10 +10421,43 @@ fn run_turn(
                     Some(binding)
                 } else { None };
 model_round.set(true);
+                let verify_send = |body: &serde_json::Value, serialized: &str| -> Result<serde_json::Value, String> {
+                    if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
+                    let id = chat_id.ok_or(PRIVATE_WORK_BLOCKED)?;
+                    let attempt = thread_attempt().unwrap_or_else(|| turn_id.to_string());
+                    if let Some(execution) = app.try_state::<crate::execution::SharedExecution>() {
+                        let registry = execution.lock();
+                        let scope = registry.scope(id, &attempt)
+                            .map_err(|_| "The authoring attempt is no longer active. Nothing was sent.".to_string())?;
+                        if scope.turn != turn_id || scope.provider != model.gateway || scope.model != model.id
+                            || registry.active_turn(id) != Some(attempt.as_str())
+                            || registry.is_cancelled(id, &attempt).unwrap_or(true)
+                        {
+                            return Err("The authoring attempt changed or was cancelled. Nothing was sent.".into());
+                        }
+                    }
+                    if let Some(broker_state) = app.try_state::<Mutex<BrokerState>>() {
+                        let expected_root = authoring_root.as_deref()
+                            .ok_or("Authorize this chat?s pinned project before authoring a file.")?;
+                        let current = crate::broker::broker_status(broker_state);
+                        if !current.read || current.root.as_deref() != Some(expected_root) {
+                            return Err("The project authorization changed before the authoring send. Nothing was sent.".into());
+                        }
+                    }
+                    let root = authoring_root.as_deref().unwrap_or_default();
+                    let binding = crate::outputs::authoring::LiveSendBinding {
+                        chat: id, turn: turn_id, attempt: &attempt, root,
+                        gateway: &model.gateway, model: &model.id, references: &authoring_references,
+                    };
+                    crate::outputs::authoring::verify_live_send(&binding, body, serialized, model.context_bytes)
+                };
+                let transport_verify: Option<&dyn Fn(&serde_json::Value, &str) -> Result<serde_json::Value, String>> =
+                    if word_flow.is_some() { Some(&verify_send) } else { None };
                 let span_started = now_ms() as i64;
                 let result = stream_chat(engineering_session, &gateway, request.sovereign_endpoint.as_deref(), api_key.as_deref(),
                      go_round_scope, &model.id, outbound, tools,
-                    required_tool, cancel, on_delta, started, &mut evidence, model.context_bytes, effort.as_deref(), reasoning);
+                    required_tool, cancel, on_delta, started, &mut evidence, model.context_bytes, effort.as_deref(), reasoning,
+                    shared_capacity.as_ref().map(|state| state.inner()), transport_verify);
                 let span_finished = now_ms() as i64;
                 evidence.elapsed_ms = started.elapsed().as_millis();
                 let (status, summary) = match &result {
@@ -10242,8 +10480,11 @@ model_round.set(true);
                     Err(error) if error == "cancelled" => ("cancelled", "Model request cancelled"),
                     Err(_) => ("error", "Model request failed"),
                 };
-                record_model_round_context(app, chat_id, turn_id, model.gateway.as_str(), model.id.as_str(),
-                    span_started, span_finished, status);
+                if let Some(execution_started) = evidence.execution_started_ms {
+                    evidence.execution_finished_ms = Some(span_finished);
+                    record_model_round_context(app, chat_id, turn_id, model.gateway.as_str(), model.id.as_str(),
+                        execution_started, span_finished, status);
+                }
                 let mut details = json!(evidence);
                 let summary = if let Some((_, omitted)) = fitted {
                     details["omitted_history_pairs"] = json!(omitted);
@@ -11507,9 +11748,12 @@ fn inspect_visual(
     ]})];
     let started = std::time::Instant::now();
     let mut evidence = crate::route_evidence::RoundEvidence::default();
+    let shared_capacity = app.try_state::<crate::capacity::SharedCapacity>();
     let response = stream_chat(false, &gateway, None, Some(key), None, &model.id, &messages, &[], None, cancel,
-        &mut |_| {}, started, &mut evidence, 0, None, false);
+        &mut |_| {}, started, &mut evidence, 0, None, false,
+        shared_capacity.as_ref().map(|state| state.inner()), None);
     evidence.elapsed_ms = started.elapsed().as_millis();
+    if evidence.execution_started_ms.is_some() { evidence.execution_finished_ms = Some(now_ms() as i64); }
     if let Ok(response) = &response {
         evidence.finish_reason = Some(response.finish_reason.clone());
     }
@@ -12550,7 +12794,7 @@ mod tests {
         let mut evidence = crate::route_evidence::RoundEvidence::default();
         let outcome = stream_chat(
             false, &GatewayId::TestHarness, None, None, None, "harness-test", &convo, &[], None, &cancel,
-            &mut |_| {}, std::time::Instant::now(), &mut evidence, window, None, false,
+            &mut |_| {}, std::time::Instant::now(), &mut evidence, window, None, false, None, None,
         );
         match outcome {
             Err(error) => assert!(
@@ -12574,7 +12818,7 @@ mod tests {
         let mut evidence = crate::route_evidence::RoundEvidence::default();
         let outcome = stream_chat(
             false, &GatewayId::TestHarness, None, None, None, "harness-test", &big, &[], None, &cancel,
-            &mut |_| {}, std::time::Instant::now(), &mut evidence, 32_768, None, false,
+            &mut |_| {}, std::time::Instant::now(), &mut evidence, 32_768, None, false, None, None,
         );
         let error = match outcome {
             Err(error) => error,
@@ -12588,7 +12832,7 @@ mod tests {
         let mut evidence2 = crate::route_evidence::RoundEvidence::default();
         let outcome2 = stream_chat(
             false, &GatewayId::TestHarness, None, None, None, "harness-test", &small, &[], None, &cancel,
-            &mut |_| {}, std::time::Instant::now(), &mut evidence2, 32_768, None, false,
+            &mut |_| {}, std::time::Instant::now(), &mut evidence2, 32_768, None, false, None, None,
         );
         match outcome2 {
             Err(error2) => assert!(!error2.starts_with("context-overflow"), "fit request passed the guard: {error2}"),

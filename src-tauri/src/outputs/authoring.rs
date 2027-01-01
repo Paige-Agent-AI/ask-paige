@@ -210,6 +210,90 @@ fn validate_attempt(
     Ok(())
 }
 
+pub(crate) struct LiveSendBinding<'a> {
+    pub chat: &'a str,
+    pub turn: &'a str,
+    pub attempt: &'a str,
+    pub root: &'a str,
+    pub gateway: &'a str,
+    pub model: &'a str,
+    pub references: &'a [Value],
+}
+
+/// Production pre-send verification for the actual document-authoring body,
+/// after all fit/rewrite steps and immediately before transport dispatch.
+/// The receipt contains only digests and sanitized references, never the body.
+pub(crate) fn verify_live_send(
+    binding: &LiveSendBinding,
+    body: &Value,
+    serialized: &str,
+    capacity: u64,
+) -> Result<Value, String> {
+    let valid = |value: &str| !value.trim().is_empty() && value.len() <= 512 && value == value.trim();
+    if !valid(binding.chat) || !valid(binding.turn) || !valid(binding.attempt)
+        || !valid(binding.root) || !valid(binding.gateway) || !valid(binding.model)
+    {
+        return Err("The document request identity is incomplete. No service was called.".into());
+    }
+    if matches!(binding.gateway, "openrouter-direct" | "opencode-go")
+        && matches!(binding.model.to_ascii_lowercase().as_str(),
+            "auto/best-free" | "openrouter/auto" | "openrouter/free" | "auto")
+    {
+        return Err("Document authoring needs one explicit approved model, not an automatic pool alias. Check the model and try again.".into());
+    }
+    if body["model"].as_str() != Some(binding.model) {
+        return Err(UNAVAILABLE.into());
+    }
+    if body["stream"].as_bool() != Some(true) || !body["messages"].is_array()
+        || body["messages"].as_array().is_some_and(Vec::is_empty)
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    if binding.gateway == "openrouter-direct" {
+        if body["stream_options"] != serde_json::json!({"include_usage": true}) {
+            return Err(UNAVAILABLE.into());
+        }
+        if let Some(policy) = crate::ask::pinned_provider_policy(binding.model) {
+            if body["provider"] != policy {
+                return Err("The approved provider policy changed before sending. Nothing was sent.".into());
+            }
+            let allowed = ["model", "messages", "stream", "tools", "tool_choice", "provider", "stream_options"];
+            let object = body.as_object().ok_or(UNAVAILABLE)?;
+            if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+                return Err("The authoring request included fields outside the approved shape. Nothing was sent.".into());
+            }
+            if !body["tools"].is_array() || body["tools"].as_array().is_some_and(Vec::is_empty)
+                || body["tool_choice"].is_null()
+            {
+                return Err("The authoring request is missing its typed tool choice. Nothing was sent.".into());
+            }
+        }
+    }
+    if capacity > 0 && serialized.len() as u64 > capacity {
+        return Err(format!("context-overflow: {SIZE}"));
+    }
+    let messages = serde_json::to_vec(&body["messages"]).map_err(|_| UNAVAILABLE)?;
+    let tools = serde_json::to_vec(body.get("tools").unwrap_or(&serde_json::json!([]))).map_err(|_| UNAVAILABLE)?;
+    let request = body["messages"].as_array()
+        .and_then(|items| items.iter().find(|message| message["role"] == "user"))
+        .map(serde_json::to_vec).transpose().map_err(|_| UNAVAILABLE)?.unwrap_or_default();
+    let references = serde_json::to_vec(binding.references).map_err(|_| UNAVAILABLE)?;
+    Ok(serde_json::json!({
+        "chat": binding.chat, "turn": binding.turn, "attempt": binding.attempt,
+        "root": binding.root, "gateway": binding.gateway, "model": binding.model,
+        "references": binding.references,
+        "references_sha256": hex::encode(Sha256::digest(&references)),
+        "source_sha256": hex::encode(Sha256::digest(&references)),
+        "request_sha256": hex::encode(Sha256::digest(&request)),
+        "messages_sha256": hex::encode(Sha256::digest(&messages)),
+        "tools_sha256": hex::encode(Sha256::digest(&tools)),
+        "wire_body_sha256": hex::encode(Sha256::digest(serialized.as_bytes())),
+        "wire_bytes": serialized.len(),
+        "transport_tool_choice": body.get("tool_choice").cloned(),
+        "transport_provider": body.get("provider").cloned(),
+    }))
+}
+
 pub(crate) fn verify_attempt(
     chat_id: &str, turn: &str, root: &str, original: &broker::BrokerStatus,
     current: impl FnOnce() -> broker::BrokerStatus,
@@ -1382,6 +1466,69 @@ fn same_path(path: &str, absolute: &str, relative: &str) -> bool {
     let normalize = |s: &str| s.replace('\\', "/").to_lowercase();
     let target = normalize(path);
     target == normalize(absolute) || target == normalize(relative)
+}
+
+#[cfg(test)]
+mod live_send_tests {
+    use super::*;
+
+    fn binding<'a>(references: &'a [Value]) -> LiveSendBinding<'a> {
+        LiveSendBinding {
+            chat: "chat-excel", turn: "turn-excel", attempt: "attempt-excel",
+            root: "C:/fixture", gateway: "openrouter-direct",
+            model: "nvidia/nemotron-3.5-lightning:free", references,
+        }
+    }
+
+    fn pinned_body() -> Value {
+        serde_json::json!({
+            "model": "nvidia/nemotron-3.5-lightning:free",
+            "messages": [{"role":"system","content":"system"},{"role":"user","content":"local csv"}],
+            "stream": true,
+            "tools": [{"type":"function","function":{"name":"create_excel_workbook"}}],
+            "tool_choice": {"type":"function","function":{"name":"create_excel_workbook"}},
+            "provider": crate::ask::pinned_provider_policy("nvidia/nemotron-3.5-lightning:free").unwrap(),
+            "stream_options": {"include_usage": true},
+        })
+    }
+
+    #[test]
+    fn live_authoring_send_receipt_binds_exact_wire_bytes_and_references() {
+        let references = vec![serde_json::json!({"source_id":"CLB-2026-V1","sha256":"a".repeat(64)})];
+        let binding = binding(&references);
+        let body = pinned_body();
+        let serialized = body.to_string();
+        let receipt = verify_live_send(&binding, &body, &serialized, 65_536).unwrap();
+        assert_eq!(receipt["chat"], "chat-excel");
+        assert_eq!(receipt["attempt"], "attempt-excel");
+        assert_eq!(receipt["wire_body_sha256"], hex::encode(Sha256::digest(serialized.as_bytes())));
+        assert_eq!(receipt["messages_sha256"], hex::encode(Sha256::digest(serde_json::to_vec(&body["messages"]).unwrap())));
+        assert_eq!(receipt["references"], serde_json::json!(references));
+        assert!(!receipt.to_string().contains("local csv"));
+    }
+
+    #[test]
+    fn live_authoring_send_refuses_alias_policy_change_and_extra_fields() {
+        let references = Vec::new();
+        let binding = binding(&references);
+        let body = pinned_body();
+        let serialized = body.to_string();
+        let alias = LiveSendBinding {
+            model: "openrouter/free", gateway: "openrouter-direct",
+            ..LiveSendBinding { chat: "chat-excel", turn: "turn-excel", attempt: "attempt-excel",
+                root: "C:/fixture", gateway: "openrouter-direct", model: "openrouter/free", references: &references }
+        };
+        let alias_body = serde_json::json!({"model":"openrouter/free","messages":[{"role":"user","content":"x"}],
+            "stream":true,"stream_options":{"include_usage":true}});
+        assert!(verify_live_send(&alias, &alias_body, &alias_body.to_string(), 65_536).is_err());
+        let mut changed_provider = body.clone();
+        changed_provider["provider"]["only"] = serde_json::json!(["other"]);
+        assert!(verify_live_send(&binding, &changed_provider, &changed_provider.to_string(), 65_536).is_err());
+        let mut extra = body.clone();
+        extra["reasoning_effort"] = serde_json::json!("high");
+        assert!(verify_live_send(&binding, &extra, &extra.to_string(), 65_536).is_err());
+        assert!(verify_live_send(&binding, &body, &serialized, 10).is_err());
+    }
 }
 
 #[cfg(test)]

@@ -10,6 +10,13 @@
 //! per-alias or per-key allowance.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn epoch_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AdmissionState {
@@ -55,6 +62,7 @@ pub(crate) struct CapacityArbiter {
     next_sequence: u64,
     next_permit: u64,
     background_cursor: HashMap<String, usize>,
+    promoted: HashMap<String, Permit>,
 }
 
 impl CapacityArbiter {
@@ -67,7 +75,7 @@ impl CapacityArbiter {
             limits.insert(pool.to_string(), 1);
         }
         limits.insert("opencode-go".to_string(), 0);
-        Self { limits, active: HashMap::new(), waiting: VecDeque::new(), next_sequence: 1, next_permit: 1, background_cursor: HashMap::new() }
+        Self { limits, active: HashMap::new(), waiting: VecDeque::new(), next_sequence: 1, next_permit: 1, background_cursor: HashMap::new(), promoted: HashMap::new() }
     }
 
     /// Shared pool identity: aliases, keys and pinned free candidates never
@@ -180,6 +188,10 @@ impl CapacityArbiter {
     /// return any next admitted request for that pool. A duplicate or stale
     /// terminal for an earlier round (even with the same attempt id) is a no-op.
     pub(crate) fn release(&mut self, permit: &Permit, now_ms: u64) -> Option<Permit> {
+        self.release_inner(permit, now_ms)
+    }
+
+    fn release_inner(&mut self, permit: &Permit, now_ms: u64) -> Option<Permit> {
         let pool = permit.pool.clone();
         let empty = {
             let list = self.active.get_mut(&pool)?;
@@ -190,6 +202,29 @@ impl CapacityArbiter {
         if empty { self.active.remove(&pool); }
         let next = self.pop_next(&pool, now_ms)?;
         Some(self.grant(&next))
+    }
+
+    /// Production release: hand any promoted waiter its exact permit through
+    /// the shared condvar queue instead of discarding it.
+    pub(crate) fn release_round(&mut self, permit: &Permit, now_ms: u64) -> Option<Permit> {
+        let next = self.release_inner(permit, now_ms);
+        if let Some(promoted) = &next {
+            self.promoted.insert(promoted.attempt.clone(), promoted.clone());
+        }
+        next
+    }
+
+    pub(crate) fn claim_promoted(&mut self, attempt: &str) -> Option<Permit> {
+        self.promoted.remove(attempt)
+    }
+
+    pub(crate) fn cancel_wait_or_promoted(&mut self, attempt: &str, now_ms: u64) {
+        self.waiting.retain(|waiting| waiting.request.attempt != attempt);
+        if let Some(permit) = self.promoted.remove(attempt) {
+            if let Some(next) = self.release_inner(&permit, now_ms) {
+                self.promoted.insert(next.attempt.clone(), next);
+            }
+        }
     }
 
     pub(crate) fn cancel_waiting(&mut self, attempt: &str) -> bool {
@@ -204,6 +239,74 @@ impl CapacityArbiter {
 
     pub(crate) fn waiting_attempts(&self, pool: &str) -> Vec<String> {
         self.waiting.iter().filter(|w| w.request.pool == pool).map(|w| w.request.attempt.clone()).collect()
+    }
+}
+
+/// Native production capacity admission for model rounds. Waiters block on the
+/// condvar until a pool permit is released/promoted, observe cancellation, and
+/// retain the primitive's one-per-pool/FIFO/foreground policy.
+pub(crate) struct SharedCapacity {
+    arbiter: Mutex<CapacityArbiter>,
+    available: Condvar,
+}
+
+impl SharedCapacity {
+    pub(crate) fn new() -> Self {
+        Self { arbiter: Mutex::new(CapacityArbiter::initial()), available: Condvar::new() }
+    }
+
+    pub(crate) fn acquire(&self, request: PermitRequest, cancel: &AtomicBool) -> Result<Permit, String> {
+        let mut queued = false;
+        let mut arbiter = self.arbiter.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                if queued { arbiter.cancel_wait_or_promoted(&request.attempt, epoch_ms()); }
+                self.available.notify_all();
+                return Err("cancelled".into());
+            }
+            if let Some(permit) = arbiter.claim_promoted(&request.attempt) {
+                return Ok(permit);
+            }
+            if !queued {
+                let (state, permit) = arbiter.admit(request.clone(), epoch_ms());
+                match state {
+                    AdmissionState::Admitted => {
+                        return permit.ok_or("capacity admission returned no permit".into());
+                    }
+                    AdmissionState::Queued { .. } => queued = true,
+                    AdmissionState::Refused { reason } => {
+                        return Err(format!("Route capacity refused: {reason}."));
+                    }
+                }
+            }
+            let now = epoch_ms();
+            if now >= request.deadline_ms {
+                arbiter.cancel_wait_or_promoted(&request.attempt, now);
+                self.available.notify_all();
+                return Err("Route capacity wait deadline exceeded.".into());
+            }
+            let wait = request.deadline_ms.saturating_sub(now).min(50).max(1);
+            let (guard, _) = self.available.wait_timeout(arbiter, Duration::from_millis(wait))
+                .unwrap_or_else(|error| error.into_inner());
+            arbiter = guard;
+        }
+    }
+
+    pub(crate) fn release(&self, permit: Permit) {
+        let now = epoch_ms();
+        {
+            let mut arbiter = self.arbiter.lock().unwrap_or_else(|error| error.into_inner());
+            arbiter.release_round(&permit, now);
+        }
+        self.available.notify_all();
+    }
+
+    pub(crate) fn cancel_waiting(&self, attempt: &str) {
+        {
+            let mut arbiter = self.arbiter.lock().unwrap_or_else(|error| error.into_inner());
+            arbiter.cancel_wait_or_promoted(attempt, epoch_ms());
+        }
+        self.available.notify_all();
     }
 }
 
@@ -322,6 +425,33 @@ mod tests {
         missing.attempt.clear();
         assert!(matches!(arbiter.admit(missing, 2).0, AdmissionState::Refused { .. }));
         assert!(arbiter.cancel_waiting("not-there") == false);
+    }
+
+    #[test]
+    fn shared_capacity_queues_same_pool_blocks_held_pool_and_releases_next() {
+        let shared = SharedCapacity::new();
+        let cancel = AtomicBool::new(false);
+        let request = |attempt: &str, pool: &str| PermitRequest {
+            pool: pool.into(), attempt: attempt.into(), conversation: format!("chat-{attempt}"),
+            work: format!("work-{attempt}"), occurrence: "model-round".into(), foreground: true,
+            deadline_ms: epoch_ms() + 5_000,
+        };
+        assert!(shared.acquire(request("held", "opencode-go"), &cancel).is_err());
+        let first = shared.acquire(request("round-a", "sovereign"), &cancel).unwrap();
+        let acquired = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let cancel = AtomicBool::new(false);
+                shared.acquire(request("round-b", "sovereign"), &cancel)
+            });
+            std::thread::sleep(Duration::from_millis(120));
+            shared.release(first);
+            waiter.join().unwrap()
+        }).unwrap();
+        assert_eq!(acquired.attempt, "round-b");
+        let other_pool = shared.acquire(request("free", "openrouter-direct"), &cancel).unwrap();
+        assert_eq!(other_pool.pool, "openrouter-direct");
+        shared.release(acquired);
+        shared.release(other_pool);
     }
 
     #[test]

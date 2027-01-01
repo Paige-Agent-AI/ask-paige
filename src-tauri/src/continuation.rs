@@ -360,10 +360,32 @@ impl Checkpoint {
         let binding = self.specialist_attempts.iter_mut()
             .find(|binding| binding.attempt_id == attempt_id)
             .ok_or("This specialist attempt is not bound in this Work.")?;
-        if binding.status != crate::execution::SpecialistAttemptStatus::HandedBack {
-            return Err("Only a handed-back specialist can be retired.".into());
+        if !matches!(binding.status,
+            crate::execution::SpecialistAttemptStatus::HandedBack
+                | crate::execution::SpecialistAttemptStatus::Reconciled)
+        {
+            return Err("Only a handed-back or reconciled specialist can be retired.".into());
         }
         binding.status = crate::execution::SpecialistAttemptStatus::Retired;
+        binding.ended_at_ms = Some(now_ms);
+        Ok(())
+    }
+
+    /// Terminalize an effect-free prior specialist attempt when a fresh native
+    /// attempt is admitted after interruption or restart.
+    pub(crate) fn supersede_specialist_attempt(&mut self, attempt_id: &str, now_ms: i64) -> Result<(), String> {
+        let binding = self.specialist_attempts.iter_mut()
+            .find(|binding| binding.attempt_id == attempt_id)
+            .ok_or("This specialist attempt is not bound in this Work.")?;
+        if !matches!(binding.status,
+            crate::execution::SpecialistAttemptStatus::Registered
+                | crate::execution::SpecialistAttemptStatus::Dispatched)
+            || !binding.verified_effect_receipts.is_empty()
+            || binding.handback_receipt.is_some()
+        {
+            return Err("Only an effect-free undispatched specialist attempt can be superseded.".into());
+        }
+        binding.status = crate::execution::SpecialistAttemptStatus::Cancelled;
         binding.ended_at_ms = Some(now_ms);
         Ok(())
     }
@@ -747,6 +769,19 @@ mod r9_checkpoint_specialist_attempts {
         let mut foreign = binding("child-1", "other-turn");
         foreign.work_id = "work:other:other-turn".into();
         assert!(saved.mirror_specialist_attempt(&foreign).is_err());
+        let mut reconciled = binding("child-1", "work-turn");
+        reconciled.status = crate::execution::SpecialistAttemptStatus::Reconciled;
+        reconciled.ended_at_ms = Some(7_000);
+        saved.mirror_specialist_attempt(&reconciled).unwrap();
+        assert!(saved.retire_specialist_handback("child-1", 8_000).is_ok());
+        assert_eq!(saved.specialist_attempt("child-1").unwrap().status,
+            crate::execution::SpecialistAttemptStatus::Retired);
+        let mut fresh = checkpoint();
+        fresh.record_specialist_attempt(binding("child-9", "work-turn")).unwrap();
+        fresh.supersede_specialist_attempt("child-9", 9_000).unwrap();
+        assert_eq!(fresh.specialist_attempt("child-9").unwrap().status,
+            crate::execution::SpecialistAttemptStatus::Cancelled);
+        assert!(fresh.supersede_specialist_attempt("child-9", 9_001).is_err());
     }
 }
 

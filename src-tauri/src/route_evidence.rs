@@ -21,6 +21,20 @@ pub(crate) struct RoundEvidence {
     opencode_go_billing: Option<OpenCodeGoBilling>,
     #[serde(skip)]
     opencode_go_usage_seen: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity_pool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity_admission: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity_wait_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity_permit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_started_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_finished_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport_receipt: Option<Value>,
     pub finish_reason: Option<String>,
     pub returned_tool_calls: Option<usize>,
 }

@@ -9,6 +9,7 @@
 // explicit owner approval for every write. No terminal, no git, no inference.
 
 use crate::project_access::{self, FolderIdentity};
+use tauri::Manager;
 pub(crate) mod discovery;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -182,6 +183,10 @@ pub struct BrokerState {
     // dynamic scope registry (crate::scope) shared with the terminal and the
     // AI tool path.
     grant: Option<Grant>,
+    // Per-conversation active project grants for independent turns. The global
+    // `grant` remains the UI foreground binding; a turn thread resolves only its
+    // own conversation's grant through ChatContextGuard.
+    chat_grants: HashMap<String, Grant>,
     // Includes revocations of inactive roots while a native confirmation is open.
     binding_generation: u64,
     session_projects: HashMap<String, Grant>,
@@ -193,10 +198,47 @@ pub struct BrokerState {
     operations: Vec<OperationRecord>,
 }
 
+thread_local! {
+    static CHAT_CONTEXT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Thread-scoped conversation identity for broker operations performed by an
+/// admitted turn. UI commands run without this context and keep the foreground
+/// global grant; concurrently executing turns resolve their own project grant.
+pub(crate) struct ChatContextGuard {
+    previous: Option<String>,
+}
+
+impl ChatContextGuard {
+    pub(crate) fn enter(chat: Option<&str>) -> Self {
+        let value = chat.filter(|chat| !chat.trim().is_empty()).map(str::to_owned);
+        let previous = CHAT_CONTEXT.with(|slot| slot.replace(value));
+        Self { previous }
+    }
+}
+
+impl Drop for ChatContextGuard {
+    fn drop(&mut self) {
+        CHAT_CONTEXT.with(|slot| { *slot.borrow_mut() = self.previous.take(); });
+    }
+}
+
+fn context_chat() -> Option<String> {
+    CHAT_CONTEXT.with(|slot| slot.borrow().clone())
+}
+
+fn effective_grant<'a>(state: &'a BrokerState) -> Option<&'a Grant> {
+    match context_chat() {
+        Some(chat) => state.chat_grants.get(&chat),
+        None => state.grant.as_ref(),
+    }
+}
+
 impl BrokerState {
     pub fn new() -> Self {
         Self {
             grant: None,
+            chat_grants: HashMap::new(),
             binding_generation: 0,
             session_projects: HashMap::new(),
             suppressed_projects: HashSet::new(),
@@ -364,7 +406,7 @@ fn validate_target(root: &Path, input: &str, allow_folder: bool) -> Result<PathB
 }
 
 fn require_grant(state: &BrokerState, need_write: bool) -> Result<PathBuf, String> {
-    let grant = state.grant.as_ref().ok_or("no active authorization; grant a root first")?;
+    let grant = effective_grant(state).ok_or("no active authorization; grant a root first")?;
     if !grant.read || (need_write && !grant.write) {
         return Err("the current grant does not include the requested operation".into());
     }
@@ -490,7 +532,7 @@ pub fn broker_status(state: tauri::State<Mutex<BrokerState>>) -> BrokerStatus {
 
 fn status_of(s: &BrokerState) -> BrokerStatus {
     let remembered = project_access::load().unwrap_or_default();
-    let grant = s.grant.as_ref().filter(|grant| grant.remembered.as_ref().is_none_or(|identity|
+    let grant = effective_grant(s).filter(|grant| grant.remembered.as_ref().is_none_or(|identity|
         remembered.get(&display_path(&grant.root)) == Some(identity)));
     // Plan E4 (Owner direction 2026-12-29: "Make revocation authoritative"): status reflects the
     // SAME authority the dispatcher enforces (require_grant -> scope checks). Review H3 refined
@@ -571,11 +613,11 @@ fn activate_root(s: &mut BrokerState, grant: Grant) -> Result<BrokerStatus, Stri
     s.session_projects.remove(&key);
     if let Some(previous) = s.grant.take() {
         let previous_key = project_key(&previous.root);
+        cancel_queued_writes_for_root(s, &previous.root);
         if previous_key != key {
             s.session_projects.insert(previous_key, previous);
         }
     }
-    cancel_queued_writes(s);
     s.revoked = false;
     s.binding_generation = s.binding_generation.wrapping_add(1);
     s.grant = Some(grant);
@@ -590,10 +632,19 @@ fn cancel_queued_writes(state: &mut BrokerState) {
     }
 }
 
+fn cancel_queued_writes_for_root(state: &mut BrokerState, root: &Path) {
+    for proposal in state.proposals.values_mut() {
+        if proposal.path.starts_with(root)
+            && matches!(proposal.status, ProposalStatus::Pending | ProposalStatus::Approved) {
+            proposal.status = ProposalStatus::Cancelled;
+        }
+    }
+}
+
 /// The active session grant's root and write flag, for scope-revocation checks.
 pub(crate) fn active_grant_root(state: &Mutex<BrokerState>) -> Option<(PathBuf, bool)> {
     let s = state.lock().unwrap();
-    s.grant.as_ref().map(|g| (g.root.clone(), g.write))
+    effective_grant(&s).map(|g| (g.root.clone(), g.write))
 }
 
 // Changing conversations must never silently cancel a reviewed or queued write.
@@ -615,8 +666,9 @@ pub(crate) fn suspend_session_project(state: tauri::State<Mutex<BrokerState>>) -
     let mut state = state.lock().unwrap();
     can_switch(&state)?;
     if let Some(active) = state.grant.take() {
+        let root = active.root.clone();
         state.session_projects.insert(project_key(&active.root), active);
-        cancel_queued_writes(&mut state);
+        cancel_queued_writes_for_root(&mut state, &root);
     }
     Ok(())
 }
@@ -816,7 +868,101 @@ pub(crate) fn activate_chat_binding(
     Ok(())
 }
 
-// Creation authorizes a new folder, not a change of chat or active workspace.
+fn chat_grant_usable(grant: &Grant, remembered: &std::collections::BTreeMap<String, FolderIdentity>) -> bool {
+    let (scope_read, scope_write) = crate::scope::effective_access(&grant.root);
+    grant.read && scope_read && (!grant.write || scope_write)
+        && grant.remembered.as_ref().is_none_or(|identity|
+            remembered.get(&display_path(&grant.root)) == Some(identity)
+                && hold_project_directory(&grant.root).and_then(|file| FolderIdentity::read(&file)).as_ref() == Ok(identity))
+}
+
+fn fresh_chat_grant(source: &Grant) -> Result<Grant, String> {
+    Ok(Grant {
+        root: source.root.clone(),
+        _directory: Some(hold_project_directory(&source.root)?),
+        remembered: source.remembered.clone(),
+        read: source.read,
+        write: source.write,
+    })
+}
+
+fn store_chat_grant(s: &mut BrokerState, chat_id: &str, root: &str, remembered: &std::collections::BTreeMap<String, FolderIdentity>) -> Result<bool, String> {
+    if s.suppressed_projects.contains(root) { return Ok(false); }
+    if let Some(existing) = s.chat_grants.get(chat_id)
+        .filter(|grant| project_key(&grant.root) == root && chat_grant_usable(grant, remembered)) {
+        return Ok(existing.read);
+    }
+    if let Some(active) = s.grant.as_ref()
+        .filter(|grant| project_key(&grant.root) == root && chat_grant_usable(grant, remembered))
+        .or_else(|| s.session_projects.get(root).filter(|grant| chat_grant_usable(grant, remembered))) {
+        let copy = fresh_chat_grant(active)?;
+        s.chat_grants.insert(chat_id.to_string(), copy);
+        return Ok(true);
+    }
+    let Some(identity) = remembered.get(root) else { return Ok(false) };
+    let Ok(canonical) = fs::canonicalize(root) else { return Ok(false) };
+    if display_path(&canonical) != root { return Ok(false); }
+    let Ok(directory) = hold_project_directory(&canonical) else { return Ok(false) };
+    let Ok(current) = FolderIdentity::read(&directory) else { return Ok(false) };
+    if &current != identity { return Ok(false); }
+    let (scope_read, scope_write) = crate::scope::effective_access(&canonical);
+    if !scope_read { return Ok(false); }
+    s.chat_grants.insert(chat_id.to_string(), Grant {
+        root: canonical, _directory: Some(directory), remembered: Some(identity.clone()),
+        read: scope_read, write: scope_write,
+    });
+    Ok(true)
+}
+
+/// Bind a conversation's project for an admitted turn. A foreground chat keeps
+/// the historical global UI selection; a background concurrent chat receives
+/// only its own grant and never disturbs another conversation's grant or queued writes.
+pub(crate) fn select_turn_project(
+    app: &tauri::AppHandle, chat_id: &str, root: &str, require_write: bool,
+) -> Result<bool, String> {
+    let foreground = crate::chats::ChatsStore::is_active(chat_id).unwrap_or(false);
+    if foreground {
+        let ok = select_session_project(app, app.state::<Mutex<BrokerState>>(), root, require_write)?;
+        if ok {
+            let state = app.state::<Mutex<BrokerState>>();
+            let mut s = state.lock().unwrap();
+            let remembered = project_access::load().unwrap_or_default();
+            if let Some(active) = s.grant.as_ref()
+                .filter(|grant| project_key(&grant.root) == root && chat_grant_usable(grant, &remembered)) {
+                if require_write && !active.write { return Ok(false); }
+                let copy = fresh_chat_grant(active)?;
+                s.chat_grants.insert(chat_id.to_string(), copy);
+            }
+        }
+        return Ok(ok);
+    }
+    let state = app.state::<Mutex<BrokerState>>();
+    let mut s = state.lock().unwrap();
+    let remembered = project_access::load().unwrap_or_default();
+    let ok = store_chat_grant(&mut s, chat_id, root, &remembered)?;
+    if ok && require_write && !s.chat_grants.get(chat_id).is_some_and(|grant| grant.write) {
+        return Ok(false);
+    }
+    Ok(ok)
+}
+
+pub(crate) fn has_turn_project_grant(app: &tauri::AppHandle, chat_id: &str) -> bool {
+    app.state::<Mutex<BrokerState>>().lock().unwrap().chat_grants.contains_key(chat_id)
+}
+
+/// Clear only this conversation's turn grant. A foreground unbound chat keeps
+/// the historical parked UI state; a background chat never parks another's grant.
+pub(crate) fn suspend_turn_project(app: &tauri::AppHandle, chat_id: &str) -> Result<(), String> {
+    let foreground = crate::chats::ChatsStore::is_active(chat_id).unwrap_or(false);
+    let state = app.state::<Mutex<BrokerState>>();
+    state.lock().unwrap().chat_grants.remove(chat_id);
+    if foreground {
+        suspend_session_project(app.state::<Mutex<BrokerState>>())?;
+    }
+    Ok(())
+}
+
+/// Creation authorizes a new folder, not a change of chat or active workspace.
 // The caller holds the Git scope check and has already confirmed the exact
 // destination. A separate confirmed chat binding may later select this grant.
 pub(crate) fn park_created_worktree(
@@ -943,10 +1089,19 @@ fn revoke_session(s: &mut BrokerState, root: Option<&str>) -> Result<BrokerStatu
             s.suppressed_projects.insert(key.clone());
         }
         s.session_projects.remove(&key);
+        s.chat_grants.retain(|_, grant| project_key(&grant.root) != key);
+        for p in s.proposals.values_mut() {
+            if display_path(&p.path).starts_with(root)
+                && matches!(p.status, ProposalStatus::Pending | ProposalStatus::Approved | ProposalStatus::Applying) {
+                p.status = ProposalStatus::Cancelled;
+            }
+        }
         if s.grant.as_ref().is_none_or(|active| project_key(&active.root) != key) {
             durable?;
             return Ok(status_of(s));
         }
+    } else {
+        s.chat_grants.clear();
     }
     s.grant = None;
     s.revoked = true;
@@ -962,7 +1117,7 @@ fn revoke_session(s: &mut BrokerState, root: Option<&str>) -> Result<BrokerStatu
 // Check the current grant without collecting or disclosing filenames.
 pub(crate) fn verify_workspace_read(state: tauri::State<Mutex<BrokerState>>, expected_root: Option<&str>) -> Result<Option<(String, bool)>, String> {
     let locked = state.lock().unwrap();
-    let Some(grant) = locked.grant.as_ref().filter(|grant|
+    let Some(grant) = effective_grant(&locked).filter(|grant|
         expected_root.is_none_or(|root| display_path(&grant.root) == root)) else { return Ok(None); };
     let root = require_grant(&locked, false)?;
     let _directory = hold_project_directory(&root)?;
@@ -1333,7 +1488,7 @@ pub(crate) fn scoped_command_cwd(
     saved_root: Option<&str>,
 ) -> Result<Option<String>, String> {
     let locked = state.lock().unwrap();
-    if locked.grant.is_none() && saved_root.is_none() {
+    if effective_grant(&locked).is_none() && saved_root.is_none() {
         return Ok(requested.map(str::to_owned));
     }
     let root = require_grant(&locked, false)?;
@@ -1604,7 +1759,7 @@ pub fn broker_apply(
     let publish = (|| -> Result<(), String> {
         let s = state.lock().unwrap();
         // Serialize final publication against durable revocation in other app instances.
-        let _access_lock = s.grant.as_ref().filter(|grant| grant.remembered.is_some())
+        let _access_lock = effective_grant(&s).filter(|grant| grant.remembered.is_some())
             .map(|_| project_access::lock_for_publication()).transpose()?;
         if require_grant(&s, true)? != root
             || s.proposals.get(&proposal_id).is_none_or(|p| p.status != ProposalStatus::Applying) {
@@ -1913,5 +2068,32 @@ mod tests {
         let mut buf = [0u8; 32];
         os_random_bytes(&mut buf).unwrap();
         assert_eq!(hex::encode(buf).len(), 64);
+    }
+
+    #[test]
+    fn concurrent_chat_contexts_resolve_only_their_own_project_grant() {
+        let mut s = BrokerState::new();
+        s.grant = Some(Grant {
+            root: PathBuf::from(r"C:\Fixture\Foreground"), _directory: None,
+            remembered: None, read: true, write: false,
+        });
+        s.chat_grants.insert("chat-b".into(), Grant {
+            root: PathBuf::from(r"C:\Fixture\Background"), _directory: None,
+            remembered: None, read: true, write: true,
+        });
+        let state = Mutex::new(s);
+        assert_eq!(active_grant_root(&state).unwrap().0, PathBuf::from(r"C:\Fixture\Foreground"));
+        {
+            let _ctx = ChatContextGuard::enter(Some("chat-b"));
+            let (root, write) = active_grant_root(&state).unwrap();
+            assert_eq!(root, PathBuf::from(r"C:\Fixture\Background"));
+            assert!(write, "background conversation keeps its own write grant");
+        }
+        {
+            let _ctx = ChatContextGuard::enter(Some("chat-unbound"));
+            assert!(active_grant_root(&state).is_none(),
+                "an unbound conversation cannot borrow the foreground or another conversation's grant");
+        }
+        assert_eq!(active_grant_root(&state).unwrap().0, PathBuf::from(r"C:\Fixture\Foreground"));
     }
 }
