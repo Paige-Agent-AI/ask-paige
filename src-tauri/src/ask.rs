@@ -5317,7 +5317,14 @@ pub fn ask_send(
         } else {
             model.as_ref().map(|model| (model.gateway.clone(), model.id.clone())).unwrap_or_default()
         };
-        let result = if cancel_flag.load(Ordering::Acquire){Err("cancelled".to_string())}
+        let context_ready = if cancel_flag.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            begin_execution_context(&app2, chat_id.as_deref(), &turn_id2, &attempt2, &mode,
+                request.pinned_workspace.as_deref(), request.model_choice.as_deref(), model.as_ref())
+        };
+        let result = if let Err(error) = context_ready { Err(error) }
+        else if cancel_flag.load(Ordering::Acquire){Err("cancelled".to_string())}
         else if let Some(action)=git_action {
             git49::run(&app2,&request,&turn_id2,action,&cancel_flag)
         } else if let (Some(team), Some(id), Some(model)) = (team, chat_id.as_deref(), model.as_ref()) {
@@ -5616,7 +5623,12 @@ pub fn ask_resume(
             go_binding: resumed_go_binding, prior_build: None, skill_id: None, specialist_handle: None,
         };
         let route = (model.gateway.clone(), model.id.clone());
-        let result = run_turn(&app, "build".into(), request, model, &flag, &turn_id, Some(saved), None, false, false);
+        let context_ready = begin_execution_context(&app, Some(&chat_id), &turn_id, &attempt, "build",
+            request.pinned_workspace.as_deref(), request.model_choice.as_deref(), Some(&model));
+        let result = match context_ready {
+            Ok(()) => run_turn(&app, "build".into(), request, model, &flag, &turn_id, Some(saved), None, false, false),
+            Err(error) => Err(error),
+        };
         settle_run(&app, &ask_state, &turn_id, &attempt, Some(&chat_id), route, Some(guard), result);
     });
     Ok(started)
@@ -5702,6 +5714,10 @@ fn settle_run(
     result: Result<serde_json::Value, String>,
 ) {
     state.lock().unwrap().unregister_attempt(attempt);
+    if let Some(chat) = chat_id
+        && let Some(execution) = app.try_state::<crate::execution::SharedExecution>() {
+        let _ = execution.lock().finish(chat, attempt);
+    }
     if result.as_ref().is_err_and(|error| error == crate::chats::REVIEW_CHANGED) {
         drop(guard);
         let _ = app.emit("ask-error", serde_json::json!({
@@ -9230,6 +9246,26 @@ fn single_message_prompt(message: &str) -> Vec<serde_json::Value> {
         serde_json::json!({"role":"user","content":message})]
 }
 
+fn begin_execution_context(
+    app: &AppHandle, chat_id: Option<&str>, turn: &str, attempt: &str, mode: &str,
+    workspace: Option<&str>, selection: Option<&str>, model: Option<&ModelCandidate>,
+) -> Result<(), String> {
+    let Some(chat) = chat_id else { return Ok(()) };
+    let Some(state) = app.try_state::<crate::execution::SharedExecution>() else { return Ok(()) };
+    let grant = crate::broker::broker_status(app.state::<Mutex<BrokerState>>());
+    let session = if grant.session_id.trim().is_empty() { format!("session-{chat}") } else { grant.session_id.clone() };
+    state.lock().begin(crate::execution::ScopeIdentity {
+        chat: chat.into(), turn: turn.into(), attempt: attempt.into(),
+        workspace: workspace.unwrap_or_default().into(),
+        grant_epoch: if grant.session_id.trim().is_empty() { "none".into() } else { grant.session_id.clone() },
+        mode: mode.into(), selection: selection.unwrap_or("auto").into(),
+        provider: model.map(|m| m.gateway.clone()).unwrap_or_default(),
+        model: model.map(|m| m.id.clone()).unwrap_or_default(),
+        session,
+    })?;
+    Ok(())
+}
+
 fn run_turn(
     app: &AppHandle,
     mode: String,
@@ -10460,7 +10496,7 @@ above are being answered now; re-issue {name} if it is still needed.")));
                             .unwrap_or_else(|_| crate::account_identity::BUILTIN_ID.to_string());
                         let binding = crate::execution::SpecialistAttemptBinding {
                             attempt_id: attempt_id.clone(),
-                            parent_attempt_id: Some(parent_attempt),
+                            parent_attempt_id: Some(parent_attempt.clone()),
                             parent_turn_id: turn_id.into(),
                             parent_chat_id: id.into(),
                             work_id: format!("work:{id}:{turn_id}"),
@@ -10483,7 +10519,17 @@ above are being answered now; re-issue {name} if it is still needed.")));
                             created_at_ms: created,
                             ended_at_ms: None,
                         };
-                        saved.record_specialist_attempt(binding)?;
+                        saved.record_specialist_attempt(binding.clone())?;
+                        if let Some(execution) = app.try_state::<crate::execution::SharedExecution>() {
+                            let mut registry = execution.lock();
+                            let parent_scope = registry.scope(id, &parent_attempt)
+                                .map_err(|_| "The parent execution context is not active for this specialist handoff.".to_string())?
+                                .clone();
+                            let token = registry.register_specialist_attempt(&parent_scope, binding.clone(), created)?;
+                            let checkpoint_digest = hex::encode(sha2::Sha256::digest(
+                                serde_json::to_vec(&*saved).map_err(|error| error.to_string())?));
+                            registry.bind_specialist_checkpoint(id, &token.attempt_id, &binding.work_id, &checkpoint_digest)?;
+                        }
                         ChatsStore::save_checkpoint(id, saved)?;
                     }
                 }

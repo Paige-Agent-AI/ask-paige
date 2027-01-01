@@ -245,6 +245,7 @@ pub fn run() {
         .manage(Mutex::new(BrokerState::new()))
         .manage(Mutex::new(TerminalState::new()))
         .manage(Mutex::new(AskState::new()))
+        .manage(execution::SharedExecution::default())
         .manage(account_identity::AccountIdentityState::new())
         .manage(mcp_state)
         .manage(project_state)
