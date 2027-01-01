@@ -12705,7 +12705,8 @@ mod go48 {
             assert!(!sys.contains(leak),
                 "minimal Go payload contract broken, restricted identity content present: {leak}");
         }
-        assert_eq!(body, json!({"model":"demo","stream":true,"max_tokens":4096,"messages":[
+        assert_eq!(body, json!({"model":"demo","stream":true,"max_tokens":4096,
+            "stream_options":{"include_usage":true},"messages":[
             {"role":"system","content":sys},
             {"role":"user","content":"Count three limes"}]}));
         let key=Some(go_binding("fictional"));

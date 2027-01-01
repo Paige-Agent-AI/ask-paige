@@ -1,0 +1,95 @@
+# PICIA Shared Runtime Writer and Interface Contract (RC32 line)
+
+Recorded 2027-01-01 by OpenCode `PAIGE-AP-LEAD-BCFAD6AE-1D99-41F7-8419-0328762068B7` (execution `EXEC-20261231T164454Z-b210c6a2`) under Governance R8 `1DC5C082A2CB9D4BF8CEE1E8B16646658A85F98DBDB5B0E2708858932E07E352`. This is a coordination contract, not a new gate, ledger, identity or authority.
+
+## Named writer and eligible implementation revision
+
+- **Sole shared-runtime writer, integrator and installer:** OpenCode `PAIGE-AP-LEAD-BCFAD6AE-1D99-41F7-8419-0328762068B7`.
+- **PICIA Engineering Lead:** `PAIGE-AP-PICIA-5c56fd3a-4fe4-4a9a-9324-699f39e07a31` (ANT-198) owns native workforce/agent lifecycle, cross-context orchestration contracts and integrated outcome acceptance. PICIA proposes and independently qualifies increments; OpenCode applies them to the one shared runtime.
+- **Eligible implementation revision:** RC32 line commit `41d03857096313360590485ca1d317249c231371` (`opencode/combined60-rc3`). Frozen RC31 remains `269e8e5763c8038a617bf32250b77f6a1fb622e9` / staged `277FDF32A029CE77333C5D64427E64AF382DD9C1E79C0583CA171B1183DDFD2C`; do not reopen or restamp it.
+- **Integrated at this revision:** Governance R8; Codex corrected Receiving 101 (`725d108b…`), recall correction (`515554dc…`), Receiving 102 (`e91871cd…`), activity/overlap extension 103 (`a9698b84…`, patches `fdacb866…`/`e27287e3…`); Model Operations Go prepaid billing evidence (`2bc1edc2…`); PICIA offline specialist-recovery checker (`fe292b55…`, test `7ddd4a95…`, 9/9 pass, integrated at `scripts/specialist-recovery.mjs`). Node UI/proof tests 133 + render 2 pass; tsc 0. Rust lib regression is re-verified after the Go/recall integration adjustment before build.
+
+## Existing shared-runtime primitives at 41d0385
+
+`src-tauri/src/execution.rs` (from Codex Receiving 102 over OpenCode's `ExecutionRegistry`):
+
+- `ScopeIdentity { chat, turn, workspace, grant_epoch, mode, selection, provider, model, session }` — immutable context description. **PICIA contract adds `attempt: String`** for fresh execution-attempt identity (see below).
+- `CancellationWatch` — cloneable read-only cancellation observation; only the registry can request cancellation; a worker cannot reset or fabricate a cancellation flag.
+- `ExecutionSpan { kind: model|tool, name, started_ms, finished_ms }` and `has_overlapping_execution(a, b)` — positive time intersection across two distinct conversation contexts only; UI overlap, queue wait or failed calls are not evidence.
+- `ApprovalTicket { chat, turn, request, effect_digest }` with `register_approval`/`open_approval`; `live_control` rejects controls on stopped/cancelled/non-active contexts; same-conversation admission stays exclusive; receipts and spans are keyed to a context.
+- `ChatsStore::lock_conversation_turn(chat_id)` — hashed per-conversation OS lock primitive with re-entrant same-thread tool dispatch; `lock_turn()` remains the short store serialization guard. **Not yet wired into `ask_send`/`ask_resume`** (S1 pending).
+
+`scripts/specialist-recovery.mjs` (PICIA offline evaluator, 41d0385): consumes an independently pinned operator key and the complete projection of one child attempt's journal records; exits 0 match / 1 mismatch / 2 unreadable; never authenticates an incomplete projection. Native exercise must obtain complete attempt history from authoritative Work/Team/effect records and target readback.
+
+## PICIA native specialist attempt interface (S5 / ANT-198)
+
+The first native change starts on the supported `delegate_specialist` read path at `src-tauri/src/ask.rs` `DesktopHandoff::assign` / `record_handoff` (around line 10318 at this revision): persist the specialist attempt binding with the existing continuation checkpoint **before** the child model round, reusing the existing effect identity and `Checkpoint::verified_effects` reconciliation. Prior saved turns without attempt metadata retain historical read/handback behavior and cannot produce an independent child-attempt receipt.
+
+Proposed shared types (OpenCode writes in `src-tauri/src/execution.rs`; PICIA may hand back a patch against `41d0385` with tests):
+
+```rust
+pub(crate) struct SpecialistAttemptBinding {
+    pub attempt_id: String,          // fresh immutable native attempt id; never reused on resume
+    pub parent_attempt_id: Option<String>,
+    pub parent_turn_id: String,      // saved.turn_id preserved for display/Work continuity
+    pub parent_chat_id: String,
+    pub work_id: String,             // durable Work/checkpoint identity
+    pub root: String,                // canonical authorized root
+    pub tenant: String,
+    pub child_agent_id: String,
+    pub role_id: String,
+    pub role_version: String,
+    pub objective_digest: String,    // sha256 of authorized objective/inputs, no raw private text
+    pub lease_id: String,
+    pub lease_expires_at_ms: i64,
+    pub grant_epoch: String,
+    pub provider: String,
+    pub model: String,
+    pub session: String,             // opaque provider session id
+    pub status: SpecialistAttemptStatus, // Registered, Dispatched, EffectStarted, HandedBack, Reconciled, Retired, Failed, Cancelled
+    pub effect_intents: Vec<String>, // scoped effect digests
+    pub verified_effect_receipts: Vec<String>,
+    pub handback_receipt: Option<String>,
+    pub created_at_ms: i64,
+    pub ended_at_ms: Option<i64>,
+}
+```
+
+Registry methods to add around `ExecutionRegistry` (all check `live_control` and context identity):
+
+- `register_specialist_attempt(parent: ScopeIdentity, binding: SpecialistAttemptBinding) -> Result<AttemptToken, String>` — validates parent context, role/lease/tenant/grant/model/session and unique attempt id before dispatch.
+- `bind_specialist_checkpoint(chat, attempt, work_id, checkpoint_digest)` — called from `record_handoff` before child model round; persistence failure must fail closed before dispatch.
+- `record_specialist_effect(chat, attempt, effect_digest, receipt)` — links actual effect receipt; reconciled against `Checkpoint::verified_effects`; unknown/mismatched outcomes refuse.
+- `child_handback(chat, attempt, receipt)` — records child result/receipt only after verified effect and target readback; never writes a second draft/effect.
+- `reconcile_specialist_recovery(chat, new_attempt, original_attempt)` — interrupted reopen must reconcile original effect receipt/digest and return handback without replaying a committed effect; distinct attempt identity; original attempt stays terminal and late controls rejected.
+- `retire_specialist_attempt(chat, attempt, reason)` — after parent acceptance/handback; lease end allowed after handback per checker contract.
+- Native controls: cancel/approve resolve only for the active attempt; stale Stop/approval from an earlier attempt cannot affect a resumed attempt or neighbour conversation.
+
+Persistence seam: `continuation::Checkpoint` alongside existing `verified_effects` and `specialist` fields; per-attempt journal entries appended to the owning chat's execution/workflow records with `chat_id`, `turn_id`, `attempt_id`, `work_id`, status and timestamps. No new database schema.
+
+PICIA native acceptance work (from `custody/RECEIVING-PICIA/NATIVE-ACCEPTANCE.md`): specialist registered before dispatch; effect committed before original parent acknowledges; interrupted reopen reconciles original effect; handback received and attempt retired; distinct children with same display name in separate Work; namespace/tenant/grant isolation; negative stale-attempt/cancel/approval/revocation cases; genuine overlap evidence via the corrected `scripts/ant195-overlap.mjs` and authorized model routes.
+
+## WDI final-send dispatch seam (production transport wiring)
+
+Integrated evidence patch `8c7a99f9…` supplies `outputs/authoring.rs` `Binding::prepare`, `Prepared::verify_transport` (checks gateway, approved selection references/source/request digest, model, fitted body, capacity and returns receipt with `wire_body_sha256`) and `verify_body`. At `41d0385` `verify_transport` has no production call; `ask.rs` word_flow only calls `verify_attempt`.
+
+OpenCode final-send contract to wire in `ask.rs` `stream_round`/`stream_chat` for word/report workflows:
+
+1. Prepare `authoring::Binding` for the active word/document flow with the current chat/root/turn/gateway/model/system context and approved sources; keep it for the turn and recover/reconcile after restart without replay.
+2. Immediately before **every** actual `send_string` (including cutoff/retry attempts), serialize the exact fitted body and call `Prepared::verify_transport(&prepared, &serialized, gateway, capacity)`; refuse changed model, route/recipient, messages/source digest, cancelled turn, revoked grant/session, or wrong attempt.
+3. Attach the returned attempt receipt (`references`, `source_sha256`, `request_sha256`, `messages_sha256`, `wire_body_sha256`) to the `model_round` execution receipt with chat/turn/attempt/provider/model; never persist the serialized body; unknown result never repeats write effects.
+4. Keep retry and cancellation checks per attempt; no new provider, spending, destination or schedule authority. WDI supplies the remaining production dispatch wiring or acceptance; OpenCode is the sole native writer and will apply against the exact revision. WDI's outstanding items remain: production transport hookup, typed native Excel/Word/PowerPoint workflows and Work/Outputs companion navigation, final-request admission of approved research evidence, authoritative Work scheduler delivery/suppression and scheduled intelligence recovery, standalone evaluator modules.
+
+## Capacity, spend and overnight route contract (Model Operations)
+
+- `openrouter/free` explicit manual selection is PAIGE's preferred eligible overnight route after Sovereign schedule close; Auto remains Sovereign-only; no silent fallback, paid overage, new spending or credential/account changes. OpenCode Go stays paused by provider allowance (reset 2027-01-24 18:15 UTC) pending prepaid billing evidence integration and verified admission.
+- Model Operations supplies the qualified capacity envelope before S4 capacity-arbiter thresholds are enabled: Sovereign local concurrent slots or serialized queue behavior, explicit OpenRouter free pool rate/route limits, queue fairness policy, cost/spend guard, provider session isolation, and clock/error bounds for concurrent overlap measurement accepted by `scripts/ant195-overlap.mjs`.
+- Model Operations Go prepaid billing evidence patch `2bc1edc2…` is received and applied at 41d0385 (ask.rs + route_evidence.rs); actual live Go admission remains held by allowance and prepaid-only funding proof; do not add admin scope or copy keys.
+
+## Remaining S1–S5 dependencies (not a new gate)
+
+- S1: wire per-conversation turn lock and fresh `attempt` identity into `ask_send`/`ask_resume`, keeping short shared-store lock and same-chat idempotency.
+- S2: replace global single pending review with context/attempt-owned approvals and cancellation; map late events to attempt, not turn alone.
+- S3: per-context broker/project binding (remove reliance on single parked/active project for concurrent turns); child-specific grant/target for PICIA specialist attempts tied to parent Work.
+- S4: capacity arbiter from Model Operations envelope; mount Codex ConversationActivity only with validated per-conversation native snapshots; provider/session isolation; Go prepaid admission.
+- S5: durable attempt/effect journal + specialist binding above; recovery/native specialist walkthrough; exact-candidate qualification, independent review, installation and PAIGE-authored overlapping exercise (RC32+).
