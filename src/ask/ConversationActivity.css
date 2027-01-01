@@ -1,0 +1,28 @@
+.ask-conversation-activity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pd-space-1) var(--pd-space-2);
+  min-width: 0;
+  font-size: var(--pd-text-sm);
+  color: var(--pd-text);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.ask-conversation-activity .ask-activity-owner {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+}
+.ask-conversation-activity button {
+  white-space: normal;
+  min-height: 32px;
+  max-width: 100%;
+  height: auto;
+}
+.ask-conversation-activity button:focus-visible {
+  outline: 2px solid var(--pd-accent);
+  outline-offset: 2px;
+}

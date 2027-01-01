@@ -34,7 +34,7 @@ pub(crate) struct ExecutionSpan {
 
 impl ExecutionSpan {
     fn overlaps(&self, other: &ExecutionSpan) -> bool {
-        self.started_ms < other.finished_ms && other.started_ms < self.finished_ms
+        self.started_ms.max(other.started_ms) < self.finished_ms.min(other.finished_ms)
     }
 }
 
@@ -55,6 +55,16 @@ pub(crate) struct Receipt {
     pub outcome: String,
 }
 
+// Workers observe cancellation. Only the registry can request it.
+#[derive(Clone, Debug)]
+pub(crate) struct CancellationWatch(Arc<AtomicBool>);
+
+impl CancellationWatch {
+    pub(crate) fn load(&self, order: Ordering) -> bool {
+        self.0.load(order)
+    }
+}
+
 struct Context {
     scope: ScopeIdentity,
     cancel: Arc<AtomicBool>,
@@ -70,7 +80,7 @@ pub(crate) struct ExecutionRegistry {
 }
 
 impl ExecutionRegistry {
-    pub(crate) fn begin(&mut self, scope: ScopeIdentity) -> Result<Arc<AtomicBool>, String> {
+    pub(crate) fn begin(&mut self, scope: ScopeIdentity) -> Result<CancellationWatch, String> {
         if scope.chat.trim().is_empty() || scope.turn.trim().is_empty() {
             return Err("Conversation and turn identities are required.".into());
         }
@@ -85,7 +95,7 @@ impl ExecutionRegistry {
         self.contexts.insert((scope.chat.clone(), scope.turn.clone()), Context {
             scope, cancel: cancel.clone(), spans: Vec::new(), receipts: Vec::new(),
         });
-        Ok(cancel)
+        Ok(CancellationWatch(cancel))
     }
 
     fn find(&self, chat: &str, turn: &str) -> Result<&Context, String> {
@@ -121,12 +131,21 @@ impl ExecutionRegistry {
         Ok(&self.find(chat, turn)?.receipts)
     }
 
+    // Historical scopes remain inspectable. Only the live owner may accept controls.
+    fn live_control(&self, chat: &str, turn: &str) -> Result<&Context, String> {
+        let context = self.find(chat, turn)?;
+        if self.active_turn(chat) != Some(turn) || context.cancel.load(Ordering::SeqCst) {
+            return Err("This turn has stopped or is no longer active.".into());
+        }
+        Ok(context)
+    }
+
     pub(crate) fn register_approval(&mut self, ticket: ApprovalTicket) -> Result<(), String> {
         if ticket.chat.trim().is_empty() || ticket.turn.trim().is_empty() || ticket.request.trim().is_empty()
             || ticket.effect_digest.trim().is_empty() {
             return Err("Approval ownership fields are required.".into());
         }
-        self.find(&ticket.chat, &ticket.turn)?;
+        self.live_control(&ticket.chat, &ticket.turn)?;
         let key = (ticket.chat.clone(), ticket.turn.clone(), ticket.request.clone());
         if self.approvals.contains_key(&key) {
             return Err("Approval request identity was already used.".into());
@@ -136,6 +155,7 @@ impl ExecutionRegistry {
     }
 
     pub(crate) fn open_approval(&mut self, chat: &str, turn: &str, request: &str, effect_digest: &str) -> Result<(), String> {
+        self.live_control(chat, turn)?;
         let ticket = self.approvals.get(&(chat.to_string(), turn.to_string(), request.to_string()))
             .ok_or("Approval request does not belong to this execution context.")?;
         if ticket.chat != chat || ticket.turn != turn || ticket.effect_digest != effect_digest {
@@ -145,6 +165,10 @@ impl ExecutionRegistry {
     }
 
     pub(crate) fn cancel(&mut self, chat: &str, turn: &str) -> Result<(), String> {
+        // Keep repeated cancellation idempotent while the worker drains.
+        if self.active_turn(chat) != Some(turn) {
+            return Err("This turn is no longer active.".into());
+        }
         let context = self.find(chat, turn)?;
         context.cancel.store(true, Ordering::SeqCst);
         Ok(())
@@ -266,5 +290,130 @@ mod tests {
         fn enter_open(&mut self, key: (&str, &str, &str, &str)) -> Result<(), String> {
             self.open_approval(key.0, key.1, key.2, key.3)
         }
+    }
+}
+
+#[cfg(test)]
+mod continuity_102 {
+    use super::*;
+
+    fn begin(r: &mut ExecutionRegistry, chat: &str, turn: &str) -> impl Fn() -> bool + use<> {
+        let watch = r.begin(ScopeIdentity {
+            chat: chat.into(), turn: turn.into(), workspace: format!("workspace-{chat}"),
+            grant_epoch: format!("grant-{turn}"), mode: "build".into(), selection: "explicit".into(),
+            provider: "fixture".into(), model: "fixture".into(), session: format!("session-{chat}"),
+        }).unwrap();
+        move || watch.load(Ordering::SeqCst)
+    }
+
+    fn ticket(chat: &str, turn: &str, id: &str) -> ApprovalTicket {
+        ApprovalTicket { chat: chat.into(), turn: turn.into(), request: id.into(),
+            effect_digest: format!("action-{chat}-{turn}") }
+    }
+
+    #[test]
+    fn stop_signal_survives_drain_and_never_marks_successor() {
+        let mut r = ExecutionRegistry::default();
+        let watch = begin(&mut r,"a","1");
+        assert!(!watch());
+        r.cancel("a","1").unwrap();
+        r.cancel("a","1").unwrap();
+        r.finish("a","1").unwrap();
+        let next = begin(&mut r,"a","2");
+        assert!(watch());
+        assert!(!next());
+    }
+
+    fn pair() -> ExecutionRegistry {
+        let mut r = ExecutionRegistry::default();
+        for chat in ["a","b"] {
+            let _ = begin(&mut r,chat,"1");
+            r.register_approval(ticket(chat,"1","req")).unwrap();
+        }
+        r
+    }
+
+    #[test]
+    fn cancelled_cannot_reopen_but_neighbor_can() {
+        let mut r = pair();
+        r.cancel("a","1").unwrap();
+        assert!(r.open_approval("a","1","req","action-a-1").is_err());
+        r.open_approval("b","1","req","action-b-1").unwrap();
+    }
+
+    #[test]
+    fn stopped_worker_cannot_request_another_approval() {
+        let mut r = ExecutionRegistry::default();
+        let stopped = begin(&mut r,"a","1");
+        r.cancel("a","1").unwrap();
+        assert!(stopped());
+        assert!(r.register_approval(ticket("a","1","late")).is_err());
+    }
+
+    #[test]
+    fn finished_cannot_request_approval() {
+        let mut r = pair();
+        r.finish("a","1").unwrap();
+        assert!(r.register_approval(ticket("a","1","late")).is_err());
+    }
+
+    #[test]
+    fn finished_cannot_reopen_after_successor_starts() {
+        let mut r = pair();
+        r.finish("a","1").unwrap();
+        let _ = begin(&mut r,"a","2");
+        r.register_approval(ticket("a","2","req")).unwrap();
+        assert!(r.open_approval("a","1","req","action-a-1").is_err());
+        assert!(r.open_approval("a","2","req","action-a-1").is_err());
+        r.open_approval("a","2","req","action-a-2").unwrap();
+    }
+
+    #[test]
+    fn old_cancel_is_rejected_after_handoff() {
+        let mut r = pair();
+        r.finish("a","1").unwrap();
+        let next = begin(&mut r,"a","2");
+        assert!(r.cancel("a","1").is_err());
+        assert!(!r.is_cancelled("a","1").unwrap());
+        assert!(!next());
+        assert_eq!(r.active_turn("a"),Some("2"));
+    }
+
+    #[test]
+    fn preserve_scoped_history_during_cancellation_and_recovery() {
+        let mut r = pair();
+        r.cancel("a","1").unwrap();
+        r.record_receipt("a","1",Receipt {chat:"a".into(),turn:"1".into(),route:"fixture".into(),
+            tool:"read".into(),outcome:"stopped".into()}).unwrap();
+        r.finish("a","1").unwrap();
+        let _ = begin(&mut r,"a","2");
+        assert_eq!(r.receipts("a","1").unwrap()[0].outcome,"stopped");
+        assert!(r.receipts("a","2").unwrap().is_empty());
+        assert!(r.receipts("b","1").unwrap().is_empty());
+        assert_ne!(r.scope("a","1").unwrap().grant_epoch,r.scope("a","2").unwrap().grant_epoch);
+    }
+
+    fn intersects(a:(i64,i64), b:(i64,i64)) -> bool {
+        let mut r = pair();
+        for (chat,(started_ms,finished_ms)) in [("a",a),("b",b)] {
+            r.record_span(chat,"1",ExecutionSpan{kind:"model".into(),name:"fixture".into(),
+                started_ms,finished_ms}).unwrap();
+        }
+        r.has_overlapping_execution(("a","1"),("b","1")).unwrap()
+    }
+
+    #[test]
+    fn zero_duration_inside_larger_span_is_not_overlap() {
+        assert!(!intersects((1,7),(3,3)));
+        assert!(!intersects((3,3),(1,7)));
+    }
+
+    #[test]
+    fn only_positive_intersection_counts() {
+        assert!(!intersects((0,3),(3,6)));
+        assert!(!intersects((0,3),(7,9)));
+        assert!(intersects((0,3),(2,6)));
+        assert!(intersects((0,8),(2,6)));
+        assert!(intersects((0,8),(0,8)));
     }
 }

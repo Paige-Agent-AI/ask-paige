@@ -17,8 +17,67 @@ pub(crate) struct RoundEvidence {
     pub completion_tokens: Option<u64>,
     pub cached_prompt_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opencode_go_billing: Option<OpenCodeGoBilling>,
+    #[serde(skip)]
+    opencode_go_usage_seen: bool,
     pub finish_reason: Option<String>,
     pub returned_tool_calls: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum OpenCodeBillingSource {
+    Free,
+    Balance,
+    Go,
+    GoPlus,
+    Byok,
+}
+
+#[derive(PartialEq, Serialize)]
+struct OpenCodeGoBilling {
+    source: OpenCodeBillingSource,
+    reported_cost_usd: f64,
+    list_cost_usd: Option<f64>,
+    allowance_usd: Option<f64>,
+    estimated: bool,
+}
+
+impl OpenCodeGoBilling {
+    fn from_usage(usage: &Value) -> Option<Self> {
+        let opencode = usage.get("opencode")?;
+        let source = match opencode["billing_source"].as_str()? {
+            "free" => OpenCodeBillingSource::Free,
+            "balance" => OpenCodeBillingSource::Balance,
+            "go" => OpenCodeBillingSource::Go,
+            "go-plus" => OpenCodeBillingSource::GoPlus,
+            "byok" => OpenCodeBillingSource::Byok,
+            _ => return None,
+        };
+        let reported_cost_usd = nonnegative_usd(&usage["cost"])?;
+        let estimated = match opencode.get("estimated") {
+            None => false,
+            Some(value) => value.as_bool()?,
+        };
+        if (estimated && source != OpenCodeBillingSource::Byok)
+            || (matches!(source, OpenCodeBillingSource::Free | OpenCodeBillingSource::Go | OpenCodeBillingSource::GoPlus)
+                && reported_cost_usd != 0.0)
+        {
+            return None;
+        }
+        Some(Self {
+            source,
+            reported_cost_usd,
+            list_cost_usd: nonnegative_usd(&opencode["list_cost"]),
+            allowance_usd: nonnegative_usd(&opencode["allowance"]),
+            estimated,
+        })
+    }
+}
+
+fn nonnegative_usd(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|amount| amount.is_finite() && *amount >= 0.0)
 }
 
 fn label(value: Option<&str>) -> Option<String> {
@@ -50,6 +109,24 @@ impl RoundEvidence {
         }
     }
 
+    // Call only for the authenticated OpenCode Go response. This receipt records
+    // the reported result of a request and does not grant spending authority.
+    pub(crate) fn observe_opencode_go_usage(&mut self, chunk: &Value) {
+        let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) else {
+            return;
+        };
+        if !chunk["choices"].as_array().is_some_and(Vec::is_empty) {
+            return;
+        }
+        let billing = OpenCodeGoBilling::from_usage(usage);
+        if !self.opencode_go_usage_seen {
+            self.opencode_go_billing = billing;
+        } else if self.opencode_go_billing != billing {
+            self.opencode_go_billing = None;
+        }
+        self.opencode_go_usage_seen = true;
+    }
+
     pub(crate) fn observe(&mut self, chunk: &Value, started: Instant) {
         if self.request_id.is_none() { self.request_id = label(chunk["id"].as_str()); }
         if self.reported_model.is_none() { self.reported_model = label(chunk["model"].as_str()); }
@@ -77,6 +154,68 @@ impl RoundEvidence {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn open_code_go_reports_included_and_prepaid_usage_separately() {
+        let mut included = RoundEvidence::default();
+        included.observe_opencode_go_usage(&json!({"choices": [], "usage": {
+            "cost": 0.0, "opencode": {"billing_source": "go-plus", "list_cost": 0.012, "allowance": 0.024}
+        }}));
+        let included = serde_json::to_value(&included).unwrap();
+        let included = &included["opencode_go_billing"];
+        assert_eq!(included["source"], "go-plus");
+        assert_eq!(included["reported_cost_usd"], 0.0);
+        assert_eq!(included["allowance_usd"], 0.024);
+
+        let mut prepaid = RoundEvidence::default();
+        prepaid.observe_opencode_go_usage(&json!({"choices": [], "usage": {
+            "cost": 0.012, "opencode": {"billing_source": "balance", "list_cost": 0.012}
+        }}));
+        let prepaid = serde_json::to_value(&prepaid).unwrap();
+        let prepaid = &prepaid["opencode_go_billing"];
+        assert_eq!(prepaid["source"], "balance");
+        assert_eq!(prepaid["reported_cost_usd"], 0.012);
+        assert!(prepaid["allowance_usd"].is_null());
+    }
+
+    #[test]
+    fn open_code_go_does_not_infer_billing_source_or_zero_cost() {
+        let valid = json!({"choices": [], "usage": {
+            "cost": 0.012, "opencode": {"billing_source": "balance"}
+        }});
+        let mut other_route = RoundEvidence::default();
+        other_route.observe(&valid, Instant::now());
+        assert!(other_route.opencode_go_billing.is_none());
+
+        let mut go = RoundEvidence::default();
+        go.observe_opencode_go_usage(&json!({"choices": [{"finish_reason":"stop"}], "usage": valid["usage"]}));
+        assert!(go.opencode_go_billing.is_none());
+
+        for usage in [
+            json!({"opencode": {"billing_source":"balance"}}),
+            json!({"cost":-0.012,"opencode": {"billing_source":"balance"}}),
+            json!({"cost":0.012,"opencode": {"billing_source":"free"}}),
+            json!({"cost":0.012,"opencode": {"billing_source":"balance","estimated":true}}),
+            json!({"cost":0,"opencode": {"billing_source":"unrecognized"}}),
+        ] {
+            let mut receipt = RoundEvidence::default();
+            receipt.observe_opencode_go_usage(&json!({"choices": [], "usage": usage}));
+            assert!(serde_json::to_value(&receipt).unwrap().get("opencode_go_billing").is_none());
+        }
+    }
+
+    #[test]
+    fn open_code_go_conflicting_terminal_usage_remains_unverified() {
+        let original = json!({"choices": [], "usage": {"cost": 0, "opencode": {"billing_source": "go"}}});
+        let conflict = json!({"choices": [], "usage": {"cost": 0.012, "opencode": {"billing_source": "balance"}}});
+        let mut receipt = RoundEvidence::default();
+        receipt.observe_opencode_go_usage(&original);
+        receipt.observe_opencode_go_usage(&original);
+        assert_eq!(serde_json::to_value(&receipt).unwrap()["opencode_go_billing"]["source"], "go");
+        receipt.observe_opencode_go_usage(&conflict);
+        receipt.observe_opencode_go_usage(&original);
+        assert!(receipt.opencode_go_billing.is_none());
+    }
 
     #[test]
     fn records_actual_output_and_ignores_unknown_header_fields() {
