@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {projectActivity as project, composerState, stillCurrent} from "./conversationActivity.ts";
+import * as activity from "./conversationActivity.ts";
 const a=Object.freeze({tenant:"org",actor:"owner",chat_id:"a",turn_id:"turn",attempt:"1",work_id:"work",
   workspace:"project-a",grant:"epoch-1",mode:"build",pin:"auto",route:"sovereign",model:"model",session:"s"});
 const b={...a,chat_id:"b",turn_id:"turn-b",workspace:"project-b",grant:"epoch-b"};
@@ -95,4 +96,56 @@ test("known idle chat requires only trusted tenant, actor and chat; no fictional
   for(const field of Object.keys(chat)) assert.equal(composerState({...chat,[field]:""},null).needsTurnResolution,true);
   assert.equal(composerState(chat,undefined).needsTurnResolution,true);
   assert.equal(composerState(chat,request(a,"complete")).needsTurnResolution,true);
+});
+
+const list = (key, snapshot) => activity.projectConversationListActivity(key, snapshot);
+const executing = {key:a,id:"dispatch",kind:"model"};
+const verifiedResult = {key:a,id:"output-receipt",sha256:"a".repeat(64)};
+
+test("compact Working status requires real dispatch for the exact conversation", () => {
+  const active = request(a,"active");
+  assert.equal(list(a,active),null);
+  assert.equal(list(a,{...active,executing:{...executing,kind:"queued"}}),null);
+  assert.deepEqual(list(a,{...active,executing}),{label:"Working"});
+  assert.deepEqual(list(a,{...active,executing:{...executing,kind:"tool"}}),{label:"Working"});
+  assert.equal(list(b,{...active,executing}),null);
+  for (const field of Object.keys(a)) {
+    const key = {...a,[field]:"other"};
+    assert.equal(list(a,{...active,executing:{...executing,key}}),null);
+  }
+});
+
+test("queued, waiting, failed or interrupted work cannot appear Working", () => {
+  for (const phase of ["queued","waiting","approval","stopping","interrupted","recovering","paused","cancelled","complete","failed"]) {
+    const snapshot = {...request(a,phase),executing};
+    assert.equal(list(a,snapshot)?.label,phase === "approval" ? "Needs approval" : undefined);
+  }
+  assert.equal(list(a,{...request(a),ticket:{key:b,id:"review"},executing}),null);
+});
+
+test("Result ready requires an openable verified result, not an arbitrary evidence receipt", () => {
+  const complete = request(a,"complete");
+  assert.equal(list(a,complete),null);
+  for (const result of [{...verifiedResult,sha256:"truncated"},{...verifiedResult,sha256:1234},
+    {...verifiedResult,id:""},{...verifiedResult,key:{...a,attempt:"older"}},{...verifiedResult,key:b}]) {
+    assert.equal(list(a,{...complete,verifiedResult:result}),null);
+  }
+  assert.equal(list(a,{...request(a,"failed"),verifiedResult}),null);
+  const view = list(a,{...complete,verifiedResult});
+  assert.equal(view.label,"Result ready");
+  assert.deepEqual(view.result,{key:a,revision:complete.revision,id:verifiedResult.id,sha256:verifiedResult.sha256});
+});
+
+test("opening rechecks the exact available result, including replacement and digest", () => {
+  const snapshot = {...request(a,"complete"),verifiedResult};
+  const intent = list(a,snapshot).result;
+  const current = (candidate) => activity.isCurrentConversationResult(intent,candidate);
+  assert.equal(current(snapshot),true);
+  assert.equal(current(undefined),false);
+  assert.equal(current({...snapshot,revision:9}),false);
+  assert.equal(current({...snapshot,verifiedResult:{...verifiedResult,id:"replacement"}}),false);
+  assert.equal(current({...snapshot,verifiedResult:{...verifiedResult,sha256:"b".repeat(64)}}),false);
+  assert.equal(current({...snapshot,verifiedResult:undefined}),false);
+  const key = {...a,attempt:"resumed"};
+  assert.equal(current({...snapshot,key,verifiedResult:{...verifiedResult,key}}),false);
 });

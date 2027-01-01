@@ -65,7 +65,16 @@ export interface ModelSelection {
   considered: number;
 }
 
+export interface OpenRouterListedModel {
+  id: string;
+  input_modalities: string[];
+  output_modalities: string[];
+  prompt_usd_per_token: string | null;
+  completion_usd_per_token: string | null;
+}
+
 export interface AskStatus {
+  openrouter_discovery?: OpenRouterListedModel[];
   gateways: GatewayHealth[];
   catalog: ModelCandidate[];
   selection: string;

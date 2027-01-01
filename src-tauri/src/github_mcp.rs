@@ -9,7 +9,7 @@ use crate::connected_tools::Service;
 
 const EXECUTABLE_SHA256: &str = "38c58845e150f609d4fcd122bb8ef3c6ee5f8d5d869d69c00267e1638cadae9c";
 
-pub(crate) fn command(app: &AppHandle) -> Result<Command, String> {
+pub(crate) fn command(app: &AppHandle, use_pat: bool) -> Result<Command, String> {
     let resource_dir = app
         .path()
         .resource_dir()
@@ -44,6 +44,13 @@ pub(crate) fn command(app: &AppHandle) -> Result<Command, String> {
         .env_clear()
         .current_dir(resource_dir)
         .creation_flags(0x08000000);
+    if use_pat {
+        let token = crate::secrets::GatewayConfig::load().github_pat()
+            .map_err(|_| "The saved GitHub token could not be read.".to_string())?
+            .filter(|token| !token.trim().is_empty())
+            .ok_or("Connect a GitHub personal access token in Models & Connections.")?;
+        command.env("GITHUB_PERSONAL_ACCESS_TOKEN", token);
+    }
     for name in [
         "SystemRoot",
         "WINDIR",

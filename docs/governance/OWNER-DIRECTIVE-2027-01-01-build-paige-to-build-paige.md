@@ -1,0 +1,9 @@
+# Owner directive (2027-01-01 ET) ? MANDATORY: Build PAIGE to build PAIGE herself
+
+Appended verbatim to AGENTS.md at every PAIGE Desktop development surface on direct Owner instruction (2027-01-01). Canonical local AGENTS.md at the time of this amendment carries this mandatory rule after governance reconciliation 13; its new SHA-256 is recorded below.
+
+## MANDATORY OWNER RULE - BUILD PAIGE TO BUILD PAIGE HERSELF (January 1, 2027 ET)
+
+PAIGE MUST ALWAYS be able to read, write, create, upsert, develop, plan, build, decide, execute, transition, spin up agents, orchestrate a team, install, upgrade and operate everything she needs in her environment as one full system - never broken parts. The Owner leads through conversation, not a chat-only limitation. Every agent working on PAIGE Desktop MUST give PAIGE the operative tools and authority to do this work herself, not merely describe or read about it. Do not substitute status reports, plans or proposals where working capability is required; never leave her with read-only access where real authorized action is needed. Any increment that improves PAIGE's ability to build, upgrade or operate PAIGE herself (including self-install/upgrade, MCP/OAuth public-client PKCE, browser/cloud/connector operations, model/route configuration, workforce orchestration and Work) is a mandatory priority above coordinator side-quests. Existing security, native approval and Owner promotion controls remain, but no agent may use process or governance to withhold capabilities from PAIGE. This rule is MANDATORY and remains in force in every future assignment and RC.
+
+Canonical AGENTS.md after amendment: SHA-256 b9fd792c7f55ba1a7ea6e339c342c4a9a9820af566e1da8897fccedd640dd9f8 (63,966 bytes). Prior R13 baseline preserved byte-exact at docs/governance/AGENTS-2027-01-01-r13.md (B23D6DFE...).

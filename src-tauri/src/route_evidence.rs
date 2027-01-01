@@ -103,13 +103,8 @@ fn label(value: Option<&str>) -> Option<String> {
 }
 
 impl RoundEvidence {
-    pub(crate) fn read_headers(&mut self, response: &ureq::Response, omniroute: bool) {
-        self.http_status = Some(response.status());
-        if !omniroute { return; }
-        self.request_id = label(response.header("X-OmniRoute-Request-Id"));
-        self.reported_model = label(response.header("X-OmniRoute-Model"));
-        self.provider = label(response.header("X-OmniRoute-Provider"));
-        self.decision(response.header("X-OmniRoute-Decision"));
+    pub(crate) fn read_headers(&mut self, _response: &ureq::Response) {
+        // Provider-specific relay headers were retired with OmniRoute (R12).
     }
 
     fn decision(&mut self, value: Option<&str>) {

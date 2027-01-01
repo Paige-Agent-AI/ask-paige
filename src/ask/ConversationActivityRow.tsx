@@ -1,6 +1,6 @@
 import { Button } from "../components/Button";
-import { projectActivity, stillCurrent } from "./conversationActivity";
-import type { Scope, Activity, Intent } from "./conversationActivity";
+import { isCurrentConversationResult, projectActivity, stillCurrent } from "./conversationActivity";
+import type { Scope, Activity, Intent, ResultIntent } from "./conversationActivity";
 import "./ConversationActivity.css";
 
 type Props = {
@@ -13,6 +13,20 @@ type Props = {
   onReviewRequest: (intent: Intent) => void;
   onStale: (scope: Scope) => void;
 };
+
+type ListResultProps = Pick<Props, "title" | "latest" | "onStale"> & {
+  result: ResultIntent;
+  onOpenResult: (result: ResultIntent) => void;
+};
+
+// A sibling of the chat navigation button. Opening never changes Work state.
+export function ConversationListResult(p: ListResultProps) {
+  return <Button type="button" variant="ghost" size="sm" aria-label={"Open result — " + p.title}
+    onClick={() => {
+      if (isCurrentConversationResult(p.result, p.latest(p.result.key))) p.onOpenResult(p.result);
+      else p.onStale(p.result.key);
+    }}>Open result</Button>;
+}
 
 // Mount outside the chat navigation button. Requests open the existing review,
 // evidence, stop or recovery surface. No tool, grant, approval or retry here.

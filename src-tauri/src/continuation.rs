@@ -188,7 +188,7 @@ fn model_web_result_receipt(name: &str, outcome: &str, details: &str) -> bool {
 pub(crate) fn web_exchange(events: &[&crate::chats::ExecutionEvent], route: &str) -> bool {
     let tool=match route {
         crate::web_search::READ_ROUTE=>crate::web_search::READ_TOOL,
-        crate::web_search::ROUTE=>"web_search",
+        crate::web_search::ROUTE | crate::web_search::LEGACY_SEARCH_ROUTE=>"web_search",
         _=>return false,
     };
     matches!(events,[read,end] if read.kind=="tool" && read.tool==tool && matches!(read.outcome.as_str(),"ok"|"error")

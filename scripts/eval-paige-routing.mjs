@@ -47,9 +47,9 @@ function summary(recordFile, turn, expectedModel) {
   const events = chat.execution.filter((event) => event.turn_id === turn);
   const modelRounds = events.filter((event) => event.tool === "model_round");
   const selected = events.find((event) => event.tool === "select_model");
-  const routeMatched = selected?.gateway === "omniroute" && selected.model === expectedModel &&
+  const routeMatched = selected?.gateway === "openrouter-direct" && selected.model === expectedModel &&
     modelRounds.length > 0 && modelRounds.every((event) =>
-      event.gateway === "omniroute" && event.model === expectedModel);
+      event.gateway === "openrouter-direct" && event.model === expectedModel);
   const attempts = modelRounds.map((event) => ({
     ...details(event), route: event.gateway, requested_model: event.model, outcome: event.outcome,
   }));
@@ -140,7 +140,7 @@ export function assessDiscovery(key, document, turn, gateway, model) {
 }
 
 function discoveryTrace(key, document, turn, gateway, model, pairedModes) {
-  if (!turn || !model || !["sovereign","omniroute","openrouter-direct","opencode-go","magnitude","test-harness"].includes(gateway))
+  if (!turn || !model || !["sovereign","openrouter-direct","opencode-go","test-harness"].includes(gateway))
     throw Error("Name the exact turn, gateway and model.");
   const source = discoverySource(key.code,key.variant);
   if (!path.isAbsolute(key.project) || !/^z-orders\/[a-f0-9]{24}\.txt$/.test(key.target) ||
@@ -254,7 +254,7 @@ const references = {
 };
 
 export function assessComparison(document, turn, gateway, model) {
-  if (!turn || !model || !["sovereign","omniroute","openrouter-direct","opencode-go","magnitude","test-harness"].includes(gateway))
+  if (!turn || !model || !["sovereign","openrouter-direct","opencode-go","test-harness"].includes(gateway))
     throw Error("Name the exact turn, gateway and model.");
   const chats = document.chats.filter(c => c.messages.some(m => m.turn_id === turn));
   if (chats.length !== 1) throw Error("A unique saved turn is required.");

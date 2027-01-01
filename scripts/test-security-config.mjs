@@ -125,8 +125,6 @@ const allowed = new Set([
   "allow-ask-cancel",
   "allow-ask-open-confirmation",
   "allow-ask-receipts",
-  "allow-ask-connect-omniroute",
-  "allow-ask-disconnect-omniroute",
   "allow-chat-list",
   "allow-chat-search",
   "allow-chat-new",
@@ -154,6 +152,7 @@ const allowed = new Set([
   "allow-mcp-paige-oauth",
   "allow-mcp-paige-operator-login",
   "allow-mcp-github-oauth",
+  "allow-mcp-github-pat",
   "allow-mcp-oauth-cancel",
   "allow-mcp-connect",
   "allow-mcp-disconnect",
@@ -213,6 +212,7 @@ check("Provider OAuth uses local sign-in and cancel commands", [
   ["mcp_paige_oauth", "mcp"],
   ["mcp_paige_operator_login", "provider_oauth"],
   ["mcp_github_oauth", "mcp"],
+  ["mcp_github_pat", "mcp"],
   ["mcp_oauth_cancel", "provider_oauth"],
 ].every(([command, module]) =>
   perms.includes("allow-" + command.replaceAll("_", "-")) &&

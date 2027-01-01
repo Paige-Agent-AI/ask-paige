@@ -4,19 +4,15 @@ import { ChevronRightIcon } from "../components/Icons";
 import { gatewayStateLabels, type AskStatus, type ModelCandidate } from "../types/ask";
 
 const gatewayNames: Record<string, string> = {
-  omniroute: "OmniRoute",
   "openrouter-direct": "OpenRouter",
   "opencode-go": "OpenCode Go",
   sovereign: "PAIGE Sovereign",
-  magnitude: "PAIGE Native",
   "test-harness": "Test gateway",
 };
 
 const routeLabels: Record<string, string> = {
-  "omniroute::auto/best-free": "OmniRoute · Free Models Auto",
   "openrouter-direct::openrouter/auto": "OpenRouter · Auto",
   "openrouter-direct::openrouter/free": "OpenRouter · Free",
-  "magnitude::hf:unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf": "PAIGE Native · Essential 0.8B",
 };
 
 // Display only. Keep the exact catalog ID for selection, search and receipts.
@@ -125,7 +121,7 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
 
   const ready = new Set(status?.gateways.filter((gateway) => gateway.reachable && gateway.authenticated)
     .map((gateway) => gateway.gateway));
-  const catalog = new Map(status?.catalog.filter((model) => model.id.trim() && model.gateway !== 'omniroute' && ready.has(model.gateway))
+  const catalog = new Map(status?.catalog.filter((model) => model.id.trim() && ready.has(model.gateway))
     .map((model) => [modelKey(model), model]));
   const gateway = choice?.includes("::") ? choice.split("::", 1)[0] : null;
   const selectedLabel = gateway && choice && !(choice in routeLabels)
@@ -133,6 +129,12 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
     : modelLabel(choice);
   const terms = query.trim().toLowerCase().split(/\s+/);
   const matchesQuery = (value: string) => terms.every((term) => value.toLowerCase().includes(term));
+  const openRouterListing = new Map(
+    (ready.has("openrouter-direct") ? status?.openrouter_discovery ?? [] : [])
+      .map(model => [model.id, model]),
+  );
+  const listedOnly = [...openRouterListing.values()].filter(model =>
+    !catalog.has("openrouter-direct::" + model.id) && matchesQuery(model.id + " OpenRouter"));
   const matches = [...catalog].filter(([key, model]) =>
     matchesQuery(`${modelLabel(key)} ${model.id} ${model.gateway} ${gatewayNames[model.gateway] ?? model.gateway}`));
   const showPaigeAuto = matchesQuery("PAIGE Auto");
@@ -153,8 +155,8 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
     : refreshFailed ? "Couldn’t check models. Try Refresh models again."
     : onRefresh && !status ? "Checking model status…"
     : goNotice ? goNotice
-    : onRefresh && !catalog.size ? "No models available. Refresh models or check Models & Connections."
-    : !showPaigeAuto && !matches.length ? "No models match your search." : "";
+    : onRefresh && !catalog.size && !listedOnly.length ? "No models available. Refresh models or check Models & Connections."
+    : !showPaigeAuto && !matches.length && !listedOnly.length ? "No models match your search." : "";
 
   function close() {
     setOpen(false);
@@ -226,13 +228,14 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
               <button key={key} type="button" disabled={checkingChoice(key)} aria-pressed={choice === key} onClick={() => pick(key)}>
                 <strong>{routeLabels[key]}</strong>
                 <small>{key === "openrouter-direct::openrouter/auto" ? "May use paid models"
-                  : key === "openrouter-direct::openrouter/free" ? "Free model pool"
-                  : key.startsWith("magnitude::") ? "On this computer · connected services off"
-                  : "OmniRoute routes within your configured pool"}</small>
+                  : "Free model pool"}</small>
               </button>
             ))}
             {models.map(([key, model]) => {
               const isGo = model.gateway === "opencode-go";
+              const media = model.gateway === "openrouter-direct"
+                ? openRouterListing.get(model.id)?.input_modalities.filter(value => value !== "text")
+                : undefined;
               const blocked = isGo && (!!go || !canPinGo);
               return (
                 <button key={key} type="button" disabled={checkingChoice(key) || blocked}
@@ -241,14 +244,25 @@ export function ModelPicker({ status, choice, disabled, onChange, onConnections,
                   <strong>{privateLabels[key] ?? model.id}</strong>
                   <small>{gatewayNames[model.gateway] ?? model.gateway}
                     {isGo ? " · " + (go?.label ?? "Plan · no project")
-                      : privateLabels[key] === "Qwen 3.8 27B" ? " · Chat and source review" : ""}</small>
+                      : privateLabels[key] === "Qwen 3.8 27B" ? " · Chat and source review" : ""}
+                    {!!media?.length && " · Provider lists " + media.join(", ") + " input"}</small>
+                </button>
+              );
+            })}
+            {listedOnly.map(model => {
+              const media = model.input_modalities.filter(value => value !== "text");
+              return (
+                <button key={"openrouter-listing:" + model.id} type="button" disabled>
+                  <strong>{model.id}</strong>
+                  <small>OpenRouter · No authorized chat route
+                    {!!media.length && " · Provider lists " + media.join(", ") + " input"}</small>
                 </button>
               );
             })}
           </div>
           {onConnections && <div className="ask-model-connections">
             {status?.gateways.length ? <dl aria-label="Connection status">
-              {status.gateways.filter(item => item.gateway !== "omniroute").map(item => <div key={item.gateway}>
+              {status.gateways.map(item => <div key={item.gateway}>
                 <dt>{gatewayNames[item.gateway] ?? item.label}</dt>
                 <dd>{item.gateway === "sovereign" ? privateChatStatus(status).label
                   : item.gateway === "opencode-go" && go ? go.label : gatewayStateLabels[item.state] ?? "Status unavailable"}</dd>

@@ -338,7 +338,9 @@ fn validate_git_read_root(state: &ProjectState, root: &str) -> Result<GitReadRoo
         let held = verified_workflow(grant, &canon)?;
         return Ok((canon, Some(held)));
     }
-    if !state.is_authorized(&canon) { return Err("project root is not authorized".into()); }
+    if !state.is_authorized(&canon) && !crate::scope::is_authorized_root(&canon, false) {
+        return Err("project root is not authorized".into());
+    }
     Ok((canon, None))
 }
 
@@ -510,7 +512,15 @@ fn validate_workflow_git_root(state: &ProjectState, root: &str) -> Result<GitRea
 fn read_worktree_identity(state: &ProjectState, root: &str, require_linked: bool) -> Result<WorktreeIdentity, String> {
     let (cwd, _held) = validate_workflow_git_root(state, root)
         .map_err(|error| format!("Authorize the project or worktree in Projects before continuing Engineering. {error}"))?;
-    let identity = run_workflow_git(&cwd, &[
+    read_worktree_identity_at(&cwd, require_linked)
+}
+
+/// Build the identity for a root whose live broker read+write grant was already
+/// verified. Computer Access grants live in the unified scope registry rather
+/// than the legacy Projects registry, so Engineering must not demand a second
+/// legacy grant for the same Owner-authorized folder.
+fn read_worktree_identity_at(cwd: &std::path::Path, require_linked: bool) -> Result<WorktreeIdentity, String> {
+    let identity = run_workflow_git(cwd, &[
         "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "HEAD",
     ])?;
     let fields: Vec<_> = identity.lines().collect();
@@ -558,7 +568,10 @@ pub(crate) fn workflow_project_identity(
     let state_authorized = state.grants.values()
         .any(|grant| !grant.revoked && grant.root.eq_ignore_ascii_case(&display))
         || state.is_authorized(&canon);
-    if !state_authorized && !broker_authorized {
+    // The unified Owner scope registry is the live authority for Computer
+    // Access folders too. Its write capability is what Engineering requires.
+    let scope_authorized = crate::scope::is_authorized_root(&canon, true);
+    if !state_authorized && !scope_authorized && !broker_authorized {
         return Err("Authorize the project or worktree in Projects before continuing Engineering. Project root is not authorized.".into());
     }
     if !canon.is_dir() {
@@ -574,10 +587,16 @@ pub(crate) fn workflow_project_identity(
         // ordinary file edits, but Git tools require the verified repository root.
         return Ok(None);
     }
-    if !state_authorized {
+    if !state_authorized && !scope_authorized && !broker_authorized {
         return Err("Authorize the project or worktree in Projects before continuing Engineering. Project root is not authorized.".into());
     }
-    Ok(Some(read_worktree_identity(state, root, false)?))
+    if state_authorized || scope_authorized {
+        Ok(Some(read_worktree_identity(state, root, false)?))
+    } else {
+        // broker_authorized was verified by the caller through the live broker
+        // write grant; identity is computed from the canonical authorized root.
+        Ok(Some(read_worktree_identity_at(&canon, false)?))
+    }
 }
 
 
@@ -954,6 +973,11 @@ pub fn project_grant(
 }
 
 #[cfg(test)]
+#[cfg(test)]
+pub(crate) fn empty_fixture() -> ProjectState {
+    ProjectState { grants: HashMap::new(), next_id: 1, store_unsupported: false }
+}
+
 pub(crate) fn inspection_fixture(root: &str) -> ProjectState {
     let mut state=ProjectState {grants:HashMap::new(),next_id:1,store_unsupported:false};
     register_project(&mut state,"source fixture".into(),root.to_owned(),None);

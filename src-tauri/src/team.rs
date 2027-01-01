@@ -147,6 +147,72 @@ pub(crate) struct DesktopHandoff {
     supporting_read_link: Option<SupportingReadLink>,
 }
 
+/// Pending or future-status prose is not a usable supporting deliverable. The
+/// check works on complete clauses (not a length cutoff or an unscoped keyword):
+/// a completed report may legitimately describe exceptions such as incomplete
+/// entries, while a promise to send/provide work later must keep the
+/// assignment unresolved for review.
+fn pending_support_reply(lower: &str) -> bool {
+    const PENDING_PHRASES: &[&str] = &[
+        "still checking", "still working", "still in progress", "still reviewing",
+        "still looking", "still analyzing", "still analysing", "currently checking",
+        "currently working", "currently reviewing", "working on it",
+        "not done yet", "not ready yet", "not finished yet",
+        "no deliverable yet", "no result yet",
+        "will send", "will provide", "will share", "will deliver", "will finish",
+        "will complete", "will return", "will report", "will update", "will follow up",
+        "will get back", "will prepare", "will check", "will review", "will investigate",
+        "going to send", "going to provide", "going to complete", "going to finish",
+        "going to review", "going to check",
+        "unable to complete", "cannot complete", "can't complete", "could not complete",
+        "couldn't complete", "have not completed", "haven't completed", "have not finished",
+        "haven't finished", "did not finish", "didn't finish", "did not complete",
+    ];
+    let clauses: Vec<String> = lower
+        .split(|c: char| matches!(c, '.' | '!' | '?' | '\n' | ';'))
+        .map(|clause| clause.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|clause| !clause.is_empty())
+        .collect();
+    if clauses.is_empty() {
+        return true;
+    }
+    clauses.iter().any(|clause| {
+        let clause = clause.as_str();
+        if PENDING_PHRASES.iter().any(|phrase| clause.contains(phrase)) {
+            return true;
+        }
+        let self_unfinished = clause.starts_with("i have not ")
+            || clause.starts_with("i haven't ")
+            || clause.starts_with("i did not ")
+            || clause.starts_with("i didn't ")
+            || clause.starts_with("i cannot ")
+            || clause.starts_with("i can't ")
+            || clause.starts_with("i could not ")
+            || clause.starts_with("i couldn't ")
+            || clause.starts_with("i was unable ")
+            || clause.starts_with("i am unable ");
+        if !self_unfinished {
+            return false;
+        }
+        // "I did not find any errors in the 18 entries" is a completed
+        // negative finding; "I did not finish the review" is pending.
+        const RESULT_VERBS: &[&str] = &[
+            "find", "found", "see", "saw", "observe", "observed", "detect", "detected",
+            "identify", "identified", "notice", "noticed", "locate", "located",
+        ];
+        const PENDING_VERBS: &[&str] = &[
+            "finish", "finished", "complete", "completed", "return", "returned",
+            "produce", "produced", "send", "sent", "provide", "provided", "prepare",
+            "prepared", "review", "reviewed", "check", "checked", "start", "started",
+            "do", "done", "have", "deliver", "delivered", "write", "written",
+        ];
+        if clause.split_whitespace().any(|word| RESULT_VERBS.contains(&word)) {
+            return false;
+        }
+        PENDING_VERBS.iter().any(|verb| clause.split_whitespace().any(|word| word == *verb))
+    })
+}
+
 impl DesktopHandoff {
     pub(crate) fn new(lead: Member, handoff_requested: bool) -> Self {
         Self { lead, assistant: None, assistant_used: false, specialist_instance_id: None,
@@ -216,14 +282,8 @@ impl DesktopHandoff {
 
     pub(crate) fn finish_support(&mut self, answer: &str) -> Result<Option<Member>, String> {
         let lower = answer.trim().to_ascii_lowercase();
-        let status_only = lower.chars().count() <= 400 && [
-            "not completed", "not complete", "incomplete", "unable to complete",
-            "cannot complete", "can't complete", "could not complete", "couldn't complete",
-            "have not finished", "haven't finished", "did not finish", "didn't finish",
-            "still working", "still in progress", "no deliverable", "no result",
-            "no findings", "nothing to report",
-        ].iter().any(|phrase| lower.contains(phrase));
-        if self.assistant.is_some() && (self.requires_supporting_read() || answer.trim().is_empty() || status_only) {
+        if self.assistant.is_some() && (self.requires_supporting_read() || answer.trim().is_empty()
+            || pending_support_reply(&lower)) {
             return Err("The supporting specialist has not returned the required evidence.".into());
         }
         Ok(self.assistant.take())
@@ -884,6 +944,13 @@ mod tests {
         assert!(saved.read_verified());
         assert!(saved.finish_support(" ").is_err());
         assert!(saved.finish_support("I have not completed this assignment.").is_err());
+        assert!(saved.finish_support("I am still checking. I will send the deliverable later.").is_err());
+        assert!(saved.finish_support("I will provide the analysis tomorrow.").is_err());
+        assert!(saved.finish_support(&"I am still checking and will send the deliverable later. ".repeat(9)).is_err());
+        let mut negative = saved.clone();
+        assert_eq!(negative.finish_support("Compared all 18 ledger entries to their receipts. All amounts match. No findings.").unwrap().unwrap().slug, "verifier");
+        let mut exception = saved.clone();
+        assert_eq!(exception.finish_support("Reviewed all 18 receipts. Two were incomplete: A14 and A17 lack signatures. The remaining 16 reconcile.").unwrap().unwrap().slug, "verifier");
         let child=saved.finish_support("Read the file").unwrap().unwrap();
         assert_eq!(child.slug,"verifier");
         let link=serde_json::to_value(saved.read_link(&child).unwrap()).unwrap();
@@ -1026,7 +1093,7 @@ mod tests {
         }}}});
         assert!(accepts_model_route(&capable));
 
-        let auto = json!({"gateway":"omniroute", "model":"auto/best-free"});
+        let auto = json!({"gateway":"openrouter-direct", "model":"openrouter/free"});
         let pinned = json!({"gateway":"openrouter-direct", "model":"openai/gpt-5.4"});
         for route in [&auto, &pinned] {
             assert!(confirms_model_route(&json!({"model_route": route}), route));

@@ -243,6 +243,7 @@ const connectorReceiptLabels: Record<string, string> = {
   "notion-mcp": "Notion MCP receipt",
   "github-mcp": "GitHub MCP receipt",
   "supabase-mcp": "Supabase log receipt",
+  "public-web-search": "Web search receipt",
   "omniroute-web": "Web search receipt",
   "direct-web-read": "Public page receipt",
   "skills-discovery": "Skill search receipt",
@@ -417,15 +418,15 @@ export function waitingForRoute(
 ) {
   const [gkey, mid] = choice && choice.includes("::") ? [choice.split("::", 1)[0], choice.split("::", 2)[1]] : [null, null];
   const names: Record<string, string> = {
-    "sovereign": "PAIGE Sovereign", "omniroute": "OmniRoute", "openrouter-direct": "OpenRouter",
-    "opencode-go": "OpenCode Go", "magnitude": "PAIGE Native",
+    "sovereign": "PAIGE Sovereign", "openrouter-direct": "OpenRouter",
+    "opencode-go": "OpenCode Go",
   };
   const label = gkey ? names[gkey] ?? gkey : "PAIGE Auto";
   const model = mid ? ` (${mid.length > 28 ? `${mid.slice(0, 28)}…` : mid})` : "";
   const health = gkey ? gateways?.find((g) => g.gateway === gkey) : undefined;
   if (health && !health.reachable)
     return { tone: "warning", text: `${label}${model} is offline right now. Pick another model above, or stop and try again.` };
-  if (health && !health.authenticated && gkey !== "omniroute")
+  if (health && !health.authenticated)
     return { tone: "warning", text: `${label}${model} needs its connection checked in Models & Connections.` };
   if (seconds >= 45)
     return { tone: "warning", text: `${label}${model} is taking unusually long (${Math.floor(seconds / 60)} min). The node may be waking or queued. You can keep waiting, stop, or choose another model above — nothing has been lost.` };
@@ -1885,7 +1886,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         || (event.tool === "notion_fetch_page" && event.gateway === "notion-mcp")
         || (event.tool === "github_issue_read" && event.gateway === "github-mcp")
         || (event.tool === "supabase_log_count" && event.gateway === "supabase-mcp")
-        || (event.tool === "web_search" && event.gateway === "omniroute-web")
+        || (event.tool === "web_search"
+          && (event.gateway === "public-web-search" || event.gateway === "omniroute-web"))
         || (event.tool === "read_public_url" && event.gateway === "direct-web-read")
         || (event.tool === "skills_search" && event.gateway === "skills-discovery"));
     return evidenceOf(message).find(isLookupReceipt) ??
@@ -3509,7 +3511,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   <ChevronRightIcon width={14} height={14} aria-hidden />
                 </button>
               )}
-              {connectorReceipt?.gateway === "omniroute-web" && <SearchResults event={connectorReceipt} />}
+              {(connectorReceipt?.gateway === "public-web-search" || connectorReceipt?.gateway === "omniroute-web")
+                && <SearchResults event={connectorReceipt} />}
               {skillSearch && <SkillDiscovery initial={skillSearch} onInstalled={onInstalled} onUse={onUseInstalled} />}
               {(!hosted || specialists.length > 0) && m.role === "user" && <TeamActivity events={teamActivityOf(m)}
                 running={runVisible && ask.busy && ask.activeTurnId === m.turn_id} />}
@@ -4054,7 +4057,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                     title={specialists.length ? "Manage specialists" : pendingWorkspace ? "Save this chat with its project and choose specialists" : "Add specialists"}
                     disabled={ask.busy || chatPending || !!activeChat?.archived}>Team{specialists.length ? " (" + specialists.length + ")" : ""}</Button></>}
                 modelNode={!hosted && <div className="ask-composer-model"><ModelPicker status={ask.statusFailure ? null : ask.status} choice={modelChoice} onChange={changeModel}
-                  onOpen={() => void ask.refreshPicker(false)} onRefresh={ask.refreshPicker}
+                  onOpen={() => void ask.refreshPicker(false, true)} onRefresh={() => ask.refreshPicker(true, true)}
                   refreshing={ask.checkingModelRoutes.length > 0} checkingRoutes={ask.checkingModelRoutes} refreshFailed={!!ask.statusFailure}
                   canPinGo={goChat} inheritedGo={chatModelOverride === null && !!savedModel?.startsWith("opencode-go::")}
                   onConnections={() => onNavigate("models")} disabled={ask.busy} />

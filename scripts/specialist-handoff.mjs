@@ -52,7 +52,7 @@ function checkKey(key, turn, gateway, model) {
   // canonicalization, reparse-point checks or a live grant.
   const reserved = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
   const allowedPart = part => !reserved.test(part) && !(part.includes("~") && /\d/.test(part));
-  requireMatch(text(turn) && text(model) && ["omniroute", "openrouter-direct"].includes(gateway) &&
+  requireMatch(text(turn) && text(model) && ["openrouter-direct"].includes(gateway) &&
     validMember(lead) && validMember(child) && lead.slug !== child.slug &&
     text(project) && /^(?:[A-Za-z]:)?\//.test(slashes(project)) &&
     safe(slashes(project).replace(/^(?:[A-Za-z]:)?\//, "")) && text(path) && safe(slashes(path)) &&

@@ -33,7 +33,7 @@ test("fresh business data and sealed follow-up are separate from the work folder
 });
 
 // Receipt-shaped examples only. No workbook or calculated answers.
-function sample(t, { reread = false, companion = false, gateway = "omniroute",
+function sample(t, { reread = false, companion = false, gateway = "openrouter-direct",
   model = gateway === "sovereign" ? "/models/fixture-27b.gguf" : "fixture-model:free" } = {}) {
   const { key, read } = fixture(t);
   const chat = { id: "trial", archived: false, no_project: false, project_bound_from: 0,
@@ -201,7 +201,7 @@ test("Sovereign rejects missing, contradictory or hosted evidence on any selecte
     selected.details = JSON.stringify({ ...JSON.parse(original), go_connection: "unrelated" });
     assert.equal(check().matched, false);
     selected.details = original;
-    selected.gateway = "omniroute";
+    selected.gateway = "opencode-go";
     const changed = check();
     assert.equal(changed.matched, false);
     assert.equal(changed.observations.find(o => o.turn === turn).complete, false);
@@ -218,7 +218,7 @@ test("Sovereign rejects missing, contradictory or hosted evidence on any selecte
 });
 
 test("both hosted routes still require a named provider in every round", t => {
-  for (const gateway of ["omniroute", "openrouter-direct"]) {
+  for (const gateway of ["openrouter-direct"]) {
     const { chat, check } = sample(t, { gateway, companion: true });
     assert.equal(check().matched, true);
     for (const e of chat.execution.filter(e => e.tool === "model_round")) {
@@ -233,7 +233,7 @@ test("matching placeholder labels never make the route or per-turn observations 
     assert.equal(result.matched, false, label);
     assert.ok(result.observations.length && result.observations.every(o => o.complete === false), label);
   }
-  for (const gateway of ["omniroute", "openrouter-direct", "sovereign"]) {
+  for (const gateway of ["openrouter-direct", "sovereign"]) {
     for (const model of ["unknown", "Unconfirmed", "N/A", "not reported", "---", "unknown:free", "auto"]) {
       rejected(sample(t, { gateway, model }).check(), gateway + " " + model);
     }
@@ -260,7 +260,7 @@ test("route status follows the actual message and companion selection", t => {
   const result = check();
   assert.equal(result.matched, false);
   assert.equal(result.observations.find(o => o.turn === read.turn_id).complete, false);
-  read.gateway = "omniroute";
+  read.gateway = "openrouter-direct";
   changeRound(chat, "companion", d => d.provider = "another-provider");
   const changed = check();
   assert.equal(changed.matched, false);
@@ -295,7 +295,7 @@ test("the optional Word turn follows the revision and cites only the selected co
   assert.doesNotMatch(JSON.stringify(result), /Synthetic companion|updated ledger/);
   assert.equal(check(false).matched, false, "a third artifact must be explicitly requested");
   const events = chat.execution.filter(e => e.turn_id === "companion");
-  const route = artifactTool => observedRoute(events, "omniroute", "fixture-model:free", {artifact:true, artifactTool});
+  const route = artifactTool => observedRoute(events, "openrouter-direct", "fixture-model:free", {artifact:true, artifactTool});
   assert.equal(route().complete, false);
   assert.equal(route("create_word_report").complete, true);
   for (const e of events) if (e.tool === "create_word_report") e.tool = "other";
@@ -552,7 +552,7 @@ test("an extra model round cannot silently drop or replace the chosen inputs", t
 test("a pending, stale, cross-chat or impossible source history never proves inspection", t => {
   const {chat,key}=sample(t);
   const grade = (main, other=[], checkpoints={}) => assessAshley(key,
-    {version:1,chats:[main,...other],checkpoints},"first","second","omniroute","fixture-model:free");
+    {version:1,chats:[main,...other],checkpoints},"first","second","openrouter-direct","fixture-model:free");
   for (const delta of [{archived:true},{project_bound_from:1},{resume:{}}])
     assert.equal(grade({...chat,...delta}).matched,false);
   assert.equal(grade(chat,[{messages:[chat.messages[0]]}]).matched,false);
@@ -639,7 +639,7 @@ test("a chat-selected Research workflow has one unrouted native prefix", t => {
 
 test("rejects ambiguous or reused turns", t => {
   const { chat, key } = sample(t);
-  const assess = (chats, revision) => assessAshley(key, { chats }, "first", revision, "omniroute", "fixture-model:free");
+  const assess = (chats, revision) => assessAshley(key, { chats }, "first", revision, "openrouter-direct", "fixture-model:free");
   assert.throws(() => assess([chat], "first"), /distinct/);
   assert.throws(() => assess([chat, chat], "second"), /single/);
   assert.equal(assess([chat], "missing").matched, false);

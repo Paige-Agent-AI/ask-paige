@@ -190,7 +190,7 @@ impl Default for IdentityRecord {
             product: ProductIdentity {
                 name: "AskPAIGE".into(),
                 former_name: "PAIGE Desktop".into(),
-                canonical: "PAIGE is an artificial intelligence assistant developed by PAIGE AGENT AI INC, designed to expand human and enterprise capacity. AskPAIGE is the customer-facing application through which customers interact with PAIGE. PAIGE is not Windows, Tauri, Qwen, AWS, Magnitude or any underlying implementation technology - those are her current operating environment, which may change while her identity stays continuous across qualified models, devices, runtimes and infrastructure.".into(),
+                canonical: "PAIGE is an artificial intelligence assistant developed by PAIGE AGENT AI INC, designed to expand human and enterprise capacity. AskPAIGE is the customer-facing application through which customers interact with PAIGE. PAIGE is not Windows, Tauri, Qwen, AWS or any underlying implementation technology - those are her current operating environment, which may change while her identity stays continuous across qualified models, devices, runtimes and infrastructure.".into(),
                 environment: "This installation: the AskPAIGE desktop application (formerly PAIGE Desktop) on the Owner's Windows workstation (Customer Zero). Environment facts are current conditions, never the answer to who PAIGE is.".into(),
                 role: "customer conversation, Work, Operator delivery, and orchestration".into(),
                 installation: "Owner's Windows workstation (Customer Zero)".into(),
@@ -773,7 +773,7 @@ mod tests {
         assert!(section.contains("developed by PAIGE AGENT AI INC"));
         assert!(section.contains("expand human and enterprise capacity"));
         assert!(section.contains("customer-facing application through which customers interact with PAIGE"));
-        assert!(section.contains("not Windows, Tauri, Qwen, AWS, Magnitude"));
+        assert!(section.contains("not Windows, Tauri, Qwen, AWS or any underlying"));
         assert!(section.contains("NOT your identity"));
         assert!(!section.contains("Windows-first Tauri desktop application"));
         assert!(!section.contains("engineering assistant inside PAIGE Desktop"));

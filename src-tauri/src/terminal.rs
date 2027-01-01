@@ -971,11 +971,45 @@ pub(crate) fn execute_in_chat(
     }
 }
 
+/// Model-dispatched terminal execution after the native owner approval flow
+/// already approved a privileged command inside Ask.
+pub(crate) fn execute_in_chat_approved(
+    app: AppHandle,
+    state: &Mutex<TerminalState>,
+    request: TerminalExecuteRequest,
+    chat: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let chat = chat.filter(|id| !id.trim().is_empty())
+        .ok_or("Save this conversation so PAIGE can track the command. Nothing ran.")?;
+    if request.cwd.as_deref().is_none_or(|root| root.trim().is_empty()) {
+        return Err("Reopen the authorized worktree. Nothing ran.".into());
+    }
+    match execute_bound_inner(app, state, request, Some(chat), true)? {
+        TerminalExecuteResponse::Session(session) => Ok(serde_json::json!({
+            "session_id":session.session_id, "status":session.status,
+            "started_at":session.started_at, "output_complete":false, "exit_code":null
+        })),
+        TerminalExecuteResponse::ApprovalRequired { .. } => {
+            Err("This command requires owner approval. Nothing ran.".into())
+        }
+    }
+}
+
 fn execute_bound(
     app: AppHandle,
     state: &Mutex<TerminalState>,
     request: TerminalExecuteRequest,
     chat: Option<&str>,
+) -> Result<TerminalExecuteResponse, String> {
+    execute_bound_inner(app, state, request, chat, false)
+}
+
+fn execute_bound_inner(
+    app: AppHandle,
+    state: &Mutex<TerminalState>,
+    request: TerminalExecuteRequest,
+    chat: Option<&str>,
+    approved: bool,
 ) -> Result<TerminalExecuteResponse, String> {
     let chat = chat.filter(|id| !id.trim().is_empty()).map(str::to_owned);
     // Garbage-collect expired approval tokens from previous requests.
@@ -987,7 +1021,7 @@ fn execute_bound(
     let command_line = format_command_line(&command, &request.args);
 
     // Privileged/destructive commands require explicit owner approval.
-    if risk == TerminalRisk::Privileged {
+    if risk == TerminalRisk::Privileged && !approved {
         let mut raw = [0u8; 32];
         os_random_bytes(&mut raw).map_err(|e| format!("secure RNG failed: {e}"))?;
         let token = hex::encode(raw);

@@ -302,19 +302,14 @@ pub reasoning_level: Option<String>,
     /// DPAPI-protected OpenRouter API key (base64 of ciphertext). None if not connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openrouter_key_protected: Option<String>,
-    /// DPAPI-protected OmniRoute endpoint API key (base64 of ciphertext). None if not connected.
+    /// DPAPI-protected GitHub personal access token (base64 of ciphertext).
+    /// Used only by the bundled GitHub MCP server; never logged or shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub omniroute_key_protected: Option<String>,
+    pub github_pat_protected: Option<String>,
     /// DPAPI-protected OpenCode Go API key (base64 ciphertext). None if
     /// not connected. Provider key from the owner's OpenCode console.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_go_key_protected: Option<String>,
-    /// DPAPI-protected local native runtime key (base64 of ciphertext).
-    /// The Magnitude loopback lane serves without credentials by design; this
-    /// exists only if the owner ever enables authenticated network mode.
-    /// None (the default) is the normal, correct state on this machine.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub magnitude_key_protected: Option<String>,
     /// "auto" by default; a manual model pin (gateway-prefixed id) if the owner set one.
     #[serde(default = "default_selection")]
     pub selection: String,
@@ -355,9 +350,8 @@ sovereign_key_protected: None,
 reasoning_level: None,
             provider_write_allowlist: default_provider_write_allowlist(),
             openrouter_key_protected: None,
-            omniroute_key_protected: None,
+            github_pat_protected: None,
             opencode_go_key_protected: None,
-            magnitude_key_protected: None,
             selection: default_selection(),
             manual_pin: None,
             saved_explicitly: false,
@@ -435,10 +429,9 @@ impl GatewayConfig {
         // silently restored from an older backup, resurrecting revoked trust.
         let meaningful = cfg.saved_explicitly || cfg.sovereign_base_url.is_some()
             || cfg.openrouter_key_protected.is_some()
-            || cfg.omniroute_key_protected.is_some()
+            || cfg.github_pat_protected.is_some()
             || cfg.opencode_go_key_protected.is_some()
             || cfg.opencode_go_in_auto
-            || cfg.magnitude_key_protected.is_some()
             || cfg.manual_pin.is_some()
             || !cfg.route_revocations.is_empty();
         let bak = format!("{}.bak", p.display());
@@ -457,10 +450,9 @@ impl GatewayConfig {
             if let Ok(from_bak) = serde_json::from_str::<GatewayConfig>(&backup) {
                 let bak_meaningful = from_bak.saved_explicitly || from_bak.sovereign_base_url.is_some()
                     || from_bak.openrouter_key_protected.is_some()
-                    || from_bak.omniroute_key_protected.is_some()
+                    || from_bak.github_pat_protected.is_some()
                     || from_bak.opencode_go_key_protected.is_some()
                     || from_bak.opencode_go_in_auto
-                    || from_bak.magnitude_key_protected.is_some()
                     || from_bak.manual_pin.is_some()
                     || !from_bak.route_revocations.is_empty();
                 if bak_meaningful {
@@ -637,39 +629,6 @@ impl GatewayConfig {
 
 
 
-    pub fn magnitude_key(&self) -> Result<Option<String>, String> {
-        match &self.magnitude_key_protected {
-            None => Ok(None),
-            Some(b64) => {
-                let cipher = base64_decode(b64)?;
-                let plain = dpapi_unprotect(&cipher)?;
-                let s = String::from_utf8(plain).map_err(|_| "stored key is not valid UTF-8".to_string())?;
-                Ok(Some(s))
-            }
-        }
-    }
-
-    // Reserved for the day network exposure is enabled on the local runtime
-    // (loopback needs no key by design). Kept per the Device contract so
-    // credential custody never changes shape; intentionally unreferenced in
-    // v1 to avoid widening the command/capability surface.
-    #[allow(dead_code)]
-    pub fn set_magnitude_key(&mut self, key: &str) -> Result<(), String> {
-        let key = key.trim().to_string();
-        if key.is_empty() {
-            return Err("empty key".to_string());
-        }
-        let cipher = dpapi_protect(key.as_bytes())?;
-        self.magnitude_key_protected = Some(base64_encode(&cipher));
-        self.save()
-    }
-
-    #[allow(dead_code)]
-    pub fn clear_magnitude_key(&mut self) -> Result<(), String> {
-        self.magnitude_key_protected = None;
-        self.save()
-    }
-
     pub fn opencode_go_key(&self) -> Result<Option<String>, String> {
         match &self.opencode_go_key_protected {
             None => Ok(None),
@@ -680,6 +639,33 @@ impl GatewayConfig {
                 Ok(Some(s))
             }
         }
+    }
+
+    pub fn github_pat(&self) -> Result<Option<String>, String> {
+        match &self.github_pat_protected {
+            None => Ok(None),
+            Some(b64) => {
+                let cipher = base64_decode(b64)?;
+                let plain = dpapi_unprotect(&cipher)?;
+                let s = String::from_utf8(plain).map_err(|_| "stored GitHub token is not valid UTF-8".to_string())?;
+                Ok(Some(s))
+            }
+        }
+    }
+
+    pub fn set_github_pat(&mut self, token: &str) -> Result<(), String> {
+        let token = token.trim().to_string();
+        if token.len() < 20 || token.len() > 512 || token.bytes().any(|b| !b.is_ascii_graphic()) {
+            return Err("A GitHub token must be one line of 20-512 printable characters.".into());
+        }
+        let cipher = dpapi_protect(token.as_bytes())?;
+        self.github_pat_protected = Some(base64_encode(&cipher));
+        self.save()
+    }
+
+    pub fn clear_github_pat(&mut self) -> Result<(), String> {
+        self.github_pat_protected = None;
+        self.save()
     }
 
     pub fn set_opencode_go_key(&mut self, key: &str) -> Result<(), String> {
@@ -750,32 +736,6 @@ impl GatewayConfig {
         self.save()
     }
 
-    pub fn omniroute_key(&self) -> Result<Option<String>, String> {
-        match &self.omniroute_key_protected {
-            None => Ok(None),
-            Some(b64) => {
-                let cipher = base64_decode(b64)?;
-                let plain = dpapi_unprotect(&cipher)?;
-                let s = String::from_utf8(plain).map_err(|_| "stored key is not valid UTF-8".to_string())?;
-                Ok(Some(s))
-            }
-        }
-    }
-
-    pub fn set_omniroute_key(&mut self, key: &str) -> Result<(), String> {
-        let key = key.trim().to_string();
-        if key.is_empty() {
-            return Err("empty key".to_string());
-        }
-        let cipher = dpapi_protect(key.as_bytes())?;
-        self.omniroute_key_protected = Some(base64_encode(&cipher));
-        self.save()
-    }
-
-    pub fn clear_omniroute_key(&mut self) -> Result<(), String> {
-        self.omniroute_key_protected = None;
-        self.save()
-    }
 }
 
 // Minimal base64 (no external crate).
@@ -879,11 +839,39 @@ mod tests {
     }
 
     #[test]
+    fn retired_gateway_references_are_inert_and_dropped_on_save() {
+        let _scope = scope_test_config_dir("retired_gateway_migration");
+        let dir = GatewayConfig::path().unwrap().parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = r#"{
+          "selection": "manual",
+          "manual_pin": "omniroute::auto/best-free",
+          "omniroute_key_protected": "bGVnYWN5",
+          "magnitude_key_protected": "bGVnYWN5",
+          "saved_explicitly": true
+        }"#;
+        std::fs::write(GatewayConfig::path().unwrap(), legacy).unwrap();
+        let mut cfg = GatewayConfig::load();
+        // The legacy pin stays visible only as stale configuration so the UI can
+        // show an explicit remedy; it never resolves to an active route.
+        assert_eq!(cfg.selection, "manual");
+        assert_eq!(cfg.manual_pin.as_deref(), Some("omniroute::auto/best-free"));
+        assert!(crate::gateway::GatewayId::from_key("omniroute").is_none());
+        assert!(crate::gateway::GatewayId::from_key("magnitude").is_none());
+        cfg.save().unwrap();
+        let saved = std::fs::read_to_string(GatewayConfig::path().unwrap()).unwrap();
+        assert!(!saved.contains("omniroute_key_protected"));
+        assert!(!saved.contains("magnitude_key_protected"));
+        assert!(!saved.contains("bGVnYWN5"));
+        assert!(saved.contains("omniroute::auto/best-free"));
+    }
+
+    #[test]
     fn explicit_keyless_auto_survives_restart_and_recovery() {
         let _scope = scope_test_config_dir("auto_restore");
         let mut cfg = GatewayConfig::default();
         cfg.selection = "manual".into();
-        cfg.manual_pin = Some("magnitude::fixture".into());
+        cfg.manual_pin = Some("openrouter-direct::fixture".into());
         cfg.save().unwrap();
         let mut loaded = GatewayConfig::load();
         assert_eq!(loaded.manual_pin, cfg.manual_pin);

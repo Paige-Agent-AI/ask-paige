@@ -11,7 +11,7 @@ export function observedRoute(events, gateway, requested, {artifact = false, art
   const identity=!rounds.length || models.includes(null) ? "unknown" :
     models.length===1 && models[0]===requested ? "exact" : "unreconciled";
   const provider=providers.length===1 ? providers[0] : null;
-  const needsProvider=["omniroute","openrouter-direct","opencode-go"].includes(gateway);
+  const needsProvider=["openrouter-direct","opencode-go"].includes(gateway);
   const counts=rounds.length>0 && rounds.every(r=>Number.isSafeInteger(r.returned_tool_calls)
     && r.returned_tool_calls>=0);
   const calls=counts ? rounds.reduce((sum,r)=>sum+r.returned_tool_calls,0) : null;

@@ -366,7 +366,7 @@ function ProviderSignIn({ provider, mcp, id, onSaved }: {
         await mcp.setGoogleClient(gclient);
       }
       const connection = provider === "github" && pat
-        ? await mcp.connectGithubPat(pat)
+        ? await mcp.connectGithubPat(pat, target)
         : await mcp.signIn(provider, id, target);
       setStatus("");
       onSaved?.(connection.id);
@@ -407,7 +407,7 @@ function ProviderSignIn({ provider, mcp, id, onSaved }: {
         <label>Notion page link or ID<input name="target" required placeholder="https://www.notion.so/..." spellCheck={false} disabled={busy} /></label>
       )}
       {!id && provider === "github" && (
-        <label>Repository (browser sign-in only)<input name="target" placeholder="owner/repository" spellCheck={false} disabled={busy} /></label>
+        <label>Repository (required for either sign-in method)<input name="target" placeholder="owner/repository" spellCheck={false} disabled={busy} /></label>
       )}
       <div className="provider-buttons">
         {provider === "paige" && <Button type="button" size="sm" disabled={busy} onClick={() => {
@@ -593,7 +593,6 @@ function NativeModelsConnections() {
   const [checking, setChecking] = useState(false);
   const [receiptLimit, setReceiptLimit] = useState(12);
     const openrouter = ask.status?.gateways.find((gateway) => gateway.gateway === "openrouter-direct");
-  const native = ask.status?.gateways.find((gateway) => gateway.gateway === "magnitude");
   const opencodeGo = ask.status?.gateways.find((gateway) => gateway.gateway === "opencode-go");
   const go = goAvailability(ask.statusFailure ? null : ask.status);
   const [goKey, setGoKey] = useState("");
@@ -694,7 +693,7 @@ function NativeModelsConnections() {
   type GatewayHealthLike = { state?: import("../types/ask").GatewayState; reachable: boolean; authenticated: boolean; configured?: boolean; detail: string };
 
   const displayModel = (model: import("../types/ask").ModelCandidate) =>
-    model.gateway === "magnitude" || model.gateway === "sovereign" ? modelLabel(model.gateway + "::" + model.id) : model.id;
+    model.gateway === "sovereign" ? modelLabel(model.gateway + "::" + model.id) : model.id;
   const gatewayName = (id: string) => ask.status?.gateways.find((gateway) => gateway.gateway === id)?.label ?? id;
   const gatewayOptions = [...new Set(catalog.map((model) => model.gateway))];
   const filteredModels = catalog.filter((model) => (!gatewayFilter || model.gateway === gatewayFilter)
@@ -865,7 +864,7 @@ function NativeModelsConnections() {
                   </>
                 )}
               </ConnectionRow>
-              {/* OmniRoute is retired from customer-facing controls: it is a legacy internal route with no customer entitlement, and its web-search and handoff dependencies remain supported behind the scenes until qualified replacements exist. Historical conversations and receipts keep their provenance. */}              <ConnectionRow name="OpenRouter" mark={routerLightMark} darkMark={routerDarkMark} description="Optional external provider"
+              {/* OmniRoute and Magnitude are retired from AskPAIGE (R12). Historical conversations and receipts keep their provenance. */}              <ConnectionRow name="OpenRouter" mark={routerLightMark} darkMark={routerDarkMark} description="Optional external provider"
                 status={rowStatus(openrouter)}
                 tone={rowTone(openrouter)}
                 action={disclosure("router", openrouter?.reachable && !openrouter.authenticated ? "Add key" : "Manage", "OpenRouter")}>
@@ -935,17 +934,6 @@ function NativeModelsConnections() {
                           onClick={() => void ask.setOpencodeGoAuto(false)}>Clear saved preference</Button>
                       </div>
                     )}
-                  </>
-                )}
-              </ConnectionRow>
-              <ConnectionRow name="PAIGE Native" description="Essential 0.8B on this computer"
-                status={rowStatus(native)} tone={rowTone(native)}
-                action={disclosure("native", "Details", "PAIGE Native")}>
-                {open === "native" && (
-                  <>
-                    {!ask.statusFailure && native?.detail && <p className="connection-help">{native.detail}</p>}
-                    <p className="connection-help">Choose PAIGE Native in the model picker for simple drafts and summaries. Web access, connected tools and hosted fallback are off for local turns.</p>
-                    <p className="provider-endpoint">http://127.0.0.1:10100/inference/v1</p>
                   </>
                 )}
               </ConnectionRow>

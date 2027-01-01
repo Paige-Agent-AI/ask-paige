@@ -71,7 +71,7 @@ impl CapacityArbiter {
     /// unqualified; both are refused without queueing.
     pub(crate) fn initial() -> Self {
         let mut limits = HashMap::new();
-        for pool in ["sovereign", "openrouter-direct", "native"] {
+        for pool in ["sovereign", "openrouter-direct"] {
             limits.insert(pool.to_string(), 1);
         }
         limits.insert("opencode-go".to_string(), 0);
@@ -86,7 +86,6 @@ impl CapacityArbiter {
             "sovereign" => "sovereign",
             "openrouter-direct" => "openrouter-direct",
             "opencode-go" => "opencode-go",
-            "magnitude" | "native" => "native",
             other => if other.contains("openrouter") { "openrouter-direct" } else { "other" },
         }
     }

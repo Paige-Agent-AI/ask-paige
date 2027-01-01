@@ -797,7 +797,7 @@ fn select<'a>(chat: &Chat, t: &Target, inputs: &'a [Input]) -> Result<Vec<Select
                 Some(name.to_ascii_lowercase())
             }
             Some(Value::Null)
-                if !matches!(t.gateway, "omniroute" | "openrouter-direct" | "opencode-go") =>
+                if !matches!(t.gateway, "openrouter-direct" | "opencode-go") =>
             {
                 None
             }

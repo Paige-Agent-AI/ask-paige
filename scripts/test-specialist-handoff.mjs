@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { assessSpecialistHandoff } from "./specialist-handoff.mjs";
 
 const hash = s => createHash("sha256").update(s).digest("hex");
-const gateway = "omniroute", model = "fixture/model", turn = "turn-1";
+const gateway = "openrouter-direct", model = "fixture/model", turn = "turn-1";
 const project = "C:\\fixture\\garden", path = "src/title.rs";
 const lead = {name:"Reviewer", slug:"reviewer", description:"Coordinate the check"};
 const child = {name:"File Reader", slug:"file-reader", description:"Check the title"};
@@ -37,7 +37,7 @@ function fixture({chunks = [source], reply = "Read the title", summary = "Lead r
     });
   }
   add("model_turn", "select_model", "selected", "agent", {
-    manual_pin_honored:true, rationale:"Manual override honored: fixture/model on omniroute."
+    manual_pin_honored:true, rationale:"Manual override honored: fixture/model on openrouter-direct."
   });
   handoff(lead, "PAIGE");
   round(lead, 1);
@@ -66,7 +66,7 @@ function fixture({chunks = [source], reply = "Read the title", summary = "Lead r
   handoff(lead, "PAIGE", summary);
   const messages = [
     {role:"user", turn_id:turn, text:'@reviewer Delegate the check to a supporting specialist. Have them call read_file with path "src/title.rs".'},
-    {role:"assistant", turn_id:turn, text:summary, model, gateway, model_label:"Reviewer · fixture/model (omniroute)"}
+    {role:"assistant", turn_id:turn, text:summary, model, gateway, model_label:"Reviewer · fixture/model (openrouter-direct)"}
   ];
   const chat = {id:"chat", project_roots:[project], project_bound_from:0, specialists:[{...lead}],
     archived:false, no_project:false, recorded_turn_ids:[turn], messages, execution:events};

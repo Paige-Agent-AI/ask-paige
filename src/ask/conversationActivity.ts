@@ -14,14 +14,22 @@ type Link = Readonly<{ key: Scope; id: string }>;
 export type Activity = Readonly<{
   key: Scope; revision: number; phase: Phase; receipts: readonly Link[];
   ticket?: Link; cancel?: Link; checkpoint?: Link;
+  // Native-owned live dispatch and verified, openable output projections.
+  executing?: Link & { kind: "model" | "tool" };
+  verifiedResult?: Link & { sha256: string };
 }>;
 type Action = "review" | "cancel" | "inspect" | "recover";
 export type Intent = Readonly<{key: Scope; revision: number; phase: Phase; action: Action; id: string}>;
+export type ResultIntent = Readonly<{ key: Scope; revision: number; id: string; sha256: string }>;
 const valid = (value: unknown): value is string =>
   typeof value === "string" && value.trim() === value && value.length > 0;
 const same = (a: Scope, b: Scope) =>
   fields.every(field => valid(a?.[field]) && a[field] === b?.[field]);
 const settled = new Set<Phase>(["cancelled", "complete", "failed"]);
+const receiptFor = (key: Scope, link?: Link): link is Link =>
+  !!link && valid(link.id) && same(key, link.key);
+const copyKey = (key: Scope) =>
+  Object.freeze(Object.fromEntries(fields.map(field => [field, key[field]]))) as Scope;
 
 export function projectActivity(expected: Scope, snapshot: Activity | undefined) {
   if (!snapshot || !same(expected, snapshot.key) ||
@@ -29,9 +37,9 @@ export function projectActivity(expected: Scope, snapshot: Activity | undefined)
       !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0 ||
       !Object.prototype.hasOwnProperty.call(labels, snapshot.phase)) return null;
   const {revision, phase, receipts, ticket, cancel, checkpoint} = snapshot;
-  const key = Object.freeze(Object.fromEntries(fields.map(k => [k, expected[k]]))) as Scope;
+  const key = copyKey(expected);
   const intent = (action: Action, link?: Link): Intent | undefined =>
-    link && valid(link.id) && same(key, link.key)
+    receiptFor(key, link)
       ? Object.freeze({key, revision, phase, action, id: link.id}) : undefined;
   const ids = new Set<string>();
   const visible = receipts.flatMap(link => {
@@ -50,6 +58,29 @@ export function projectActivity(expected: Scope, snapshot: Activity | undefined)
     phase, visible, review, recover, stop,
     incomplete: visible.length !== receipts.length || (phase === "approval" && !review),
   };
+}
+
+export function projectConversationListActivity(expected: Scope, snapshot: Activity | undefined) {
+  const view = projectActivity(expected, snapshot);
+  if (!snapshot || !view) return null;
+  const {phase, revision, executing, verifiedResult} = snapshot;
+  if (phase === "approval" && view.review) return {label: "Needs approval"} as const;
+  if (phase === "active" && receiptFor(expected, executing) &&
+      (executing.kind === "model" || executing.kind === "tool")) return {label: "Working"} as const;
+  if (phase === "complete" && receiptFor(expected, verifiedResult) &&
+      typeof verifiedResult.sha256 === "string" && /^[a-f0-9]{64}$/i.test(verifiedResult.sha256)) {
+    const result: ResultIntent = Object.freeze({
+      key: copyKey(expected), revision, id: verifiedResult.id, sha256: verifiedResult.sha256,
+    });
+    return {label: "Result ready", result} as const;
+  }
+  return null;
+}
+
+export function isCurrentConversationResult(intent: ResultIntent, snapshot: Activity | undefined): boolean {
+  const view = projectConversationListActivity(intent.key, snapshot);
+  return view?.label === "Result ready" && view.result.revision === intent.revision &&
+    view.result.id === intent.id && view.result.sha256 === intent.sha256;
 }
 
 // Only this chat can hold its own turn. An empty entry means the authorized

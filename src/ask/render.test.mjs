@@ -23,7 +23,7 @@ const runtime=pathToFileURL(native.resolve("react/jsx-runtime")).href;registerHo
     return {shortCircuit:true,format:"module",source:code};
   }
 });
-const {ConversationActivity}=await import("./ConversationActivityRow.tsx");
+const {ConversationActivity,ConversationListResult}=await import("./ConversationActivityRow.tsx");
 const key={tenant:"org",actor:"owner",chat_id:"a",turn_id:"turn",attempt:"1",work_id:"work",
   workspace:"project-a",grant:"epoch-1",mode:"build",pin:"auto",route:"sovereign",model:"model",session:"s"};
 function draw(phase,scope=key) {
@@ -49,4 +49,31 @@ test("distinct render for withdrawal, progress, recovery and stale scope",()=>{
   assert.doesNotMatch(draw("active",{...key,turn_id:"other"}),/<button/);
 });
 
+test("the compact result action renders a keyboard-operable button with a named owner",()=>{
+  assert.equal(typeof ConversationListResult,"function");
+  const title="Orders & returns";
+  const html=renderToStaticMarkup(createElement(ConversationListResult,{
+    title,result:{key,revision:2,id:"receipt-private-id",sha256:"a".repeat(64)},
+  }));
+  assert.match(html,/^<button /);
+  assert.match(html,/type="button"/);
+  assert.match(html,/aria-label="Open result — Orders &amp; returns"/);
+  assert.match(html,/>Open result<\/button>$/);
+  assert.doesNotMatch(html,/receipt-private-id|project-a|a{64}/);
+});
 
+test("result button activation rechecks the bound snapshot before opening",()=>{
+  const verifiedResult={key,id:"receipt-private-id",sha256:"a".repeat(64)};
+  const result={...verifiedResult,revision:2};
+  const snapshot={key,revision:2,phase:"complete",receipts:[],verifiedResult};
+  let latest=snapshot;
+  const opened=[];
+  const stale=[];
+  const button=ConversationListResult({title:"Orders",result,
+    latest:()=>latest,onOpenResult:(intent)=>opened.push(intent),onStale:(scope)=>stale.push(scope)});
+  button.props.onClick();
+  latest={...snapshot,verifiedResult:{...verifiedResult,sha256:"b".repeat(64)}};
+  button.props.onClick();
+  assert.deepEqual(opened,[result]);
+  assert.deepEqual(stale,[key]);
+});

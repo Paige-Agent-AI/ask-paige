@@ -1,9 +1,9 @@
 # Governing instructions source of truth (AskPAIGE)
 
-**Current Owner-approved governing revision: 2027-01-01 / governance reconciliation 10 (complete-assignment delivery and focus)**
-- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2027-01-01-r10.md`
-- SHA-256: `59212650C91A7B90DCDC3F6F35B183DEE3AD271FF0698CB1AFD483E6869957B8`
-- r10 adds complete-assignment delivery and focus: every Coordinator keeps each assigned agent focused on the complete Owner-approved assignment and measurable customer outcomes; propagate R10 at the next non-conflicting checkpoint without restamping frozen candidates. Historical copies: r9 `AGENTS-2026-12-31-r9.md` (A0C1F1CE…), r8 `AGENTS-2026-12-31-r8.md` (1DC5C082…), r7 `AGENTS-2026-12-31-r7.md` (9DC29954…), r6 `AGENTS-2026-12-31-r6.md` (48A7222F…), r5 (75E60DA8…), r4 (71864F39…), r2 (DA3CCA13…), r1 (4386FF6F…); r3 sha 04E22446….
+**Current Owner-approved governing revision: 2027-01-01 / governance reconciliation 13 (Complete assignments and progressive independently releasable increments)**
+- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2027-01-01-r13.md`
+- SHA-256: `B23D6DFE9684534F6B6E5571485534ED4EF708683EE3DAE434D463FE7F4FF308`
+- r13 requires completing every approved outcome through the smallest coherent, independently tested, progressively installed increments; OpenCode integrates eligible increments in the next available RC without artificial all-or-nothing batching. R12 priorities stay in force. Historical copies: r12 `AGENTS-2027-01-01-r12.md` (F7F09DC3...), r11 `AGENTS-2027-01-01-r11.md` (808E0601...), r10 `AGENTS-2027-01-01-r10.md` (59212650...).
 - r7 added continuous execution to installed delivery: progress reports are checkpoints, not stop commands; keep going through applicable delivery responsibilities; adopt PAIGE-native continuous execution; synchronize r7 at the next non-conflicting checkpoint without restamping frozen candidates.
 - r6 adds the Dec 31 delivery catch-up directive: OpenCode sole coordinated installer; custody returned regardless of Codex install; backlog reconciliation. Historical copies: r5 (75E60DA8…), r4 (71864F39…), r2 (DA3CCA13…), r1 (4386FF6F…); r3 sha 04E22446….
 - Historical copies: r4 `AGENTS-2026-12-30-r4.md` (71864F39…), r2 (DA3CCA13…), r1 (4386FF6F…); r3 sha 04E22446… recorded by r4.

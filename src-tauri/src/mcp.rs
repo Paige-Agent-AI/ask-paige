@@ -670,7 +670,8 @@ fn spawn_stdio_server(
     github: bool,
 ) -> Result<TransportHandle, String> {
     let mut cmd = if github {
-        crate::github_mcp::command(&app)?
+        let use_pat = env.get("PAIGE_GITHUB_AUTH").is_some_and(|value| value == "pat");
+        crate::github_mcp::command(&app, use_pat)?
     } else {
         // Reuse terminal authority for user-configured stdio commands.
         if classify_command(command, args) == TerminalRisk::Privileged {
@@ -1164,7 +1165,14 @@ fn connect_with_sign_in(
         }
         let service = conn.config.transport.service();
         if service == Some(Service::GitHub) && sign_in.is_none() {
-            return Err("Use Sign in with GitHub to open the browser.".into());
+            let pat_ready = match &conn.config.transport {
+                McpTransport::Stdio { env, .. } => env.get("PAIGE_GITHUB_AUTH").is_some_and(|value| value == "pat")
+                    && crate::secrets::GatewayConfig::load().github_pat().ok().flatten().is_some(),
+                _ => false,
+            };
+            if !pat_ready {
+                return Err("Use Sign in with GitHub to open the browser.".into());
+            }
         }
         if let Some(sign_in) = sign_in {
             sign_in.check()?;
@@ -1658,6 +1666,74 @@ pub(crate) async fn mcp_notion_oauth(
     sign_in_remote(app, Service::Notion, id, page).await
 }
 
+fn verify_github_token(token: &str, repository: &str) -> Result<(), String> {
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(std::time::Duration::from_secs(15)).build();
+    let request = |url: &str| agent.get(url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Accept", "application/vnd.github+json")
+        .set("X-GitHub-Api-Version", "2022-11-28")
+        .set("User-Agent", "AskPAIGE-Desktop/1.0");
+    match request("https://api.github.com/user").call() {
+        Ok(response) if response.status() == 200 => {}
+        Err(ureq::Error::Status(401 | 403, _)) => return Err("GitHub rejected this token. Nothing was stored.".into()),
+        Err(ureq::Error::Status(code, _)) => return Err(format!("GitHub returned HTTP {code} while checking the token. Nothing was stored.")),
+        Err(_) => return Err("PAIGE could not reach GitHub to verify the token. Nothing was stored.".into()),
+        Ok(_) => return Err("GitHub returned an unexpected token check response. Nothing was stored.".into()),
+    }
+    match request(&format!("https://api.github.com/repos/{repository}")).call() {
+        Ok(response) if response.status() == 200 => Ok(()),
+        Err(ureq::Error::Status(401 | 403 | 404, _)) => Err(format!("This GitHub token cannot access {repository}. Nothing was stored.")),
+        Err(ureq::Error::Status(code, _)) => Err(format!("GitHub returned HTTP {code} while checking repository access. Nothing was stored.")),
+        Err(_) => Err("PAIGE could not reach GitHub to verify repository access. Nothing was stored.".into()),
+        Ok(_) => Err("GitHub returned an unexpected repository check response. Nothing was stored.".into()),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn mcp_github_pat(
+    app: AppHandle,
+    id: Option<String>,
+    repository: Option<String>,
+    pat: String,
+) -> Result<McpServerStatus, String> {
+    let pat = pat.trim().to_string();
+    if pat.len() < 20 || pat.len() > 512 || pat.bytes().any(|b| !b.is_ascii_graphic()) {
+        return Err("Enter one GitHub personal access token (one line, no spaces).".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Mutex<McpState>>();
+        let (existing, saved_repository) = sign_in_target(state.inner(), Service::GitHub, id)?;
+        let repository = saved_repository.or(repository)
+            .filter(|repository| connected_tools::github_repository(repository).is_some())
+            .ok_or("Enter a GitHub repository in owner/name format.")?;
+        verify_github_token(&pat, &repository)?;
+        let mut cfg = crate::secrets::GatewayConfig::load();
+        cfg.set_github_pat(&pat)?;
+        let mut env = HashMap::new();
+        env.insert("PAIGE_GITHUB_AUTH".to_string(), "pat".to_string());
+        let transport = McpTransport::Stdio {
+            command: "github-mcp-server".into(),
+            args: vec!["stdio".into()],
+            env,
+            github_repository: Some(repository),
+        };
+        let id = save_managed_connection(state.inner(), Service::GitHub, existing, transport)?;
+        let result = connect_with_sign_in(app.clone(), state.inner(), &id, None, None);
+        if let Err(error) = &result {
+            let mut s = state.lock().unwrap();
+            if let Some(connection) = s.connections.get_mut(&id) {
+                connection.state = "auth_needed".into();
+                connection.detail = error.clone();
+                connection.pending.clear();
+                if let Some(mut handle) = connection.handle.take() {
+                    let _ = kill_stdio(&mut handle);
+                }
+            }
+        }
+        result
+    }).await.map_err(|_| "GitHub connection stopped unexpectedly.".to_string())?
+}
+
 #[tauri::command]
 pub(crate) async fn mcp_github_oauth(
     app: AppHandle,
@@ -1796,12 +1872,14 @@ fn save_managed_connection(
         }
         id
     };
+    let pat_connection = service == Service::GitHub && matches!(&transport, McpTransport::Stdio { env, .. }
+        if env.get("PAIGE_GITHUB_AUTH").is_some_and(|value| value == "pat"));
     let server = McpServerConfig {
         id: id.clone(),
         name: service.name().into(),
         registration: new_registration()?,
         transport,
-        auto_connect: service.remote_oauth().is_some(),
+        auto_connect: service.remote_oauth().is_some() || pat_connection,
     };
     config.servers.retain(|entry| entry.id != id);
     config.servers.push(server.clone());

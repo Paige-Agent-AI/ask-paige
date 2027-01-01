@@ -28,7 +28,7 @@ export interface UseMcpResult {
   signIn: (provider: OAuthProvider, id?: string, target?: string) => Promise<McpServerStatus>;
   cancelSignIn: () => Promise<void>;
   setGoogleClient: (clientId: string) => Promise<void>;
-  connectGithubPat: (pat: string) => Promise<McpServerStatus>;
+  connectGithubPat: (pat: string, repository: string) => Promise<McpServerStatus>;
   connect: (id: string) => Promise<McpServerStatus>;
   disconnect: (id: string) => Promise<void>;
   reconnect: (id: string) => Promise<McpServerStatus>;
@@ -184,7 +184,7 @@ export function useMcp(): UseMcpResult {
   );
 
   const connectGithubPat = useCallback(
-    (pat: string) => withRefresh(invoke<McpServerStatus>("mcp_github_pat", { pat })),
+    (pat: string, repository: string) => withRefresh(invoke<McpServerStatus>("mcp_github_pat", { pat, repository })),
     [refresh, loadReceipts],
   );
 

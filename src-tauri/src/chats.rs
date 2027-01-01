@@ -132,7 +132,7 @@ fn check_write_review(
 
 fn can_retry_openrouter_free(chat: &Chat, saved: &Checkpoint) -> bool {
     if chat.archived || saved.blocked.is_some() || saved.root.is_none() || !saved.workspace_access.0
-        || saved.model.gateway != "omniroute" || saved.model.id != "auto/best-free"
+        || !crate::gateway::is_retired_gateway_key(&saved.model.gateway)
         || saved.rounds != 0 || !saved.seen_calls.is_empty() || !saved.pending.is_empty()
         || saved.in_flight.is_some() || !saved.verified_edits.is_empty() || !saved.verified_effects.is_empty() {
         return false;
@@ -1026,7 +1026,7 @@ is still here.".into());
                 .filter(|turn| !failed.contains(turn))
                 .collect();
             let local_or_handoff_turns: std::collections::HashSet<_> = chat.execution.iter()
-                .filter(|event| matches!(event.gateway.as_str(), "notion-mcp" | "github-mcp" | "git-sync" | crate::web_search::ROUTE | crate::web_search::READ_ROUTE) || event.kind == "team_turn"
+                .filter(|event| matches!(event.gateway.as_str(), "notion-mcp" | "github-mcp" | "git-sync" | crate::web_search::ROUTE | crate::web_search::LEGACY_SEARCH_ROUTE | crate::web_search::READ_ROUTE) || event.kind == "team_turn"
                     || (event.kind == "handoff" && event.tool != crate::team::DESKTOP_DELEGATE))
                 .filter_map(|event| event.turn_id.as_deref())
                 .collect();
@@ -2027,7 +2027,7 @@ mod tests {
         cancel.store(false,Ordering::Release);
         assert!(check_chat_binding(&store,&id,Some("A"),"B",Some(AttachCall { call:"other", ..call })).is_err());
         let mut saved = Checkpoint::new("one", crate::gateway::ModelCandidate {
-            id:"auto/best-free".into(),gateway:"omniroute".into(),coding_tier:4,tools:true,
+            id:"auto/best-free".into(),gateway:"magnitude".into(),coding_tier:4,tools:true,
             context_bytes:128_000,reasoning_supported:false,reasoning_levels:Vec::new(),vision_supported:false,
         },Some("A".into()),vec![]);
         saved.pending.push("fixture".into());
@@ -2087,7 +2087,7 @@ mod tests {
         let id=store.active_id.clone().unwrap();
         store.find_mut(&id).unwrap().bind_project(root.into()).unwrap();
         let checkpoint = Checkpoint::new("pending", crate::gateway::ModelCandidate {
-            id:"auto/best-free".into(),gateway:"omniroute".into(),coding_tier:4,tools:true,
+            id:"auto/best-free".into(),gateway:"magnitude".into(),coding_tier:4,tools:true,
             context_bytes:128_000,reasoning_supported:false,reasoning_levels:Vec::new(),vision_supported:false,
         },Some(root.into()),vec![]);
         store.checkpoints.insert(id.clone(),checkpoint);
@@ -2225,7 +2225,7 @@ mod tests {
         let id = store.active_id.clone().unwrap();
         let chat = store.find_mut(&id).unwrap();
         let mut saved = Checkpoint::new("turn", crate::gateway::ModelCandidate {
-            id: "auto/best-free".into(), gateway: "omniroute".into(), coding_tier: 4,
+            id: "auto/best-free".into(), gateway: "magnitude".into(), coding_tier: 4,
             tools: true, context_bytes: 128_000,
             reasoning_supported: false, reasoning_levels: Vec::new(), vision_supported: false,
         }, Some("C:\\repo".into()), vec![]);

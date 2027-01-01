@@ -261,7 +261,7 @@ function inspectionEvents(events) {
 
 // RoundEvidence serializes absent Options as explicit nulls. A named stream
 // provider needs separate binding evidence before this checker can accept it
-// on Sovereign. Missing fields and OmniRoute headers are not equivalent to null.
+// on Sovereign. Missing fields are not equivalent to explicit null.
 // This is an offline consistency check, never proof of a private endpoint.
 function sovereignRound(d) {
   return d.provider === null && d.strategy === null && d.gateway_latency_ms === null &&
@@ -304,7 +304,7 @@ export function assessAshley(key, document, firstTurn, revisionTurn, gateway, mo
   // Observational check against this candidate's Research route contract.
   // This never enables a provider, decides eligibility or confirms access.
   const sovereign = gateway === "sovereign";
-  const validRoute = (sovereign || ["omniroute","openrouter-direct"].includes(gateway)) &&
+  const validRoute = (sovereign || gateway === "openrouter-direct") &&
     routeLabel(model) && !(sovereign && /:free$/i.test(model)) &&
     !["auto/best-free", "openrouter/auto", "openrouter/free"].includes(model.toLowerCase());
   require(validRoute, "unreconciled Research route");

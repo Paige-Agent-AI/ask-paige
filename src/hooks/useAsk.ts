@@ -48,7 +48,7 @@ export interface UseAskResult {
   status: AskStatus | null;
   refreshingModels: boolean;
   checkingModelRoutes: readonly PickerRoute[];
-  refreshPicker: (force?: boolean) => Promise<void>;
+  refreshPicker: (force?: boolean, includeAccountCatalog?: boolean) => Promise<void>;
   statusFailure: "access" | "unavailable" | null;
   busy: boolean;
   error: string | null;
@@ -73,8 +73,6 @@ export interface UseAskResult {
   refreshIfStale: (maxAgeMs?: number) => Promise<void>;
   connectOpenrouter: (key: string) => Promise<boolean>;
   disconnectOpenrouter: () => Promise<void>;
-  connectOmniroute: (key: string) => Promise<void>;
-  disconnectOmniroute: () => Promise<void>;
   sovereignError: string | null;
   connectSovereign: (url: string, key: string | null) => Promise<boolean>;
   disconnectSovereign: () => Promise<void>;
@@ -202,13 +200,57 @@ export function useAsk(): UseAskResult {
     }
   }, []);
 
-  const refreshPicker = useCallback(async (force = true) => {
-    if (!hostAdapter.isNative || pickerEpoch.current !== null) return;
-    if (!force && Date.now() - pickerStatusAt.current < 60_000) return;
+  const accountCatalogRequest = useRef<string | null>(null);
+  const openRouterPickerProbe = useRef<{
+    id: number;
+    observed: number | undefined;
+    requested: boolean;
+    connected: boolean;
+  } | null>(null);
+  const refreshOpenRouterListing = useCallback((id: number, observed: number | undefined) => {
+    const route = "openrouter-direct";
+    const token = String(id) + ":" + String(observed);
+    const usable = () => refreshId.current === id && !activeConnections.current.has(route)
+      && observed === connectionObservations.current[route];
+    if (!usable() || accountCatalogRequest.current === token) return;
+    accountCatalogRequest.current = token;
+    void invoke<AskStatus>("ask_probe_picker_route", { route, accountCatalog: true })
+      .then(value => {
+        const listing = scopedProviderStatus(route, value).openrouter_discovery;
+        setStatus(current => usable() && current?.openrouter_connected
+          ? { ...current, openrouter_discovery: listing } : current);
+      })
+      .catch(() => { /* Existing eligible choices remain usable if discovery is unavailable. */ })
+      .finally(() => {
+        if (accountCatalogRequest.current === token) accountCatalogRequest.current = null;
+      });
+  }, []);
+
+  const routerConnected = status?.openrouter_connected;
+  const routerListing = status?.openrouter_discovery;
+  const refreshPicker = useCallback(async (force = true, includeAccountCatalog = false) => {
+    if (!hostAdapter.isNative) return;
+    if (pickerEpoch.current !== null) {
+      const active = openRouterPickerProbe.current;
+      if (includeAccountCatalog && active && !active.requested) {
+        active.requested = true;
+        if (active.connected) refreshOpenRouterListing(active.id, active.observed);
+      }
+      return;
+    }
+    if (!force && Date.now() - pickerStatusAt.current < 60_000) {
+      if (includeAccountCatalog && routerConnected && routerListing === undefined) {
+        refreshOpenRouterListing(refreshId.current, connectionObservations.current["openrouter-direct"]);
+      }
+      return;
+    }
 
     const id = ++refreshId.current;
     pickerEpoch.current = id;
     const requested = { ...connectionObservations.current };
+    const catalogProbe = { id, observed: requested["openrouter-direct"],
+      requested: includeAccountCatalog, connected: false };
+    openRouterPickerProbe.current = catalogProbe;
     verifiedStoredRoutes.current = true;
     setRefreshingModels(true);
     setCheckingModelRoutes(pickerRoutes);
@@ -225,11 +267,16 @@ export function useAsk(): UseAskResult {
           checked = true;
           answered ||= observation !== null;
           setStatus(current => usable() ? replacePickerRoute(current, route, observation) : current);
+          if (route === "openrouter-direct" && observation?.openrouter_connected) {
+            catalogProbe.connected = true;
+            if (catalogProbe.requested) refreshOpenRouterListing(id, catalogProbe.observed);
+          }
         }
         setCheckingModelRoutes(current => refreshId.current === id
           ? current.filter(checking => checking !== route) : current);
       });
     } finally {
+      if (openRouterPickerProbe.current === catalogProbe) openRouterPickerProbe.current = null;
       if (refreshId.current === id) {
         pickerEpoch.current = null;
         setCheckingModelRoutes([]);
@@ -242,7 +289,7 @@ export function useAsk(): UseAskResult {
         }
       }
     }
-  }, []);
+  }, [refreshOpenRouterListing, routerConnected, routerListing]);
 
   const refreshIfStale = useCallback(async (maxAgeMs = 120_000) => {
     // A missing status is not merely an old one: always probe when we have never had one.
@@ -535,6 +582,9 @@ export function useAsk(): UseAskResult {
       connectionObservations.current[route] = (connectionObservations.current[route] ?? 0) + 1;
     };
     invalidate();
+    if (route === "openrouter-direct") {
+      setStatus(current => current ? { ...current, openrouter_discovery: undefined } : current);
+    }
     verifiedStoredRoutes.current = true;
     const latest = () => connectionRequests.current[route] === request;
     if (route === "sovereign") setSovereignError(null);
@@ -553,7 +603,6 @@ export function useAsk(): UseAskResult {
       if (!latest()) return false;
       if (route === "sovereign") setSovereignError(String(error));
       else setError(String(error));
-      if (command === "ask_connect_omniroute") throw error;
       return false;
     } finally {
       if (latest()) {
@@ -568,13 +617,6 @@ export function useAsk(): UseAskResult {
     updateProviderConnection("openrouter-direct", "ask_connect_openrouter", { key }), [updateProviderConnection]);
   const disconnectOpenrouter = useCallback(async () => {
     await updateProviderConnection("openrouter-direct", "ask_disconnect_openrouter");
-  }, [updateProviderConnection]);
-
-  const connectOmniroute = useCallback(async (key: string) => {
-    await updateProviderConnection("omniroute", "ask_connect_omniroute", { key });
-  }, [updateProviderConnection]);
-  const disconnectOmniroute = useCallback(async () => {
-    await updateProviderConnection("omniroute", "ask_disconnect_omniroute");
   }, [updateProviderConnection]);
 
   const connectSovereign = useCallback((url: string, key: string | null) =>
@@ -661,7 +703,6 @@ export function useAsk(): UseAskResult {
     refreshIfStale,
     connectOpenrouter,
     disconnectOpenrouter,
-    connectOmniroute,
     sovereignError,
     connectSovereign,
     disconnectSovereign,
@@ -670,7 +711,6 @@ export function useAsk(): UseAskResult {
     disconnectOpencodeGo,
     setOpencodeGoAuto,
     setSovereignWindow,
-    disconnectOmniroute,
     setModelSelection,
   };
 }

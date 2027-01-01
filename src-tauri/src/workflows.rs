@@ -235,11 +235,29 @@ Self::EngineeringV1 => matches!(name, "read_file" | "list_files" | "search_files
                 return Err("Use a supported test command inside the workflow project or worktree.".into());
             }
         }
-        if matches!(self, Self::EngineeringV1 | Self::VisualQaV1) && name == "write_file"
+        if self == Self::VisualQaV1 && name == "write_file"
             && (args["expected_sha256"].as_str().is_none()
                 || args["replacements"].as_array().is_none_or(Vec::is_empty)
                 || args.get("content").is_some()) {
             return Err("Workflow edits require targeted replacements against a verified file hash.".into());
+        }
+        if self == Self::EngineeringV1 && name == "write_file" {
+            // Full-range Engineering (Owner 2027-01-01): existing files can use
+            // verified targeted replacements; new files (or an explicitly
+            // approved complete rewrite) may use path + content. Native owner
+            // approval and the change preview still gate every write.
+            let has_content = args.get("content").and_then(|c| c.as_str()).is_some();
+            let has_replacements = args.get("replacements").and_then(|r| r.as_array())
+                .is_some_and(|r| !r.is_empty());
+            if has_content == has_replacements {
+                return Err("Provide either complete content or targeted replacements for write_file.".into());
+            }
+            if has_replacements && args["expected_sha256"].as_str().is_none() {
+                return Err("Targeted workflow edits require expected_sha256 from the latest read_file.".into());
+            }
+            if has_replacements && args["expected_sha256"].as_str().is_some_and(|s| s.len() != 64) {
+                return Err("expected_sha256 must be the 64-character checksum from read_file.".into());
+            }
         }
         if self == Self::ResearchV1 && name == "write_file" {
             let extension = args["path"].as_str().and_then(|path| std::path::Path::new(path).extension());
@@ -590,7 +608,12 @@ mod tests {
         assert!(engineering.validate_call("run_command", &test_without_cargo_flag, root).is_err());
         assert!(engineering.validate_call("run_command", &json!({ "command": "git", "args": ["push"] }), root).is_err());
         assert!(engineering.validate_call("git_diff", &json!({ "root": r"C:\other" }), root).is_err());
-        assert!(engineering.validate_call("write_file", &json!({ "path": "src.rs", "content": "whole file" }), root).is_err());
+        // Full-range Owner Engineering (2027-01-01): new/whole-file content is
+        // allowed (with native approval), while mixing content and replacements
+        // or omitting the hash on targeted replacements stays refused.
+        assert!(engineering.validate_call("write_file", &json!({ "path": "src.rs", "content": "whole file" }), root).is_ok());
+        assert!(engineering.validate_call("write_file", &json!({ "path": "src.rs", "content": "whole", "replacements": [{"old_text":"a","new_text":"b"}], "expected_sha256": "a".repeat(64) }), root).is_err());
+        assert!(engineering.validate_call("write_file", &json!({ "path": "src.rs", "replacements": [{"old_text":"a","new_text":"b"}] }), root).is_err());
         assert!(research.validate_call("run_command", &test, root).is_err());
         assert!(research.validate_call("write_file", &json!({ "path": "report.exe" }), root).is_err());
         assert!(research.validate_call("write_file", &json!({ "path": "REPORT.MD" }), root).is_ok());

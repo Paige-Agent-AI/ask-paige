@@ -1,10 +1,12 @@
 # PAIGE Desktop Development Roadmap
 
-**Owner-accepted milestone:** Increment 1C — Scoped Terminal Execution (final reconciliation accepted 2026-11-19).
+**Current controlling delivery record:** the RC-phase ACCEPTANCE REGISTER (custody/ACCEPTANCE-REGISTER.md). This roadmap is reconciled to it (Owner confirmed 2027-01-01): in force are Owner-approved governance R12/R13, progressive independently releasable increments, and the installed RC31 baseline with RC32 line in progress.
+
+**Historical owner-accepted milestone:** Increment 1C - Scoped Terminal Execution (final reconciliation accepted 2026-11-19).
 
 **Earlier increment sequence (owner, 2026-11-19):** 1C → 1E → 1D → 1F → 1G → 1H.
 
-This roadmap records owner-authorized and queued outcomes. No outcome is activated for implementation until the owner explicitly selects it.
+This roadmap records owner-authorized and queued outcomes. No outcome is activated for implementation until the owner explicitly selects it. Where this historical document and the live ACCEPTANCE REGISTER differ, the register and Owner-approved governance revisions R12/R13 are controlling; historical evidence entries below are preserved.
 
 ---
 
@@ -97,9 +99,7 @@ An owner can ask for a workflow, enabled skill, or specialist in ordinary chat. 
 - Functional Ask PAIGE composer: project selection, PLAN/BUILD modes, file
   attachments, slash commands, @ context references, Auto (default) model
   selection with manual override.
-- Fixed gateway table: OmniRoute preferred, direct OpenRouter alternate
-  (owner key connect, DPAPI-protected), test-only local harness for automated
-  tests.
+- Fixed gateway table: PAIGE Sovereign local preferred for Auto; direct OpenRouter available as explicit manual selection (owner key connect, DPAPI-protected); test-only local harness for automated tests. OmniRoute and Magnitude are retired from active AskPAIGE per Owner decision (see decision log and R12) and are not registered, probed, selectable or used as fallback.
 - Implemented + unit-tested auto model-selection policy with rationale and
   receipts; streaming with cancellation.
 - Complete workflow: instruction → model → broker/terminal tools → real test
@@ -107,7 +107,7 @@ An owner can ask for a workflow, enabled skill, or specialist in ordinary chat. 
 - **Status:** implementation complete; 156/156 regression checks; independent
   non-author review ACCEPT (post-correction final code); awaiting owner
   acceptance. Live paid inference requires the owner to restore
-  OmniRoute's STORAGE_ENCRYPTION_KEY or connect an OpenRouter key.
+  acceptance. Live inference: PAIGE Sovereign local + OpenRouter direct (owner key, connected); OmniRoute and Magnitude retired per Owner decision (see decision log). Native public discovery (Wikimedia Federal Register Crossref) replaced the retired search relay in the RC32 line.
 - **Evidence:** `docs/INCREMENT-1E-EVIDENCE.md`
 - **Linear:** ANT-171, ANT-168
 
@@ -158,6 +158,8 @@ An owner can ask for a workflow, enabled skill, or specialist in ordinary chat. 
 - 2026-11-18: Owner approved MCP connectivity as a mandatory core capability, documented in ANT-170. Implementation is queued and not yet activated.
 - 2026-11-19: Owner amended the controlling development sequence to **1C → 1E → 1D → 1F → 1G → 1H** and documented the 1E Ask PAIGE chat requirements in ANT-171.
 - 2026-11-19: Owner accepted Increment 1C after the final reconciliation and authorized Increment 1E.
+- 2027-01-01: Owner retired the OmniRoute and Magnitude gateway routes (R12). Live inference: PAIGE Sovereign local + OpenRouter direct (owner key, connected). Provider-independent native public discovery replaces the retired search relay; no OmniRoute dependency remains in active registration, discovery, status, selection, dispatch or fallback.
+- 2027-01-01: Owner confirmed the RC-phase register is the controlling delivery record (R13 progressive increments) and directed full-range workstation engineering capability for PAIGE: bound Build conversations receive the complete Engineering toolset (verified file edits and new-file writes behind native approval, managed terminal with native approval for privileged commands, Git tools), plus GitHub PAT/browser connection repair, full model catalog visibility and ongoing browser/cloud/connector expansion.
 
 ---
 
