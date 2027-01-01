@@ -1,10 +1,10 @@
 # PAIGE Desktop
 
-## Governing instructions (Owner-approved, 2026-12-31 / governance reconciliation 7 (continuous execution to installed delivery))
+## Governing instructions (Owner-approved, 2027-01-01 / governance reconciliation 10 (complete-assignment delivery and focus))
 
 The common governing baseline for the AskPAIGE internal development program is
-`docs/governance/AGENTS-2026-12-31-r7.md` (SHA-256
-`9DC29954E7BD03DDDF04F92A8F13E89DBAC3818188FAA5F16E4C04981DE15210`). It supersedes conflicting
+`docs/governance/AGENTS-2027-01-01-r10.md` (SHA-256
+`59212650C91A7B90DCDC3F6F35B183DEE3AD271FF0698CB1AFD483E6869957B8`). It supersedes conflicting
 historical guidance; actual security controls and Owner promotion authority remain.
 
 **Standing mandate (owner):** PAIGE HAS FULL RANGE OF EVERYTHING. NO AGENT SHALL LIMIT PAIGE IN

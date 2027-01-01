@@ -314,6 +314,60 @@ impl Checkpoint {
         self.specialist_attempts.iter().find(|binding| binding.attempt_id == attempt_id)
     }
 
+    /// Persist the registry's authoritative specialist status and receipts
+    /// into the existing Work checkpoint without changing Work identity.
+    pub(crate) fn mirror_specialist_attempt(
+        &mut self,
+        binding: &crate::execution::SpecialistAttemptBinding,
+    ) -> Result<(), String> {
+        let target = self.specialist_attempts.iter_mut()
+            .find(|existing| existing.attempt_id == binding.attempt_id)
+            .ok_or("This specialist attempt is not bound in this Work.")?;
+        if target.parent_turn_id != self.turn_id
+            || target.parent_chat_id != binding.parent_chat_id
+            || target.parent_turn_id != binding.parent_turn_id
+            || target.work_id != binding.work_id
+        {
+            return Err("Specialist attempt binding belongs to another saved Work.".into());
+        }
+        *target = binding.clone();
+        Ok(())
+    }
+
+    /// Durable fallback when a fresh process resumes saved specialist Work and
+    /// the in-memory registry no longer holds the original attempt record.
+    pub(crate) fn mark_specialist_handback(&mut self, attempt_id: &str, receipt: &str) -> Result<(), String> {
+        if receipt.trim().is_empty() || receipt != receipt.trim() {
+            return Err("Specialist handback receipt is missing or invalid.".into());
+        }
+        let binding = self.specialist_attempts.iter_mut()
+            .find(|binding| binding.attempt_id == attempt_id)
+            .ok_or("This specialist attempt is not bound in this Work.")?;
+        if binding.handback_receipt.is_some()
+            || !matches!(binding.status,
+                crate::execution::SpecialistAttemptStatus::Registered
+                    | crate::execution::SpecialistAttemptStatus::Dispatched
+                    | crate::execution::SpecialistAttemptStatus::EffectStarted)
+        {
+            return Err("A specialist handback is accepted only once after dispatch.".into());
+        }
+        binding.handback_receipt = Some(receipt.to_string());
+        binding.status = crate::execution::SpecialistAttemptStatus::HandedBack;
+        Ok(())
+    }
+
+    pub(crate) fn retire_specialist_handback(&mut self, attempt_id: &str, now_ms: i64) -> Result<(), String> {
+        let binding = self.specialist_attempts.iter_mut()
+            .find(|binding| binding.attempt_id == attempt_id)
+            .ok_or("This specialist attempt is not bound in this Work.")?;
+        if binding.status != crate::execution::SpecialistAttemptStatus::HandedBack {
+            return Err("Only a handed-back specialist can be retired.".into());
+        }
+        binding.status = crate::execution::SpecialistAttemptStatus::Retired;
+        binding.ended_at_ms = Some(now_ms);
+        Ok(())
+    }
+
     pub(crate) fn begin_round(&mut self, assistant: Value, ids: &[String]) -> Result<(), String> {
         if !self.pending.is_empty() || self.in_flight.is_some() {
             return Err("The previous tool round is unresolved.".into());
@@ -667,6 +721,32 @@ mod r9_checkpoint_specialist_attempts {
         let old: Checkpoint = serde_json::from_value(legacy).unwrap();
         assert!(old.specialist_attempts.is_empty());
         assert!(old.specialist_attempt("child-1").is_none());
+    }
+
+    #[test]
+    fn specialist_handback_and_retirement_persist_without_creating_a_second_attempt() {
+        let mut saved = checkpoint();
+        saved.record_specialist_attempt(binding("child-1", "work-turn")).unwrap();
+        saved.mark_specialist_handback("child-1", "handback:receipt-1").unwrap();
+        let handed = saved.specialist_attempt("child-1").unwrap();
+        assert_eq!(handed.status, crate::execution::SpecialistAttemptStatus::HandedBack);
+        assert_eq!(handed.handback_receipt.as_deref(), Some("handback:receipt-1"));
+        assert!(saved.mark_specialist_handback("child-1", "handback:receipt-2").is_err());
+        assert!(saved.retire_specialist_handback("child-1", 5_000).is_ok());
+        let retired = saved.specialist_attempt("child-1").unwrap();
+        assert_eq!(retired.status, crate::execution::SpecialistAttemptStatus::Retired);
+        assert_eq!(retired.ended_at_ms, Some(5_000));
+        assert_eq!(retired.handback_receipt.as_deref(), Some("handback:receipt-1"));
+        assert!(saved.retire_specialist_handback("child-1", 6_000).is_err());
+        // The registry's authoritative status can be mirrored into the same binding.
+        let mut dispatched = binding("child-1", "work-turn");
+        dispatched.status = crate::execution::SpecialistAttemptStatus::Dispatched;
+        saved.mirror_specialist_attempt(&dispatched).unwrap();
+        assert_eq!(saved.specialist_attempt("child-1").unwrap().status,
+            crate::execution::SpecialistAttemptStatus::Dispatched);
+        let mut foreign = binding("child-1", "other-turn");
+        foreign.work_id = "work:other:other-turn".into();
+        assert!(saved.mirror_specialist_attempt(&foreign).is_err());
     }
 }
 

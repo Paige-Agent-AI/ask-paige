@@ -50,7 +50,8 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
   const [selectedId, setSelectedId] = useState("");
   const [comparisonId, setComparisonId] = useState("");
   const [comparing, setComparing] = useState(false);
-  const [reading, setReading] = useState(false);
+  const [reviewAction, setReviewAction] = useState<"open" | "remove" | "version" | null>(null);
+  const reading = reviewAction !== null;
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const versionPicker = useRef<HTMLSelectElement>(null);
@@ -102,7 +103,7 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
   useLayoutEffect(() => {
     scopeRef.current++;
     readRequest.current++;
-    setReading(false);
+    setReviewAction(null);
     if (newRevision.current === selected?.id) {
       newRevision.current = null;
       if (!versionPicker.current?.closest("[hidden]")) versionPicker.current?.focus();
@@ -118,7 +119,7 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
       setError("Clear the website preview to reopen this draft. Your saved copy is safe.");
       return;
     }
-    setReading(true);
+    setReviewAction("open");
     setError("");
     setMessage("");
     try {
@@ -137,17 +138,17 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
       setSelectedId(next.id);
       if (!copy.completed) {setRestored(copy); setEditing(copy.sourceId);}
       onSelectDocument?.(next.id);
-      setMessage(copy.completed?"Saved version reopened.":"Draft restored. Continue editing.");
+      if (copy.completed) setMessage("Saved version reopened.");
     } catch {
       if(current()) setError("Couldn’t restore this draft. Reopen its original conversation and check the review files.");
-    } finally {if(current()) setReading(false);}
+    } finally {if(current()) setReviewAction(null);}
   }
 
   async function addVersion(source: {id: string; body: string; format: string}, body:string, keep:boolean) {
     if (source !== selected || !hostAdapter.isNative || !conversationKey || reading || saving || disabled) return false;
     const request=++readRequest.current, scope=scopeRef.current;
     const current=()=>request===readRequest.current && scope===scopeRef.current;
-    setReading(true);
+    setReviewAction("version");
     setError("");
     setSaveStatus("");
     try {
@@ -185,14 +186,14 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
     } catch (error) {
       if (current()) setError(error instanceof Error ? error.message : "The copy could not be added.");
       return false;
-    } finally { if (current()) setReading(false); }
+    } finally { if (current()) setReviewAction(null); }
   }
 
   async function openVersions(files: readonly File[]) {
     if (reading || editing || saving || !files.length) return;
     const scope = scopeRef.current;
     const request = ++readRequest.current;
-    setReading(true);
+    setReviewAction("open");
     setError("");
     try {
       const history = await readDraftVersions(files, versions);
@@ -214,7 +215,7 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
         setError(failure instanceof Error ? failure.message : "The selected drafts could not be opened.");
       }
     } finally {
-      if (scopeRef.current === scope && readRequest.current === request) setReading(false);
+      if (scopeRef.current === scope && readRequest.current === request) setReviewAction(null);
     }
   }
 
@@ -234,6 +235,14 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
 
   const [saving, setSaving] = useState(false);
   const [saveStatus, setSaveStatus] = useState("");
+  useLayoutEffect(() => {
+    if (editing) {
+      setMessage("");
+      setSaveStatus("");
+      setError("");
+      setRemoval(undefined);
+    }
+  }, [editing]);
   const downloadGeneration = useRef(0);
   useLayoutEffect(() => {
     setSaving(false);
@@ -265,8 +274,8 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
 
   return (
     <section className="draft-review" aria-label="Draft versions">
-      <p className="draft-review-status" role="status">{reading ? "Opening drafts…" : saveStatus || message}</p>
-      {recoverable && recovery.failed && !recovery.pending && <p role="alert" className="draft-review-error">
+      <p className="draft-review-status" role="status">{reviewAction === "remove" ? "Removing recovery copy…" : reviewAction === "open" ? "Opening drafts…" : saveStatus || message}</p>
+      {recoverable && recovery.failed && !recovery.pending && (!editing || !recovery.snapshot?.draft) && <p role="alert" className="draft-review-error">
         Draft recovery unavailable. Check the conversation and its access.{" "}
         {!editing && <Button type="button" size="sm" onClick={()=>void recovery.run("status")}>Check again</Button>}
       </p>}
@@ -277,10 +286,10 @@ export function WorkbenchVersions({ versionsCache, conversationKey, selectedDocu
           onClick={async()=>{
             if (!confirmClear) {setRemoval(recovery.snapshot?.revision);return;}
             const scope=scopeRef.current;
-            setReading(true);
+            setReviewAction("remove");
             const gone=await recovery.run("forget",undefined,removal);
             if(scope!==scopeRef.current) return;
-            setReading(false);
+            setReviewAction(null);
             if (gone) {
               setMessage("Recovery copy removed.");setRemoval(undefined);
               if(privateReview) {

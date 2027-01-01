@@ -5449,12 +5449,14 @@ pub fn ask_resume(
         // H2 (review): resume previously trusted the flag PERSISTED at selection time, so
         // revoking a model's tool provenance could not stop live work. The registry is now
         // re-consulted; the checkpoint and its receipts are preserved either way.
+        // A saved specialist handoff is valid saved Work on the same authorized route:
+        // resume restores it from the checkpoint (run_turn) and mints a fresh attempt.
         let cfg=GatewayConfig::load();
         if !project_model(&saved.model) || !saved.model.tools
             || crate::gateway::sovereign_tool_provenance(&saved.model.id, &cfg).is_none()
             || !engineering_checkpoint(&saved)
             || workspace_root.is_some() || use_openrouter_free==Some(true)
-            || !ChatsStore::is_active(&chat_id)? || saved.specialist.is_some()
+            || !ChatsStore::is_active(&chat_id)?
             || !saved.provider_registrations.is_empty() || saved.needs_workspace() {
             return Err(PRIVATE_WORK_BLOCKED.into());
         }
@@ -5723,6 +5725,19 @@ fn engineering_checkpoint(saved:&crate::continuation::Checkpoint)->bool {
             && m["content"].as_str().is_some_and(|s|s.starts_with(ENGINEERING_SYSTEM)))
 }
 
+/// A transport interruption before terminal completion is retryable saved-Work
+/// evidence, not a terminal turn outcome: the checkpoint must remain resumable.
+fn retryable_turn_interruption(error: &str) -> bool {
+    error == GATEWAY_STREAM_ERROR
+        || error == CUTOFF_RETRIES_EXHAUSTED
+        || error == STALLED_REPLY
+        || error == LOCAL_MODEL_CAPACITY
+        || error == LOCAL_MODEL_BUSY
+        || error.starts_with("gateway request failed:")
+        || error.starts_with("Gateway request failed with HTTP 5")
+        || error.starts_with("stream read failed:")
+}
+
 fn settle_run(
     app: &AppHandle,
     state: &Mutex<AskState>,
@@ -5761,9 +5776,11 @@ fn settle_run(
                     !engineering_checkpoint(&saved) && saved.in_flight.is_none() && saved.blocked.is_none() => {
                         // A failed recheck must leave this document resumable. Unknown
                         // workflow evidence cannot justify clearing a settled checkpoint.
-                        !saved.verified_edits.is_empty() && chat_id.is_some_and(|id|
+                        // A retryable transport interruption also preserves non-Word saved Work.
+                        (!saved.verified_edits.is_empty() && chat_id.is_some_and(|id|
                             ChatsStore::workflow_request(id, turn_id)
-                                .map(|flow| flow.is_some_and(|f| f.word_report())).unwrap_or(true))
+                                .map(|flow| flow.is_some_and(|f| f.word_report())).unwrap_or(true)))
+                            || retryable_turn_interruption(&error)
                     },
                 Ok(saved) => saved.flatten().is_some_and(|saved| saved.turn_id == turn_id),
                 Err(read_error) => {
@@ -9286,6 +9303,67 @@ fn begin_execution_context(
     Ok(())
 }
 
+fn specialist_attempt_for_child(
+    saved: &Checkpoint, chat: &str, run: &crate::team::DesktopHandoff, child: &crate::team::Member,
+) -> Option<String> {
+    let instance = run.specialist_instance_id().unwrap_or(child.slug.as_str());
+    let child_agent_id = format!("{}:{instance}", child.slug);
+    saved.specialist_attempts.iter().rev()
+        .find(|binding| binding.parent_chat_id == chat
+            && binding.child_agent_id == child_agent_id
+            && binding.handback_receipt.is_none()
+            && matches!(binding.status,
+                crate::execution::SpecialistAttemptStatus::Registered
+                    | crate::execution::SpecialistAttemptStatus::Dispatched
+                    | crate::execution::SpecialistAttemptStatus::EffectStarted))
+        .map(|binding| binding.attempt_id.clone())
+}
+
+/// Record the child's returned result as a verified handback on the exact
+/// specialist attempt, in the live registry and the durable Work checkpoint.
+fn record_specialist_handback(
+    app: &AppHandle, chat_id: &str, saved: &mut Checkpoint,
+    run: &crate::team::DesktopHandoff, child: &crate::team::Member, answer: &str,
+) -> Result<(), String> {
+    let Some(attempt_id) = specialist_attempt_for_child(saved, chat_id, run, child) else { return Ok(()); };
+    let receipt = format!("handback:{}", hex::encode(sha2::Sha256::digest(answer.as_bytes())));
+    if let Some(execution) = app.try_state::<crate::execution::SharedExecution>() {
+        let mut registry = execution.lock();
+        if registry.specialist_attempt(chat_id, &attempt_id).is_ok() {
+            registry.child_handback(chat_id, &attempt_id, &receipt)?;
+            let binding = registry.specialist_attempt(chat_id, &attempt_id)?.clone();
+            return saved.mirror_specialist_attempt(&binding);
+        }
+    }
+    saved.mark_specialist_handback(&attempt_id, &receipt)
+}
+
+/// Retire specialist attempts after the authorized parent handles their
+/// verified handback. Original evidence remains in the receipts and checkpoint.
+fn retire_consumed_specialists(app: &AppHandle, chat_id: Option<&str>, saved: &mut Checkpoint) -> Result<(), String> {
+    let Some(chat) = chat_id else { return Ok(()); };
+    let handed_back: Vec<String> = saved.specialist_attempts.iter()
+        .filter(|binding| binding.parent_chat_id == chat
+            && binding.status == crate::execution::SpecialistAttemptStatus::HandedBack
+            && binding.ended_at_ms.is_none())
+        .map(|binding| binding.attempt_id.clone())
+        .collect();
+    if handed_back.is_empty() { return Ok(()); }
+    let execution = app.try_state::<crate::execution::SharedExecution>();
+    let mut registry = execution.as_ref().map(|state| state.lock());
+    for attempt_id in handed_back {
+        if let Some(registry) = registry.as_deref_mut()
+            && registry.specialist_attempt(chat, &attempt_id).is_ok() {
+            registry.retire_specialist_attempt(chat, &attempt_id, "parent-consumed-handback", now_ms() as i64)?;
+            let binding = registry.specialist_attempt(chat, &attempt_id)?.clone();
+            saved.mirror_specialist_attempt(&binding)?;
+            continue;
+        }
+        saved.retire_specialist_handback(&attempt_id, now_ms() as i64)?;
+    }
+    Ok(())
+}
+
 fn record_model_round_context(
     app: &AppHandle, chat_id: Option<&str>, turn: &str, gateway: &str, model: &str,
     started_ms: i64, finished_ms: i64, outcome: &str,
@@ -9640,6 +9718,17 @@ fn run_turn(
                 "answer_sha256":answer.map(|s|hex::encode(sha2::Sha256::digest(s.as_bytes()))),
                 "required_read_evidence":read, "independent_review":false,
                 "workspace": request.pinned_workspace, "model_route": {"model": model.id, "gateway": model.gateway},
+                "specialist_attempt": saved.and_then(|saved| {
+                    let chat = chat_id.unwrap_or_default();
+                    saved.specialist_attempts.iter().rev()
+                        .find(|binding| binding.parent_chat_id == chat && binding.parent_turn_id == turn_id
+                            && (binding.role_id == member.slug || binding.handback_receipt.is_some()))
+                        .map(|binding| json!({
+                            "attempt_id": binding.attempt_id, "work_id": binding.work_id,
+                            "status": binding.status, "handback_receipt": binding.handback_receipt,
+                            "verified_effect_receipts": binding.verified_effect_receipts,
+                        }))
+                }),
             }).to_string(),
             actor: format!("@{}", member.slug),
         }, message, saved)
@@ -10365,9 +10454,10 @@ model_round.set(true);
                 });
                 let context = json!({ "role": "assistant", "content": handoff.to_string() });
                 messages.push(context.clone());
-                if let Some(saved) = checkpoint.as_mut() {
+                if let (Some(id), Some(saved)) = (chat_id, checkpoint.as_mut()) {
                     saved.messages.push(context);
                     saved.specialist = Some(run.clone());
+                    record_specialist_handback(app, id, saved, run, &child, &outcome.text)?;
                 }
                 record_handoff(&child, &run.lead.name, "completed", Some(&outcome.text), checkpoint.as_ref(), None, run.read_link(&child))?;
                 continue;
@@ -10403,7 +10493,10 @@ model_round.set(true);
             };
             if let Some(run) = &specialist {
                 let handoff_outcome = if run.assistant_used { "completed" } else { "replied" };
-                record_handoff(&run.lead, "PAIGE", handoff_outcome, Some(&outcome.text), None, Some(message), None)?;
+                if run.assistant_used && let Some(saved) = checkpoint.as_mut() {
+                    retire_consumed_specialists(app, chat_id, saved)?;
+                }
+                record_handoff(&run.lead, "PAIGE", handoff_outcome, Some(&outcome.text), checkpoint.as_ref(), Some(message), None)?;
             } else {
                 publish_receipt(app, chat_id, receipt, Some(message))?;
             }
@@ -11840,6 +11933,20 @@ mod tests {
         assert_eq!(restored.messages.last().unwrap()["content"],output);
         assert!(restored.verified_edits.is_empty());
         assert!(restored.begin_round(json!({}),&["query1".into()]).is_err());
+    }
+
+    #[test]
+    fn retryable_transport_interruptions_preserve_saved_work() {
+        for error in [GATEWAY_STREAM_ERROR, CUTOFF_RETRIES_EXHAUSTED, STALLED_REPLY,
+            LOCAL_MODEL_CAPACITY, LOCAL_MODEL_BUSY,
+            "gateway request failed: timed out", "Gateway request failed with HTTP 503.",
+            "stream read failed: connection reset"] {
+            assert!(retryable_turn_interruption(error), "{error}");
+        }
+        for error in ["cancelled", "The request was declined.", "Gateway request failed with HTTP 400.",
+            "context-overflow: too large"] {
+            assert!(!retryable_turn_interruption(error), "{error}");
+        }
     }
 
     #[test]
