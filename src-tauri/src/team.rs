@@ -215,7 +215,15 @@ impl DesktopHandoff {
     }
 
     pub(crate) fn finish_support(&mut self, answer: &str) -> Result<Option<Member>, String> {
-        if self.assistant.is_some() && (self.requires_supporting_read() || answer.trim().is_empty()) {
+        let lower = answer.trim().to_ascii_lowercase();
+        let status_only = lower.chars().count() <= 400 && [
+            "not completed", "not complete", "incomplete", "unable to complete",
+            "cannot complete", "can't complete", "could not complete", "couldn't complete",
+            "have not finished", "haven't finished", "did not finish", "didn't finish",
+            "still working", "still in progress", "no deliverable", "no result",
+            "no findings", "nothing to report",
+        ].iter().any(|phrase| lower.contains(phrase));
+        if self.assistant.is_some() && (self.requires_supporting_read() || answer.trim().is_empty() || status_only) {
             return Err("The supporting specialist has not returned the required evidence.".into());
         }
         Ok(self.assistant.take())
@@ -875,6 +883,7 @@ mod tests {
         let mut saved:DesktopHandoff=serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
         assert!(saved.read_verified());
         assert!(saved.finish_support(" ").is_err());
+        assert!(saved.finish_support("I have not completed this assignment.").is_err());
         let child=saved.finish_support("Read the file").unwrap().unwrap();
         assert_eq!(child.slug,"verifier");
         let link=serde_json::to_value(saved.read_link(&child).unwrap()).unwrap();

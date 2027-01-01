@@ -2355,6 +2355,25 @@ fn truncate(s: &str, n: usize) -> String {
     if s.len() <= n {
         return s.to_string();
     }
+    // Large summaries retain both the opening context and the material
+    // conclusion at the end instead of dropping the final findings.
+    if n >= 1024 {
+        let marker = "…";
+        let budget = n.saturating_sub(marker.len());
+        let head_budget = budget * 2 / 3;
+        let tail_budget = budget - head_budget;
+        let mut end = head_budget.min(s.len());
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut start = s.len().saturating_sub(tail_budget);
+        while start < s.len() && !s.is_char_boundary(start) {
+            start += 1;
+        }
+        if end > 0 && start < s.len() && start > end {
+            return format!("{}{}{}", &s[..end], marker, &s[start..]);
+        }
+    }
     // Walk back to the nearest char boundary at or below n.
     let mut end = n;
     while end > 0 && !s.is_char_boundary(end) {
@@ -10124,7 +10143,10 @@ fn run_turn(
                     let chat = chat_id.unwrap_or_default();
                     saved.specialist_attempts.iter().rev()
                         .find(|binding| binding.parent_chat_id == chat && binding.parent_turn_id == turn_id
-                            && (binding.role_id == member.slug || binding.handback_receipt.is_some()))
+                            && binding.role_id == member.slug)
+                        .or_else(|| saved.specialist_attempts.iter().rev()
+                            .find(|binding| binding.parent_chat_id == chat
+                                && binding.parent_turn_id == turn_id && binding.handback_receipt.is_some()))
                         .map(|binding| json!({
                             "attempt_id": binding.attempt_id, "work_id": binding.work_id,
                             "status": binding.status, "handback_receipt": binding.handback_receipt,
@@ -12902,6 +12924,11 @@ mod tests {
         assert_eq!(truncate(cjk, 6), "你好…");
         // 7 is not a boundary; walks back to 6.
         assert_eq!(truncate(cjk, 7), "你好…");
+        // Large handoff summaries preserve both context and the final conclusion.
+        let long = format!("{}Material exception: quantity Q excludes returns.", "Context. ".repeat(462));
+        let kept = truncate(&long, 4000);
+        assert!(kept.contains("excludes returns"), "material conclusion must survive large truncation");
+        assert!(kept.len() <= 4000);
     }
 
     #[test]
