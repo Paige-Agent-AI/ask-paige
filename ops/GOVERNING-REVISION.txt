@@ -1,5 +1,5 @@
-revision=2027-01-01 / governance reconciliation 14 (Build PAIGE to build PAIGE herself; operative Founder engineering and progressive delivery)
-sha256=45BD415F80202E85C5F1BAB6AD99610BC730C480760ABB23BC57109561C20A70
+revision=2027-01-01 / governance reconciliation 15 (Dedicated foundational systems integration and operational capability delivery)
+sha256=B44E0FCAD91C54FE427D4D3FD607E39B6AC8373EEFD3334F12A925DEE9141196
 source=C:\Users\tonig\OneDrive\Documents\ChatGPT\AskPAIGE\AGENTS.md
-repo_copy=docs/governance/AGENTS-2027-01-01-r14.md
-prior_revisions=r1 4386FF6F...; r2 DA3CCA13...; r3 04E22446...; r4 71864F39...; r5 75E60DA8...; r6 48A7222F...; r7 9DC29954...; r8 1DC5C082...; r9 A0C1F1CE...; r10 59212650...; r11 808E0601...; r12 F7F09DC3...; r13 B23D6DFE...
+repo_copy=docs/governance/AGENTS-2027-01-01-r15.md
+prior_revisions=r1 4386FF6F...; r2 DA3CCA13...; r3 04E22446...; r4 71864F39...; r5 75E60DA8...; r6 48A7222F...; r7 9DC29954...; r8 1DC5C082...; r9 A0C1F1CE...; r10 59212650...; r11 808E0601...; r12 F7F09DC3...; r13 B23D6DFE...; r14 45BD415F...

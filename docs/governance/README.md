@@ -1,9 +1,9 @@
 # Governing instructions source of truth (AskPAIGE)
 
-**Current Owner-approved governing revision: 2027-01-01 / governance reconciliation 14 (Build PAIGE to build PAIGE herself; operative Founder engineering and progressive delivery)**
-- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2027-01-01-r14.md`
-- SHA-256: `45BD415F80202E85C5F1BAB6AD99610BC730C480760ABB23BC57109561C20A70`
-- r14 makes BUILD PAIGE TO BUILD PAIGE HERSELF mandatory and operative for Founder engineering; R12/R13 priorities stay in force. Historical copies: r13 `AGENTS-2027-01-01-r13.md` (B23D6DFE...), r12 `AGENTS-2027-01-01-r12.md` (F7F09DC3...), r11 `AGENTS-2027-01-01-r11.md` (808E0601...), r10 `AGENTS-2027-01-01-r10.md` (59212650...).
+**Current Owner-approved governing revision: 2027-01-01 / governance reconciliation 15 (Dedicated foundational systems integration and operational capability delivery)**
+- Canonical baseline file (byte-exact copy): `docs/governance/AGENTS-2027-01-01-r15.md`
+- SHA-256: `B44E0FCAD91C54FE427D4D3FD607E39B6AC8373EEFD3334F12A925DEE9141196`
+- r15 establishes dedicated foundational systems integration and operational capability delivery (ANT-199) while preserving R14 BUILD PAIGE TO BUILD PAIGE HERSELF and R12/R13 priorities. Historical copies: r14 `AGENTS-2027-01-01-r14.md` (45BD415F...), r13 `AGENTS-2027-01-01-r13.md` (B23D6DFE...), r12 `AGENTS-2027-01-01-r12.md` (F7F09DC3...), r11 `AGENTS-2027-01-01-r11.md` (808E0601...), r10 `AGENTS-2027-01-01-r10.md` (59212650...).
 - r7 added continuous execution to installed delivery: progress reports are checkpoints, not stop commands; keep going through applicable delivery responsibilities; adopt PAIGE-native continuous execution; synchronize r7 at the next non-conflicting checkpoint without restamping frozen candidates.
 - r6 adds the Dec 31 delivery catch-up directive: OpenCode sole coordinated installer; custody returned regardless of Codex install; backlog reconciliation. Historical copies: r5 (75E60DA8…), r4 (71864F39…), r2 (DA3CCA13…), r1 (4386FF6F…); r3 sha 04E22446….
 - Historical copies: r4 `AGENTS-2026-12-30-r4.md` (71864F39…), r2 (DA3CCA13…), r1 (4386FF6F…); r3 sha 04E22446… recorded by r4.

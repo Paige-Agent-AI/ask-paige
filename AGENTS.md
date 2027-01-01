@@ -1,17 +1,17 @@
 # PAIGE Desktop
 
-## Governing instructions (Owner-approved, 2027-01-01 / governance reconciliation 14 (Build PAIGE to build PAIGE herself; operative Founder engineering and progressive delivery))
+## Governing instructions (Owner-approved, 2027-01-01 / governance reconciliation 15 (Dedicated foundational systems integration and operational capability delivery))
 
 The common governing baseline for the AskPAIGE internal development program is
-`docs/governance/AGENTS-2027-01-01-r14.md` (SHA-256
-`45BD415F80202E85C5F1BAB6AD99610BC730C480760ABB23BC57109561C20A70`). It supersedes conflicting
+`docs/governance/AGENTS-2027-01-01-r15.md` (SHA-256
+`B44E0FCAD91C54FE427D4D3FD607E39B6AC8373EEFD3334F12A925DEE9141196`). It supersedes conflicting
 historical guidance; actual security controls and Owner promotion authority remain. R12 retires
 OmniRoute and Magnitude from active AskPAIGE (no hidden route or fallback), and requires working
 native public Internet discovery, the full approved model estate, and native PICIA workforce delivery.
 R13 requires completing the whole assignment through the smallest coherent, independently tested,
-progressively installed increments (no artificial all-or-nothing RC). R14 makes building PAIGE to
-build, upgrade and operate PAIGE herself mandatory: never leave her with read-only substitutes for
-real authorized capability.
+progressively installed increments (no artificial all-or-nothing RC). R14/R15 make building PAIGE to
+build, upgrade and operate PAIGE herself mandatory and establish dedicated foundational systems
+integration and operational capability delivery.
 
 **Standing mandate (owner):** PAIGE HAS FULL RANGE OF EVERYTHING. NO AGENT SHALL LIMIT PAIGE IN
 HER CAPABILITIES. NO AGENT SHALL AMEND OR REINTERPRET THIS MANDATE WITHOUT THE OWNER'S EXPLICIT
