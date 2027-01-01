@@ -4,6 +4,8 @@ import {build} from 'vite';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 const {chromium}=createRequire(import.meta.url)(process.env.PW_CORE);
+const breakRecovery=process.argv[4]==='--break-recovery';
+const continuityOnly=process.argv[4]==='--continuity'||breakRecovery;
 const responsesOnly=process.argv[4]==='--responses';
 const navigationOnly=process.argv[4]==='--navigation';
 const navigationCases=['blockedNew','missingAfterError','missingSameRoot'];
@@ -13,7 +15,7 @@ if(!referencesOnly)fs.mkdirSync(path,{recursive:true});
 // Inject the historical defect into the isolated bundle only. This mode must fail.
 const breakPicker=process.argv[4]==='--break-bound-picker';
 let mutations=0;
-const {output}=await build({root:process.argv[3] || '.',...(referencesOnly||navigationOnly||responsesOnly?{configLoader:'native'}:{}),logLevel:'error',plugins:breakPicker?[{
+const {output}=await build({root:process.argv[3] || '.',...(referencesOnly||navigationOnly||responsesOnly||continuityOnly?{configLoader:'native'}:{}),logLevel:'error',plugins:breakRecovery?[{name:'remove-message-only',enforce:'pre',transform(input,id){if(id.endsWith('/src/hooks/useAsk.ts')){assert.ok(input.includes('{ messageOnly: true }'));mutations++;return input.replace('{ messageOnly: true }','{}');}}}]:breakPicker?[{
  name:'ant195-removed-bound-destinations',enforce:'pre',
  transform(input,id){
   if(!id.replaceAll('\\','/').endsWith('/src/screens/AskPaige.tsx'))return;
@@ -23,16 +25,16 @@ const {output}=await build({root:process.argv[3] || '.',...(referencesOnly||navi
   return input.replace(marker,'.filter(root => !pinnedWorkspace || root === pinnedWorkspace)'+marker);
  }
 }]:[],build:{write:false,copyPublicDir:false,minify:false,sourcemap:false,reportCompressedSize:false}});
-assert.equal(mutations,breakPicker?1:0);
+assert.equal(mutations,breakPicker||breakRecovery?1:0);
 const browser=await chromium.launch({executablePath:process.env.PW_BIN,headless:true,chromiumSandbox:true,args:['--disable-background-networking']});
 try {
 const referenceCases=['home','continue','restore','review','unstage','team','workflow','back','teamBack','draftBack','draftRetry','draftExpired','plainFolder','plainModel','plainDetach'];
 const viewports=[[1366,820,'light'],[640,720,'dark'],[980,535,'light']];
-const selected=(referencesOnly||navigationOnly||responsesOnly)&&process.argv[5]?viewports.filter(([width])=>width===Number(process.argv[5])):viewports;
+const selected=(referencesOnly||navigationOnly||responsesOnly||continuityOnly)&&process.argv[5]?viewports.filter(([width])=>width===Number(process.argv[5])):viewports;
 assert.ok(selected.length,'Unknown renderer test width');
 for (const [width,height,theme] of selected)
-for (const scenario of (responsesOnly ? ['responses'] : navigationOnly ? navigationCases : referencesOnly ? referenceCases : breakPicker ? [null] : [null,...referenceCases,...navigationCases,'responses'])){
-const referenceCase=scenario==='responses'?null:scenario;
+for (const scenario of (continuityOnly ? ['continuity'] : responsesOnly ? ['responses'] : navigationOnly ? navigationCases : referencesOnly ? referenceCases : breakPicker ? [null] : [null,...referenceCases,...navigationCases,'responses','continuity'])){
+const referenceCase=scenario==='responses'||scenario==='continuity'?null:scenario;
 const page=await browser.newPage({viewport:{width,height},reducedMotion:'reduce',serviceWorkers:'block'});
 const navigationCase=navigationCases.includes(referenceCase);
 const workbookOnly=true,index=0,errs=[],calls=[];
@@ -95,6 +97,7 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase,sibling}
      }
      if(cmd==='plugin:event|unlisten'){listeners.get(args.event)?.delete(args.eventId);return;}
      if(cmd==='scope_status')return {mode:'selected',profile_root:'C:/Users/demo',grants:f.grants??[]};
+     if(cmd==='project_rename')return new Promise(resolve=>{ f.finishLabel=()=>resolve(null); });
      if(cmd==='project_list')return [
        {root:folder,name:'Studio',id:'repo',revoked:false},
        {root:'C:/Fictional/Other/Studio',name:'Studio',id:'repo-2',revoked:false},
@@ -164,6 +167,10 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase,sibling}
      }
      if(cmd==='ask_cancel' && sibling){f.cancelled=args.turnId;return {cancelled:true};}
      if(cmd==='ask_send'){f.expected=args.request.expected_project_roots;f.sentCount=(f.sentCount||0)+1;
+       if(f.admission){
+         f.payloads.push(args);
+         if(!args.messageOnly && !f.startWork)throw Error("I couldn’t verify which earlier messages I can use here. Your draft is still in the message box.");
+       }
        if(referenceCase){
          f.sentModel=args.request.model_choice;
          const {chat_id,attachments,context_refs,expected_project_roots}=args.request;
@@ -178,7 +185,7 @@ await page.addInitScript(({theme,width,workbookOnly,index,referenceCase,sibling}
          return {turn_id:'fixture-2',chat_id,composer_revision};
        }
        if(f.fail)throw Error('The private connection could not be restored. Your draft is here. Nothing was sent.');f.sent=true;
-       return {turn_id:'fixture-2',chat_id:chat.id,composer_revision:await window.acceptDraft(args.request)};
+       return {turn_id:f.admission?'fixture-'+f.sentCount:'fixture-2',chat_id:chat.id,composer_revision:await window.acceptDraft(args.request)};
      }
      if(cmd==='chat_select' && args.id)f.calls.push([cmd,args.id]);
      const delayed=['review','back','draftBack','draftRetry','draftExpired'].includes(referenceCase);
@@ -249,6 +256,98 @@ const browse=async root=>{
  await page.evaluate(path=>window.fixture.pick=path,root);
  await menu.getByRole('button',{name:/Browse…/}).click();
 };
+if(scenario==='continuity'){
+ await page.evaluate(()=>Object.assign(window.fixture,{admission:true,payloads:[]}));
+ if(width===1366){
+   await page.getByRole('button',{name:/Options for Studio .*Fictional\/Studio/}).first().click();
+   await page.getByRole('button',{name:'Rename project'}).click();
+   const label=page.getByRole('textbox',{name:'Project name'});
+   await label.fill('Winter');
+   await label.press('Enter');
+   await page.waitForFunction(()=>!!window.fixture.finishLabel);
+   assert.ok(await box.isEnabled(),'Renaming a label must not lock the composer');
+ }
+ const draft='Why do rivers bend?';
+ await box.fill(draft);
+ await box.press('Enter');
+ const choice=page.getByRole('button',{name:'Send this message only'});
+ await choice.waitFor({timeout:4000});
+ assert.equal(await box.inputValue(),draft);
+ const initial=await page.evaluate(()=>window.fixture.payloads);
+ assert.equal(initial.length,1);
+ if(width===1366)await page.evaluate(()=>window.fixture.finishLabel());
+ assert.equal(await choice.evaluate(el=>el.getBoundingClientRect().right<=window.innerWidth && el.getBoundingClientRect().bottom<=window.innerHeight),true);
+ assert.equal(initial[0].messageOnly,undefined);
+ assert.equal(initial[0].request.chat_id,'demo-1');
+ await page.screenshot({path:path+'/recovery-'+width+'.png'});
+ await choice.press('Enter');
+ await page.waitForFunction(()=>window.fixture.sentCount===2);
+ const pair=await page.evaluate(()=>window.fixture.payloads);
+ assert.equal(pair.length,2);
+ const [{request:first},{messageOnly,request:last}]=pair;
+ assert.equal(messageOnly,true,'Recovery must not resubmit a refused full-context request');
+ await page.waitForFunction(()=>window.fixture.sent);
+ assert.equal(last.message,draft);
+ assert.equal(last.mode,'plan');
+ assert.equal(last.model_choice,'auto');
+ assert.equal(last.chat_id,first.chat_id);
+ assert.ok(last.composer_revision);
+ assert.deepEqual(last.expected_project_roots,first.expected_project_roots);
+ assert.deepEqual([last.attachments,last.context_refs],[[],[]]);
+ assert.ok(!last.workflow && !last.skill_id && !last.specialist_handle && !last.history && !last.explicit_build);
+ assert.deepEqual(errs,[]);
+ // The worker still owns dispatch and approval. A queued plain draft
+ // is revocable and cannot start until this exact turn has completed.
+ await page.evaluate(()=>{
+   const f=window.fixture;
+   f.emit('done',{});
+   f.startWork=true;
+ });
+ await page.getByRole('button',{name:'More message options'}).waitFor();
+ await page.waitForFunction(()=>!document.querySelector('textarea[aria-label="Message Ask PAIGE"]')?.disabled);
+ await box.fill('Compare the choices.');
+ await box.press('Enter');
+ await page.waitForFunction(()=>window.fixture.sentCount===3);
+ await page.evaluate(()=>window.fixture.emit('activity',{turn_id:'fixture-3',actor:'agent',timestamp:1700000000000,summary:'Review',
+   gateway:'sovereign',model:'fixture-model',details:'{}',kind:'approval',tool:'write_file',outcome:'awaiting_review'}));
+ await box.fill('What is a watershed?');
+ const queue=page.getByRole('button',{name:'Queue this message'});
+ await queue.click({timeout:3000});
+ const hold=page.getByRole('button',{name:'Keep as draft'});
+ await hold.click();
+ assert.equal(await box.inputValue(),'What is a watershed?');
+ await queue.click();
+ await box.fill('What is a catchment?');
+ await queue.waitFor({timeout:3000});
+ assert.equal(await page.evaluate(()=>window.fixture.sentCount),3);
+ await queue.press('Enter');
+ await hold.waitFor();
+ assert.equal(await page.evaluate(()=>window.fixture.sentCount),3);
+ await page.evaluate(()=>{
+   const f=window.fixture, turn_id='fixture-3';
+   f.chat.recorded_turn_ids.push(turn_id);
+   f.chat.execution.push({turn_id,kind:'model_turn',actor:'agent',tool:'final_answer',outcome:'complete',
+      summary:'Finished',timestamp:1700000000100,gateway:'sovereign',model:'fixture-model',details:'{}'});
+   f.emit('done',{turn_id});
+ });
+ await page.waitForFunction(()=>window.fixture.sentCount===4,null,{timeout:3500});
+ const queued=await page.evaluate(()=>window.fixture.payloads[3]);
+ assert.equal(queued.messageOnly,true);
+ assert.equal(queued.request.message,'What is a catchment?');
+ assert.equal(queued.request.chat_id,first.chat_id);
+ await page.waitForFunction(()=>!document.querySelector('textarea[aria-label="Message Ask PAIGE"]')?.disabled);
+ await box.fill('Keep this draft if interrupted.');
+ await queue.click();
+ await hold.waitFor();
+ await page.evaluate(()=>window.fixture.emit('error',{turn_id:'fixture-4',message:'Stopped before the next reply.'}));
+ await page.getByText(/Follow-up held/).waitFor({timeout:3000});
+ assert.equal(await box.inputValue(),'Keep this draft if interrupted.');
+ assert.equal(await page.evaluate(()=>window.fixture.sentCount),4);
+ assert.deepEqual(errs,[]);
+ console.log(width,'Same chat, retained failed draft, explicit keyboard recovery, no silent retry, approval queue, withdrawal, edit, success and interruption.');
+ await page.close();
+ continue;
+}
 if(scenario==='responses'){
  const { responseJourney }=await import('./ant195-responses.mjs');
  await responseJourney({page,box,theme,width,path,errs});
@@ -479,7 +578,11 @@ if(referenceCase){
    await page.getByRole('button',{name:'More message options'}).click();
    await page.getByRole('button',{name:/Run a workflow/}).click();
    await page.getByRole('button',{name:/^Visual QA/}).click();
-   await page.getByPlaceholder('src/styles.css').fill('shared/styles.css');
+   const field=page.getByPlaceholder('src/styles.css');
+   await field.fill('shared/styles.css');
+   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>resolve())));
+   assert.equal(await field.inputValue(),'shared/styles.css','Focus must stay in the workflow field');
+   assert.notEqual(await box.inputValue(),'shared/styles.css');
    await open();
    assert.equal(await menu.locator('.ask-project-choice').filter({hasText:second}).isDisabled(),true);
    assert.equal(await menu.getByRole('button',{name:'Continue without a project'}).isDisabled(),true);

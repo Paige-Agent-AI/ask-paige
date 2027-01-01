@@ -4033,6 +4033,35 @@ fn closed_foreign_text_prefix(
 mod binding_history;
 mod go_grounded_history;
 
+// Skip a closed, manually selected external text pair as a unit. The local
+// transcript stays intact. A provider transition never admits foreign content.
+fn closed_manual_pair(chat: &crate::chats::Chat, messages: &[ChatMessage],
+    log: &[&crate::chats::ExecutionEvent], target: &ModelCandidate) -> bool {
+    let [user, reply, ..] = messages else { return false };
+    let [select, round, end] = log else { return false };
+    let Some(id) = user.turn_id.as_deref().filter(|id| !id.is_empty()) else { return false };
+    if target.gateway != GatewayId::Sovereign.key()
+        || !crate::gateway::is_sovereign_qualified(&target.id)
+        || !matches!(select.gateway.as_str(), "openrouter-direct" | "opencode-go" | "magnitude")
+        || select.model.is_empty() || select.timestamp == 0 || select.timestamp > round.timestamp
+        || round.timestamp > end.timestamp || user.role != "user" || user.gateway.is_some()
+        || user.model.is_some() || user.model_label.is_some() || !user.tool_events.is_empty()
+        || reply.role != "assistant" || reply.turn_id.as_deref() != Some(id)
+        || reply.gateway.as_ref() != Some(&select.gateway) || reply.model.as_ref() != Some(&select.model)
+        || reply.text.trim().is_empty() || !reply.tool_events.is_empty()
+        || chat.recorded_turn_ids.iter().filter(|t| t.as_str()==id).count()!=1
+        || chat.workflow_runs.iter().any(|w| w.turn_id==id)
+        || log.iter().any(|e| e.actor!="agent" || e.kind!="model_turn" || e.turn_id.as_deref()!=Some(id)
+            || e.gateway!=select.gateway || e.model!=select.model)
+        || select.tool!="select_model" || select.outcome!="selected"
+        || round.tool!="model_round" || round.outcome!="answered"
+        || end.tool!="final_answer" || end.outcome!="complete" || end.summary!=truncate(&reply.text,200)
+    { return false; }
+    let parse = |s:&str| serde_json::from_str::<serde_json::Value>(s).ok();
+    parse(&select.details).is_some_and(|v| v["manual_pin_honored"]==true)
+        && parse(&round.details).is_some_and(|v| v["finish_reason"]=="stop" && v["returned_tool_calls"]==0)
+}
+
 fn scoped_history(chat: &crate::chats::Chat, model: &ModelCandidate, root: Option<&str>) -> Option<Vec<serde_json::Value>> {
     if let Some(start) = chat.switched_project_boundary() {
         let (current, offset) = binding_history::current(chat, start)?;
@@ -4153,6 +4182,11 @@ fn checked_segment(chat: &crate::chats::Chat, model: &ModelCandidate, root: Opti
             remaining=&remaining[skipped..];
             continue;
         }
+        if by_turn.get(id).is_some_and(|events| closed_manual_pair(chat,remaining,events,model)) {
+            by_turn.remove(id);
+            remaining=&remaining[2..];
+            continue;
+        }
         let interrupted_text = |outcome: &str| {
             ended_checked_text(id) && user.role=="user" && user.model.is_none()
                 && user.gateway.is_none() && user.model_label.is_none() && user.tool_events.is_empty()
@@ -4241,7 +4275,7 @@ fn checked_segment(chat: &crate::chats::Chat, model: &ModelCandidate, root: Opti
                 && events.last()?.summary == truncate(&reply.text, 200)
                 && crate::continuation::awareness_exchange(&events,model));
         if discovery && events.iter().any(|e| e.kind == "tool"
-            && matches!(e.tool.as_str(), crate::web_search::READ_TOOL | crate::web_search::SEARCH_TOOL))
+            && matches!(e.tool.as_str(), crate::web_search::READ_TOOL | crate::web_search::SEARCH_TOOL | "discover_projects"))
             && events.last()?.summary != truncate(&reply.text, 200) { return None; }
         let named_reply = discovery && events.last()?.kind == "handoff";
         // Local lookups stay visible but their arguments, results and receipts
@@ -4272,6 +4306,58 @@ fn checked_segment(chat: &crate::chats::Chat, model: &ModelCandidate, root: Opti
         history.push(serde_json::json!({"role":"assistant","content":repeated_answer(&reply.text).unwrap_or(&reply.text)}));
     }
     by_turn.is_empty().then_some(history)
+}
+
+// A manual API choice authorizes this request, not export of a different
+// provider's transcript. Rebuild only intact pairs from this exact route.
+// Preserve the same switched-project boundary as the durable conversation.
+fn manual_route_history(chat: &crate::chats::Chat, target: &ModelCandidate) -> Vec<serde_json::Value> {
+    use std::collections::{HashMap, HashSet};
+    let mut recorded = HashSet::new();
+    let mut blocked = HashSet::new();
+    let mut logs: HashMap<&str, Vec<_>> = HashMap::new();
+    let mut counts = HashMap::new();
+    for t in &chat.recorded_turn_ids {
+        if !recorded.insert(t.as_str()) { blocked.insert(t.as_str()); }
+    }
+    for m in &chat.messages {
+        if let Some(id) = m.turn_id.as_deref() { *counts.entry(id).or_insert(0usize) += 1; }
+    }
+    for e in &chat.execution {
+        let Some(id) = e.turn_id.as_deref() else { continue };
+        if e.gateway != target.gateway || e.model != target.id || e.kind == "team_turn"
+            || e.tool == "turn_ended" || (e.kind == "handoff" && e.tool != crate::team::DESKTOP_DELEGATE) {
+            blocked.insert(id);
+        }
+        logs.entry(id).or_default().push(e);
+    }
+    let mut history = Vec::new();
+    let start = chat.switched_project_boundary().unwrap_or(0);
+    for pair in chat.messages.get(start..).unwrap_or_default().windows(2) {
+        let (user, answer) = (&pair[0], &pair[1]);
+        let Some(id) = user.turn_id.as_deref() else { continue };
+        if id.is_empty() || counts.get(id)!=Some(&2)
+            || !recorded.contains(id) || blocked.contains(id)
+            || user.role!="user" || user.model.is_some() || user.gateway.is_some()
+            || answer.turn_id.as_deref()!=Some(id) || answer.role!="assistant"
+            || answer.gateway.as_ref()!=Some(&target.gateway) || answer.model.as_ref()!=Some(&target.id) {
+            continue;
+        }
+        let Some([select, middle @ .., round, end]) = logs.get(id).map(Vec::as_slice) else { continue };
+        let valid = |e:&crate::chats::ExecutionEvent, name:&str, outcome:&str|
+            e.kind=="model_turn" && e.actor=="agent" && e.tool==name && e.outcome==outcome;
+        if !valid(select,"select_model","selected") || select.timestamp==0
+            || !valid(round,"model_round","answered") || !valid(end,"final_answer","complete")
+            || middle.iter().any(|e| matches!(e.tool.as_str(),"select_model"|"final_answer")
+                || (e.tool=="model_round" && e.outcome=="answered"))
+            || logs[id].windows(2).any(|p| p[0].timestamp>p[1].timestamp)
+            || answer.text.trim().is_empty() || end.summary!=truncate(&answer.text,200) {
+            continue;
+        }
+        history.push(serde_json::json!({"role":"user","content":user.text}));
+        history.push(serde_json::json!({"role":"assistant","content":repeated_answer(&answer.text).unwrap_or(&answer.text)}));
+    }
+    history
 }
 
 fn stored_text_history(request: &AskSendRequest, model: &ModelCandidate) -> Option<Vec<serde_json::Value>> {
@@ -4687,7 +4773,9 @@ pub fn ask_send(
     app: AppHandle,
     state: State<'_, Mutex<AskState>>,
     mut request: AskSendRequest,
+    message_only: Option<bool>,
 ) -> Result<AskTurnStarted, String> {
+    let message_only = message_only.unwrap_or(false);
     let draft = request.composer_revision.take();
     if let Some(revision) = &draft {
         if !request.persist_chat || revision.len() != 64
@@ -4721,10 +4809,23 @@ pub fn ask_send(
     if let Some(client)=request.request_id.as_deref().filter(|s|s.len()==36 && s.bytes().all(|c|c.is_ascii_hexdigit() || c==b'-')){
         let _=app.emit("ask-preparing",&serde_json::json!({"request_id":client,"turn_id":turn_id}));
     }
-    (request.pinned_workspace, request.no_project) = binding;
-    if request.no_project {
+    // Compare the real chat/root above, even for a context-free side turn.
+    // Detach the request only. Never park the user's actual workspace.
+    if message_only {
+        let id = request.chat_id.as_deref().ok_or(MESSAGE_ONLY_BLOCKED)?;
+        if !request.persist_chat || draft.is_none() || request.request_id.is_none()
+            || request.expected_project_roots.is_none() || !request.history.is_empty()
+            || request.explicit_build || mode != "plan" || !plain_inputs(&request, false, false)
+            || isolated_harness() || !ChatsStore::is_active(id)? || ChatsStore::team(id)?.is_some() {
+            return Err(MESSAGE_ONLY_BLOCKED.into());
+        }
+        request.no_project = true;
+    } else {
+        (request.pinned_workspace, request.no_project) = binding;
+    }
+    if !message_only && request.no_project {
         crate::broker::suspend_session_project(app.state::<Mutex<BrokerState>>())?;
-    } else if needs_idle_park(&request) {
+    } else if !message_only && needs_idle_park(&request) {
         crate::broker::park_idle_project(app.state::<Mutex<BrokerState>>().inner())?;
     }
     let pin_available = if let Some(root) = &request.pinned_workspace {
@@ -4817,7 +4918,7 @@ pub fn ask_send(
         let _root_handle = require_workflow_workspace(&app, workflow)?;
         workflow.worktree = workflow.template.worktree_identity(&app, &workflow.workspace_root)?;
     }
-    let direct_command = team.is_none() && specialist.is_none() && request.workflow.is_none();
+    let direct_command = !message_only && team.is_none() && specialist.is_none() && request.workflow.is_none();
     let git_action = git49::parse(&request.message)?;
     if git_action.is_some() {
         let (id,root)=git49::scope(&request,direct_command && !addressed,pin_available)?;
@@ -4918,7 +5019,27 @@ pub fn ask_send(
     let has_root = crate::broker::broker_status(app.state::<Mutex<BrokerState>>()).root.is_some();
     let mut checked_history = None;
     if cancel_flag.load(Ordering::Acquire){return Err("Cancelled before sending. Your draft is still here.".into())}
-    let (targets, selection) = if git_action.is_some() {
+    let (targets, selection) = if message_only {
+        if !private_or_auto(pin) || connected || addressed || git_action.is_some()
+            || may_send_while_paused || request.model_choice.is_none() {
+            return Err(MESSAGE_ONLY_BLOCKED.into());
+        }
+        // Reuse normal schedule, credential, exact-pin and qualification checks.
+        // Suppress history only for selection. Persistence keeps the original ID.
+        let mut isolated = request.clone();
+        isolated.chat_id = None;
+        let mut choice = select_ask_model(&isolated, false, false, &cfg, &mut checked_history);
+        if let Some(m) = choice.selected.as_ref() {
+            if m.gateway != GatewayId::Sovereign.key() || m.tools
+                || !crate::gateway::is_sovereign_qualified(&m.id)
+                || !checked_history.as_ref().is_some_and(Vec::is_empty)
+                || (pin.is_some() && !choice.manual_pin_honored) {
+                return Err(MESSAGE_ONLY_BLOCKED.into());
+            }
+            choice.rationale = "PAIGE Sovereign · Only this message, without earlier messages, files or tools".into();
+        }
+        (Vec::new(), choice)
+    } else if git_action.is_some() {
         if native_pin(pin) || probe_scope(pin)==ProbeScope::Go {
             return Err("Use PAIGE Auto in your project chat for a direct Git operation.".into());
         }
@@ -5061,6 +5182,15 @@ pub fn ask_send(
         };
         initial.push(receipt);
     }
+    // Keep checked project/Go paths and their durable checkpoint checks intact.
+    // Ordinary API turns otherwise inherit the store's provider-agnostic history.
+    let manual_history = match (model.as_ref(), request.chat_id.as_deref()) {
+        (Some(m), Some(id)) if checked_history.is_none()
+            && matches!(m.gateway.as_str(), "openrouter-direct" | "omniroute") => {
+            Some(ChatsStore::read_outputs(id, |chat| Ok(manual_route_history(chat, m)))?)
+        }
+        _ => None,
+    };
     let composer_revision = if request.persist_chat || request.chat_id.is_some() {
         let identity = app.state::<crate::account_identity::AccountIdentityState>();
         let submission = draft.as_deref().map(|revision| crate::chats::review_draft::Submission {
@@ -5069,9 +5199,18 @@ pub fn ask_send(
         if git_action.is_some() {
             begin_saved_turn(&mut request, &turn_id, false, Some(Vec::new()), submission)?
         } else {
-            begin_saved_turn(&mut request, &turn_id, may_send_while_paused, checked_history, submission)?
+            if message_only {
+                let id = request.chat_id.as_deref().ok_or(MESSAGE_ONLY_BLOCKED)?;
+                if !ChatsStore::is_active(id)? || ChatsStore::team(id)?.is_some()
+                    || !matches_project_selection(request.expected_project_roots.as_deref(),
+                        ChatsStore::workspace(id)?.0.as_deref(), true) {
+                    return Err(MESSAGE_ONLY_BLOCKED.into());
+                }
+            }
+            begin_saved_turn(&mut request, &turn_id, may_send_while_paused || message_only, checked_history, submission)?
         }
     } else { None };
+    if let Some(history) = manual_history { request.history = history; }
     for receipt in initial {
         if receipt.tool == "select_model" {
             let _ = app.emit("ask-model-selected", &serde_json::json!({
@@ -5151,7 +5290,7 @@ pub fn ask_send(
         } else if greeting {
             complete_greeting(&app2, chat_id.as_deref(), &turn_id2, &cancel_flag)
         } else if let Some(model) = model {
-            run_turn(&app2, mode, request, model, &cancel_flag, &turn_id2, None, specialist, history_checked)
+            run_turn(&app2, mode, request, model, &cancel_flag, &turn_id2, None, specialist, history_checked, message_only)
         } else {
             Err("No execution route was selected.".into())
         };
@@ -5418,7 +5557,7 @@ pub fn ask_resume(
             go_binding: resumed_go_binding, prior_build: None, skill_id: None, specialist_handle: None,
         };
         let route = (model.gateway.clone(), model.id.clone());
-        let result = run_turn(&app, "build".into(), request, model, &flag, &turn_id, Some(saved), None, false);
+        let result = run_turn(&app, "build".into(), request, model, &flag, &turn_id, Some(saved), None, false, false);
         settle_run(&app, &ask_state, &turn_id, Some(&chat_id), route, Some(guard), result);
     });
     Ok(started)
@@ -7797,6 +7936,8 @@ mod route12_tests {
         assert!(check_sovereign_send(true, "qwen4", false).is_err());
     }
 
+    mod continuity_tests { include!("ask/continuity_tests.rs"); }
+
     fn text() -> AskTask {
         AskTask { mode: "plan".into(), message: "Hello".into(), attachment_bytes: 0, needs_tools: false }
     }
@@ -8961,6 +9102,14 @@ fn text_only_surface(sovereign: bool) -> &'static str {
 }
 
 
+const MESSAGE_ONLY_BLOCKED: &str = "Check this chat and select PAIGE Auto or Sovereign to send a plain message without earlier context.";
+
+fn single_message_prompt(message: &str) -> Vec<serde_json::Value> {
+    vec![serde_json::json!({"role":"system","content":format!("{}\n{}\nOnly the current message is available. Do not infer earlier conversation or task state.",
+        crate::identity::identity_foundational(), text_only_surface(false))}),
+        serde_json::json!({"role":"user","content":message})]
+}
+
 fn run_turn(
     app: &AppHandle,
     mode: String,
@@ -8971,6 +9120,7 @@ fn run_turn(
     mut checkpoint: Option<Checkpoint>,
     mut specialist: Option<crate::team::DesktopHandoff>,
     history_checked: bool,
+    message_only: bool,
  ) -> Result<serde_json::Value, String> {
     use crate::team::{DESKTOP_DELEGATE, SupportingRead};
     use crate::workbench_plan::{self, PlanState, RESEARCH as READ_SOURCE, SUBMIT as SUBMIT_PLAN};
@@ -9152,7 +9302,15 @@ fn run_turn(
         Some(private_build(&request,&mode,grant.root.is_some(),specialist.is_some()).ok_or(BUILD_EXAMPLE)?)
     } else {None};
     let mut chat_only = false;
-    let mut messages = if let (Some(saved), Some(id)) = (checkpoint.as_mut(), chat_id) {
+    let mut messages = if message_only {
+        if !gateway.is_sovereign() || model.tools || checkpoint.is_some() || !request.no_project
+            || !request.history.is_empty() || !private_text_turn(&request, "plan", false, specialist.is_some()) {
+            return Err(MESSAGE_ONLY_BLOCKED.into());
+        }
+        chat_only = true;
+        providers.clear();
+        single_message_prompt(&request.message)
+    } else if let (Some(saved), Some(id)) = (checkpoint.as_mut(), chat_id) {
         require_saved_workspace(app, saved)?;
         providers.retain(|name, route| saved.provider_registrations.get(*name).is_some_and(|id| id == route.registration()));
         reconcile_checkpoint(app, id, saved, request.workflow.as_ref())?;
@@ -9375,7 +9533,7 @@ fn run_turn(
     }
     let mut read_surface_lane = false;
     let mut awareness_lane = false;
-    let sovereign_lane_now = if gateway.is_sovereign() {
+    let sovereign_lane_now = if !message_only && gateway.is_sovereign() {
         sovereign_lane(engineering_session, private_job.is_some(), project,
             crate::gateway::sovereign_tool_provenance(&model.id, &GatewayConfig::for_decisions()).is_some(),
             request.pinned_workspace.is_some(), chat_only)
@@ -9729,6 +9887,9 @@ fn run_turn(
             let stream_round = |prompt: &[serde_json::Value], tools: &[serde_json::Value],
                                 required_tool: Option<&'static str>, engineering_action: Option<&'static str>,
                                 on_delta: &mut dyn FnMut(&str)| {
+                if message_only && (!tools.is_empty() || required_tool.is_some() || engineering_action.is_some()) {
+                    return Err(MESSAGE_ONLY_BLOCKED.to_string());
+                }
                 let started = std::time::Instant::now();
                 let mut evidence = crate::route_evidence::RoundEvidence::default();
                 if engineering_session {

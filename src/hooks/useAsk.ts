@@ -31,6 +31,7 @@ const hostedReplyErrors: Record<HostedConversationEvent["state"], string | null>
 export type AskMode = "plan" | "build";
 
 export interface ComposerState {
+  messageOnly?: boolean;
   explicitBuild?: boolean;
   mode: AskMode;
   /** Hosted-only Temporary selection. Never the plan/build mode. */
@@ -405,6 +406,7 @@ export function useAsk(): UseAskResult {
   const send = useCallback(
     (message: string, composer: ComposerState, chatId: string | null, expectedHostedScope?: string, expectedRoot?: string | null, composerRevision?: string) => start(requestId => invoke<AskTurnStarted>("ask_send", {
       ...(expectedHostedScope === undefined ? {} : { expectedHostedScope }),
+      ...(hostAdapter.isNative && composer.messageOnly ? { messageOnly: true } : {}),
       request: {
         ...(hostAdapter.isNative ? {request_id: requestId,
           ...(composerRevision ? {composer_revision: composerRevision} : {}),

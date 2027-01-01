@@ -1537,12 +1537,27 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     await refreshProjects();
   });
 
-  const renameProject = (root: string, name: string) => void withChatAction(async () => {
-    const project = projects.find((entry) => rootKeyOf(entry.root) === rootKeyOf(root));
-    if (!project) throw new Error("This project is no longer in PAIGE's list.");
-    await invoke("project_rename", { id: project.id, name });
-    await refreshProjects();
-  });
+  // Catalog labels have no authority over the chat, its root or its draft.
+  // A slow label refresh must never own the conversation's submission lock.
+  const [renamingLabels, setRenamingLabels] = useState<Set<string>>(new Set());
+  const renameProject = async (root: string, name: string) => {
+    if (renamingLabels.has(root)) return;
+    setRenamingLabels(previous => new Set(previous).add(root));
+    try {
+      const project = projects.find((entry) => rootKeyOf(entry.root) === rootKeyOf(root));
+      if (!project) throw new Error("This project is no longer in PAIGE's list.");
+      await invoke("project_rename", { id: project.id, name });
+      await refreshProjects();
+    } catch (error) {
+      setFolderNotice(String(error));
+    } finally {
+      setRenamingLabels(previous => {
+        const next = new Set(previous);
+        next.delete(root);
+        return next;
+      });
+    }
+  };
 
   const removeProject = (root: string) => void withChatAction(async () => {
     const project = projects.find((entry) => rootKeyOf(entry.root) === rootKeyOf(root));
@@ -1586,7 +1601,8 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
       return pinned.id;
   };
 
-  const send = (override?: string) => void withChatAction(async () => {
+  const send = (override?: string, messageOnly = false) => void withChatAction(async () => {
+    if (messageOnly && !canSendIsolated) return;
     if (switchingChat || staged.pending || staged.entries.length) return;
     const text = (override ?? input).trim();
     if (goBlock || !canSubmit || !historyLoaded || !text || projectPicker || ask.busy || runningChatId || activeChat?.archived) return;
@@ -1596,7 +1612,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     }
     if (!recheckActiveWebsiteDraft()) return;
     const expectedHostedScope = activeWebsiteDraft.current?.scope ?? undefined;
-    const detectedIntent = !hosted && !/^\/git(?:\s|$)/i.test(text) && !savedTask && !workflowDraft && (!selectedSkill || selectedSkill.design) && skipIntentText !== text
+    const detectedIntent = !messageOnly && !hosted && !/^\/git(?:\s|$)/i.test(text) && !savedTask && !workflowDraft && (!selectedSkill || selectedSkill.design) && skipIntentText !== text
       ? resolveChatIntent(text, {
           chatDocuments: !!scopedModel && !pinnedWorkspace && !pendingWorkspace && !selectedSkill
             && !activeChat?.temporary && !activeChat?.specialists?.length,
@@ -1604,7 +1620,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
         specialists: activeChat?.specialists ?? [], attachments: [...attachments, ...contextRefs] })
       : null;
     const engineering = engineeringRequest(text);
-    const privateAssignment = !hosted && scopedModel && mode === "build" && !savedTask && !workflowDraft
+    const privateAssignment = !messageOnly && !hosted && scopedModel && mode === "build" && !savedTask && !workflowDraft
       && !selectedSkill && skipIntentText !== text && !!grantedWorkspace && broker.status?.write
       && !attachments.length && !contextRefs.length && engineering.assignment;
     const engineeringIntent = detectedIntent?.kind === "workflow" && detectedIntent.template === "engineering_v1";
@@ -1657,8 +1673,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     }
     const isVisualInput = (path: string) => visual && [before, css].some((selected) =>
       path.replace(/\\/g, "/").toLowerCase() === selected.replace(/\\/g, "/").toLowerCase());
-    const composer: ComposerState = savedTask
-      ? { mode: "plan", temporary: temporaryChat, attachments: [], contextRefs: [], modelChoice: chatModelOverride }
+    const composer: ComposerState = savedTask || messageOnly
+      ? { mode: "plan", temporary: temporaryChat, attachments: [], contextRefs: [],
+          messageOnly, modelChoice: messageOnly ? modelChoice : chatModelOverride }
       : { mode: template ? "build" : composerMode,
           explicitBuild: !hosted && !template && composerMode === "build" && !selectedSkill &&
             skipIntentText !== text && !!selectedRoot && !intent && !engineering.restricted,
@@ -2648,7 +2665,9 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
     setWorkflowDraft(template);
     setComposerMenu(null);
     setChatError(null);
-    requestAnimationFrame(() => inputRef.current?.focus());
+    // Focus before the customer can move into a workflow field. A later
+    // frame can steal a path typed in that field and submit it as chat text.
+    inputRef.current?.focus();
   };
 
   const startRename = (chat: Chat) => {
@@ -2834,6 +2853,42 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
   const goBlock = hosted ? null : goSelectionBlock(ask.statusFailure ? null : ask.status,
     modelChoice, chatModelOverride, goChat, ask.checkingModelRoutes.includes("opencode-go"));
   const scopedModel = modelChoice === "auto" || modelChoice?.startsWith("sovereign::");
+  const historyRefused = /earlier messages|paused task|task is paused/i.test(sendError ?? "");
+  const recoveryNeeded = !!savedTask || !pinnedReady || historyRefused;
+  const plainPrivateDraft = !hosted && scopedModel && activeChat?.id === activeChatId
+    && !!activeChat && !activeChat.archived && !activeChat.temporary && !team
+    && visible && !switchingChat && !reading && !voiceOpen && !approvalPreview && !openingApproval
+    && !projectPicker && !teamPicker && !workflowDraft && !selectedSkill && !pendingWorkspace
+    && !attachments.length && !contextRefs.length && !staged.pending && !staged.entries.length
+    && !/^\s*[/@]/.test(input) && !chatPending && canSubmit;
+  const canSendIsolated = plainPrivateDraft && !pendingApproval && !ask.busy && !runningChatId;
+  const canAskAlone = recoveryNeeded && canSendIsolated;
+  // A queue entry is a revocable instruction for this exact, already durable draft.
+  // Never persist an unattended resend or take the current approval/turn lock.
+  const [followUp, setFollowUp] = useState<{
+    turn: string; chat: string; root: typeof selectedRoot; model: string; text: string;
+  } | null>(null);
+  const [held, setHeld] = useState(false);
+  const sendFollowUp = useEffectEvent(() => send(undefined, true));
+  useEffect(() => {
+    if (!followUp) return;
+    const unchanged = plainPrivateDraft && activeChat?.id === followUp.chat
+      && modelChoice === followUp.model && input === followUp.text && selectedRoot === followUp.root
+      && !chatError && !ask.error && !ask.cancelNotice && !ask.stopping;
+    if (unchanged && ask.busy && ask.activeTurnId === followUp.turn) return;
+    if (unchanged && !ask.busy && runningChatId === followUp.chat && ask.settledTurn === followUp.turn) return;
+    setFollowUp(null);
+    const completed = activeChat?.execution.some(e => e.turn_id === followUp.turn && e.tool === "final_answer"
+      && e.outcome === "complete" && e.actor === "agent");
+    if (unchanged && completed && canSendIsolated && ask.settledTurn === followUp.turn
+      && activeChat?.recorded_turn_ids.includes(followUp.turn) && !chatAction.current) {
+      sendFollowUp();
+    } else {
+      setHeld(true);
+    }
+  }, [followUp, plainPrivateDraft, activeChat, modelChoice, input, selectedRoot, ask.busy,
+    ask.activeTurnId, ask.settledTurn, ask.error, ask.cancelNotice, ask.stopping, chatError, runningChatId, canSendIsolated]);
+  useEffect(() => setHeld(false), [activeChatId, input]);
   // Derive snapshots from this chat only. Never append them to the imported-file cache.
   const savedReplies = useMemo(() => {
     const replies = new Map<string, {turnId: string; text: string}>();
@@ -3111,7 +3166,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                             {group.root === pinnedWorkspace ? "Review access" : "Use in this chat"}
                           </Button>
                           {projects.some(row => !row.workflow_only && folderKey(row.root) === key)
-                            ? <Button variant="ghost" size="sm" onClick={() => setRenamingProjectRoot(group.root)}>Rename project</Button>
+                            ? <Button variant="ghost" size="sm" disabled={renamingLabels.has(group.root)} onClick={() => setRenamingProjectRoot(group.root)}>Rename project</Button>
                             : <Button variant="ghost" size="sm" disabled={!!runningChatId || ask.busy} onClick={() => registerRepository(group.root)}>Register Git repository</Button>}
                           <Button variant="ghost" size="sm" disabled={ask.busy || !!runningChatId || chatPending} onClick={() => {
                             if (window.confirm(`Remove "${group.name ?? folderName(group.root)}" from the saved list?\n${group.root}\nThis also removes its Git registration, if present. File access and conversations are kept. Connected folders remain visible.`)) {
@@ -3483,7 +3538,28 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                 {desktopDrafts.retryable(activeChatId) && <button type="button" className="ask-edit-unsent"
                   onClick={() => void desktopDrafts.open(activeChatId, activeChat?.temporary)}>Retry</button>}
               </div>}
-            {!hosted && sendError && <div className="ask-error-banner ask-draft-error" role="alert">
+            {held && !!input.trim() && <div className="ask-hosted-status" role="status">Follow-up held. Review your draft before sending.</div>}
+            {followUp ? <div className="ask-hosted-status" role="status">
+              <span>Queued for Sovereign after this turn succeeds. Editing or leaving cancels the send.</span>
+              <Button size="sm" variant="secondary" onClick={() => setFollowUp(null)}>Keep as draft</Button>
+            </div> : canDraftNext && plainPrivateDraft && !!input.trim() && !ask.stopping && !ask.error &&
+              <div className="ask-hosted-status">
+                <span id="ask-follow-note">Ask Sovereign next without history, files or tools. Any approval stays separate.</span>
+                <Button size="sm" variant="secondary" aria-describedby="ask-follow-note" onClick={() => {
+                  if (activeChatId && ask.activeTurnId && modelChoice) {
+                    setHeld(false);
+                    setFollowUp({ turn: ask.activeTurnId, chat: activeChatId, root: selectedRoot, model: modelChoice, text: input });
+                  }
+                }}>Queue this message</Button>
+              </div>}
+            {canAskAlone && <div className="ask-hosted-status" role="status">
+              <span id="ask-alone-note">{historyRefused ? "Earlier context couldn’t be verified. Your draft is here. "
+                : savedTask ? "Your task stays paused. " : "Your folder selection stays in place. "}
+                Ask Sovereign without history, files or tools.</span>
+              <Button size="sm" variant="secondary" aria-describedby="ask-alone-note" disabled={!input.trim()}
+                onClick={() => send(undefined, true)}>Send this message only</Button>
+            </div>}
+            {!hosted && sendError && !(canAskAlone && historyRefused) && <div className="ask-error-banner ask-draft-error" role="alert">
               <span>{connectionMessage(sendError)}</span>
               {!!input.trim() && !chatPending && !ask.busy && !activeChat?.archived && !projectPicker && !websiteDraftRecovery && <button type="button" className="ask-edit-unsent" onClick={() => inputRef.current?.focus()}>Edit draft</button>}
             </div>}
@@ -3868,7 +3944,7 @@ export function AskPaige({ preferenceDraft, visible, enabledSkills, requestedSki
                   : !draftReady ? desktopDrafts.error(activeChatId) ? "Draft unavailable" : "Opening draft…"
                   : canDraftNext ? "Draft a follow-up to send when this reply finishes…"
                   : ask.busy ? hosted ? "PAIGE is working..." : "Message Ask PAIGE…"
-                  : savedTask ? "Check workspace access or look up a Linear issue while this task is paused"
+                  : savedTask ? "Write a question while your task stays paused"
                   : !hosted && scopedModel && selectedAccess && !workflowDraft && displayedMode === "build"
                     ? "Ask a question or try “Read src/example.ts and propose a change”"
                   : hosted ? "Message Ask PAIGE…" : "Message Ask PAIGE, or @mention a specialist..."}

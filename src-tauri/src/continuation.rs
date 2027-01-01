@@ -113,7 +113,9 @@ fn checked_read_exchange(
                 }
             }
             ("tool_start", name, "started") if outstanding > 0 && pending.is_none() &&
-                (public_web_tool || (!web_only && matches!(name,
+                (public_web_tool || (!web_only && !analyst && !root.is_empty()
+                    && name=="discover_projects" && model.gateway=="sovereign")
+                    || (!web_only && matches!(name,
                 "list_files" | "search_files" | "read_file" | "git_status" | "git_log" | "git_diff" |
                 "git_branches" | "git_worktrees" | "capabilities_status" | "read_acceptance_register"))) => {
                 let Ok(d) = serde_json::from_str::<Value>(&e.details) else { return false };
@@ -123,6 +125,13 @@ fn checked_read_exchange(
                 pending = Some(name);
             }
             ("tool", name, "ok" | "error") if pending == Some(name) => {
+                if name=="discover_projects" {
+                    // Catalog details stay local. Only a read for this binding
+                    // can support replay of the customer's and PAIGE's words.
+                    let Ok(d) = serde_json::from_str::<Value>(&e.details) else {return false};
+                    if e.outcome!="ok" || d["active_project"].as_str()!=Some(root)
+                        || !d["authorized_projects"].is_array() {return false;}
+                }
                 if public_web_tool && !model_web_result_receipt(name, &e.outcome, &e.details) {
                     return false;
                 }
