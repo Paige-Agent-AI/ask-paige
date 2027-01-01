@@ -611,7 +611,9 @@ function NativeModelsConnections() {
   const [rosterProblem, setRosterProblem] = useState("");
   useEffect(() => {
     if (open !== "sovereign") return;
-    invoke<string[]>("ask_provider_writes").then(setWrites).catch(() => setWrites([]));
+    invoke<string[]>("ask_provider_writes")
+      .then((saved) => { setWrites(saved); setWriteProblem(""); })
+      .catch((error) => { setWrites([]); setWriteProblem(String(error instanceof Error ? error.message : error)); });
     invoke<{ models: string[]; tool_models: string[] }>("ask_sovereign_roster")
       .then((value) => { setRoster(value.models ?? []); setToolRoster(value.tool_models ?? []); })
       .catch(() => { setRoster([]); setToolRoster([]); });

@@ -2873,8 +2873,8 @@ pub fn ask_set_third_party_intelligence(enabled: bool) -> Result<bool, String> {
 
 /// What the owner has currently permitted for connector writes on Sovereign.
 #[tauri::command]
-pub fn ask_provider_writes() -> Vec<String> {
-    GatewayConfig::load().provider_write_allowlist
+pub fn ask_provider_writes() -> Result<Vec<String>, String> {
+    GatewayConfig::load_strict().map(|cfg| cfg.provider_write_allowlist)
 }
 
 /// Persist or revoke the Sovereign connector-write allowlist. This is a governed
@@ -2895,6 +2895,7 @@ pub fn ask_set_provider_writes(entries: Vec<String>) -> Result<Vec<String>, Stri
         }
         if !cleaned.iter().any(|existing| existing == e) { cleaned.push(e.to_string()); }
     }
+    let reviewed = GatewayConfig::load_strict()?.provider_write_allowlist;
     let summary = if cleaned.is_empty() {
         "(none - every connector write tool stays hidden from her own route)".to_string()
     } else { cleaned.join("\n") };
@@ -2902,10 +2903,7 @@ pub fn ask_set_provider_writes(entries: Vec<String>) -> Result<Vec<String>, Stri
         &format!("Allow PAIGE's own Sovereign route to use these connector write tools?\n\n{summary}\n\nEach use still requires Build mode and its own native confirmation, and every change is receipted with the repository or project it lands in. Read-only grounding is unaffected.\n\nThis changes permissions; it does not run anything."),
         "Ask PAIGE - Sovereign connector write permissions");
     if !approved { return Err("Permission was not changed.".into()); }
-    let mut cfg = GatewayConfig::load();
-    cfg.provider_write_allowlist = cleaned.clone();
-    cfg.save()?;
-    Ok(cleaned)
+    GatewayConfig::update_provider_writes_if_unchanged(&reviewed, cleaned)
 }
 
 fn private_status_gateway(gateway: Option<&str>) -> bool {

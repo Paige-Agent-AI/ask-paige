@@ -476,15 +476,61 @@ impl GatewayConfig {
         let path = Self::path()?;
         let _files = GATEWAY_FILES.lock().map_err(|_| "Connection settings are unavailable.")?;
         match std::fs::read(&path) {
-            Ok(bytes) => {
-                serde_json::from_slice::<Self>(&bytes)
-                    .map_err(|_| "Connection settings could not be read safely. Nothing was changed.")?;
-                Ok(Self::read_and_refresh_backup(&path))
-            }
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes)
+                .map_err(|_| "Connection settings could not be read safely. Nothing was changed.".to_string()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
                 && matches!(path.with_extension("json.bak").try_exists(), Ok(false)) => Ok(Self::default()),
             Err(_) => Err("Connection settings could not be read safely. Nothing was changed.".into()),
         }
+    }
+
+    /// Strict read for permission/control surfaces. Unavailable, unreadable or
+    /// corrupt settings return a typed error rather than the defaulting view
+    /// used for model decisions, so the UI never mistakes defaults for saved
+    /// permissions. A truly absent first-run store (no recovery copy) is valid.
+    pub fn load_strict() -> Result<Self, String> {
+        let path = Self::path()?;
+        let _files = GATEWAY_FILES.lock().map_err(|_| "Connection settings are unavailable.")?;
+        Self::read_strict_locked(&path)
+    }
+
+    fn read_strict_locked(path: &std::path::Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str::<Self>(&text)
+                .map_err(|_| "Connection settings could not be read safely. Nothing was changed.".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if matches!(path.with_extension("json.bak").try_exists(), Ok(false)) {
+                    Ok(Self::default())
+                } else {
+                    Err("Connection settings could not be read safely. Nothing was changed.".into())
+                }
+            }
+            Err(_) => Err("Connection settings could not be read safely. Nothing was changed.".into()),
+        }
+    }
+
+    /// Apply the narrow connector-write allowlist change only if the saved
+    /// permission list still matches what the owner reviewed before confirming.
+    /// The reread and write share the existing file lock and preserve all
+    /// unrelated settings.
+    pub fn update_provider_writes_if_unchanged(
+        reviewed: &[String], cleaned: Vec<String>,
+    ) -> Result<Vec<String>, String> {
+        let p = Self::path()?;
+        let _files = GATEWAY_FILES.lock().map_err(|_| "Connection settings are unavailable.")?;
+        let mut saved = Self::read_strict_locked(&p)?;
+        if saved.provider_write_allowlist != reviewed {
+            return Err("Saved connector permissions changed while confirmation was open. Nothing was changed. Reopen Models & Connections and review them again.".into());
+        }
+        saved.provider_write_allowlist = cleaned.clone();
+        saved.saved_explicitly = true;
+        let json = serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?;
+        std::fs::write(&p, &json).map_err(|e| format!("cannot write gateway config: {e}"))?;
+        let backup = p.with_extension("json.bak");
+        if backup.is_file() {
+            std::fs::write(&backup, json).map_err(|_| "The new selection was saved, but the recovery copy could not be updated. Check disk access and retry.".to_string())?;
+        }
+        Ok(cleaned)
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -864,6 +910,47 @@ mod tests {
         assert!(!saved.contains("magnitude_key_protected"));
         assert!(!saved.contains("bGVnYWN5"));
         assert!(saved.contains("omniroute::auto/best-free"));
+    }
+
+    #[test]
+    fn strict_settings_reads_refuse_unreadable_state_and_compare_permissions_before_write() {
+        let _scope = scope_test_config_dir("strict_provider_writes");
+        let path = GatewayConfig::path().unwrap();
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        // Legitimate first run: absent primary and no recovery copy -> defaults.
+        assert!(GatewayConfig::load_strict().is_ok());
+        let mut seed = GatewayConfig::default();
+        seed.sovereign_base_url = Some("http://127.0.0.1:8000/v1".into());
+        seed.selection = "auto".into();
+        seed.provider_write_allowlist = vec!["github::issue_write".into()];
+        seed.save().unwrap();
+        let reviewed = GatewayConfig::load_strict().unwrap().provider_write_allowlist;
+        assert_eq!(reviewed, vec!["github::issue_write".to_string()]);
+        // Stale reviewed list refuses without changing the saved file.
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(GatewayConfig::update_provider_writes_if_unchanged(
+            &["github::create_pull_request".to_string()], vec!["notion::update_page".into()]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // Matching review applies the narrow change and preserves unrelated settings.
+        let saved = GatewayConfig::update_provider_writes_if_unchanged(
+            &reviewed, vec!["github::create_pull_request".into()]).unwrap();
+        assert_eq!(saved, vec!["github::create_pull_request".to_string()]);
+        let after = GatewayConfig::load_strict().unwrap();
+        assert_eq!(after.sovereign_base_url.as_deref(), Some("http://127.0.0.1:8000/v1"));
+        assert_eq!(after.selection, "auto");
+        assert_eq!(after.provider_write_allowlist, vec!["github::create_pull_request".to_string()]);
+        // Corrupt primary is a typed error, never defaults, and refuses updates.
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(GatewayConfig::load_strict().is_err());
+        assert!(GatewayConfig::load_for_connection_update().is_err());
+        assert!(GatewayConfig::update_provider_writes_if_unchanged(
+            &["github::create_pull_request".to_string()], vec![]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        // Missing primary with a recovery copy is not treated as first run.
+        std::fs::write(path.with_extension("json.bak"), "{}").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(GatewayConfig::load_strict().is_err());
     }
 
     #[test]
