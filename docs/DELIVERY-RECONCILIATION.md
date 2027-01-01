@@ -582,3 +582,7 @@ Free space: 16.23 GiB / 952.67 GiB. Adobe inventory: Acrobat DC (~1040 MiB); Ado
 
 ## Native model-round span + receipt recording (2027-01-01T06:04:44Z)
 - run_turn stream_round records ExecutionSpan model/model_round and producing-attempt Receipt into mounted ExecutionRegistry (active context optional; errors ignored). Global lock remains -> no overlap yet; prerequisite for native overlap evidence. Cargo lib 557/0/2. Capacity ~33.55 GiB.
+
+
+## Pinned zero-price provider policy in build_chat_body (2027-01-01T06:09:00Z)
+- build_chat_body applies pinned provider policy for OpenRouter Direct nvidia/nemotron-3.5-lightning:free: only [nvidia/nvfp4], allow_fallbacks false, require_parameters true, max_price 0/0/0; applied on every body build including compaction/fit rebuilds and included in byte checks/wire body. Other routes unchanged. Test added; cargo lib 558/0/2. WDI final-send verify_transport hookup and receipt attach still pending. Capacity ~33.53 GiB.

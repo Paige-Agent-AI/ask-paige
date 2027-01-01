@@ -168,3 +168,9 @@ Codex `rc32-admission.test.cjs` (pins matched previous UI files) found 12 failin
 
 - Each streamed model round in `run_turn` now records an `ExecutionSpan{kind:"model",name:"model_round",started_ms,finished_ms}` and a producing-attempt `Receipt` into the mounted `ExecutionRegistry` for the active attempt/chat (ignored when the state is not mounted or context is not active). Result outcomes match the saved model_round status (answered/tools_returned/incomplete/cancelled/error). Global turn serialization remains, so spans do not overlap yet; this wires the native producer path for overlap evidence once per-conversation locks and broker context isolation are enabled.
 - Cargo lib 557 passed / 0 failed / 2 ignored.
+
+
+## Pinned zero-price provider policy in build_chat_body (2027-01-01T06:4xZ)
+
+- `build_chat_body` now applies `pinned_provider_policy` for OpenRouter Direct model `nvidia/nemotron-3.5-lightning:free`: exact provider `only:["nvidia/nvfp4"]`, `allow_fallbacks:false`, `require_parameters:true`, `max_price` prompt/completion/request all 0. It is added whenever the body is constructed, so compaction/context-fit rebuilds keep the block and the byte-limit check/wire body include it. Other OpenRouter models and Sovereign are unchanged; `stream_options.include_usage` remains.
+- Test covers exact provider block on the pinned model, absence on `openrouter/free` and Sovereign. Final-send `Binding::verify_transport` production hookup and receipt attach remain pending; this is not yet the full WDI final-send requirement. Cargo lib 558 passed / 0 failed / 2 ignored.

@@ -1741,6 +1741,21 @@ mod capacity_policy {
 /// Chat-completions request body, built as pure logic so budget and thinking
 /// rules are unit-testable without a network. (Rebuilt to the recorded 12-25
 /// model-aware semantics.)
+/// Pinned zero-price public route policy: exact upstream, no fallback, zero
+/// price ceiling. Applied when the body is rebuilt so fitting keeps it in the
+/// byte limit and final wire digest.
+fn pinned_provider_policy(model: &str) -> Option<serde_json::Value> {
+    match model {
+        "nvidia/nemotron-3.5-lightning:free" => Some(serde_json::json!({
+            "only": ["nvidia/nvfp4"],
+            "allow_fallbacks": false,
+            "require_parameters": true,
+            "max_price": {"prompt": 0, "completion": 0, "request": 0}
+        })),
+        _ => None,
+    }
+}
+
 fn build_chat_body(
     model: &str,
     messages: &[serde_json::Value],
@@ -1764,6 +1779,11 @@ fn build_chat_body(
     }
     if matches!(gateway, GatewayId::OpenrouterDirect | GatewayId::OpencodeGo) {
         body["stream_options"] = serde_json::json!({"include_usage": true});
+    }
+    if matches!(gateway, GatewayId::OpenrouterDirect)
+        && let Some(provider) = pinned_provider_policy(model)
+    {
+        body["provider"] = provider;
     }
     if matches!(gateway, GatewayId::OpencodeGo) {
         body["max_tokens"] = serde_json::json!(GO_OUTPUT_LIMIT);
@@ -15063,5 +15083,29 @@ mod governance_reconciliation {
         assert!(governance_violations(&poisoned_guidance)
                 .iter().any(|p| (*p).eq_ignore_ascii_case("propose-only")),
             "detector must catch a restriction injected into workflow guidance");
+    }
+}
+
+#[cfg(test)]
+mod r9_pinned_provider_policy {
+    use super::*;
+
+    #[test]
+    fn pinned_free_model_carries_exact_zero_price_provider_on_openrouter_only() {
+        let messages = vec![serde_json::json!({"role":"user","content":"hi"})];
+        let body = build_chat_body("nvidia/nemotron-3.5-lightning:free", &messages, &[], None,
+            &GatewayId::OpenrouterDirect, 0, None, false);
+        assert_eq!(body["provider"], serde_json::json!({
+            "only": ["nvidia/nvfp4"], "allow_fallbacks": false,
+            "require_parameters": true,
+            "max_price": {"prompt": 0, "completion": 0, "request": 0}
+        }));
+        assert_eq!(body["stream_options"], serde_json::json!({"include_usage": true}));
+        let other = build_chat_body("openrouter/free", &messages, &[], None,
+            &GatewayId::OpenrouterDirect, 0, None, false);
+        assert!(other.get("provider").is_none());
+        let sovereign = build_chat_body("nvidia/nemotron-3.5-lightning:free", &messages, &[], None,
+            &GatewayId::Sovereign, 0, None, false);
+        assert!(sovereign.get("provider").is_none());
     }
 }
