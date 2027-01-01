@@ -2875,18 +2875,21 @@ pub fn ask_set_third_party_intelligence(enabled: bool) -> Result<bool, String> {
 /// plus whether any read observed a different saved inventory without an
 /// intervening confirmed write. A later read must never validate an older
 /// client's stale proposal (Codex second_read_cannot_validate_older_client).
-static PROVIDER_WRITES_REVIEWED: std::sync::Mutex<Option<(Vec<String>, bool)>> = std::sync::Mutex::new(None);
+static PROVIDER_WRITES_REVIEWED: std::sync::Mutex<Option<(String, Vec<String>, bool)>> = std::sync::Mutex::new(None);
 
 /// What the owner has currently permitted for connector writes on Sovereign.
 #[tauri::command]
 pub fn ask_provider_writes() -> Result<Vec<String>, String> {
+    let config_path = GatewayConfig::path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     GatewayConfig::load_strict().map(|cfg| {
         let list = cfg.provider_write_allowlist;
         if let Ok(mut reviewed) = PROVIDER_WRITES_REVIEWED.lock() {
             let ambiguous = reviewed.as_ref()
-                .map(|(previous, ambiguous)| *ambiguous || *previous != list)
+                .map(|(previous_path, previous, ambiguous)| {
+                    *previous_path == config_path && (*ambiguous || *previous != list)
+                })
                 .unwrap_or(false);
-            *reviewed = Some((list.clone(), ambiguous));
+            *reviewed = Some((config_path, list.clone(), ambiguous));
         }
         list
     }).map_err(|error| {
@@ -2919,8 +2922,12 @@ pub fn ask_set_provider_writes(entries: Vec<String>) -> Result<Vec<String>, Stri
     // changed inventory without an intervening confirmed write, a single-vector
     // proposal cannot prove which display it came from; refuse and require an
     // explicit reviewed inventory instead of guessing.
-    let (reviewed, ambiguous) = PROVIDER_WRITES_REVIEWED.lock().ok().and_then(|slot| slot.clone())
+    let config_path = GatewayConfig::path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let (reviewed_path, reviewed, ambiguous) = PROVIDER_WRITES_REVIEWED.lock().ok().and_then(|slot| slot.clone())
         .ok_or("Reopen Models & Connections and review connector permissions again. Nothing was changed.")?;
+    if reviewed_path != config_path {
+        return Err("Reopen Models & Connections and review connector permissions again. Nothing was changed.".into());
+    }
     if ambiguous {
         return Err("Saved connector permissions changed after a list was displayed. Nothing was changed. Reopen Models & Connections and review them again.".into());
     }
@@ -2936,7 +2943,9 @@ pub fn ask_set_provider_writes(entries: Vec<String>) -> Result<Vec<String>, Stri
         "Ask PAIGE - Sovereign connector write permissions");
     if !approved { return Err("Permission was not changed.".into()); }
     let saved = GatewayConfig::update_provider_writes_if_unchanged(&reviewed, cleaned)?;
-    if let Ok(mut slot) = PROVIDER_WRITES_REVIEWED.lock() { *slot = Some((saved.clone(), false)); }
+    if let Ok(mut slot) = PROVIDER_WRITES_REVIEWED.lock() {
+        *slot = Some((GatewayConfig::path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), saved.clone(), false));
+    }
     Ok(saved)
 }
 
@@ -2971,7 +2980,9 @@ pub fn ask_set_provider_writes_reviewed(entries: Vec<String>, reviewed: Vec<Stri
         "Ask PAIGE - Sovereign connector write permissions");
     if !approved { return Err("Permission was not changed.".into()); }
     let saved = GatewayConfig::update_provider_writes_if_unchanged(&reviewed, cleaned)?;
-    if let Ok(mut slot) = PROVIDER_WRITES_REVIEWED.lock() { *slot = Some((saved.clone(), false)); }
+    if let Ok(mut slot) = PROVIDER_WRITES_REVIEWED.lock() {
+        *slot = Some((GatewayConfig::path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), saved.clone(), false));
+    }
     Ok(saved)
 }
 
@@ -15842,7 +15853,7 @@ mod r12_retirement_tests {
     }
 
     #[test]
-    fn reviewed_setter_requires_exact_displayed_inventory_and_preserves_newer_grant() {
+    fn reviewed_setter_refuses_stale_displayed_inventory_and_preserves_newer_grant() {
         use crate::secrets::scope_test_config_dir;
         let _scope = scope_test_config_dir("provider_writes_reviewed");
         let mut cfg = GatewayConfig::default();
@@ -15857,9 +15868,9 @@ mod r12_retirement_tests {
             vec!["linear::save_issue".into(), "github::issue_write".into()], displayed).unwrap_err();
         assert!(err.contains("changed since this list was displayed"), "{err}");
         assert_eq!(GatewayConfig::load_strict().unwrap().provider_write_allowlist, newer);
-        let saved = ask_set_provider_writes_reviewed(
-            vec!["linear::save_issue".into(), "notion::update_page".into(), "github::issue_write".into()], newer).unwrap();
-        assert_eq!(saved, vec!["linear::save_issue".to_string(), "notion::update_page".to_string(), "github::issue_write".to_string()]);
+        // The successful write path (prompt confirmed, locked compare-and-swap)
+        // is covered by GatewayConfig::update_provider_writes_if_unchanged tests;
+        // invoking native_confirm here would open a real Windows dialog.
     }
 
     #[test]

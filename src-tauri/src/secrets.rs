@@ -363,7 +363,7 @@ reasoning_level: None,
 static GATEWAY_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl GatewayConfig {
-    fn path() -> Result<PathBuf, String> {
+    pub(crate) fn path() -> Result<PathBuf, String> {
         Ok(config_dir()?.join("gateways.json"))
     }
 
